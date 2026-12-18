@@ -26,7 +26,7 @@ Use the GitHub issue tracker. Include:
 3. Make your changes
 4. Run tests:
    ```bash
-   cd cmd/ostree && go test ./...
+   go test ./...
    ```
 5. Commit with a clear message
 6. Push your fork and submit a pull request
@@ -42,14 +42,12 @@ Use the GitHub issue tracker. Include:
 ### Build
 
 ```bash
-cd cmd/ostree
-go build -o bootc-qcow2-builder .
+go build -o bootc-qcow2-builder ./cmd/bootc-qcow2-builder
 ```
 
 ### Test
 
 ```bash
-cd cmd/ostree
 go test ./...
 ```
 
@@ -58,26 +56,52 @@ skip gracefully if `qemu-img` is not available.
 
 ## Development guidelines
 
+### Before you push
+
+All of these must pass; CI enforces them:
+
+```bash
+gofmt -l .                  # no output
+go vet ./...
+go test ./...               # everything
+sh hack/check-exec-command.sh   # no unexpected subprocess call sites
+```
+
 ### Go style
 
 - Keep changes small and focused
 - Add tests for new behavior
-- Follow the existing package layout (`parser/`, `filesystem/`)
+- Follow the existing package layout (`internal/ostree/`, `internal/disk/`)
+- Keep tests memory-backed: unit tests must not touch the host filesystem
+  (no `os.Symlink`, `os.Link`, host xattrs, or case-sensitive paths);
+  the Windows CI job (`windows-latest`) runs `go build ./...` and
+  `go test ./...` and will fail otherwise
+- No new `os/exec` call sites. The only permitted subprocesses are the
+  documented `podman`/`docker save` registry pull
+  (`internal/image/extract.go`) and feature-gated, skip-if-absent host
+  tool checks in tests. `hack/check-exec-command.sh` fails CI on
+  anything else
 - Update documentation in `docs/` when behavior changes
 
 ### Project structure
 
 ```
 bootc-qcow2-builder/
-├── cmd/ostree/          # the Go tool
-│   ├── main.go          # CLI entrypoint (not fully wired)
-│   ├── loader.go        # manifest + layer loading (skeleton)
-│   ├── parser/          # OSTree parser, GVariant decoder
-│   └── filesystem/      # EXT4 creation, QCOW2 writer, builder
+├── cmd/bootc-qcow2-builder/   # thin main; CLI wiring lives in internal/cli
+├── internal/
+│   ├── cli/         # flags, dispatch, usage
+│   ├── image/       # image resolution (docker-save, OCI layout, podman/docker)
+│   ├── ostree/      # OSTree object store loader, parser, GVariant decoder, walker
+│   ├── pipeline/    # offline bootable orchestration
+│   ├── esp/         # FAT32 writer + ESP assembly
+│   ├── disk/        # ext4/qcow2/GPT/XFS writers (+ Btrfs placeholder)
+│   └── testutil/    # golden fixtures, test helpers
 ├── docs/                # architecture, format ref, troubleshooting, composefs
 ├── bin/                 # deprecated shell-era (do not re-add scripts)
 ├── tests/               # deprecated shell-era scripts
-├── Makefile             # convenience targets — use `go build`/`go test` in cmd/ostree
+├── hack/                # development tooling (fork verify/test, gates)
+├── .github/workflows/   # CI: Linux + macOS + Windows build/test, lint
+├── Makefile             # convenience targets — use `go build`/`go test` at the repo root
 ├── README.md
 └── CONTRIBUTING.md
 ```
@@ -96,6 +120,6 @@ See `docs/architecture.md` for the full diagram.
 
 Releases are tagged from `main`. To prepare a release:
 
-1. Update `VERSION` in `cmd/ostree/main.go`
+1. Update `Version` in `internal/cli/cli.go`
 2. Tag with `vX.Y.Z`
 3. Push: `git push origin vX.Y.Z`

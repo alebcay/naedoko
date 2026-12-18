@@ -163,8 +163,9 @@ mkdir -p /Volumes/Storage/bootc-build
 - If the mode on the tar `.file` entry is `0o777` and it's a symlink, the
   `Symlink` writer is used; if the content is non-empty, the file is written
   as a regular file with mode 0644.
-- Symlink target resolution is **not yet wired into the CLI**; the tree-walk
-  is skeleton-level today.
+- The tree-walk resolves symlink targets from the tar entry's `linkname`; the
+  CLI wires this into the image build.
+- The mode on symlink entries is forced to `0o777` at build time.
 
 ---
 

@@ -101,33 +101,49 @@ Type: `(a(say)a(sayay))` — GVariant.
 Raw binary content for the file. In bare-split-xattrs mode the content is
 always raw (never compressed in the modern image).
 
-For symlinks, the tar entry is a symlink (typeflag `2`) and the `linkname`
-contains the symlink target. The object content for symlinks is empty.
+The `.file` object name (its hash) is computed over the content **plus**
+the entry's metadata (mode/uid/gid): changing only the mode changes the
+object name. The file's metadata itself lives on disk: the object file in
+the repository carries the tar entry's mode/uid/gid, and `ostree checkout`
+hardlinks checkout files to those object files, so the deployment inherits
+them exactly.
+
+File mode is therefore **not** in the dirtree, the commit, or the xattrs
+link — it comes from the object file's own mode on disk.
+
+For symlinks (e.g. the repo's `.file` entries with typeflag `2`), the
+object file is a symlink whose target is the represented symlink's target
+(a checkout then hardlinks against it and recreates the link).
 
 ## .file-xattrs-link object
 
-Type: `a(ayay)` — GVariant. One object per `.file`.
+Type: `a{say}` — GVariant. One object per `.file` (zero or one).
 
 ```
 per entry: (name ay, value ay)
 ```
 
-Key and value are NUL-terminated UTF-8 (unlike GVariant strings, which are
-not NUL-terminated). Examples seen in the image:
+The name is a NUL-terminated UTF-8 string (as in all GVariant `s`
+instances). The value is a verbatim byte array: SELinux contexts include
+their trailing NUL, capability xattrs are exactly 20 or 24 bytes with no
+NULs at all. Never trim or reinterpret the value bytes. Examples seen in
+the image:
 
-- name: `"security.selinux"`, value: `"system_u:object_r:modules_object_t:s0"`
-- name: `"security.selinux"`, value: `"system_u:object_r:samba_service_t:s0"`
+- name: `"security.selinux"`, value: `"system_u:object_r:modules_object_t:s0\x00"`
+- name: `"security.capability"`, value: 20 bytes (`00 00 00 02 c0 ...`)
 
-The loader uses `parser.ParseXattrsLink` to decode the xattrs set.
+The loader uses `parser.ParseXattrsLink` to decode the xattrs set; the
+values are applied to the ext4 image byte-exactly via debugfs (see
+`docs/bootable-offline.md`).
 
 ## Metadata sources used by the builder
 
 | Field | Source |
 |-------|--------|
 | File content | `.file` object (raw bytes) |
-| Symlink target | tar entry `linkname` of the `.file` entry |
-| File mode | tar entry mode of the `.file` entry (mode bits) |
-| File uid/gid | tar entry `uid`/`gid` of the `.file` entry |
+| Symlink target | `.file` object content (the target path bytes) |
+| File mode | tar entry mode of the `.file` entry (mode bits) — carried on disk by the object itself |
+| File uid/gid | tar entry `uid`/`gid` of the `.file` entry — carried on disk by the object itself |
 | Dir mode/uid/gid/xattrs | `.dirmeta` object |
 | File xattrs | `.file-xattrs-link` object |
 

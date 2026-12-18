@@ -1,14 +1,28 @@
 # bootc-qcow2-builder
 
-Convert bootc container images into QCOW2 disk images for CI environments.
+Convert bootc container images into QCOW2 disk images.
 
-The tool is implemented in pure Go. It parses the OSTree object store (bare-split-xattrs mode), walks the root filesystem tree, and writes an auto-sized GPT + ext4 filesystem into a qcow2 container. It runs unprivileged and works on Linux and macOS without the `ostree` binary, `mkfs.ext4`, `qemu-img`, or loop devices.
+The tool ships a single output mode:
 
-> **Status (2026): partially wired.** Every building block works and is
-> tested — the pure-Go parser, the EXT4 writer, and the pure-Go qcow2 writer
-> are all done and verified. However, the end-to-end CLI pipeline (image load
-> → tree walk → file write → qcow2) is not wired yet. See the "Current status"
-> table below and [`docs/architecture.md`](docs/architecture.md).
+- **Bootable image, offline and unprivileged** — builds a bootc-style
+  bootable UEFI image with no root, no
+  loop devices, no mounts and no installer run: the OSTree repository is
+  read straight from the image layers, the deployment tree is assembled
+  entirely in memory, and the ESP is assembled from the shim/GRUB2
+  binaries found inside the image. SELinux contexts and capabilities are
+  restored verbatim. Output passes `qemu-img check` with no errors and
+  boots to a login prompt.
+  See [`docs/bootable-offline.md`](docs/bootable-offline.md).
+
+> **Status (2026-12-18): end-to-end works.** The pipeline loads a bootc
+> image (extracted docker-save directory, docker-save archive, OCI layout,
+> or registry pull via podman/docker), parses the OSTree object store,
+> walks the committed tree, prunes the repository to the commit's closure,
+> writes a GPT + ESP + ext4 (or XFS) image, and wraps it in a qcow2
+> container. The previous appliance and BIB-style modes were removed
+> (2026-12-18); only the offline bootable mode remains. See the "Current
+> status" table below and
+> [`docs/architecture.md`](docs/architecture.md).
 
 ## Overview
 
@@ -25,6 +39,8 @@ Recursive tree walk
                   │
                   ▼
 raw GPT + ext4 image  (go-diskfs, in-memory backend)
+    │            \\
+    │             `--filesystem=xfs` → pure-Go XFS image (Phase 6c)
                   │
                   ▼
 qcow2 container       (pure-Go v2 writer, big-endian)
@@ -37,22 +53,23 @@ The tool does **not** build bootc images itself. Build those first with
 
 | Component | Status |
 |-----------|--------|
-| OSTree LZMA/zlib/raw decompression | ✅ Complete |
-| GVariant decoder (commit / dirtree / dirmeta / xattrs-link) | ✅ Complete |
-| Real OSTree object parsing (big-endian uints) | ✅ Complete — verified against the real Fedora bootc image (65 layers, ~38k files) |
-| Recursive tree walk (`parser/tree_walk.go`) | ✅ Code complete, not yet wired to CLI |
-| Layer loading (`cmd/ostree/loader.go`) | ⚠️ Skeleton — manifest + layer-tar parsing work; untested end-to-end |
+| OSTree LZMA/zlib/raw decompression | ✅ Complete, tested |
+| GVariant decoder (commit / dirtree / dirmeta / xattrs-link) | ✅ Complete, verified against GLib 2.90 golden fixtures |
+| Real OSTree object parsing (big-endian uints) | ✅ Complete, golden-fixture tested |
+| Recursive tree walk (`parser/tree_walk.go`) | ✅ Complete, tested |
+| Image layer loading and object extraction (`internal/ostree/loader.go`) | ✅ Complete, tested (incl. gzip layers, `objects/` confinement) |
 | GPT + ext4 creation (go-diskfs) | ✅ Complete |
+| XFS root creation (pure Go, `--filesystem=xfs`) | ✅ Complete — booted to login on the real Fedora 45 image; SELinux enforcing; `xfs_repair -n` clean |
+| Btrfs root | ❌ Descoped (fails loudly) |
 | Symlink creation | ✅ Complete |
-| Owned file writing (uid/gid/mode) | ✅ Complete |
-| Pure-Go qcow2 v2 writer (header/refcount/L1/L2/data) | ✅ Complete — verified byte-for-byte against `qemu-img` |
-| `QCOW2Builder` / `Execute` / `BuildImage` | ✅ Complete |
-| Test suite (`go test ./...`) | ✅ Passing |
-| CLI end-to-end wiring (image → qcow2) | ❌ Not yet wired |
-| SELinux/extended-attribute writes | ❌ Not implemented |
-| Symlink target resolution in CLI walk | ❌ Not yet wired |
-| Bootloader / initrd handling | ❌ Not supported |
-| Composefs backend | ❌ Planned — see `docs/composefs-support.md` |
+| Owned file writing (uid/gid/mode) | ✅ Complete — verified by read-back in tests |
+| Directory creation with mode/uid/gid (incl. empty directories) | ✅ Complete |
+| Pure-Go qcow2 v2 writer (header/refcount/L1/L2/data) | ✅ Complete — `qemu-img check` reports no errors |
+| Test suite (`go test ./...`) | ✅ Passing, incl. end-to-end and qemu-img round-trip tests |
+| CLI end-to-end wiring (image → qcow2) | ✅ Complete — docker-save dir/archive, `oci://` layout, `docker://` via podman/docker |
+| SELinux/extended-attribute preservation | ✅ Byte-exact on the ext4 root |
+| Bootable image, offline & unprivileged | ✅ Implemented and booted to a login prompt (arm64, QEMU) |
+| Composefs backend | ✅ Complete — emits `.ostree.cfs` next to the classic deployment; boot gate passed |
 
 ## Requirements
 
@@ -62,13 +79,25 @@ The tool does **not** build bootc images itself. Build those first with
 | `podman` or `docker` | Pulling images from registries | Optional — only needed to pull from registries |
 | `qemu-img` | Validating output | Optional — used by round-trip tests |
 
-The tool intentionally does **not** require `ostree`, `mkfs.ext4`, `mtools`, or loop devices at runtime.
+No external tools are required at runtime (pure Go). You need `podman` or
+`docker` only when pulling an image from a registry.
+
+## Platform support
+
+| Platform | Build + tests | Boot test | Notes |
+|----------|---------------|-----------|-------|
+| Linux    | ✅ CI `ubuntu-latest` | ✅ | CI is the boot-verification authority for image changes; `xfs_repair -n` available for XFS verification |
+| macOS    | ✅ CI `macos-latest` | manual (QEMU + HVF) | development platform; whichever image is emitted is verified on Linux CI |
+| Windows  | ✅ CI `windows-latest` | ❌ no boot test | Tier 1: `go build ./...` + `go test ./...`; all tests are memory-backed; registry pull needs podman/docker |
+
+The tool is pure Go and does not require Linux for building or testing.
+The Linux CI job is the authority for anything that changes the emitted
+images; Windows validates compilation and unit tests.
 
 ## Building
 
 ```bash
-cd cmd/ostree
-go build -o bootc-qcow2-builder .
+go build -o bootc-qcow2-builder ./cmd/bootc-qcow2-builder
 ```
 
 The resulting binary is self-contained.
@@ -81,31 +110,69 @@ bootc-qcow2-builder [OPTIONS] <image-reference> <output-qcow2>
 
 Arguments:
 
-- `image-reference` — OCI image reference, e.g. `docker://ghcr.io/org/image:tag`, `oci://./path`, or a path to an already-extracted docker-save directory
+- `image-reference` — the image to convert:
+  - a path to an extracted docker-save directory (contains `manifest.json`)
+  - a path to an OCI layout directory (contains `index.json` and `blobs/`)
+  - a path to a docker-save archive file (`.tar`, optionally gzip compressed)
+  - `oci://<path>` — an OCI layout directory
+  - `docker://<ref>` — a registry reference, pulled with `podman` or `docker save`
+  - a bare registry reference (e.g. `ghcr.io/org/image:tag`) — pulled the same way
 - `output-qcow2` — path for the output QCOW2 file
 
-Options:
+Options (may appear anywhere on the command line):
 
-- `-h, --help` — show usage
-- `--ver, --version` — show version
+- `-h, --help` — show usage and exit
+- `--ver, --version` — show version and exit
 - `-v, --verbose` — verbose output
+- `--disk-size=N` — size of the disk in GiB (default 10)
+- `--filesystem=FS` — root filesystem: `ext4` (default), `xfs`
+  (pure-Go XFS root; verified boot to `fedora login:` on the real Fedora 45
+  image; `xfs_repair -n` clean) or `btrfs` (descoped: fails loudly)
+- `--` — stop flag parsing; everything after it is a positional argument
 
-> **Note**: the end-to-end path is **not fully wired**. The CLI currently prints the usage text and exits cleanly. The working pieces are exercised through `go test ./...` and the unit tests in `filesystem/` and `parser/`.
+Exit codes:
+
+- `0` — success
+- `1` — runtime error (bad image, missing objects, write failure)
+- `2` — command line error (bad or missing arguments)
+
+The image is materialized in a temporary directory and removed on exit. See
+[`docs/architecture.md`](docs/architecture.md) for the pipeline details.
 
 ## Testing
 
 ```bash
-cd cmd/ostree
 go test ./...
 ```
 
+Tests cover the parser (against GLib-produced golden fixtures), the tree walker,
+the layer loader, and the full offline pipeline: the end-to-end tests build a
+synthetic image and verify the qcow2 output, including an ext4 read-back of the
+deployment tree (file contents, modes, ownership, symlinks, SELinux xattrs).
+
 Tests that need `qemu-img` skip gracefully if it is not available.
+
+The golden GVariant fixtures are generated by `tests/fixtures/gen_golden.c`
+(requires GLib, e.g. `pkg-config --modversion glib-2.0`).
+
+## Bootable images (offline, unprivileged)
+
+```bash
+bootc-qcow2-builder \
+  quay.io/fedora/fedora-bootc:45 bootable.qcow2
+```
+
+Produces a GPT + ESP + OSTree-deployment layout entirely unprivileged and
+without running the image's installer. Works natively on macOS and Linux.
+Verified byte-exact SELinux contexts and `security.capability`
+xattrs; boots to a login prompt. Design, requirements and caveats:
+[`docs/bootable-offline.md`](docs/bootable-offline.md).
 
 ## Output validation
 
 ```bash
 qemu-img info output.qcow2   # inspect size, virtual size, format
-qemu-img check output.qcow2  # validate container integrity
+qemu-img check output.qcow2  # validate container integrity (expects "No errors were found")
 ```
 
 ## Architecture

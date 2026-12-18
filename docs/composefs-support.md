@@ -1,7 +1,8 @@
 # Composefs Support
 
-> **Status: planned, not implemented.** This document describes the plan and
-> the design decisions needed to add composefs support.
+> **Status: superseded by `docs/plan-portable-offline.md` (Phase 5).** This
+> file is kept for historical context; the implementation plan there is
+> authoritative.
 
 ## Overview
 

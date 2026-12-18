@@ -1,0 +1,167 @@
+# Code layout and package guide
+
+How the Go code in this repository is organized and what it does.
+
+`bootc-qcow2-builder` converts bootc container images to bootable QCOW2
+disk images. It is pure Go: it parses the OSTree object store
+(bare-split-xattrs mode) directly from the image layers and writes a GPT +
+ESP + ext4 image into a qcow2 container. It runs fully unprivileged and
+offline on Linux and macOS.
+
+This document reflects the actual state of the code (2026-12-18).
+
+## Module layout
+
+```
+cmd/bootc-qcow2-builder/   main.go — thin: flags → dispatch
+internal/cli/              command-line parsing, dispatch, usage (single mode)
+internal/image/            resolveImage: docker-save / OCI layout resolution
+internal/backend/          backend detection (OSTree vs composefs)
+internal/composefs/        composefs EROFS reader → stage.Tree (6a), writer (6b)
+internal/ostree/           pure-Go OSTree object-store reader
+internal/stage/            generic in-memory filesystem tree (no OSTree deps)
+internal/pipeline/         orchestration: offline build, GPT assembly, qcow2 conversion
+internal/esp/              minimal FAT32 ESP writer
+internal/disk/             ext4 bare writer, sparse qcow2 writer, GPT helpers
+internal/bootable/         REMOVED 2026-12-18 (BIB-style mode)
+internal/testutil/         fixtures (golden objects, synthetic bootc image, composefsfx)
+third_party/go-diskfs/     vendored fork of github.com/diskfs/go-diskfs
+third_party/patches/       ordered patchset against upstream (see FORK.md)
+hack/                      verify/refresh/test scripts for the fork
+tests/                     shell smoke tests + GLib fixture generator
+```
+
+## internal/cli
+
+Single mode, no mode flags. Parses `--disk-size=N`, `-v`,
+`--ver/--version`, `-h/--help`. Resolves image reference and output path
+(exactly 2 positionals), calls `pipeline.RunOfflineBootable`.
+
+## internal/image
+
+- `extract.go` — `ResolveImage(imageRef)` for docker-save directories,
+  docker-save archives (optionally gzip), OCI layouts (`oci://`), and
+  registry pulls via `podman`/`docker save`. Returns layer tar paths and
+  the config blob; missing/unreadable layers fail fast.
+- `manifest.go` — docker-save `manifest.json` parsing.
+
+## internal/backend
+
+- `detect.go` — `Detect(layerPaths)` examines layer tar headers (plain and
+  gzip) and reports the image's backend: OSTree (a `sysroot/ostree/repo/config`
+  entry is present) or Composefs (a `sysroot/ostree/**` entry whose base name
+  ends in `.cfs` or `.composefs` is present, with a repository config to back it).
+
+## internal/composefs
+
+- `emit.go` — `EmitImage(tree, prefix)`: emits `.ostree.cfs` (EROFS) from
+  the deployment subtree — CHUNK_BASED regular files (redirect/metacopy
+  xattrs, no content), inline/plain directories, inline symlinks,
+  inline-only xattrs, 256 root-level overlayfs whiteouts,
+  `trusted.overlay.opaque` on the root. Emitted images are self-checked
+  with `Validate`.
+- `erofs.go` — `Parse`/`Validate`: decodes an emitted image with kernel
+  on-disk rules and verifies the format invariants (slots never cross a
+  block, dirents bytewise sorted, whiteouts only at root).
+- `composefs.go` — `BuildTree(image, resolve, prefix)`: walks the embedded
+  EROFS image (upstream read-only reader) and materializes a `stage.Tree`.
+  Regular files carry content from the backing store via
+  `trusted.overlay.redirect`; directories/symlinks carry modes/owners/SELinux
+  from the EROFS metadata. Composefs `trusted.overlay.*` xattrs are dropped
+  from the materialized (classic) tree.
+- `xattr.go` — self-contained EROFS ibody and shared-xattr parser (upstream
+  exposes no xattr getter).
+- `artifact.go` — `FindArtifact(layerPaths)`: locates and reads the
+  `.ostree.cfs` artifact in the layers.
+
+## internal/ostree
+
+Pure-Go reader for OSTree object stores (safe to depend on; no internal
+imports):
+
+- `decompress.go` — LZMA/zlib/raw object decompression.
+- `gvariant.go` — generic GVariant decoder (tuples, dict entries, arrays,
+  variants, maybe, scalars). Big-endian integer payloads.
+- `real_objects.go` — `ParseCommitReal`, `ParseDirMeta`, `ParseDirTree`,
+  `ParseXattrsLink`.
+- `tree_walk.go` — callback tree-walk engine (`TreeWalker`).
+- `closure.go` — `CollectClosure`: transitive closure from all commits.
+- `loader.go` — `LoadObjectStore`: layer loading + `objects/` confinement.
+- `select.go` — commit selection (newest by timestamp, stable by hash).
+
+## internal/stage
+
+Generic in-memory tree: paths, modes, ownership, xattrs, hardlink groups,
+byte-order-sorted serialization helpers. OSTree-independent — the
+OSTree-specific materialization lives in `internal/pipeline/offline_materialize.go`.
+
+## internal/pipeline
+
+- `offline_build.go` — the build: tree construction, closure prune, kernel
+  sync, BLS, ESP, GPT, qcow2. `RunOfflineBootable` is the entry.
+- `offline_materialize.go` — commit → `*stage.Tree` (files, symlinks, dirs,
+  xattrs from `.file-xattrs-link`).
+- `offline_disk.go` — GPT assembly + sparse qcow2 conversion.
+- `offline_bootable.go` — comment header delegating to offline_build.go.
+- `offline_helpers.go` — xattrs-link application helpers.
+- `run.go` — REMOVED 2026-12-18 (default/CI mode).
+
+## internal/disk
+
+- `ext4_bare.go` — bare ext4 image writer used by the offline pipeline
+  (files, dirs, symlinks, hardlinks, SELinux xattrs at creation,
+  `lost+found`).
+- `qcow2.go` — sparse v2 qcow2 writer + reader (`ReadQCOW2ImageBytes`).
+- `fileentry.go` — `FileEntry` (shared between ext4 bare writer and pipeline).
+- `diskfs_interface.go` — `Directory`, `Entry`, `EntryType` (retained for the
+  Btrfs placeholder filesystem, which fails loudly until implemented).
+- `types.go` — `FilesystemType` (ext4/xfs/btrfs enum).
+- `diskfs_btrfs.go` — placeholder stub; fails loudly (`ErrNotImplemented`-class
+  errors) until a real Btrfs writer lands (descoped from Phase 6c).
+- `xfs.go`, `xfs_layout.go`, `xfs_write.go`, `xfs_format.go`, `xfs_ag.go`,
+  `xfs_inode.go`, `xfs_dir.go` — pure-Go XFS (v5) root filesystem writer
+  (Phase 6c): allocation groups, packed 512-byte AGF/AGI/AGFL sectors,
+  short-form v5 btrees, short-form/BLOCK/LEAF1/NODE directories, dense
+  inode numbering, two-level inobt with sibling chain, inline SELinux
+  xattrs, zeroed log at the end of the last AG.
+- `xfs_verify.go` — `VerifyXFSImage`: structural verifier used by the
+  tests and the pipeline self-check (superblock/AG headers CRC, btree
+  CRC and ordering, cntbt == bnobt cross-check, inobt tree walk,
+  directory trees, extent maps, xattrs, hardlinks, link counts).
+- `memory_backend.go` — in-memory backend for tests and image assembly.
+- `mode.go`, `types.go` — mode/type helpers.
+
+## internal/esp
+
+- `fat32.go` — minimal FAT32 writer (8.3 names, reproducible layout) for the
+  EFI System Partition; consumes the image's shim/GRUB2 payloads.
+- `esp.go` — ESP assembly orchestration (source shim/GRUB2 from the image,
+  write FAT32 image).
+
+## Vendored fork (third_party/go-diskfs)
+
+Byte-identical to upstream v1.9.6 plus the patchset in
+`third_party/patches/go-diskfs/` (see `third_party/go-diskfs/FORK.md`).
+`hack/verify-go-diskfs.sh` byte-compares the vendored tree against
+upstream+patchset (runs in CI). Upstream tests are restored; fixtures are
+regenerated by `buildimg-nodocker.sh` (no mount, no privileges).
+
+## Dependencies
+
+- `github.com/ulikunitz/xz` — LZMA decompression
+- `github.com/diskfs/go-diskfs` v1.9.6 (vendored fork) — ext4/GPT primitives
+- `github.com/google/uuid` — filesystem UUIDs
+- `github.com/go-test/deep` — fork's own tests only
+
+## Testing
+
+```bash
+go test ./...          # our module
+hack/test-go-diskfs.sh # vendored fork suites (fixture-dependent tests skip if host tools are missing)
+```
+
+The parser tests use GLib-produced golden fixtures (see
+`tests/fixtures/gen_golden.c` and `internal/testutil/golden/golden.go`). The
+end-to-end tests build a synthetic bootc image and verify the qcow2 output
+by reading the ext4 back. Tests that need `qemu-img` skip gracefully if it
+is not available.
