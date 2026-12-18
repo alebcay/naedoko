@@ -1,0 +1,100 @@
+--- a/filesystem/ext4/ext4.go	2026-12-18 08:24:24
++++ b/filesystem/ext4/ext4.go	2026-12-18 08:24:29
+@@ -950,10 +950,65 @@
+ }
+ 
+ // creates a new link (also known as a hard link) to an existing file.
+-//
+-//nolint:revive // parameters will be used eventually
++// The source must exist and must not be a directory.
+ func (fs *FileSystem) Link(oldpath, newpath string) error {
+-	return filesystem.ErrNotImplemented
++	if err := validatePath(oldpath); err != nil {
++		return err
++	}
++	if err := validatePath(newpath); err != nil {
++		return err
++	}
++
++	// Resolve the source entry.
++	_, srcEntry, err := fs.getEntryAndParent(oldpath)
++	if err != nil {
++		return err
++	}
++	if srcEntry == nil {
++		return fmt.Errorf("source file does not exist: %s", oldpath)
++	}
++	srcInode, err := fs.readInode(srcEntry.inode)
++	if err != nil {
++		return fmt.Errorf("could not read inode %d of %s: %w", srcEntry.inode, oldpath, err)
++	}
++	if srcInode.fileType == fileTypeDirectory {
++		return fmt.Errorf("hard links to directories are not supported: %s", oldpath)
++	}
++
++	// Resolve the target parent and make sure the target does not exist.
++	parentDir, entry, err := fs.getEntryAndParent(newpath)
++	if err != nil {
++		return err
++	}
++	if entry != nil {
++		return fmt.Errorf("target file %s already exists", newpath)
++	}
++
++	// Create the new directory entry pointing at the same inode.
++	de := directoryEntry{
++		inode:    srcEntry.inode,
++		filename: path.Base(newpath),
++		fileType: srcEntry.fileType,
++	}
++	parentDir.entries = append(parentDir.entries, &de)
++
++	parentInode, err := fs.readInode(parentDir.inode)
++	if err != nil {
++		return fmt.Errorf("could not read inode %d of parent directory: %w", parentDir.inode, err)
++	}
++	parentDirBytes := parentDir.toBytes(
++		fs.superblock.blockSize,
++		fs.dirChecksumAppender(parentDir.inode, parentInode.nfsFileVersion),
++		fs.superblock.features.metadataChecksums,
++	)
++	if err := fs.writeDirectory(parentInode, parentDirBytes); err != nil {
++		return fmt.Errorf("unable to write new directory entry: %w", err)
++	}
++
++	// Increment the source inode's hard link count and persist it,
++	// including the inode checksum.
++	srcInode.hardLinks++
++	return fs.writeInode(srcInode)
+ }
+ 
+ // creates a symbolic link named linkpath which contains the string target.
+--- a/filesystem/ext4/public_methods_test.go	2026-12-18 01:02:50
++++ b/filesystem/ext4/public_methods_test.go	2026-12-18 08:24:29
+@@ -109,8 +109,9 @@
+ 	}
+ }
+ 
+-// TestLinkNotImplemented verifies that Link returns ErrNotImplemented.
+-func TestLinkNotImplemented(t *testing.T) {
++// TestLinkReadOnly verifies that Link on a read-only image fails with a
++// write error (link is implemented; a read-only filesystem cannot persist it).
++func TestLinkReadOnly(t *testing.T) {
+ 	f, err := os.Open(imgFile)
+ 	if err != nil {
+ 		t.Fatalf("Error opening test image: %v", err)
+@@ -124,9 +125,12 @@
+ 	}
+ 
+ 	err = fs.Link("random.dat", "hardlink2.dat")
+-	if !errors.Is(err, filesystem.ErrNotImplemented) {
+-		t.Errorf("expected ErrNotImplemented, got: %v", err)
++	if err == nil {
++		t.Fatal("expected error linking on a read-only filesystem, got nil")
+ 	}
++	if errors.Is(err, filesystem.ErrNotImplemented) {
++		t.Fatalf("link is implemented; got ErrNotImplemented: %v", err)
++	}
+ }
+ 
+ // TestRenameNotImplemented verifies that Rename returns ErrNotImplemented.

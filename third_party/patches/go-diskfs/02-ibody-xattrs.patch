@@ -1,0 +1,294 @@
+--- a/filesystem/ext4/inode.go	2026-12-18 08:15:05
++++ b/filesystem/ext4/inode.go	2026-12-18 08:15:09
+@@ -4,6 +4,7 @@
+ 	"encoding/binary"
+ 	"fmt"
+ 	"os"
++	"reflect"
+ 	"time"
+ 
+ 	"github.com/diskfs/go-diskfs/filesystem/ext4/crc"
+@@ -138,6 +139,10 @@
+ 	extents                extentBlockFinder
+ 	blockPointers          [15]uint32
+ 	linkTarget             string
++	// xattrs holds extended attributes to serialize into the inode's
++	// ibody region on the next toBytes call. Transient; not itself
++	// serialized outside the ibody region. Excluded from struct equality.
++	xattrs map[string][]byte `test:"-"`
+ }
+ 
+ // deviceNumber extracts the device major/minor from blockPointers using the
+@@ -220,7 +225,10 @@
+ 	if i == nil && a == nil {
+ 		return true
+ 	}
+-	return *i == *a
++	// Compare every field except the transient xattrs map.
++	iCopy, aCopy := *i, *a
++	iCopy.xattrs, aCopy.xattrs = nil, nil
++	return reflect.DeepEqual(iCopy, aCopy)
+ }
+ 
+ // inodeFromBytes create an inode struct from bytes
+@@ -374,6 +382,15 @@
+ 		blockPointers:          blockPointers,
+ 		linkTarget:             linkTarget,
+ 	}
++	// Populate the xattrs field from the ibody region so inode round
++	// trips preserve extended attributes. Corrupt ibody xattrs are a
++	// hard error, never silently dropped.
++	if xa, err := parseIbodyXattrs(b); err != nil {
++		return nil, fmt.Errorf("read inode %d ibody xattrs: %w", number, err)
++	} else if len(xa) > 0 {
++		i.xattrs = xa
++	}
++
+ 	// Linux does not maintain inode checksums when metadata_csum is disabled.
+ 	if sb.features.metadataChecksums {
+ 		checksum := uint32(binary.LittleEndian.Uint16(b[0x7c:0x7e])) | uint32(binary.LittleEndian.Uint16(b[0x82:0x84]))<<16
+@@ -489,6 +506,14 @@
+ 	copy(b[0x90:0x94], createTime[0:4])
+ 	copy(b[0x94:0x98], createTime[4:8])
+ 
++	// Extended attributes are serialized into the ibody region before
++	// the checksum is computed, so the checksum covers them.
++	if len(i.xattrs) > 0 {
++		if err := serializeIbodyXattrs(b, i.xattrs); err != nil {
++			panic(fmt.Sprintf("ext4: serialize ibody xattrs: %v", err))
++		}
++	}
++
+ 	actualChecksum := inodeChecksum(b, sb.checksumSeed, i.number, i.nfsFileVersion)
+ 	checksum := make([]byte, 4)
+ 	binary.LittleEndian.PutUint32(checksum, actualChecksum)
+--- a/filesystem/ext4/xattr.go	2026-12-18 01:02:50
++++ b/filesystem/ext4/xattr.go	2026-12-18 08:15:14
+@@ -118,3 +118,168 @@
+ 	}
+ 	return result, nil
+ }
++
++// xattrNameIndex maps a full attribute name (e.g. "security.selinux") to
++// its on-disk (name index, short name) pair. Unsupported namespaces are an
++// error, never silently dropped.
++func xattrNameIndex(name string) (uint8, string, error) {
++	switch {
++	case name == "system.posix_acl_access":
++		return xattrIndexPosixACLAccess, "", nil
++	case name == "system.posix_acl_default":
++		return xattrIndexPosixACLDefault, "", nil
++	}
++	for prefix, idx := range map[string]uint8{
++		"user.":     xattrIndexUser,
++		"trusted.":  xattrIndexTrusted,
++		"security.": xattrIndexSecurity,
++		"system.":   xattrIndexSystem,
++	} {
++		if rest := trimPrefix(name, prefix); rest != name {
++			if rest == "" {
++				return 0, "", fmt.Errorf("xattr name %q has empty short name", name)
++			}
++			return idx, rest, nil
++		}
++	}
++	return 0, "", fmt.Errorf("unsupported xattr namespace: %q", name)
++}
++
++func trimPrefix(s, prefix string) string {
++	if len(s) >= len(prefix) && s[:len(prefix)] == prefix {
++		return s[len(prefix):]
++	}
++	return s
++}
++
++func align4(n int) int { return (n + 3) &^ 3 }
++
++// xattrWriteEntry is one attribute ready for serialization.
++type xattrWriteEntry struct {
++	nameIndex uint8
++	name      []byte
++	value     []byte
++}
++
++// prepareXattrEntries validates the attribute set and returns the entries
++// sorted by (name index, short name) with lengths computed for
++// serialization. It fails if the attributes cannot fit in an inode ibody
++// region of inodeSize bytes with a 32-byte i_extra_isize.
++func prepareXattrEntries(inodeSize int, xattrs map[string][]byte) ([]xattrWriteEntry, error) {
++	region := inodeSize - 160 // inodeSize - (128 base + 32 extra isize)
++	if len(xattrs) == 0 {
++		return nil, nil
++	}
++	if len(xattrs) > 255 {
++		return nil, fmt.Errorf("too many xattrs (%d)", len(xattrs))
++	}
++	kvs := make([]xattrWriteEntry, 0, len(xattrs))
++	need := 4 + 16 // magic + terminator entry
++	for name, value := range xattrs {
++		idx, short, err := xattrNameIndex(name)
++		if err != nil {
++			return nil, err
++		}
++		if len(short) == 0 && idx != xattrIndexPosixACLAccess && idx != xattrIndexPosixACLDefault {
++			return nil, fmt.Errorf("xattr name %q has empty short name", name)
++		}
++		if len(short) > 255 {
++			return nil, fmt.Errorf("xattr name %q too long (%d)", name, len(short))
++		}
++		if uint64(len(value)) > 0x7fffffff {
++			return nil, fmt.Errorf("xattr value for %q too large (%d bytes)", name, len(value))
++		}
++		need += align4(16 + len(short))
++		need += align4(len(value))
++		kvs = append(kvs, xattrWriteEntry{nameIndex: idx, name: []byte(short), value: value})
++	}
++	if need > region {
++		return nil, fmt.Errorf("xattrs need %d bytes, inode has %d bytes of ibody space", need, region)
++	}
++	sortXattrEntries(kvs)
++	return kvs, nil
++}
++
++func sortXattrEntries(kvs []xattrWriteEntry) {
++	for i := 1; i < len(kvs); i++ {
++		for j := i; j > 0; j-- {
++			a, b := kvs[j-1], kvs[j]
++			if a.nameIndex > b.nameIndex || (a.nameIndex == b.nameIndex && string(a.name) > string(b.name)) {
++				kvs[j-1], kvs[j] = b, a
++				continue
++			}
++			break
++		}
++	}
++}
++
++// serializeIbodyXattrs writes the ibody xattr region into b (a full inode
++// byte slice of sb.inodeSize bytes). Entries are laid out after the magic,
++// values at the end of the inode growing down; e_value_offs is relative to
++// the first entry, and e_hash is zero as required for ibody attributes.
++//
++// The caller must have validated sizes with prepareXattrEntries (SetXattrs
++// does); failure here is a panic, indicating a programming error.
++func serializeIbodyXattrs(b []byte, xattrs map[string][]byte) error {
++	extraIsize := int(binary.LittleEndian.Uint16(b[0x80:0x82]))
++	start := int(ext2InodeSize) + extraIsize
++	end := len(b)
++	if start+4 > end {
++		return fmt.Errorf("inode too small for ibody xattrs: %d bytes", len(b))
++	}
++	kvs, err := prepareXattrEntries(len(b), xattrs)
++	if err != nil {
++		return err
++	}
++
++	// Values from the end of the inode, each 4-byte aligned.
++	voff := make([]int, len(kvs))
++	pos := end
++	for i := len(kvs) - 1; i >= 0; i-- {
++		pos -= align4(len(kvs[i].value))
++		voff[i] = pos
++	}
++
++	// Clear the region (it may contain garbage from a prior state).
++	for i := range b[start:end] {
++		b[start+i] = 0
++	}
++
++	binary.LittleEndian.PutUint32(b[start:start+4], xattrMagic)
++	firstEntry := start + 4
++	pos = firstEntry
++	for i := range kvs {
++		kv := kvs[i]
++		b[pos] = byte(len(kv.name))
++		b[pos+1] = kv.nameIndex
++		binary.LittleEndian.PutUint16(b[pos+2:pos+4], uint16(voff[i]-firstEntry))
++		binary.LittleEndian.PutUint32(b[pos+4:pos+8], 0) // e_value_inum
++		binary.LittleEndian.PutUint32(b[pos+8:pos+12], uint32(len(kv.value)))
++		binary.LittleEndian.PutUint32(b[pos+12:pos+16], 0) // e_hash must be zero for ibody
++		copy(b[pos+16:pos+16+len(kv.name)], kv.name)
++		pos = align4(pos + 16 + len(kv.name))
++	}
++	// Terminator entry (already zero).
++	for i := range kvs {
++		copy(b[voff[i]:voff[i]+len(kvs[i].value)], kvs[i].value)
++	}
++	return nil
++}
++
++// parseIbodyXattrs reads the ibody region of an inode buffer. It returns
++// nil if the inode has no ibody xattrs.
++func parseIbodyXattrs(b []byte) (map[string][]byte, error) {
++	if len(b) < int(ext2InodeSize)+4 {
++		return nil, nil
++	}
++	extraIsize := int(binary.LittleEndian.Uint16(b[0x80:0x82]))
++	start := int(ext2InodeSize) + extraIsize
++	if start+4 > len(b) {
++		return nil, nil
++	}
++	if binary.LittleEndian.Uint32(b[start:start+4]) != xattrMagic {
++		return nil, nil
++	}
++	data := b[start+4:]
++	return parseXattrEntries(data, data)
++}
+--- a/filesystem/ext4/ext4.go	2026-12-18 08:15:05
++++ b/filesystem/ext4/ext4.go	2026-12-18 08:15:14
+@@ -3532,3 +3532,56 @@
+ 	}
+ 	return inodeBytes, nil
+ }
++
++// SetXattrs sets (replacing any existing) the extended attributes of the
++// file at path p. If xattrs is empty (or nil) all existing attributes are
++// removed.
++//
++// Attributes are stored in the inode body (ibody). The image must have
++// room for them; SetXattrs validates sizes before touching the filesystem
++// and returns an error otherwise.
++func (fs *FileSystem) SetXattrs(p string, xattrs map[string][]byte) error {
++	// Validate before touching anything.
++	if _, err := prepareXattrEntries(int(fs.superblock.inodeSize), xattrs); err != nil {
++		return err
++	}
++
++	var inodeNumber uint32
++	if p == "/" || p == "" || p == "." {
++		// The root inode. io/fs paths cannot address it; inode 2 is
++		// reserved on ext4 filesystems for the root directory.
++		inodeNumber = 2
++	} else {
++		_, entry, err := fs.getEntryAndParent(p)
++		if err != nil {
++			return err
++		}
++		if entry == nil {
++			return fmt.Errorf("file does not exist: %s", p)
++		}
++		inodeNumber = entry.inode
++	}
++
++	inodeBytes, err := fs.readInodeRaw(inodeNumber)
++	if err != nil {
++		return err
++	}
++	in, err := inodeFromBytes(inodeBytes, fs.superblock, inodeNumber)
++	if err != nil {
++		return err
++	}
++	in.xattrs = cloneXattrsMap(xattrs)
++	return fs.writeInode(in)
++}
++
++// cloneXattrsMap deep-copies an xattr map.
++func cloneXattrsMap(xattrs map[string][]byte) map[string][]byte {
++	if len(xattrs) == 0 {
++		return nil
++	}
++	out := make(map[string][]byte, len(xattrs))
++	for k, v := range xattrs {
++		out[k] = append([]byte(nil), v...)
++	}
++	return out
++}

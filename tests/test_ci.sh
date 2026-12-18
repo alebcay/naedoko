@@ -6,10 +6,10 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="$PROJECT_DIR/cmd/ostree/bootc-qcow2-builder"
+BIN="$PROJECT_DIR/bootc-qcow2-builder"
 
 if [[ ! -x "$BIN" ]]; then
-    (cd "$PROJECT_DIR/cmd/ostree" && go build -o bootc-qcow2-builder .)
+    (cd "$PROJECT_DIR" && go build -o bootc-qcow2-builder ./cmd/bootc-qcow2-builder)
 fi
 
 if "$BIN" --help >/dev/null 2>&1; then
@@ -18,7 +18,7 @@ else
     echo "FAIL help"; exit 1
 fi
 
-if (cd "$PROJECT_DIR/cmd/ostree" && go test ./...) >/dev/null 2>&1; then
+if (cd "$PROJECT_DIR" && go test ./...) >/dev/null 2>&1; then
     echo "PASS go test"
 else
     echo "FAIL go test"; exit 1

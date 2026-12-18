@@ -1,0 +1,524 @@
+package pipeline
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/diskfs/go-diskfs/backend"
+	"github.com/diskfs/go-diskfs/filesystem/ext4"
+
+	"github.com/bootc-qcow2-builder/internal/disk"
+	"github.com/bootc-qcow2-builder/internal/stage"
+	"github.com/bootc-qcow2-builder/internal/testutil/imagefixtures"
+)
+
+// gptPartitions parses the protective-MBR + GPT of a raw disk image and
+// returns the ESP and root partition (start, size) in sectors.
+func gptPartitions(t *testing.T, raw []byte) (espStart, espSize, rootStart, rootSize uint64) {
+	t.Helper()
+	if len(raw) < 1024*1024 {
+		t.Fatalf("raw image too small: %d", len(raw))
+	}
+	hdr := raw[512:1024]
+	if string(hdr[:8]) != "EFI PART" {
+		t.Fatalf("no GPT header at sector 1: %q", hdr[:8])
+	}
+	entryLBA := binary.LittleEndian.Uint64(hdr[72:80])
+	numEntries := binary.LittleEndian.Uint32(hdr[80:84])
+	entrySize := binary.LittleEndian.Uint32(hdr[84:88])
+	if numEntries > 1024 || entrySize < 128 {
+		t.Fatalf("implausible GPT: %d entries of %d bytes", numEntries, entrySize)
+	}
+	for i := uint32(0); i < numEntries; i++ {
+		off := int64(entryLBA)*512 + int64(i)*int64(entrySize)
+		e := raw[off : off+int64(entrySize)]
+		if binary.LittleEndian.Uint32(e[0:4]) == 0 {
+			continue
+		}
+		first := binary.LittleEndian.Uint64(e[32:40])
+		last := binary.LittleEndian.Uint64(e[40:48])
+		switch binary.LittleEndian.Uint32(e[0:4]) {
+		case 0xc12a7328: // EFI System Partition
+			espStart, espSize = first, last-first+1
+		case 0x0fc63daf, 0xb921b045: // Linux filesystem data / Linux root (arm64)
+			rootStart, rootSize = first, last-first+1
+		}
+	}
+	return
+}
+
+func TestOfflineBuildSyntheticImage(t *testing.T) {
+	// Build the synthetic image fixture.
+	img := imagefixtures.DefaultSyntheticBootcImage()
+	layer := imagefixtures.BuildLayer(t, img)
+
+	srcDir := t.TempDir()
+	imgDir := filepath.Join(srcDir, "image")
+	imagefixtures.RenderDockerSaveImage(t, imgDir, layer,
+		imagefixtures.ConfigJSONForLabels(img.ConfigLabels))
+
+	commit := img.CommitHash
+	kver := "7.3.9-300.fc45.aarch64"
+
+	out := filepath.Join(t.TempDir(), "out.qcow2")
+	var buildLog strings.Builder
+	if err := buildOfflineBootableImage(imgDir, out, 2, false, &buildLog); err != nil {
+		t.Fatalf("buildOfflineBootableImage: %v\n%s", err, buildLog.String())
+	}
+
+	qcow2, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unwrap to raw and parse the GPT.
+	raw, err := disk.ReadQCOW2ImageBytes(qcow2)
+	if err != nil {
+		t.Fatalf("ReadQCOW2ImageBytes: %v", err)
+	}
+	espStart, espSize, rootStart, rootSize := gptPartitions(t, raw)
+	if espStart == 0 || rootStart == 0 {
+		t.Fatalf("GPT partitions not found (espStart=%d rootStart=%d)", espStart, rootStart)
+	}
+	const espOffsetSectors = uint64(2048)
+	if espStart != espOffsetSectors {
+		t.Errorf("ESP start = %d sectors, want %d", espStart, espOffsetSectors)
+	}
+	if want := uint64(512 * 1024 * 1024 / 512); espSize != want {
+		t.Errorf("ESP size = %d sectors, want %d", espSize, want)
+	}
+	if rootStart != espOffsetSectors+espSize {
+		t.Errorf("root start = %d, want %d", rootStart, espOffsetSectors+espSize)
+	}
+	totalSectors := uint64(len(raw) / 512)
+	if want := totalSectors - rootStart - 33; rootSize != want {
+		t.Errorf("root size = %d sectors, want %d", rootSize, want)
+	}
+
+	// The root partition holds a bare ext4 filesystem.
+	rootOffset := int64(rootStart) * 512
+	rootSizeBytes := int64(rootSize) * 512
+	sub := backend.Sub(
+		disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(raw)),
+		rootOffset, rootSizeBytes,
+	)
+	fsys, err := ext4.Read(sub, rootSizeBytes, 0, 512)
+	if err != nil {
+		t.Fatalf("open bare ext4 root: %v (offset %d size %d)", err, rootOffset, rootSizeBytes)
+	}
+
+	readFile := func(path string) []byte {
+		t.Helper()
+		data, err := fsys.ReadFile(strings.TrimPrefix(path, "/"))
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		return data
+	}
+
+	mustXattr := func(path, name string) []byte {
+		t.Helper()
+		xattrs, err := fsys.GetXattr(strings.TrimPrefix(path, "/"))
+		if err != nil {
+			t.Fatalf("GetXattr %s: %v", path, err)
+		}
+		v, ok := xattrs[name]
+		if !ok {
+			t.Fatalf("%s: xattr %q not set (have %v)", path, name, xattrs)
+		}
+		return v
+	}
+
+	// Kernel payload synced into /boot by the build.
+	vmlinuz := readFile("/boot/ostree/default-" + commit + "/vmlinuz-" + kver)
+	if !bytes.Equal(vmlinuz, []byte("synthetic-vmlinuz-\x7fELF")) {
+		t.Errorf("vmlinuz content = %q", vmlinuz)
+	}
+	// initramfs existence is what the BLS entry checks.
+	_ = readFile("/boot/ostree/default-" + commit + "/initramfs-" + kver + ".img")
+
+	// Deployment tree: regular file with ownership.
+	deployPrefix := "/ostree/deploy/default/deploy/" + commit + ".0"
+	_ = readFile(deployPrefix + "/usr/lib/modules/" + kver + "/vmlinuz")
+	_ = readFile(deployPrefix + "/usr/bin/bash")
+
+	// /etc seeded from /usr/etc.
+	hostname := readFile(deployPrefix + "/etc/hostname")
+	if string(hostname) != "synthetic\n" {
+		t.Errorf("/etc/hostname = %q", hostname)
+	}
+
+	// Deployment /var is empty (ostree stateroot semantics).
+	dvar, err := fsys.ReadDir(strings.TrimPrefix(deployPrefix+"/var", "/"))
+	if err != nil {
+		t.Fatalf("read deploy var: %v", err)
+	}
+	if len(dvar) != 0 {
+		t.Errorf("deployment /var not empty: %v", dvar)
+	}
+
+	// Stateroot /var carries the commit's /var content.
+	stateroot := readFile("/ostree/deploy/default/var/lib/dummy")
+	if string(stateroot) != "stateroot-marker\n" {
+		t.Errorf("stateroot var = %q", stateroot)
+	}
+
+	// BLS entry: references the deploy commit and a UUID.
+	bls := readFile("/boot/loader.0/entries/ostree-0.conf")
+	for _, want := range []string{
+		"ostree=/ostree/boot.0/default/" + commit + "/0",
+		"root=UUID=",
+	} {
+		if !bytes.Contains(bls, []byte(want)) {
+			t.Errorf("BLS entry missing %q\n%s", want, bls)
+		}
+	}
+	if bytes.Contains(bls, []byte("ostree.prepare-root.composefs=0")) {
+		t.Errorf("BLS entry disables composefs:\n%s", bls)
+	}
+
+	// .bootc-aleph.json: digest, kernel and labels.
+	alephJSON := readFile("/.bootc-aleph.json")
+	var meta map[string]interface{}
+	if err := json.Unmarshal(alephJSON, &meta); err != nil {
+		t.Fatalf("parse .bootc-aleph.json: %v", err)
+	}
+	if meta["kernel"] != kver {
+		t.Errorf("aleph kernel = %v, want %s", meta["kernel"], kver)
+	}
+
+	// OSTree boot symlinks.
+	link := func(path string) string {
+		t.Helper()
+		target, err := fsys.ReadLink(strings.TrimPrefix(path, "/"))
+		if err != nil {
+			t.Fatalf("readlink %s: %v", path, err)
+		}
+		return target
+	}
+	if got := link("/ostree/boot.0"); got != "boot.0.1" {
+		t.Errorf("/ostree/boot.0 -> %q, want boot.0.1", got)
+	}
+	if got := link("/ostree/boot.0.1/default/" + commit + "/0"); got != "../../../deploy/default/deploy/"+commit+".0" {
+		t.Errorf("deploy symlink -> %q", got)
+	}
+	if got := link("/boot/loader"); got != "loader.0" {
+		t.Errorf("/boot/loader -> %q, want loader.0", got)
+	}
+
+	// Repository refs and config from the image are preserved.
+	ref := strings.TrimSpace(string(readFile("/ostree/repo/refs/heads/default")))
+	if ref != commit {
+		t.Errorf("repo ref = %q, want %q", ref, commit)
+	}
+	config := readFile("/ostree/repo/config")
+	if !bytes.Contains(config, []byte("bare-split-xattrs")) {
+		t.Errorf("repo config = %q", config)
+	}
+
+	// The origin file records the source image reference.
+	originPath := deployPrefix + ".origin"
+	origin := readFile(originPath)
+	if !bytes.Contains(origin, []byte("container-image-reference="+imgDir)) {
+		t.Errorf("origin = %q, want container-image-reference=%s", origin, imgDir)
+	}
+
+	// Deployment file ownership: bash is 4755 root:root in the fixture.
+	fi, err := fsys.Stat(strings.TrimPrefix(deployPrefix+"/usr/bin/bash", "/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o755 {
+		t.Errorf("bash mode = %#o, want 0755", fi.Mode().Perm())
+	}
+	// The build must round-trip the setuid bit from the image layers
+	// through to the ext4 image.
+	if fi.Mode()&os.ModeSetuid == 0 {
+		t.Error("bash lost the setuid bit through the build")
+	}
+
+	// Phase 5b: every inode carries the Unix epoch (mtime, atime, ctime,
+	// btime), ostree-style.
+	{
+		var walkFn func(prefix string) error
+		walkFn = func(prefix string) error {
+			entries, err := fsys.ReadDir(prefix)
+			if err != nil {
+				return err
+			}
+			for _, e := range entries {
+				p := e.Name()
+				if prefix != "." {
+					p = prefix + "/" + e.Name()
+				}
+				fi, err := fsys.Stat(p)
+				if err != nil {
+					return err
+				}
+				if got := fi.ModTime().Unix(); got != 0 {
+					t.Errorf("%s: mtime = %d, want 0 (epoch)", p, got)
+				}
+				if st, ok := fi.Sys().(*ext4.StatT); ok {
+					if got := st.AccessTime.Unix(); got != 0 {
+						t.Errorf("%s: atime = %d, want 0 (epoch)", p, got)
+					}
+					if got := st.ChangeTime.Unix(); got != 0 {
+						t.Errorf("%s: ctime = %d, want 0 (epoch)", p, got)
+					}
+					if got := st.CreateTime.Unix(); got != 0 {
+						t.Errorf("%s: btime = %d, want 0 (epoch)", p, got)
+					}
+				}
+				if e.IsDir() {
+					if err := walkFn(p); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+		if err := walkFn("."); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The deployment payload must be a hardlink into the repository:
+	// same inode as the repository object, nlink >= 2.
+	deployStat, ok := fi.Sys().(*ext4.StatT)
+	if !ok {
+		t.Fatalf("deploy bash stat is %T, want *ext4.StatT", fi.Sys())
+	}
+	bashObjHash := sha256.Sum256([]byte("synthetic-bash"))
+	repoObjPath := fmt.Sprintf("ostree/repo/objects/%x/%s.file", bashObjHash[:1], fmt.Sprintf("%x", bashObjHash)[2:])
+	repoFi, err := fsys.Stat(repoObjPath)
+	if err != nil {
+		t.Fatalf("stat repo object %s: %v", repoObjPath, err)
+	}
+	repoStat, ok := repoFi.Sys().(*ext4.StatT)
+	if !ok {
+		t.Fatalf("repo object stat is %T, want *ext4.StatT", repoFi.Sys())
+	}
+	if deployStat.Ino != repoStat.Ino {
+		t.Errorf("deploy bash ino = %d, repo object ino = %d, want equal (hardlink)", deployStat.Ino, repoStat.Ino)
+	}
+	if deployStat.Nlink < 2 {
+		t.Errorf("deploy bash nlink = %d, want >= 2", deployStat.Nlink)
+	}
+	if repoStat.Nlink < 2 {
+		t.Errorf("repo object nlink = %d, want >= 2", repoStat.Nlink)
+	}
+
+	// Phase 3: xattrs written into the ext4 image. The fixture carries
+	// security.selinux on several paths and security.capability on bash;
+	// verify all of them byte-exactly.
+	if got := mustXattr(deployPrefix+"/usr/bin/bash", "security.selinux"); string(got) != "system_u:object_r:bin_t:s0\x00" {
+		t.Errorf("bash selinux = %q", got)
+	}
+	wantCap := []byte{0x04, 0x00, 0x20, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	if got := mustXattr(deployPrefix+"/usr/bin/bash", "security.capability"); !bytes.Equal(got, wantCap) {
+		t.Errorf("bash capability = % x, want % x", got, wantCap)
+	}
+	if got := mustXattr(deployPrefix+"/etc/hostname", "security.selinux"); string(got) != "system_u:object_r:etc_t:s0\x00" {
+		t.Errorf("/etc/hostname selinux = %q, want etc_t", got)
+	}
+	if got := mustXattr("/ostree/deploy/default/var/lib/dummy", "security.selinux"); string(got) != "system_u:object_r:var_t:s0\x00" {
+		t.Errorf("stateroot var selinux = %q, want var_t", got)
+	}
+	if got := mustXattr("/boot", "security.selinux"); string(got) != "system_u:object_r:boot_t:s0\x00" {
+		t.Errorf("/boot selinux = %q, want boot_t", got)
+	}
+	if got := mustXattr("/", "security.selinux"); string(got) != "system_u:object_r:root_t:s0\x00" {
+		t.Errorf("/ selinux = %q, want root_t", got)
+	}
+	// Repository refs carry system_conf_t.
+	if got := mustXattr("/ostree/repo/refs/heads/default", "security.selinux"); string(got) != "system_u:object_r:system_conf_t:s0\x00" {
+		t.Errorf("repo ref selinux = %q, want system_conf_t", got)
+	}
+}
+
+func TestOfflineBuildXattrsInTree(t *testing.T) {
+	img := imagefixtures.DefaultSyntheticBootcImage()
+	layer := imagefixtures.BuildLayer(t, img)
+
+	srcDir := t.TempDir()
+	imgDir := filepath.Join(srcDir, "image")
+	imagefixtures.RenderDockerSaveImage(t, imgDir, layer,
+		imagefixtures.ConfigJSONForLabels(img.ConfigLabels))
+
+	commit := img.CommitHash
+
+	// The build exposes the staged tree for verification; Phase 3 writes
+	// these xattrs into the ext4 image.
+	tree, meta, err := buildOfflineTree(imgDir, false, io.Discard)
+	if err != nil {
+		t.Fatalf("buildOfflineTree: %v", err)
+	}
+	if meta.Commit != commit {
+		t.Errorf("commit = %q, want %q", meta.Commit, commit)
+	}
+
+	deployPrefix := "/ostree/deploy/default/deploy/" + commit + ".0"
+	bash, ok := tree.Node(deployPrefix + "/usr/bin/bash")
+	if !ok {
+		t.Fatal("bash missing from tree")
+	}
+	if len(bash.Xattrs) == 0 {
+		t.Error("bash has no xattrs in the staged tree")
+	}
+	if got := string(bash.Xattrs["security.selinux"]); got != "system_u:object_r:bin_t:s0\x00" {
+		t.Errorf("bash xattr security.selinux = %q", got)
+	}
+	if bash.Xattrs["security.capability"] == nil {
+		t.Error("bash security.capability missing from tree")
+	}
+
+	// /etc seed carries the source xattrs.
+	hn, ok := tree.Node(deployPrefix + "/etc/hostname")
+	if !ok {
+		t.Fatal("/etc/hostname missing from tree")
+	}
+	if got := string(hn.Xattrs["security.selinux"]); got != "system_u:object_r:etc_t:s0\x00" {
+		t.Errorf("/etc/hostname xattr = %q", got)
+	}
+
+	// Stateroot var carries its xattrs; the deploy /var stays empty.
+	dummy, ok := tree.Node("/ostree/deploy/default/var/lib/dummy")
+	if !ok {
+		t.Fatal("stateroot var missing from tree")
+	}
+	if got := string(dummy.Xattrs["security.selinux"]); got != "system_u:object_r:var_t:s0\x00" {
+		t.Errorf("stateroot var xattr = %q", got)
+	}
+
+	// Repository objects carry the link xattrs (same hash): bash's object
+	// must hold bin_t.
+	bashObjHash := sha256.Sum256([]byte("synthetic-bash"))
+	bashObj := fmt.Sprintf("/ostree/repo/objects/%x/%s.file", bashObjHash[:1], fmt.Sprintf("%x", bashObjHash)[2:])
+	objNode, ok := tree.Node(bashObj)
+	if !ok {
+		t.Fatalf("bash repository object %s missing from tree", bashObj)
+	}
+	if got := string(objNode.Xattrs["security.selinux"]); got != "system_u:object_r:bin_t:s0\x00" {
+		t.Errorf("repo object xattr security.selinux = %q", got)
+	}
+
+	// The symlink's repository object is a symlink and carries its xattrs.
+	linkObjHash := sha256.Sum256([]byte("/usr/bin/bash"))
+	linkObj := fmt.Sprintf("/ostree/repo/objects/%x/%s.file", linkObjHash[:1], fmt.Sprintf("%x", linkObjHash)[2:])
+	linkNode, ok := tree.Node(linkObj)
+	if !ok {
+		t.Fatalf("symlink repository object %s missing from tree", linkObj)
+	}
+	if linkNode.Type != stage.TypeSymlink {
+		t.Fatalf("symlink repository object has type %v, want symlink", linkNode.Type)
+	}
+	if got := string(linkNode.Xattrs["security.selinux"]); got != "system_u:object_r:bin_t:s0\x00" {
+		t.Errorf("symlink repo object xattr security.selinux = %q", got)
+	}
+
+	// Sysroot skeleton labels are applied by the build.
+	bootDir, ok := tree.Node("/boot")
+	if !ok {
+		t.Fatal("/boot missing from tree")
+	}
+	if got := string(bootDir.Xattrs["security.selinux"]); got != "system_u:object_r:boot_t:s0\x00" {
+		t.Errorf("/boot xattr = %q, want boot_t", got)
+	}
+}
+
+// TestOfflineBuildPrunesUnreachableObjects verifies phase 5a: the image
+// must contain exactly the closure of the repository's commits — no
+// unreachable payload objects, and no .file-xattrs-link objects at all.
+func TestOfflineBuildPrunesUnreachableObjects(t *testing.T) {
+	img := imagefixtures.DefaultSyntheticBootcImage()
+	unreachableFile := []byte("unreachable payload\n")
+	unreachableTree := []byte("unreachable dirtree")
+	unreachableLink := []byte("unreachable xattrs-link")
+	img.ExtraObjects = []imagefixtures.ExtraObject{
+		{Ext: ".file", Content: unreachableFile},
+		{Ext: ".dirtree", Content: unreachableTree},
+		{Ext: ".file-xattrs-link", Content: unreachableLink},
+	}
+	layer := imagefixtures.BuildLayer(t, img)
+
+	srcDir := t.TempDir()
+	imgDir := filepath.Join(srcDir, "image")
+	imagefixtures.RenderDockerSaveImage(t, imgDir, layer,
+		imagefixtures.ConfigJSONForLabels(img.ConfigLabels))
+
+	out := filepath.Join(t.TempDir(), "out.qcow2")
+	if err := buildOfflineBootableImage(imgDir, out, 2, false, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+
+	qcow2, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := disk.ReadQCOW2ImageBytes(qcow2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, rootStart, rootSize := gptPartitions(t, raw)
+	sub := backend.Sub(disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(raw)), int64(rootStart)*512, int64(rootSize)*512)
+	fsys, err := ext4.Read(sub, int64(rootSize)*512, 0, 512)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Walk the repository: no .file-xattrs-link anywhere; the planted
+	// unreachable objects are gone; reachable objects are still there.
+	var walk func(prefix string) error
+	walk = func(prefix string) error {
+		entries, err := fsys.ReadDir(prefix)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			p := prefix + "/" + e.Name()
+			if e.IsDir() {
+				if err := walk(p); err != nil {
+					return err
+				}
+				continue
+			}
+			if strings.HasSuffix(p, ".file-xattrs-link") {
+				t.Errorf(".file-xattrs-link shipped in image: %s", p)
+			}
+		}
+		return nil
+	}
+	if err := walk("ostree/repo/objects"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		content []byte
+		ext     string
+	}{
+		{unreachableFile, ".file"},
+		{unreachableTree, ".dirtree"},
+		{unreachableLink, ".file-xattrs-link"},
+	} {
+		h := fmt.Sprintf("%x", sha256.Sum256(tc.content))
+		p := fmt.Sprintf("ostree/repo/objects/%s/%s%s", h[:2], h[2:], tc.ext)
+		if _, err := fsys.Stat(p); err == nil {
+			t.Errorf("unreachable object present in image: %s", p)
+		}
+	}
+
+	// The reachable bash object must still exist.
+	bashObjHash := sha256.Sum256([]byte("synthetic-bash"))
+	repoObjPath := fmt.Sprintf("ostree/repo/objects/%x/%s.file", bashObjHash[:1], fmt.Sprintf("%x", bashObjHash)[2:])
+	if _, err := fsys.Stat(repoObjPath); err != nil {
+		t.Errorf("reachable object missing: %s", repoObjPath)
+	}
+}

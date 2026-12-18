@@ -1,0 +1,131 @@
+// Package cli implements the command-line interface of bootc-qcow2-builder.
+//
+// The command converts bootc container images to bootable QCOW2 disk
+// images. It parses the OSTree object store (bare-split-xattrs mode)
+// directly from the image layers and writes a GPT + ext4 filesystem
+// into a qcow2 container. It runs fully unprivileged and offline on
+// Linux and macOS.
+package cli
+
+import (
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+
+	"github.com/bootc-qcow2-builder/internal/pipeline"
+)
+
+// Version is the semantic version of the tool.
+const Version = "0.3.0"
+
+const defaultBootableDiskGiB = 10
+
+type cliOptions struct {
+	verbose     bool
+	help        bool
+	version     bool
+	diskSizeGiB int64
+	filesystem  string
+	positional  []string
+}
+
+// parseArgs parses the command line. All flags are boolean (except
+// --disk-size=N) and may appear anywhere on the command line; everything
+// after "--" is a positional argument. Everything else is a positional
+// argument.
+func parseArgs(args []string) (cliOptions, error) {
+	var o cliOptions
+	afterDoubleDash := false
+	for _, arg := range args {
+		if afterDoubleDash {
+			o.positional = append(o.positional, arg)
+			continue
+		}
+		switch {
+		case arg == "--":
+			afterDoubleDash = true
+		case arg == "-h" || arg == "--help":
+			o.help = true
+		case arg == "-v" || arg == "--verbose":
+			o.verbose = true
+		case arg == "--ver" || arg == "--version":
+			o.version = true
+		case strings.HasPrefix(arg, "--disk-size="):
+			n, err := parseDiskSize(strings.TrimPrefix(arg, "--disk-size="))
+			if err != nil {
+				return o, err
+			}
+			o.diskSizeGiB = n
+		case strings.HasPrefix(arg, "--filesystem="):
+			fs := strings.TrimPrefix(arg, "--filesystem=")
+			switch fs {
+			case "ext4", "xfs", "btrfs":
+				o.filesystem = fs
+			default:
+				return o, fmt.Errorf("unknown filesystem %q (want ext4, xfs or btrfs)", fs)
+			}
+		case strings.HasPrefix(arg, "-") && arg != "-":
+			return o, fmt.Errorf("unknown option: %s", arg)
+		default:
+			o.positional = append(o.positional, arg)
+		}
+	}
+	return o, nil
+}
+
+// parseDiskSize parses a size argument like "10" or "10GiB" into GiB.
+func parseDiskSize(s string) (int64, error) {
+	s = strings.TrimSpace(strings.ToLower(s))
+	s = strings.TrimSuffix(s, "gib")
+	s = strings.TrimSuffix(s, "g")
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid disk size %q (want a number of GiB, e.g. 10)", s)
+	}
+	if n < 1 || n > 4096 {
+		return 0, fmt.Errorf("disk size %d GiB out of range (1..4096)", n)
+	}
+	return n, nil
+}
+
+// Run executes the command line and returns the process exit code.
+func Run(prog string, args []string, stdout, stderr io.Writer) int {
+	opts, err := parseArgs(args)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n\n", err)
+		printUsage(stderr, prog)
+		return 2
+	}
+
+	if opts.help {
+		printUsage(stdout, prog)
+		return 0
+	}
+	if opts.version {
+		fmt.Fprintf(stderr, "bootc-qcow2-builder %s\n", Version)
+		return 0
+	}
+	if opts.diskSizeGiB == 0 {
+		opts.diskSizeGiB = defaultBootableDiskGiB
+	}
+	if opts.filesystem == "" {
+		opts.filesystem = "ext4"
+	}
+	if len(opts.positional) != 2 {
+		fmt.Fprintf(stderr, "Error: expected exactly 2 arguments, got %d\n\n", len(opts.positional))
+		printUsage(stderr, prog)
+		return 2
+	}
+
+	imageRef := opts.positional[0]
+	outputPath := opts.positional[1]
+
+	// The tool has a single mode: offline bootable image construction.
+	// There are no mode flags; the command line is just image + output.
+	if err := pipeline.RunOfflineBootableFS(imageRef, outputPath, opts.diskSizeGiB, opts.filesystem, opts.verbose, stderr); err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 1
+	}
+	return 0
+}

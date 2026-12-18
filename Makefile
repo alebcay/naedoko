@@ -1,25 +1,24 @@
 # Makefile for bootc-qcow2-builder
 
 PREFIX ?= /usr/local
-VERSION := 0.1.0-dev
-CMD := cmd/ostree
+VERSION := 0.3.0-dev
 
 .PHONY: all build install test clean help
 
 all: build
 
 build:
-	cd $(CMD) && go build -o bootc-qcow2-builder .
+	go build -o bootc-qcow2-builder ./cmd/bootc-qcow2-builder
 
 install: build
-	install -m 0755 $(CMD)/bootc-qcow2-builder $(DESTDIR)$(PREFIX)/bin/bootc-qcow2-builder
+	install -m 0755 bootc-qcow2-builder $(DESTDIR)$(PREFIX)/bin/bootc-qcow2-builder
 
 test:
-	cd $(CMD) && go test ./...
+	go test ./...
 
 clean:
-	rm -f $(CMD)/bootc-qcow2-builder
-	cd $(CMD) && go clean
+	rm -f bootc-qcow2-builder
+	go clean
 
 help:
 	@echo "bootc-qcow2-builder Makefile targets:"

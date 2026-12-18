@@ -1,0 +1,9 @@
+# Line endings: Go sources and shell scripts are always LF, also on
+# Windows checkouts (Windows is a Tier 1 build platform, see CI).
+*.go   text eol=lf
+*.sh   text eol=lf
+
+# Binary test fixtures: never apply line-ending conversion.
+*.erofs binary
+*.iso   binary
+*.sqs   binary

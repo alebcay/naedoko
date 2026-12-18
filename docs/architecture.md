@@ -1,9 +1,8 @@
 # Architecture Guide
 
-> **Status (2026-12): in progress.** The pipeline below describes the intended
-> design. Every building block works and is tested today; the image-loading,
-> tree-walk, and CLI stages are not wired end-to-end yet. See
-> "What is implemented today" for the honest status of each stage.
+> **Status (2026-12-18): working, single mode.** The tool builds bootable
+> UEFI images from bootc container images, fully unprivileged and offline.
+> The former appliance and BIB-style modes were removed on 2026-12-18.
 
 ## Design philosophy
 
@@ -11,72 +10,80 @@
 2. **Transparency over magic** — each stage is a separate Go package with no
    hidden state.
 3. **CI-native** — unprivileged operation; no root, no loop devices.
+4. **Offline** — no network access to the image under construction; no
+   running the image's installer.
 
-## Data flow (target)
+## How it works
+
+One mode only, no mode flags — the command line is just image + output:
+
+resolve image → extract only `sysroot/ostree/**` → compute the commit
+closure → prune the repo → build the sysroot tree in memory → ESP from
+in-image shim/GRUB2 → GPT + sparse qcow2.
 
 ```
-┌─────────────────┐
-│  OCI image ref  │  docker://..., oci://..., ./extracted-dir, ./archive.tar
-└────────┬────────┘
-         │ pure-Go extraction (archive/tar) — no ostree binary
-         ▼
-┌──────────────────────────────────┐
-│  Container layers (tarballs)     │
-│  - /sysroot/ostree/repo/objects  │
-│  - /boot, /usr, /etc, ...        │
-└────────────────┬─────────────────┘
-                 │ pure-Go extraction
+OCI image ref  (docker://..., oci://..., ./extracted-dir, ./archive.tar)
+        │
+        ▼  internal/image — docker-save / OCI layout resolution (pure Go)
+Container layers (tarballs) — only sysroot/ostree/** is kept
+        │
+        ▼  internal/ostree — GVariant decoder
+OSTree object store: commit / dirtree / dirmeta / .file / .file-xattrs-link
+        │
+        ▼  internal/ostree/closure.go — transitive closure from all commits
+Repository pruned to the commit(s)' closure (43,745 objects for a Fedora 45
+reference; .file-xattrs-link objects never shipped)
+        │
+        ▼  internal/pipeline (offline_build.go + offline_materialize.go)
+In-memory sysroot tree (internal/stage):
+  - repository objects written once, deployment hardlinks to them
+  - kernel/initramfs/.hmac/dtb synced into /boot, BLS entries, boot symlinks
+  - /etc seeded from /usr/etc; stateroot /var populated
+  - .origin + .bootc-aleph.json + boot.0->boot.0.1 + refs
+        │
+        ├──────────────────┐
+        ▼                  ▼
+internal/esp (FAT32)   internal/disk (bare ext4, vendored go-diskfs fork)
+ESP (shim/GRUB2 from    - GPT partition table + sparse qcow2 wrapper
+in-image payloads)      - SELinux contexts written at file-creation time
+                        - ibody xattrs, hardlinks, lost+found, zero mtimes
+        │                  │
+        └────────┬─────────┘
                  ▼
-┌──────────────────────────────────┐
-│  OSTree object store              │
-│  - commit objects (GVariant)      │
-│  - dirtree objects                │
-│  - dirmeta objects                │
-│  - .file content objects          │
-│  - .file-xattrs-link objects      │
-└────────────────┬─────────────────┘
-                 │ pure-Go GVariant decoder
-                 ▼
-┌──────────────────────────────────┐
-│  Recursive tree walk              │
-│  - files (content, mode, uid, gid)│
-│  - dirs  (mode, uid, gid)         │
-│  - symlinks (tar linkname target) │
-└────────────────┬─────────────────┘
-                 │ go-diskfs
-                 ▼
-┌──────────────────────────────────┐
-│  Raw GPT + ext4 image            │
-│  - GPT partition table (34-sector header)
-│  - Single ext4 partition          │
-│  - Auto-sized from content        │
-└────────────────┬─────────────────┘
-                 │ pure-Go qcow2 writer
-                 ▼
-┌──────────────────────────────────┐
-│  QCOW2 container                  │
-│  - v2 format, big-endian          │
-│  - Compatible with QEMU / KVM     │
-└──────────────────────────────────┘
+         GPT + sparse qcow2
+         (ESP 512 MiB @ 1 MiB + Linux-root arm64 partition)
 ```
+
+The sysroot layout matches a stock OSTree/bootc installation: `/boot`
+(ESP mountpoint, BLS entries, GRUB2), `/ostree/repo` (bare, hardlinked
+into the deployment), `/ostree/deploy/...` (the deployment + `.origin`),
+and `/ostree/boot.0 -> boot.0.1`. The kernel command line carries the
+stock parameters (`root=UUID=… rw ostree=/ostree/boot.0/default/<commit>/0`);
+composefs engagement is determined by the emitted `.ostree.cfs` and the
+initrd's `prepare-root.conf` (see "Composefs" below).
 
 ## What is implemented today
 
 | Stage | Implementation | Status |
 |---|---|---|
-| Decompress OSTree objects | `parser/objects.go` — LZMA/zlib/raw | ✅ Done |
-| GVariant decode | `parser/gvariant.go` — generic decoder (tuples, dict entries, arrays, variants, maybe, scalars) | ✅ Done |
-| Commit / dirtree / dirmeta / xattrs-link parse | `parser/real_objects.go` — verified against the real Fedora bootc image | ✅ Done |
-| Tree-walk engine | `parser/tree_walk.go` — recursive walk + callback interface | ✅ Code complete (not yet wired to CLI) |
-| Image layer loading | `cmd/ostree/loader.go` — manifest parse + layer-tar parsing, last-writer-wins merge | ⚠️ Skeleton |
-| ext4 creation | `filesystem/diskfs_ext4.go` — GPT + ext4, in-memory backend | ✅ Done |
-| Symlink creation | `filesystem/diskfs_ext4.go` — `CreateSymlink` | ✅ Done |
-| Owned file writing | `filesystem/diskfs_ext4.go` — `WriteToFileWithOwnership` | ✅ Done |
-| QCOW2 writer | `filesystem/qcow2.go` — header/refcount/L1/L2/data, v2, big-endian | ✅ Done |
-| Builder orchestration | `filesystem/diskfs_qcow2.go` — `Execute`/`BuildImage` | ✅ Done |
-| CLI wiring | `main.go` | ❌ Not done |
-| SELinux / xattr writes | — | ❌ Not done |
-| Symlink target resolution in CLI walk | — | ❌ Not done |
+| Decompress OSTree objects | `internal/ostree/decompress.go` — LZMA/zlib/raw | ✅ Done, tested |
+| GVariant decode | `internal/ostree/gvariant.go` — generic decoder | ✅ Done, golden-tested |
+| Commit/dirtree/dirmeta/xattrs-link parse | `internal/ostree/real_objects.go` | ✅ Done, golden-tested |
+| Tree-walk engine | `internal/ostree/tree_walk.go` | ✅ Done, tested |
+| Closure computation | `internal/ostree/closure.go` — union of all commits' closures | ✅ Done, tested |
+| Image layer loading | `internal/ostree/loader.go` | ✅ Done, tested |
+| Image resolution | `internal/image/extract.go` + `manifest.go` | ✅ Done, tested |
+| In-memory tree | `internal/stage/stage.go` — hardlinks, xattrs, zero mtimes | ✅ Done, tested |
+| Repo pruning | `internal/pipeline/offline_build.go` (writes only closure objects) | ✅ Done, verified on reference image |
+| ext4 creation | vendored `github.com/diskfs/go-diskfs` fork (`third_party/go-diskfs`) — 512-byte inodes, ibody xattrs, hardlinks, zero mtimes | ✅ Done — byte-diff-identical deployment vs BIB reference |
+| SELinux xattrs | ibody serialization in the fork's inode writer; verified byte-exact incl. symlinks and `security.capability` | ✅ Done — boots with SELinux enforcing |
+| ESP (FAT32) | `internal/esp/` — minimal 8.3-name writer, shim/GRUB2 from the image | ✅ Done |
+| QCOW2 writer | `internal/disk/qcow2.go` — v2, big-endian, sparse | ✅ Done — `qemu-img check` clean |
+| GPT assembly | `internal/pipeline/offline_disk.go` + upstream `partition/gpt` | ✅ Done |
+| Kernel sync + BLS | `internal/pipeline/offline_build.go` | ✅ Done |
+| Composefs backend | emitted by the build (`internal/composefs`, `.ostree.cfs` next to the classic deployment) | ✅ Done — boots; engagement signalled by the erofs line |
+| XFS root | pure-Go writer in `internal/disk` (`--filesystem=xfs`) | ✅ Done — boots to `fedora login:`, SELinux enforcing, `xfs_repair -n` clean |
+| Btrfs root | descoped (Phase 6c); `--filesystem=btrfs` fails loudly with a pointer | ❌ Not supported |
 
 ## Container image structure (observed)
 
@@ -98,25 +105,19 @@ sysroot/ostree/repo/
 │   └── ...
 ```
 
-Real rootfs paths (e.g. `usr/lib/modules/.../dtbs/...`) appear as tar hardlinks to the corresponding `.file` object — their content is delivered via the object, never as a copy of the content at the rootfs path.
+Only `sysroot/ostree/` from the layers is kept; the rest of the image is
+deliberately discarded. Real rootfs paths (e.g. `usr/lib/modules/.../dtbs/...`)
+appear as tar hardlinks to the corresponding `.file` object — their content
+is delivered via the object, never as a copy at the rootfs path.
 
 ## OSTree object model (bare-split-xattrs mode)
-
-```
-config:
-[core]
-repo_version=1
-mode=bare-split-xattrs
-```
 
 Commit — GVariant: `(a{sv}aya(say)sstayay)`
 
 ```
-[0] a{sv}    metadata dict (string -> variant)
-     version, ostree.linux, ostree.bootable, ostree.container-cmd,
-     rpmostree.inputhash, ostree.composefs.digest.v0, ...
+[0] a{sv}    metadata dict (e.g. version, ostree.linux, ostree.commit)
 [1] ay       parent commit hash (32 bytes; empty for initial commits)
-[2] a(say)   related objects: (name, hash)
+[2] a(say)   related modules
 [3] s        subject
 [4] s        body
 [5] t (BE)   timestamp, big-endian int64
@@ -124,88 +125,109 @@ Commit — GVariant: `(a{sv}aya(say)sstayay)`
 [7] ay       root dirmeta hash (32 bytes)
 ```
 
-Dirmeta — GVariant: `(uuua(ayay))`
+Dirmeta — GVariant: `(uuua(ayay))` — uid, gid, mode (BE uint32), xattrs.
+Dirtree — GVariant: `(a(say)a(sayay))` — files (name + sha256), directories (name + tree/dirmeta hashes).
+File — raw bytes (no header). File-xattrs-link — GVariant `a(ayay)`.
 
-```
-[0] u (BE)   uid
-[1] u (BE)   gid
-[2] u (BE)   mode (e.g. 0o40755)
-[3] a(ayay)  xattrs: per entry (name ay, value ay)
-```
-
-Dirtree — GVariant: `(a(say)a(sayay))`
-
-```
-[0] a(say)    files: (filename, sha256-32-bytes)
-[1] a(sayay)  directories: (dirname, tree_hash, dirmeta_hash)
-```
-
-File — raw bytes (no header). For symlinks, content is empty; the target is in the outer tar entry's `linkname`.
-
-File-xattrs-link — GVariant: `a(ayay)`. Per entry: `(name ay, value ay)` — keys/values with trailing NUL bytes (not NUL-terminated UTF-8 strings, unlike GVariant `s`).
-
-**Integer payloads are big-endian** — dirmeta mode, uid/gid, and the commit timestamp are stored big-endian inside GVariant even though the generic GVariant format uses little-endian.
+**Integer payloads are big-endian** — dirmeta mode/uid/gid and the commit
+timestamp are stored big-endian inside GVariant even though the generic
+GVariant format uses little-endian.
 
 ## QCOW2 writer layout
 
-`filesystem/qcow2.go` writes a v2 qcow2 container:
+`internal/disk/qcow2.go` writes a v2 (compat 0.10) qcow2 container:
 
 ```
-[0 .. headerPad)   72-byte header, big-endian, zero-padded
-[refcountOff..)    refcount table — 1 × 4-byte entry per data cluster
-[l1Offset..)       L1 table — 1 × 8-byte entry per L1-slot
-[l2Offset..)       L2 tables — clusterSize/8 entries each (16 KiB clusters = 2 KiB each)
-[dataOffset..)     data region — virtualSize bytes, tail cluster zero-padded
+[cluster 0]      72-byte header (big-endian), zero-padded
+[cluster 1]      refcount table — 8-byte BE offsets to refcount blocks
+[cluster 2]      refcount block — 16-bit BE refcount per cluster
+[cluster 3]      L1 table — one 8-byte entry per L1 slot (bit 63 = copied)
+[..]             L2 tables — clusterSize/8 entries each (bit 63 = copied)
+[..]             data region — virtualSize bytes, tail cluster zero-padded
 ```
 
-Header fields (all big-endian): magic `QFI\xfb`, version 2, backing offset 0, explicit size not stored (reads virtual size from refcount table / L1 entries), cluster bits, L1 table offset, L1 table size. This layout was verified byte-for-byte against `qemu-img convert -f qcow2 -O raw`.
+Images use no backing file, no compression, and no encryption. `qemu-img
+check` reports no errors. The conversion from raw to qcow2 is sparse —
+unwritten clusters are not allocated.
 
-## Image extraction pipeline (target)
+## Partition layout
 
-```go
-manifest := ParseManifest(manifestPath)          // cmd/ostree/loader.go
-store    := EmptyObjects()
-for _, lay := range manifest.Layers {
-    loadLayerInto(lay, store)                    // last-writer-wins
-}
-commit   := parseCommit(store.Commits[commitHash])
-WalkCommit(ObjectLoader(store), FileResolver(store), writer, commit.TreeHash, commit.DirMetaHash)
-rawImage := ext4FS.RawImage()
-qcow2    := filesystem.WriteQCOW2Bytes(rawImage)
-```
-
-## Partition table
-
-The EXT4 filesystem is wrapped in a GPT partition table (34-sector GPT header at sector 0-1, sector 1-33). Partition 1 = `LinuxFilesystem` starting at sector 34. go-diskfs's `gpt.Table` handles this; v1.9.6 is the pinned version.
+Protective MBR + GPT. Partition 1: ESP, FAT32, 512 MiB, `EFI System
+Partition` label, starts at 1 MiB. Partition 2: Linux root (arm64 root
+type on arm64 hosts), ext4, remainder of the disk, `root` label. The
+bare ext4 filesystem sits at the partition offset. The filesystem UUID is
+recorded in the BLS entry (`options root=UUID=...`).
 
 ## Filesystem
 
-`filesystem/diskfs_ext4.go` uses go-diskfs for filesystem creation and file writes. All file writes go through diskfs's `Mkdir`/`OpenFile`/`Chmod` and a new `Chown` wrapper. The ext4 image is built in memory (`memoryBackend`) so it is unprivileged and runs on macOS.
+The ext4 image is written by the vendored go-diskfs fork. All files are
+created with SELinux contexts at file-creation time (ibody xattrs; no
+post-pass), mtime/atime/ctime/btime are the Unix epoch (ostree's
+reproducible-build convention), directories are 0755 unless the commit
+says otherwise, and the deployment is hardlinked into the repository
+(shared inodes = exactly the BIB-reachable count). `lost+found` exists at
+inode 11. The boot fork carries a read-only EROFS implementation upstream —
+Phase 6 builds on it; our writer is separate.
 
 ## Error handling
 
-- `LoadObjectStore` fails fast on manifest/layer errors.
+- `extractTar` rejects absolute paths and `..` components; only regular
+  files and directories are extracted.
+- `LoadObjectStore` fails fast on manifest/layer errors and confines
+  object lookup to `objects/<2 hex>/<62 hex>.<ext>` paths.
 - `WalkCommit` fails on missing commit/tree/dirmeta objects.
-- `WriteQCOW2File` fails on truncation/write errors.
-- `go test ./...` covers the writer, reader, builder, and parser.
-
-## Resource profile
-
-| Stage | Memory | Disk |
-|---|---|---|
-| Loading manifest + layers | ~2 GB for a large image | ~2 GB tar extraction |
-| Building ext4 | image size + 10% uncompressed | — |
-| Wrapping qcow2 | image size + 10% | ≈ image size |
+- The pipeline fails if the image has no OSTree commit, no kernel, or no
+  ESP payload.
+- `go test ./...` covers the writer, reader, builder, parser, loader, and
+  the end-to-end path (docker-save dir/archive, OCI layout).
 
 ## Security model
 
-- No privileges required (no root, no loop devices).
-- No network access needed for validation.
-- The image is read-only; no writes outside the output path.
+- Unprivileged end to end: no root, no loop devices, no mounts, no
+  installer run.
+- No network access to the image under construction (registry pulls use
+  `podman`/`docker save`, as before).
+- The image is read-only; nothing is written outside the output path
+  except the temporary work directory, which is removed on exit.
+- SELinux xattrs are carried verbatim from the commit — the build host's
+  policy is never consulted (the image carries contexts the host may not
+  know). Verified byte-exact against the unpacked Fedora tree, including
+  symlink xattrs and `security.capability`.
+
+## Composefs
+
+The deployment uses both layouts: the classic hardlink checkout (fallback)
+is built as always, and the build additionally emits `.ostree.cfs` — an
+EROFS image of the deployment — next to `.origin` in the deployment
+directory. `ostree-prepare-root` mounts it at boot (over the repository's
+objects, via overlayfs) when the initrd's `prepare-root.conf` enables
+composefs (Fedora's default). Phase 6 of the plan
+(`docs/plan-portable-offline.md`) delivered this.
+
+Format notes (see `internal/composefs/emit.go`): the image starts with
+the 32-byte composefs header at offset 0 (`magic=0xd078629a`, version 1,
+`composefs_version=1` — libcomposefs refuses to mount an image without
+it; the kernel-EROFS superblock stays at offset 1024). Regular files are
+CHUNK_BASED with `EROFS_NULL_ADDR` chunks and `trusted.overlay.redirect`
+xattrs pointing at the repository objects (content is never duplicated
+into the image); directories/symlinks are FLAT_INLINE or FLAT_PLAIN
+blocks; extended attributes are inline only; the image carries the 256
+overlayfs whiteouts (`00`–`ff`, char device 0/0) at its root so the
+repository's `objects/` directory can serve as the overlayfs backing
+lower layer without its shard directories leaking into `/`
+(`trusted.overlay.metacopy` on every regular file enables metacopy
+redirection to the backing objects). The ext4 root filesystem sets the
+read-only-compatible VERITY feature bit (`0x8000`, see
+`third_party/patches/go-diskfs/06-verity-ro-compat.patch`) so ostree can
+enable fs-verity on `.ostree.cfs` at boot.
+
+The positive boot signal is the kernel line
+`erofs (device ...): mounted with root inode @ nid N` in the boot console.
+If composefs cannot engage, ostree silently falls back to the classic
+checkout — boot-to-login alone does not prove the composefs path was
+taken; the boot gate checks the console log for that line.
 
 ## Roadmap
 
-1. Wire CLI to `ParseManifest` → `LoadObjectStore` → `WalkCommit` → `WriteQCOW2File`.
-2. Add SELinux/xattrs-link writes (diskfs has no public `SetXattr`).
-3. Symlink target resolution (already parsed; needs wiring into the CLI walk).
-4. Composefs backend (`docs/composefs-support.md`).
+1. ~~Composefs backend (Phase 6)~~ — done; see "Composefs" above.
+2. ~~XFS root filesystem (Phase 6c, `--filesystem=xfs`)~~ — done; ext4 stays default; Btrfs descoped.

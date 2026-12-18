@@ -1,0 +1,31 @@
+--- a/filesystem/ext4/ext4.go	2026-12-18 01:02:50
++++ b/filesystem/ext4/ext4.go	2026-12-18 08:09:09
+@@ -36,7 +36,7 @@
+ 	SuperblockSize               SectorSize = 2 * SectorSize512
+ 	BlockGroupFactor             int        = 8
+ 	DefaultInodeRatio            int64      = 8192
+-	DefaultInodeSize             int64      = 256
++	DefaultInodeSize             int64      = 512
+ 	DefaultReservedBlocksPercent uint8      = 5
+ 	DefaultVolumeName                       = "diskfs_ext4"
+ 	minClusterSize               int        = 128
+--- a/filesystem/ext4/inode.go	2026-12-18 01:02:50
++++ b/filesystem/ext4/inode.go	2026-12-18 08:09:09
+@@ -362,7 +362,7 @@
+ 		flags:                  &flags,
+ 		nfsFileVersion:         iGeneration,
+ 		version:                binary.LittleEndian.Uint64(version),
+-		inodeSize:              binary.LittleEndian.Uint16(b[0x80:0x82]) + minInodeSize,
++		inodeSize:              sb.inodeSize,
+ 		deletionTime:           binary.LittleEndian.Uint32(b[0x14:0x18]),
+ 		accessTime:             time.Unix(atimeSec, atimeNano),
+ 		changeTime:             time.Unix(ctimeSec, ctimeNano),
+@@ -481,7 +481,7 @@
+ 	copy(b[0x7a:0x7c], group[2:4])
+ 	// b[0x7c:0x7e] is for checkeum
+ 	// b[0x7e:0x80] is unused
+-	binary.LittleEndian.PutUint16(b[0x80:0x82], i.inodeSize-minInodeSize)
++	binary.LittleEndian.PutUint16(b[0x80:0x82], minInodeExtraSize)
+ 	// b[0x82:0x84] is for checkeum
+ 	copy(b[0x84:0x88], changeTime[4:8])
+ 	copy(b[0x88:0x8c], modifyTime[4:8])

@@ -1,0 +1,4 @@
+# Build artifacts
+/bootc-qcow2-builder
+*.qcow2
+*.raw

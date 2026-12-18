@@ -1,0 +1,903 @@
+package pipeline
+
+// Offline bootable builds are fully self-contained: no ostree checkout,
+// no unshare/user namespace, no mke2fs, no debugfs and no host staging
+// tree. The OSTree repository is read straight from the image layers into
+// an in-memory tree, the deployment is assembled there, and the ext4
+// filesystem is written directly by the Go ext4 writer (see internal/disk
+// and internal/stage). Extended attributes are staged into the tree and
+// wired into the ext4 image in phase 3.
+//
+// The pipeline:
+//
+//  1. (parent) resolve the image to layer tar paths
+//  2. build the sysroot tree entirely in memory
+//     (repository objects, deployment checkout, /etc seed, stateroot /var,
+//     kernel sync, BLS entries, OSTree boot symlinks, .bootc-aleph.json —
+//     all into the staged tree)
+//  3. build a FAT32 ESP from the image's shim/GRUB2 EFI payloads
+//  4. write a bare ext4 filesystem into a sparse file at the exact
+//     partition size (with the filesystem UUID recorded in the BLS entry)
+//  5. assemble the GPT disk and convert to qcow2
+
+import (
+	"archive/tar"
+	"compress/gzip"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/bootc-qcow2-builder/internal/backend"
+	"github.com/bootc-qcow2-builder/internal/composefs"
+	"github.com/bootc-qcow2-builder/internal/disk"
+	"github.com/bootc-qcow2-builder/internal/esp"
+	"github.com/bootc-qcow2-builder/internal/image"
+	"github.com/bootc-qcow2-builder/internal/ostree"
+	"github.com/bootc-qcow2-builder/internal/stage"
+)
+
+// RunOfflineBootable is the entry point of the tool (the only mode). The whole
+// build is unprivileged and needs no external tools.
+func RunOfflineBootable(imageRef, outputPath string, diskGiB int64, verbose bool, w io.Writer) error {
+	return RunOfflineBootableFS(imageRef, outputPath, diskGiB, "ext4", verbose, w)
+}
+
+// RunOfflineBootableFS is like RunOfflineBootable but selects the root
+// filesystem: "ext4" (default), "xfs" or "btrfs" (btrfs is not yet
+// implemented and fails with a clear error).
+func RunOfflineBootableFS(imageRef, outputPath string, diskGiB int64, filesystem string, verbose bool, w io.Writer) error {
+	if diskGiB < 2 {
+		return fmt.Errorf("disk size must be at least 2 GiB")
+	}
+	switch filesystem {
+	case "ext4", "xfs":
+	case "btrfs":
+		return fmt.Errorf("btrfs is not implemented in this build (see docs/plan-portable-offline.md, Phase 6c); use --filesystem=ext4 or --filesystem=xfs")
+	default:
+		return fmt.Errorf("unknown filesystem %q (want ext4, xfs or btrfs)", filesystem)
+	}
+
+	logf := func(format string, args ...interface{}) {
+		if verbose {
+			fmt.Fprintf(w, format+"\n", args...)
+		}
+	}
+
+	// 1. Resolve the image.
+	logf("resolving image %s", imageRef)
+	ext, err := image.ResolveImage(imageRef)
+	if err != nil {
+		return err
+	}
+	defer ext.Close()
+
+	// 2. Create the work directory next to the output.
+	outDir := filepath.Dir(outputPath)
+	workDir, err := os.MkdirTemp(outDir, ".bootc-offline-*")
+	if err != nil {
+		return fmt.Errorf("create work directory next to %s: %w (pick an output path in a writable directory)", outputPath, err)
+	}
+	if os.Getenv("BCB_KEEP_WORK") == "" {
+		defer func() { _ = os.RemoveAll(workDir) }()
+	} else {
+		fmt.Fprintf(w, "keeping work dir %s\n", workDir)
+	}
+
+	// Generate the root filesystem UUID up front: it goes into the ext4
+	// superblock, the BLS entry and the shim fallback config.
+	rootfsUUID, err := randomUUID()
+	if err != nil {
+		return err
+	}
+	logf("root filesystem UUID %s", rootfsUUID)
+
+	// 3. Build the sysroot tree entirely in memory.
+	tree, meta, err := buildOfflineTreeFromLayers(ext.LayerPaths, ext.ConfigJSON, ext.ManifestSHA256, imageRef, rootfsUUID, verbose, w)
+	if err != nil {
+		return err
+	}
+	commit := meta.Commit
+	logf("staged deployment for commit %s (kernel %s)", commit, meta.Kernel)
+
+	// 4. Build the ESP from the image's EFI payloads.
+	deployPrefix := "/ostree/deploy/default/deploy/" + commit + ".0"
+	espFiles := espFilesFromTree(tree, deployPrefix)
+	espPath := filepath.Join(workDir, "esp.img")
+	logf("building EFI system partition")
+	if err := esp.BuildESP(espPath, espFiles, uint32(espOffsetSectors), rootfsUUID, verbose, w); err != nil {
+		return fmt.Errorf("build ESP: %w", err)
+	}
+
+	// 5. Write the bare root filesystem at the exact partition size.
+	rootSectors := rootPartitionSectors(diskGiB)
+	rootImage := filepath.Join(workDir, "root.img")
+	logf("writing %s root filesystem (this may take a moment)", filesystem)
+	files := treeToFileEntries(tree)
+	switch filesystem {
+	case "xfs":
+		_, err = disk.WriteXFSImage(rootImage, files, int64(rootSectors)*512, rootfsUUID, tree.HardlinkGroups())
+	default:
+		_, err = disk.FileEXT4Image(rootImage, files, int64(rootSectors)*512, rootfsUUID, tree.HardlinkGroups())
+	}
+	if err != nil {
+		return fmt.Errorf("write root filesystem: %w", err)
+	}
+
+	// 6. Assemble the GPT disk and convert to qcow2.
+	rawPath := filepath.Join(workDir, "disk.raw")
+	logf("assembling GPT disk")
+	if err := assembleDisk(rawPath, espPath, rootImage, diskGiB, verbose, w); err != nil {
+		return fmt.Errorf("assemble disk: %w", err)
+	}
+
+	logf("converting to qcow2")
+	if err := convertToQCOW2(rawPath, outputPath, diskGiB*1024*1024*1024, verbose, w); err != nil {
+		return fmt.Errorf("convert to qcow2: %w", err)
+	}
+	fmt.Fprintf(w, "created %s (%d GiB; bootable; offline; filesystem %s)\n", outputPath, diskGiB, filesystem)
+	return nil
+}
+
+// buildOfflineTree builds the sysroot tree for the image at imageRef
+// without writing anything to disk. Verbose progress goes to w. Exposed
+// for verification tests.
+func buildOfflineTree(imageRef string, verbose bool, w io.Writer) (*stage.Tree, *offlineImageMeta, error) {
+	ext, err := image.ResolveImage(imageRef)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer ext.Close()
+	rootfsUUID, err := randomUUID()
+	if err != nil {
+		return nil, nil, err
+	}
+	return buildOfflineTreeFromLayers(ext.LayerPaths, ext.ConfigJSON, ext.ManifestSHA256, imageRef, rootfsUUID, verbose, w)
+}
+
+// buildOfflineBootableImage is the worker-style entry point used by the
+// top-level RunOfflineBootable and the end-to-end tests.
+func buildOfflineBootableImage(imageRef, outputPath string, diskGiB int64, verbose bool, w io.Writer) error {
+	logf := func(format string, args ...interface{}) {
+		if verbose {
+			fmt.Fprintf(w, format+"\n", args...)
+		}
+	}
+	logf("building bootable image %s", imageRef)
+	return RunOfflineBootable(imageRef, outputPath, diskGiB, verbose, w)
+}
+
+// offlineImageMeta carries the values the build resolves (the deployment
+// commit, kernel version, root filesystem UUID and manifest digest).
+type offlineImageMeta struct {
+	Commit         string
+	Kernel         string
+	RootfsUUID     string
+	ManifestSHA256 string
+}
+
+func offlineConfigLabels(configJSON []byte) map[string]string {
+	cfg := struct {
+		Config struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"config"`
+	}{}
+	if len(configJSON) > 0 {
+		_ = json.Unmarshal(configJSON, &cfg)
+	}
+	return cfg.Config.Labels
+}
+
+func buildOfflineTreeFromLayers(layers []string, configJSON []byte, manifestSHA256, imageRef, rootfsUUID string, verbose bool, w io.Writer) (*stage.Tree, *offlineImageMeta, error) {
+	logf := func(format string, args ...interface{}) {
+		if verbose {
+			fmt.Fprintf(w, format+"\n", args...)
+		}
+	}
+
+	labels := offlineConfigLabels(configJSON)
+
+	// 0. Detect the image backend.
+	be, err := backend.Detect(layers)
+	if err != nil {
+		return nil, nil, err
+	}
+	logf("image backend: %s", be)
+
+	// 1. Load the object store (with file contents — the tree needs them).
+	store, err := ostree.LoadObjectStore(layers)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Reachability: keep only objects reachable from the commits in the
+	// repository (the payload commit, plus any wrapper commit in
+	// multi-commit images). Everything else is dropped from the image.
+	roots := make([]string, 0, len(store.Commits))
+	for h := range store.Commits {
+		roots = append(roots, h)
+	}
+	closure, err := ostree.CollectClosure(store, roots)
+	if err != nil {
+		return nil, nil, fmt.Errorf("compute repository closure: %w", err)
+	}
+	total := len(store.Files) + len(store.DirTrees) + len(store.DirMetas) + len(store.Commits) + len(store.XattrsMap)
+	logf("repository closure: %d of %d objects kept", len(closure), total)
+	logf("objects: %d files, %d dirmetas, %d dirtrees, %d commits, %d xattrs-links",
+		len(store.Files), len(store.DirMetas), len(store.DirTrees), len(store.Commits), len(store.XattrsMap))
+
+	// 2. Select the commit: the image label wins, else the newest commit.
+	commit := labels["ostree.commit"]
+	if commit == "" {
+		sel, err := ostree.SelectCommit(store)
+		if err != nil {
+			return nil, nil, fmt.Errorf("no ostree.commit label and no commit in image: %w", err)
+		}
+		commit = sel
+		logf("no ostree.commit label; using newest commit %s", commit)
+	} else if store.Commits[commit] == nil {
+		return nil, nil, fmt.Errorf("image label ostree.commit=%s not found in repository objects", commit)
+	} else {
+		logf("using commit %s (from image label)", commit)
+	}
+
+	commitPrefix := "/ostree/deploy/default/deploy/" + commit + ".0"
+	tree := stage.New()
+
+	// Deployment support directories (created here; the commit's deploy
+	// root is created during checkout).
+	for _, d := range []string{"deploy", "backing", "var"} {
+		if err := tree.AddDirectory("/ostree/deploy/default/"+d, 0o755, 0, 0, nil); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	// 3. Extract the OSTree repository into the tree.
+	logf("staging OSTree repository")
+	if err := stageRepositoryFromLayers(tree, layers, closure); err != nil {
+		return nil, nil, fmt.Errorf("stage repository: %w", err)
+	}
+	if err := attachRepoObjectXattrs(tree, store); err != nil {
+		return nil, nil, fmt.Errorf("attach repository object xattrs: %w", err)
+	}
+
+	// 4. Build the deployment. Classic OSTree images check the commit
+	// out from the object store; composefs-backed images read the
+	// deployment from the embedded EROFS image, resolving file contents
+	// against the staged repository objects.
+	var dep *stage.Tree
+	if be == backend.Composefs {
+		logf("reading composefs deployment")
+		cfsImage, err := composefs.FindArtifact(layers)
+		if err != nil {
+			return nil, nil, err
+		}
+		resolver := func(path string) ([]byte, error) {
+			nodePath := "/ostree/repo/objects" + path
+			n, ok := tree.Node(nodePath)
+			if !ok {
+				return nil, fmt.Errorf("repository object %s not staged", path)
+			}
+			return n.Content, nil
+		}
+		dep, err = composefs.BuildTree(cfsImage, resolver, commitPrefix)
+		if err != nil {
+			return nil, nil, fmt.Errorf("composefs deployment: %w", err)
+		}
+	} else {
+		logf("checking out commit")
+		dep, err = buildFromCommit(store, commit, commitPrefix)
+		if err != nil {
+			return nil, nil, fmt.Errorf("checkout commit: %w", err)
+		}
+	}
+	if err := tree.Merge(dep); err != nil {
+		return nil, nil, fmt.Errorf("merge deployment into sysroot: %w", err)
+	}
+
+	// 5. Seed /etc as a copy of /usr/etc (OSTree's first-deploy merge).
+	logf("seeding /etc from /usr/etc")
+	if !tree.Has(commitPrefix + "/usr/etc") {
+		return nil, nil, fmt.Errorf("image has no /usr/etc to seed /etc from")
+	}
+	if err := tree.CloneSubtree(commitPrefix+"/usr/etc", commitPrefix+"/etc"); err != nil {
+		return nil, nil, fmt.Errorf("seed /etc: %w", err)
+	}
+
+	// 6. Populate the stateroot /var; the deployment's /var stays empty.
+	if err := tree.MoveSubtree(commitPrefix+"/var", "/ostree/deploy/default/var"); err != nil {
+		return nil, nil, fmt.Errorf("populate stateroot var: %w", err)
+	}
+
+	// 7. Kernel version.
+	kver := labels["ostree.linux"]
+	if kver == "" {
+		kvs, err := moduleVersionsFromTree(tree, commitPrefix+"/usr/lib/modules")
+		if err != nil || len(kvs) == 0 {
+			return nil, nil, fmt.Errorf("cannot determine kernel version: %w", err)
+		}
+		kver = kvs[0]
+		logf("no ostree.linux label; using kernel %s", kver)
+	} else {
+		logf("using kernel %s (from image label)", kver)
+	}
+
+	// 8. Sync the kernel into /boot.
+	logf("syncing kernel into /boot")
+	if err := syncKernelToTree(tree, commitPrefix, kver, commit); err != nil {
+		return nil, nil, fmt.Errorf("sync kernel: %w", err)
+	}
+
+	// 9. Boot loader configuration.
+	if err := writeLoaderEntriesTree(tree, commitPrefix, commit, kver, rootfsUUID); err != nil {
+		return nil, nil, fmt.Errorf("write boot loader entries: %w", err)
+	}
+
+	// 10. OSTree boot symlinks and repository ref.
+	if err := writeBootSymlinksTree(tree, commit); err != nil {
+		return nil, nil, fmt.Errorf("write boot symlinks: %w", err)
+	}
+	if err := tree.AddFile("/ostree/repo/refs/heads/default", []byte(commit+"\n"), 0o644, 0, 0, nil, ""); err != nil {
+		return nil, nil, err
+	}
+
+	// 11. .origin file for the deployment.
+	origin := fmt.Sprintf("[origin]\ncontainer-image-reference=%s\n", imageRef)
+	if err := tree.AddFile(commitPrefix+".origin", []byte(origin), 0o644, 0, 0, nil, ""); err != nil {
+		return nil, nil, err
+	}
+
+	// 12. .bootc-aleph.json.
+	if err := writeAlephJSONTree(tree, manifestSHA256, imageRef, kver, labels); err != nil {
+		return nil, nil, fmt.Errorf("write .bootc-aleph.json: %w", err)
+	}
+
+	// 13. Bootc storage skeleton.
+	if err := writeBootcStorageSkeletonTree(tree); err != nil {
+		return nil, nil, err
+	}
+
+	// 14. SELinux labels for the packed sysroot skeleton. The deployment
+	// and repository xattrs were attached during checkout and extraction;
+	// this applies the static skeleton labels.
+	if err := applySysrootLabels(tree, commit, logf); err != nil {
+		return nil, nil, fmt.Errorf("apply sysroot labels: %w", err)
+	}
+
+	// 15. Emit the composefs image (.ostree.cfs) of the deployment
+	// subtree. The classic checkout is kept as a fallback; at boot,
+	// ostree-prepare-root mounts the image over the repository's
+	// objects via overlayfs.
+	cfs, err := composefs.EmitImage(tree, commitPrefix)
+	if err != nil {
+		return nil, nil, fmt.Errorf("emit composefs image: %w", err)
+	}
+	logf("composefs deployment image emitted (%d bytes)", len(cfs))
+	cfsXattrs := map[string][]byte{"security.selinux": []byte("system_u:object_r:system_conf_t:s0\x00")}
+	if err := tree.AddFile(commitPrefix+"/.ostree.cfs", cfs, 0o644, 0, 0, cfsXattrs, ""); err != nil {
+		return nil, nil, fmt.Errorf("add .ostree.cfs: %w", err)
+	}
+
+	stats := tree.Stats()
+	logf("tree: %d entries (%d files, %d directories, %d symlinks, %d xattrs)",
+		tree.Len(), stats.Files, stats.Directories, stats.Symlinks, stats.Xattrs)
+	return tree, &offlineImageMeta{Commit: commit, Kernel: kver, RootfsUUID: rootfsUUID, ManifestSHA256: manifestSHA256}, nil
+}
+
+// rootPartitionSectors returns the size of the root partition in sectors
+// for a disk of diskGiB GiB.
+func rootPartitionSectors(diskGiB int64) uint64 {
+	total := uint64(diskGiB) * 1024 * 1024 * 1024 / 512
+	return total - rootStartSector - gptBackupSectors
+}
+
+// stageRepositoryFromLayers streams every layer and emits the
+// sysroot/ostree/repo subtree into the tree, preserving modes and
+// ownership. Only the repository is staged; anything else under
+// sysroot/ostree (e.g. deployments in composefs-backed inputs) is
+// ignored.
+// Only objects in keep (the commit closure) are written; .file-xattrs-link
+// objects are never written — they exist only to carry xattrs at build
+// time and the deployed system does not need them. Shard directories that
+// become empty after pruning are removed.
+func stageRepositoryFromLayers(tree *stage.Tree, layers []string, keep map[string]bool) error {
+	shardDirs := map[string]bool{}
+	for i, layerPath := range layers {
+		if err := stageRepoFromLayer(tree, layerPath, keep, shardDirs); err != nil {
+			return fmt.Errorf("layer %d: %w", i, err)
+		}
+	}
+	// Drop shard directories that ended up empty after pruning.
+	dirs := make([]string, 0, len(shardDirs))
+	for d := range shardDirs {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+	for i := len(dirs) - 1; i >= 0; i-- {
+		_ = tree.Delete(dirs[i]) // not empty or missing is fine
+	}
+	return nil
+}
+
+func isRepoShardDir(p string) bool {
+	rest, ok := strings.CutPrefix(p, "/ostree/repo/objects/")
+	return ok && rest != "" && !strings.Contains(rest, "/")
+}
+
+func stageRepoFromLayer(tree *stage.Tree, path string, keep map[string]bool, shardDirs map[string]bool) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	r := io.Reader(f)
+	magic := make([]byte, 2)
+	if _, err := io.ReadFull(f, magic); err == nil && magic[0] == 0x1f && magic[1] == 0x8b {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		gzr, err := gzip.NewReader(f)
+		if err != nil {
+			return err
+		}
+		defer gzr.Close()
+		r = gzr
+	} else {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+	}
+
+	tr := tar.NewReader(r)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if hdr == nil {
+			continue
+		}
+		// The destination path inside the repository is derived from the
+		// tar entry name and must stay under the repository root. (The
+		// symlink target, by contrast, is pure data — the object store
+		// records the symlink's contents, not a traversal instruction.)
+		clean := filepath.ToSlash(filepath.Clean(hdr.Name))
+		rest, ok := strings.CutPrefix(clean, "sysroot/ostree/repo/")
+		if !ok {
+			continue
+		}
+		rest = strings.TrimPrefix(rest, "/")
+		if rest == "" || strings.HasPrefix(rest, "..") || strings.Contains(rest, "/../") || strings.HasPrefix(rest, "/") {
+			return fmt.Errorf("unsafe path in archive: %q", hdr.Name)
+		}
+		dst := "/ostree/repo/" + rest
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := tree.UpsertDirectory(dst, uint32(hdr.Mode)&0o7777, int(hdr.Uid), int(hdr.Gid), nil); err != nil {
+				return err
+			}
+			if isRepoShardDir(dst) {
+				shardDirs[dst] = true
+			}
+		case tar.TypeReg, tar.TypeRegA:
+			// .file-xattrs-link objects carry xattrs at checkout time
+			// only; nothing in the deployed system reads them.
+			if strings.HasSuffix(clean, ".file-xattrs-link") {
+				continue
+			}
+			if h := objectHashFromPath(dst); h != "" && !keep[h] {
+				continue // unreachable object; the closure keeps the payload
+			}
+			data, err := io.ReadAll(tr)
+			if err != nil {
+				return fmt.Errorf("read %s: %w", hdr.Name, err)
+			}
+			if err := tree.UpsertFile(dst, data, uint32(hdr.Mode)&0o7777, int(hdr.Uid), int(hdr.Gid), nil, objectHashFromPath(dst)); err != nil {
+				return err
+			}
+		case tar.TypeSymlink:
+			if h := objectHashFromPath(dst); h != "" && !keep[h] {
+				continue // unreachable object
+			}
+			if err := tree.UpsertSymlink(dst, filepath.ToSlash(hdr.Linkname), int(hdr.Uid), int(hdr.Gid), nil, objectHashFromPath(dst)); err != nil {
+				return err
+			}
+		default:
+			// Device nodes etc. are not expected in the repository subtree.
+			continue
+		}
+	}
+}
+
+// objectHashFromPath returns the 64-hex object hash if path looks like a
+// repository object path, else "".
+func objectHashFromPath(p string) string {
+	const prefix = "/ostree/repo/objects/"
+	rest, ok := strings.CutPrefix(p, prefix)
+	if !ok {
+		return ""
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 {
+		return ""
+	}
+	name := parts[1]
+	dot := strings.LastIndex(name, ".")
+	if dot < 0 {
+		return ""
+	}
+	ext := name[dot:]
+	switch ext {
+	case ".file", ".file-xattrs-link", ".dirtree", ".dirmeta", ".commit":
+	default:
+		return ""
+	}
+	shard, base := parts[0], name[:dot]
+	hash := shard + base
+	if len(hash) != 64 {
+		return ""
+	}
+	for _, c := range hash {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return ""
+		}
+	}
+	return hash
+}
+
+// attachRepoObjectXattrs attaches the .file-xattrs-link xattrs recorded
+// for repository objects to the staged object files, mirroring the
+// checkout behavior (the objects are the same inodes as the deployment's
+// files in a real hardlinked checkout).
+func attachRepoObjectXattrs(tree *stage.Tree, store *ostree.ObjectStore) error {
+	for _, p := range tree.Paths() {
+		hash := objectHashFromPath(p)
+		if hash == "" {
+			continue
+		}
+		link := store.XattrsMap[hash]
+		if link == nil {
+			continue
+		}
+		xa, err := xattrsOfLink(store, link)
+		if err != nil {
+			return err
+		}
+		if len(xa) == 0 {
+			continue
+		}
+		n, ok := tree.Node(p)
+		if !ok {
+			continue
+		}
+		// Repo object files may be regular files or symlinks (symlink
+		// targets are stored as symlink objects); both carry the
+		// committed contexts. Directories keep the static shard labels.
+		if n.Type == stage.TypeDirectory {
+			continue
+		}
+		n.Xattrs = xa
+	}
+	return nil
+}
+
+// espFilesFromTree collects the EFI payload files from the deployment's
+// /usr/lib/efi trees, keyed by their path relative to the FAT root
+// (e.g. "EFI/BOOT/BOOTAA64.EFI").
+func espFilesFromTree(tree *stage.Tree, deployPrefix string) map[string][]byte {
+	efiRoot := deployPrefix + "/usr/lib/efi"
+	files := map[string][]byte{}
+	for _, p := range tree.Paths() {
+		if !strings.HasPrefix(p, efiRoot+"/") {
+			continue
+		}
+		n, ok := tree.Node(p)
+		if !ok || n.Type != stage.TypeFile {
+			continue
+		}
+		rel := strings.TrimPrefix(p, efiRoot+"/")
+		parts := strings.Split(rel, "/")
+		efiIdx := -1
+		for i, part := range parts {
+			if part == "EFI" {
+				efiIdx = i
+				break
+			}
+		}
+		if efiIdx < 0 {
+			continue
+		}
+		base := parts[len(parts)-1]
+		if strings.HasPrefix(base, ".") {
+			continue
+		}
+		dest := strings.Join(parts[efiIdx:], "/")
+		files[dest] = n.Content
+	}
+	return files
+}
+
+// moduleVersionsFromTree lists the module directories under path, sorted.
+func moduleVersionsFromTree(tree *stage.Tree, path string) ([]string, error) {
+	prefix := strings.TrimSuffix(path, "/") + "/"
+	mods := map[string]bool{}
+	for _, p := range tree.Paths() {
+		if !strings.HasPrefix(p, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(p, prefix)
+		if rest == "" || strings.Contains(rest, "/") {
+			continue
+		}
+		n, ok := tree.Node(p)
+		if !ok || n.Type != stage.TypeDirectory {
+			continue
+		}
+		mods[rest] = true
+	}
+	if len(mods) == 0 {
+		return nil, fmt.Errorf("no kernel modules found at %s", path)
+	}
+	kvs := make([]string, 0, len(mods))
+	for k := range mods {
+		kvs = append(kvs, k)
+	}
+	sort.Strings(kvs)
+	return kvs, nil
+}
+
+// syncKernelToTree copies the kernel, initramfs, .hmac and dtb from the
+// deployment's /usr/lib/modules/<kver> to /boot/ostree/default-<commit>.
+func syncKernelToTree(tree *stage.Tree, deployPrefix, kver, commit string) error {
+	modDir := deployPrefix + "/usr/lib/modules/" + kver
+	bootDir := "/boot/ostree/default-" + commit
+	for _, item := range []struct{ src, dst string }{
+		{"vmlinuz", "vmlinuz-" + kver},
+		{"initramfs.img", "initramfs-" + kver + ".img"},
+		{".vmlinuz.hmac", ".vmlinuz-" + kver + ".hmac"},
+	} {
+		n, ok := tree.Node(modDir + "/" + item.src)
+		if !ok {
+			continue
+		}
+		if err := tree.AddFile(bootDir+"/"+item.dst, n.Content, 0o644, 0, 0, n.Xattrs, n.ObjectHash); err != nil {
+			return err
+		}
+	}
+	// dtb is a directory tree.
+	if tree.Has(modDir + "/dtb") {
+		if err := tree.CloneSubtree(modDir+"/dtb", bootDir+"/dtb"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeLoaderEntriesTree writes the BLS entry, grub2 configuration and the
+// loader symlink into the tree.
+func writeLoaderEntriesTree(tree *stage.Tree, deployPrefix, commit, kver, uuid string) error {
+	loader := "/boot/loader.0"
+	entries := loader + "/entries"
+	if err := tree.AddDirectory(entries, 0o755, 0, 0, nil); err != nil {
+		return err
+	}
+	if err := tree.AddSymlink("/boot/loader", "loader.0", 0, 0, nil, ""); err != nil {
+		return err
+	}
+	if err := tree.AddDirectory("/boot/efi", 0o755, 0, 0, nil); err != nil {
+		return err
+	}
+
+	osRelease, ok := tree.Node(deployPrefix + "/usr/lib/os-release")
+	if !ok {
+		return fmt.Errorf("image has no /usr/lib/os-release at %s", deployPrefix)
+	}
+	pretty := prettyNameFromOSRelease(string(osRelease.Content))
+
+	kInitramfs := "/boot/ostree/default-" + commit + "/initramfs-" + kver + ".img"
+	if !tree.Has(kInitramfs) {
+		return fmt.Errorf("expected initramfs at %s", kInitramfs)
+	}
+
+	bls := fmt.Sprintf("title %s (ostree:0)\nversion 0\noptions root=UUID=%s rw ostree=/ostree/boot.0/default/%s/0\nlinux /boot/ostree/default-%s/vmlinuz-%s\ninitrd %s\n",
+		pretty, uuid, commit, commit, kver, kInitramfs)
+	if tree.Has("/boot/ostree/default-" + commit + "/dtb") {
+		bls += "fdtdir /boot/ostree/default-" + commit + "/dtb\n"
+	}
+	if err := tree.AddFile(entries+"/ostree-0.conf", []byte(bls), 0o644, 0, 0, nil, ""); err != nil {
+		return err
+	}
+
+	if err := tree.AddDirectory("/boot/grub2", 0o755, 0, 0, nil); err != nil {
+		return err
+	}
+	if err := tree.AddFile("/boot/grub2/grub.cfg", []byte(grubCfg), 0o600, 0, 0, nil, ""); err != nil {
+		return err
+	}
+	if err := tree.AddFile("/boot/grub2/bootuuid.cfg", []byte(fmt.Sprintf("set BOOT_UUID=%q\n", uuid)), 0o600, 0, 0, nil, ""); err != nil {
+		return err
+	}
+	return tree.AddFile("/boot/grub2/grubenv", grubenvBytes(), 0o600, 0, 0, nil, "")
+}
+
+// writeBootSymlinksTree creates the OSTree boot symlinks in the tree.
+func writeBootSymlinksTree(tree *stage.Tree, commit string) error {
+	dir := "/ostree/boot.0.1/default/" + commit
+	if err := tree.AddDirectory(dir, 0o755, 0, 0, nil); err != nil {
+		return err
+	}
+	rel := "../../../deploy/default/deploy/" + commit + ".0"
+	if err := tree.AddSymlink(dir+"/0", rel, 0, 0, nil, ""); err != nil {
+		return err
+	}
+	return tree.AddSymlink("/ostree/boot.0", "boot.0.1", 0, 0, nil, "")
+}
+
+// writeAlephJSONTree records the deployment metadata for the bootc tooling.
+func writeAlephJSONTree(tree *stage.Tree, manifestSHA256, imageRef, kver string, labels map[string]string) error {
+	blob, err := json.Marshal(map[string]interface{}{
+		"digest":       digestString(manifestSHA256),
+		"image":        imageRef,
+		"kernel":       kver,
+		"labels":       labels,
+		"selinux":      "enabled",
+		"target-image": imageRef,
+		"timestamp":    nil,
+		"version":      labels["org.opencontainers.image.version"],
+	})
+	if err != nil {
+		return err
+	}
+	return tree.AddFile("/.bootc-aleph.json", blob, 0o644, 0, 0, nil, "")
+}
+
+// writeBootcStorageSkeletonTree creates the bootc storage skeleton in the
+// tree.
+func writeBootcStorageSkeletonTree(tree *stage.Tree) error {
+	base := "/ostree/bootc/storage"
+	for _, d := range []string{"libpod", "volumes", "overlay", "overlay-images", "overlay-containers", "overlay-layers", "tmp"} {
+		if err := tree.AddDirectory(base+"/"+d, 0o755, 0, 0, nil); err != nil {
+			return err
+		}
+	}
+	return tree.AddFile(base+"/.bootc_labeled", nil, 0o644, 0, 0, nil, "")
+}
+
+// applySysrootLabels applies the static SELinux labels for the packed
+// sysroot skeleton (the deployment and repository xattrs were attached
+// during checkout and extraction). Paths that do not exist are skipped
+// (with a count in the log), mirroring the mke2fs/debugfs behavior which
+// could not label empty shard directories either.
+func applySysrootLabels(tree *stage.Tree, commit string, logf func(string, ...interface{})) error {
+	apply := func(paths []string, value string) int {
+		skipped := 0
+		for _, p := range paths {
+			n, ok := tree.Node(p)
+			if !ok {
+				skipped++
+				continue
+			}
+			if n.Xattrs == nil {
+				n.Xattrs = map[string][]byte{}
+			}
+			n.Xattrs["security.selinux"] = []byte(value + "\x00")
+		}
+		return skipped
+	}
+	skipped := 0
+	skipped += apply([]string{"/", "/.bootc-aleph.json"}, "system_u:object_r:root_t:s0")
+	skipped += apply([]string{
+		"/boot", "/boot/efi", "/boot/loader", "/boot/loader.0",
+		"/boot/loader.0/entries",
+		"/boot/loader.0/entries/ostree-0.conf",
+		"/boot/ostree", "/boot/ostree/default-" + commit,
+		"/boot/grub2", "/boot/grub2/grub.cfg", "/boot/grub2/bootuuid.cfg", "/boot/grub2/grubenv",
+	}, "system_u:object_r:boot_t:s0")
+	skipped += apply([]string{
+		"/ostree", "/ostree/boot.0", "/ostree/boot.0.1",
+		"/ostree/boot.0.1/default", "/ostree/boot.0.1/default/" + commit,
+		"/ostree/deploy", "/ostree/deploy/default", "/ostree/deploy/default/deploy",
+		"/ostree/deploy/default/backing", "/ostree/bootc",
+	}, "system_u:object_r:usr_t:s0")
+	skipped += apply([]string{"/ostree/boot.0.1/default/" + commit + "/0"}, "system_u:object_r:root_t:s0")
+	skipped += apply([]string{"/ostree/deploy/default/var"}, "system_u:object_r:var_t:s0")
+	skipped += apply([]string{"/ostree/deploy/default/deploy/" + commit + ".0.origin"}, "system_u:object_r:system_conf_t:s0")
+
+	// Repository static directories and shard directories.
+	repo := "/ostree/repo"
+	repoLabels := []string{
+		"", "/tmp", "/extensions", "/state", "/refs", "/refs/heads", "/refs/mirrors",
+		"/refs/remotes", "/objects", "/refs/heads/default", "/config",
+	}
+	for _, d := range repoLabels {
+		skipped += apply([]string{repo + d}, "system_u:object_r:system_conf_t:s0")
+	}
+	for i := 0; i < 256; i++ {
+		skipped += apply([]string{fmt.Sprintf("%s/objects/%02x", repo, i)}, "system_u:object_r:system_conf_t:s0")
+	}
+
+	// Repository metadata objects (.dirtree/.dirmeta/.commit) carry the
+	// static repo label, matching the reference image. File payload
+	// objects keep their committed contexts (set at staging time).
+	for _, p := range tree.Paths() {
+		rest, ok := strings.CutPrefix(p, repo+"/objects/")
+		if !ok {
+			continue
+		}
+		slash := strings.Index(rest, "/")
+		if slash < 0 {
+			continue
+		}
+		ext := filepath.Ext(rest[slash:])
+		switch ext {
+		case ".dirtree", ".dirmeta", ".commit":
+			n, ok := tree.Node(p)
+			if !ok {
+				continue
+			}
+			if n.Xattrs == nil {
+				n.Xattrs = map[string][]byte{}
+			}
+			if _, ok := n.Xattrs["security.selinux"]; ok {
+				continue
+			}
+			n.Xattrs["security.selinux"] = []byte("system_u:object_r:system_conf_t:s0\x00")
+		}
+	}
+
+	// Bootc storage skeleton.
+	storage := "/ostree/bootc/storage"
+	containerVarLib := "system_u:object_r:container_var_lib_t:s0"
+	containerRO := "system_u:object_r:container_ro_file_t:s0"
+	for _, d := range []string{"", "/libpod", "/volumes", "/overlay-containers", "/.bootc_labeled"} {
+		skipped += apply([]string{storage + d}, containerVarLib)
+	}
+	for _, d := range []string{"/overlay", "/overlay-images", "/overlay-layers"} {
+		skipped += apply([]string{storage + d}, containerRO)
+	}
+
+	if skipped > 0 {
+		logf("sysroot labels: %d paths did not exist in the tree (skipped)", skipped)
+	}
+	return nil
+}
+
+// treeToFileEntries converts the staged tree into the writer's entry map.
+func treeToFileEntries(tree *stage.Tree) map[string]*disk.FileEntry {
+	files := make(map[string]*disk.FileEntry, tree.Len())
+	for _, p := range tree.Paths() {
+		n, _ := tree.Node(p)
+		switch n.Type {
+		case stage.TypeDirectory:
+			files[p] = &disk.FileEntry{IsDir: true, Mode: n.Mode, UID: n.UID, GID: n.GID, Xattrs: n.Xattrs}
+		case stage.TypeFile:
+			files[p] = &disk.FileEntry{Data: n.Content, Mode: n.Mode, UID: n.UID, GID: n.GID, Xattrs: n.Xattrs}
+		case stage.TypeSymlink:
+			files[p] = &disk.FileEntry{SymlinkTarget: n.Target, Mode: n.Mode, UID: n.UID, GID: n.GID, Xattrs: n.Xattrs}
+		}
+	}
+	return files
+}
+
+// countXattrs counts the staged extended attributes across all files.
+func countXattrs(files map[string]*disk.FileEntry) int {
+	n := 0
+	for _, e := range files {
+		n += len(e.Xattrs)
+	}
+	return n
+}
+
+func digestString(d string) string {
+	if d == "" {
+		return ""
+	}
+	return "sha256:" + d
+}
