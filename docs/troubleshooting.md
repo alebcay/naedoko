@@ -2,9 +2,84 @@
 
 This guide covers common problems when using bootc-qcow2-builder.
 
-> Note: The CLI is not wired end-to-end yet. Errors most users will see
-> are from the Go tool's internal stages and from `qemu-img`/disk-space
-> errors.
+## Error: "the image is a bootc container image but ships no OSTree repository"
+
+### Symptoms
+
+```
+resolving image localhost/ucore:latest
+root filesystem UUID ...
+Error: the image is a bootc container image but ships no OSTree repository
+(no sysroot/ostree/repo/config in any layer). This tool builds the disk
+from the OSTree repository carried inside the image; images that do not
+ship one (for example ucore and other layered CoreOS derivatives) are
+not supported yet. Use an image that keeps its repository (for example
+quay.io/fedora/fedora-bootc)
+```
+
+### Causes
+
+1. **The image does not carry an OSTree repository.** This tool builds
+   the disk from the OSTree object store that bootc images normally
+   carry at `/sysroot/ostree/repo` (tar entry
+   `sysroot/ostree/repo/config`). Some images never ship it or strip
+   it to shrink the image: ucore (`ghcr.io/ublue-os/ucore*`), other
+   layered Fedora CoreOS derivatives, and images built as plain
+   layered containers. In such images `sysroot` is an empty directory
+   and `ostree` is a dangling symlink; `bootc install` works because
+   it builds the deployment from the container filesystem at install
+   time, but this tool has no repository to read.
+
+### How to check
+
+List the saved archive layers and look for the repository config:
+
+```bash
+podman save -o image.tar <ref>
+for l in $(tar tf image.tar | grep '\.tar$'); do
+  tar xOf image.tar "$l" 2>/dev/null | tar t 2>/dev/null | grep -m1 'sysroot/ostree/repo/config$' && found=1
+done; [ -n "$found" ] || echo "no repository in image"
+```
+
+### Solutions
+
+1. Use an image that keeps its repository (for example
+   `quay.io/fedora/fedora-bootc`) as the input, or
+2. Wait for / help build repository-less image support: the tool would
+   have to synthesize the OSTree deployment from the flattened
+   container filesystem and label it with the image's own SELinux
+   policy, in pure Go.
+
+---
+
+## Error: "composefs artifact present but no OSTree repository config found in layers"
+
+### Symptoms
+
+The build stops right after the root filesystem UUID line.
+
+### Causes
+
+1. **A real composefs artifact without a repository.** The composefs
+   backend needs the repository as the backing store; an artifact
+   alone is unusable.
+2. **(Fixed) composefs tools were mistaken for artifacts.** Versions
+   before 2026-12-19 matched any `*.composefs`/`*.cfs` file anywhere,
+   so `usr/bin/mount.composefs` (shipped by ucore and other
+   CoreOS-derived images) triggered this error even when the image was
+   a plain OSTree image. Artifact detection is now restricted to the
+   artifact locations (image root, `ostree/`, `sysroot/`, and the
+   `.ostree.cfs` name).
+
+### Solutions
+
+1. If the image really carries a composefs artifact but no repository,
+   it cannot be converted with this tool.
+2. If you hit this with a recent build of the tool on an image that
+   does ship `sysroot/ostree/repo/config`, file a bug with the layer
+   listing.
+
+---
 
 ## Error: "manifest.json not found in archive"
 
