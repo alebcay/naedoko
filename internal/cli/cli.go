@@ -10,9 +10,11 @@ package cli
 import (
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 
+	"github.com/bootc-qcow2-builder/internal/cleanup"
 	"github.com/bootc-qcow2-builder/internal/pipeline"
 )
 
@@ -91,6 +93,11 @@ func parseDiskSize(s string) (int64, error) {
 
 // Run executes the command line and returns the process exit code.
 func Run(prog string, args []string, stdout, stderr io.Writer) int {
+	// Signal cleanup: a SIGINT/SIGTERM kill skips every defer, so the
+	// staging directories register with internal/cleanup and are
+	// drained here before the process exits.
+	cleanup.InstallSignalHandlers(os.Exit)
+
 	opts, err := parseArgs(args)
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n\n", err)

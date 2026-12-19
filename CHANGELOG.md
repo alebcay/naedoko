@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Fixed — interrupted builds no longer leave staging directories behind (2026-12-19)
+
+Interrupting a build (SIGINT/SIGTERM) killed the process without
+running defers, leaving the hidden `.bootc-offline-*` staging
+directory — with `esp.img`, `root.img` and `disk.raw`, tens of
+gigabytes — next to the output file. New `internal/cleanup` package:
+staging paths register at creation, the defers unregister them on the
+normal paths, and signal handlers installed by the CLI drain whatever
+remains registered on SIGINT, SIGHUP or SIGTERM before exiting with
+the conventional 128+signal status (Ctrl+C = 130 on every platform).
+The staging work directory and the image resolvers' extraction temp
+directories both register. `BCB_KEEP_WORK=1` still keeps everything
+for debugging, and its directories are exempt from signal cleanup.
+Only SIGKILL cannot be intercepted. Verified live: interrupting a
+real ucore build with SIGTERM and SIGINT exits 143/130 with zero
+leftovers.
+
 ### Fixed — the management plane on built disks: origin refspec and merge-commit metadata (2026-12-19)
 
 `bootc status`, `bootc upgrade` and `rpm-ostree status` did not work on

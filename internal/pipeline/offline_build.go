@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/bootc-qcow2-builder/internal/backend"
+	"github.com/bootc-qcow2-builder/internal/cleanup"
 	"github.com/bootc-qcow2-builder/internal/composefs"
 	"github.com/bootc-qcow2-builder/internal/disk"
 	"github.com/bootc-qcow2-builder/internal/esp"
@@ -85,7 +86,13 @@ func RunOfflineBootableFS(imageRef, outputPath string, diskGiB int64, filesystem
 		return fmt.Errorf("create work directory next to %s: %w (pick an output path in a writable directory)", outputPath, err)
 	}
 	if os.Getenv("BCB_KEEP_WORK") == "" {
-		defer func() { _ = os.RemoveAll(workDir) }()
+		// The defer covers return, error and panic; internal/cleanup
+		// covers signals, which skip every defer.
+		cleanup.Register(workDir)
+		defer func() {
+			_ = os.RemoveAll(workDir)
+			cleanup.Unregister(workDir)
+		}()
 	} else {
 		fmt.Fprintf(w, "keeping work dir %s\n", workDir)
 	}

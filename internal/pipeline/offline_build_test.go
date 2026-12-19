@@ -15,6 +15,7 @@ import (
 	"github.com/diskfs/go-diskfs/backend"
 	"github.com/diskfs/go-diskfs/filesystem/ext4"
 
+	"github.com/bootc-qcow2-builder/internal/cleanup"
 	"github.com/bootc-qcow2-builder/internal/disk"
 	"github.com/bootc-qcow2-builder/internal/stage"
 	"github.com/bootc-qcow2-builder/internal/testutil/imagefixtures"
@@ -53,6 +54,37 @@ func gptPartitions(t *testing.T, raw []byte) (espStart, espSize, rootStart, root
 		}
 	}
 	return
+}
+
+// TestKeepWorkOptOut: BCB_KEEP_WORK=1 keeps the staging directory (the
+// documented debug opt-out), and it is not registered with
+// internal/cleanup — a signal-time drain must not remove it either.
+func TestKeepWorkOptOut(t *testing.T) {
+	t.Setenv("BCB_KEEP_WORK", "1")
+	img := imagefixtures.DefaultSyntheticBootcImage()
+	layer := imagefixtures.BuildLayer(t, img)
+	outDir := t.TempDir()
+	imgDir := filepath.Join(outDir, "image")
+	imagefixtures.RenderDockerSaveImage(t, imgDir, layer, imagefixtures.ConfigJSONForLabels(img.ConfigLabels))
+
+	out := filepath.Join(outDir, "out.qcow2")
+	var buildLog strings.Builder
+	if err := buildOfflineBootableImage(imgDir, out, 2, false, &buildLog); err != nil {
+		t.Fatalf("buildOfflineBootableImage: %v\n%s", err, buildLog.String())
+	}
+	leftovers, err := filepath.Glob(filepath.Join(outDir, ".bootc-offline-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 1 {
+		t.Fatalf("staging directories = %v, want exactly one (BCB_KEEP_WORK keeps it)", leftovers)
+	}
+	// What a signal does: drain the registry. The kept directory must
+	// survive it.
+	cleanup.Run()
+	if _, err := os.Stat(leftovers[0]); err != nil {
+		t.Fatalf("BCB_KEEP_WORK staging directory removed by cleanup.Run(): %v", err)
+	}
 }
 
 func TestOfflineBuildSyntheticImage(t *testing.T) {
@@ -251,6 +283,17 @@ func TestOfflineBuildSyntheticImage(t *testing.T) {
 	// through to the ext4 image.
 	if fi.Mode()&os.ModeSetuid == 0 {
 		t.Error("bash lost the setuid bit through the build")
+	}
+
+	// No staging directory may remain next to the output: the defer
+	// removes it on return (internal/cleanup covers signals, which skip
+	// defers).
+	leftovers, err := filepath.Glob(filepath.Join(filepath.Dir(out), ".bootc-offline-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Errorf("leftover staging directories: %v", leftovers)
 	}
 
 	// Phase 5b: every inode carries the Unix epoch (mtime, atime, ctime,

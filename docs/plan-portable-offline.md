@@ -5,6 +5,36 @@ authoritative plan; change it here, not in PR descriptions.
 
 ## Progress log
 
+### Exit cleanup: staging directories removed on interrupt (2026-12-19)
+
+The `output/` directory kept leftover hidden staging directories
+(`.bootc-offline-*` with `esp.img`/`root.img`, tens of gigabytes) when
+a build was interrupted: the defers that remove them run on return,
+error and panic, but a SIGINT/SIGTERM kill skips every defer.
+
+New `internal/cleanup`: each staging path registers at creation and
+unregisters when its defer removes it; `cli.Run` installs signal
+handlers that drain whatever remains registered on SIGINT, SIGHUP or
+SIGTERM and exit with the conventional 128+signal status
+(os.Interrupt is SIGINT everywhere, so Ctrl+C yields 130 on every
+platform). The staging work directory and the image resolvers'
+extraction temp directories both register. `BCB_KEEP_WORK=1` still
+skips cleanup entirely — for debugging — and such directories are not
+registered, so a signal does not remove them either. Only SIGKILL
+cannot be intercepted; that case stays documented.
+
+Tests first (`internal/cleanup`): the registry (register / run /
+unregister / missing paths), the handler's exit code, and — on unix —
+a real self-SIGTERM end-to-end test that delivers the signal to the
+test process itself (no exec; the exec-command gate stays clean). The
+always-on pipeline and image tests gained regression guards: no
+`.bootc-offline-*` next to a built output, the temp dir gone after
+`Extraction.Close`, and the `BCB_KEEP_WORK` opt-out keeps its
+directory through a `cleanup.Run()` drain. Red before implementation:
+`undefined: Register / Run`. Live proof with the real binary on the
+ucore image: interrupting a mid-build with SIGTERM and SIGINT exits
+143/130 and leaves zero staging directories behind.
+
 ### Phase 8e complete — the management plane works on built disks (2026-12-19)
 
 The verification entry below found two defects; fixing them uncovered

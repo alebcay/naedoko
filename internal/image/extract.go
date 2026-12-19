@@ -12,6 +12,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/bootc-qcow2-builder/internal/cleanup"
 )
 
 // Extraction holds the temporary state for an extracted image. Always call
@@ -125,6 +127,7 @@ func canonicalRefFromRepoTags(tags []string, source string) (string, error) {
 func (e *Extraction) Close() {
 	if e.dir != "" {
 		os.RemoveAll(e.dir)
+		cleanup.Unregister(e.dir)
 	}
 }
 
@@ -231,6 +234,7 @@ func resolveArchive(archivePath string) (*Extraction, error) {
 	e := &Extraction{dir: tmpDir, LayerPaths: m.Layers, CanonicalRef: ref}
 	stashImageConfig(e, manifestPath, m.Config)
 	stashManifest(e, manifestBytes)
+	cleanup.Register(tmpDir)
 	return e, nil
 }
 
@@ -292,6 +296,7 @@ func resolveViaContainerTool(imageRef string) (*Extraction, error) {
 	e := &Extraction{dir: tmpDir, LayerPaths: m.Layers, CanonicalRef: imageRef}
 	stashImageConfig(e, manifestPath, m.Config)
 	stashManifest(e, manifestBytes)
+	cleanup.Register(tmpDir)
 	return e, nil
 }
 
@@ -380,6 +385,7 @@ func resolveOCILayout(layoutDir string) (*Extraction, error) {
 	sum := sha256.Sum256(manifestData)
 	e.ManifestSHA256 = hex.EncodeToString(sum[:])
 	stashManifest(e, manifestData)
+	cleanup.Register(tmpDir)
 	if cfgBlob, err := blobPath(manifest.Config.Digest); err == nil {
 		if cdata, err := os.ReadFile(cfgBlob); err == nil {
 			e.ConfigJSON = cdata

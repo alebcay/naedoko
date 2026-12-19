@@ -137,6 +137,34 @@ func TestResolveImageNoRepoTag(t *testing.T) {
 	}
 }
 
+// TestResolveImageArchiveCloseRemovesTempDir: the extraction temp dir
+// is removed on Close (it is registered with internal/cleanup for the
+// signal path; Close unregisters it again).
+func TestResolveImageArchiveCloseRemovesTempDir(t *testing.T) {
+	dir := t.TempDir()
+	entries := map[string][]byte{
+		"manifest.json": []byte(`[{"Config":"config.json","RepoTags":["a:b"],"Layers":["layer1.tar"]}]`),
+		"config.json":   []byte(`{}`),
+		"layer1.tar":    []byte("layer"),
+	}
+	archive := filepath.Join(dir, "image.tar")
+	if err := os.WriteFile(archive, tarOf(t, entries).Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ext, err := ResolveImage(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := ext.dir
+	if tmp == "" {
+		t.Fatal("archive extraction has no temp dir")
+	}
+	ext.Close()
+	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
+		t.Errorf("temp dir not removed on Close: %v", err)
+	}
+}
+
 func TestResolveImageMissingManifest(t *testing.T) {
 	if _, err := ResolveImage(t.TempDir()); err == nil {
 		t.Fatal("expected error for directory without manifest.json/index.json")
