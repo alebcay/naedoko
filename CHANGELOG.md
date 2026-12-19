@@ -2,6 +2,53 @@
 
 ## Unreleased
 
+### Fixed — the management plane on built disks: origin refspec and merge-commit metadata (2026-12-19)
+
+`bootc status`, `bootc upgrade` and `rpm-ostree status` did not work on
+built disks. All fixed; verified live as root on the built ucore disk:
+
+- The deployment origin carries a serialized `OstreeImageReference`
+  (`container-image-reference=ostree-unverified-registry:<ref>`, the
+  exact single-key form ostree-rs-ext `container/deploy.rs` writes)
+  instead of the raw build-time input path. The ref comes from the
+  input (registry-like references) or from the archive's `RepoTags`
+  (docker-save) / `org.opencontainers.image.ref.name` (OCI layouts); an
+  image without a tag fails the build with guidance instead of shipping
+  an unmanageable disk. fedora-bootc:45 now stamps
+  `ostree-unverified-registry:quay.io/fedora/fedora-bootc:45` —
+  byte-identical to bootc-image-builder's origin.
+- The synthesized repo-less commit carries real merge-commit metadata:
+  a nonzero deterministic timestamp (the image config's `created`;
+  rpmostreed only exposes the `timestamp` key when
+  `ostree_commit_get_timestamp() > 0`, and rpm-ostree status aborts on
+  its absence), the `version` label, `ostree.bootable`, and the
+  ostree-rs-ext merge-commit trio `ostree.manifest-digest` /
+  `ostree.manifest` / `ostree.container.image-config`. For docker-save
+  inputs the manifest is a deterministic reconstruction (config +
+  layer digests; a docker-archive does not carry the OCI manifest
+  blob), so the digest is self-consistent rather than the original
+  registry digest; OCI layouts keep their real manifest and digest.
+- Container-store refs (`ostree/container/blob/<first layer digest>`
+  and `ostree/container/image/docker://<ref>`, with the exact
+  refescape encoding) point at the synthesized commit, so bootc's
+  local image queries resolve (`query_image_commit` requires the
+  first, `query_image` uses the second).
+- Docker-save archive inputs now stash the image config JSON like
+  directory inputs always did, so `.bootc-aleph.json` carries the real
+  digest and label set.
+
+Live results on the built ucore disk: `bootc status` prints the booted
+image, digest and version with no errors; `bootc upgrade --check` runs
+the full check and fails only at the (absent) registry behind
+`localhost/ucore:latest`; `rpm-ostree status` prints the full
+deployment — refspec, digest, version and commit timestamp — with no
+abort. Health unchanged: `running`, zero failed units.
+
+The fedora-bootc:45 regression baseline was re-blessed once after the
+origin change (exactly two intended diffs: `.origin` and
+`.bootc-aleph.json`; 93,883 other paths identical) and stays green
+through the repo-less-only follow-ups.
+
 ### Fixed — Phase 8d boot follow-up: FCOS-family generator conflict (2026-12-19)
 
 Images that ship `coreos-boot-mount-generator` (the Fedora CoreOS
