@@ -7,11 +7,13 @@ The tool ships a single output mode:
 - **Bootable image, offline and unprivileged** — builds a bootc-style
   bootable UEFI image with no root, no
   loop devices, no mounts and no installer run: the OSTree repository is
-  read straight from the image layers, the deployment tree is assembled
-  entirely in memory, and the ESP is assembled from the shim/GRUB2
-  binaries found inside the image. SELinux contexts and capabilities are
-  restored verbatim. Output passes `qemu-img check` with no errors and
-  boots to a login prompt.
+  read straight from the image layers (or, for bootc images that ship no
+  repository such as ucore, synthesized from the flattened container
+  filesystem and labeled with the image's own SELinux policy), the
+  deployment tree is assembled entirely in memory, and the ESP is
+  assembled from the shim/GRUB2 binaries found inside the image. SELinux
+  contexts and capabilities are restored verbatim. Output passes
+  `qemu-img check` with no errors and boots to a login prompt.
   See [`docs/bootable-offline.md`](docs/bootable-offline.md).
 
 > **Status (2026-12-18): end-to-end works.** The pipeline loads a bootc

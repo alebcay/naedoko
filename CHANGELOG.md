@@ -2,6 +2,83 @@
 
 ## Unreleased
 
+### Fixed — Phase 8d boot follow-up: FCOS-family generator conflict (2026-12-19)
+
+Images that ship `coreos-boot-mount-generator` (the Fedora CoreOS
+family — ucore) expect a boot partition labeled "boot"; this tool's
+layout keeps `/boot` on the root filesystem (like `bootc install
+to-disk`). On such images the first boots reached the login prompt but
+with `/var` read-only: that generator and ostree 2026.x's own
+`boot_mount_generator` both claim `boot.mount` (systemd runs
+generators in parallel), and the `EEXIST` aborts
+`ostree-system-generator` before it can generate `var.mount`. Two
+additions, applied only when the image carries the generator —
+fedora-bootc and other plain bootc images are unaffected, and their
+output stays regression-identical:
+
+- An `/etc/fstab` entry for `/boot`
+  (`/sysroot/boot /boot none ro,bind 0 0`) — the opt-out ostree's own
+  source documents. It also removes the CoreOS generator's 90-second
+  `LABEL=boot` device wait, and the bind is the same mount ostree's
+  own boot.mount would create, so the unit the image's
+  `RequiresMountsFor=/boot` consumers pull in mounts successfully.
+  No UUID in the entry — the synthesized commit stays deterministic.
+- A `var.mount` unit shipped in the deployment, mirroring the ostree
+  generator's own output: the parallel-generator race makes the
+  generator's `boot.mount` EEXIST nondeterministic; when the
+  generator survives its /run unit takes precedence with identical
+  content, and when it aborts the shipped unit mounts `/var`
+  anyway. The canonical `loader -> loader.0` symlink layout is kept
+  (rpm-ostree requires it).
+
+Result on the real ucore image: boots to the login prompt with SELinux
+enforcing (`getenforce` inside the guest), `systemctl is-system-running`
+returns **running** with zero failed units, and the k3s stretch gate is
+exceeded — `kubectl get nodes` inside the guest reports the node
+`Ready control-plane`.
+
+### Added — Phase 8d: repo-less bootc images build end to end (2026-12-19)
+
+- `bootc-qcow2-builder` now builds bootable disks from bootc container
+  images that ship no OSTree repository (ucore and other layered
+  CoreOS derivatives). The pipeline flattens the container filesystem
+  (8a), labels it with the image's own SELinux policy (8b), applies
+  the bootc commit-tree semantics (8d), synthesizes the OSTree objects
+  (8c) and then enters the existing repo-backed pipeline unchanged.
+- The commit-tree semantics come from the bootc/ostree-container tar
+  importer (ostree-rs-ext `lib/src/tar/write.rs`) and were verified
+  against the reference fedora-bootc commit: the container `/etc`
+  becomes the commit's `usr/etc` (so the container `/etc` **is** the
+  deployment `/etc`), children of the runtime toplevels
+  `run tmp proc sys dev` are dropped (the toplevels stay), and
+  everything else — `/usr`, `/var`, the dangling
+  `ostree → sysroot/ostree` symlink — is committed unchanged.
+- `backend.Detect` gains a `Repoless` result (a bootc marker without a
+  repository config); a repository config still wins, and plain
+  non-bootc images still error. The repo-less commit is always the
+  synthesized one; `ostree.StoreFromSynthRepo` feeds it to the
+  unchanged checkout/reachability/xattrs code, and `stageSynthRepo`
+  stages the repository from memory (mode-0000 objects such as
+  `/etc/shadow` cannot round-trip through the host filesystem under
+  an unprivileged user).
+- Determinism: the same image always synthesizes the same commit
+  checksum (timestamp 0, sorted children).
+- Gates, all measured: the full always-on synthetic suite (ext4 +
+  XFS end-to-end, tree shape, determinism, hardlink checkout, SELinux
+  labels with the trailing NUL); the real ucore image — all 46,428
+  files, 11,159 directories and 9,970 symlinks of the flattened
+  container match the built deployment exactly, and the
+  `--filesystem=xfs` build passes `VerifyXFSImage` and
+  `qemu-img check`; the image's own ostree `fsck` validates the exact
+  shipped commit (env-gated: `UCORE_IMAGE`); and the repo-backed
+  fedora-bootc:45 output is regression-identical (93,885 paths, only
+  the random rootfs UUID differing; env-gated: `FEDORA_REG_OLD_RAW` +
+  `FEDORA_REG_NEW_RAW`).
+- Test discipline (the Phase 6b/8a/8b/8c precedent): the new tests
+  fail without 8d (verified in a scratch worktree at the pre-8d
+  commit — undefined `Repoless`/`buildRepolessStore`, plus the
+  runtime "ships no OSTree repository" error) and pass with it.
+
 ### Added — Phase 8c: OSTree object synthesis (2026-12-19)
 
 - `internal/ostree` gained deterministic, byte-exact encoders for
