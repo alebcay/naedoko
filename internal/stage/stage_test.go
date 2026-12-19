@@ -7,6 +7,13 @@ import (
 	"testing"
 )
 
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestNewTreeHasRoot(t *testing.T) {
 	tr := New()
 	n, ok := tr.Node("/")
@@ -380,5 +387,80 @@ func TestStats(t *testing.T) {
 	}
 	if s.Xattrs != 3 {
 		t.Errorf("Xattrs = %d, want 3", s.Xattrs)
+	}
+}
+
+func TestRemoveDeletesSubtree(t *testing.T) {
+	tr := New()
+	must(t, tr.AddDirectory("/a", 0o755, 0, 0, nil))
+	must(t, tr.AddFile("/a/f", []byte("x"), 0o644, 0, 0, nil, ""))
+	must(t, tr.AddDirectory("/a/b", 0o755, 0, 0, nil))
+	must(t, tr.AddFile("/a/b/g", []byte("y"), 0o644, 0, 0, nil, ""))
+	must(t, tr.AddFile("/top", []byte("z"), 0o644, 0, 0, nil, ""))
+
+	if !tr.Remove("/a") {
+		t.Fatal("Remove(/a) = false, want true")
+	}
+	for _, p := range []string{"/a", "/a/f", "/a/b", "/a/b/g"} {
+		if tr.Has(p) {
+			t.Errorf("%s still present after Remove", p)
+		}
+	}
+	if !tr.Has("/top") {
+		t.Error("/top removed by sibling subtree delete")
+	}
+	if err := tr.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+}
+
+func TestRemoveMissingPathIsFalse(t *testing.T) {
+	tr := New()
+	if tr.Remove("/nope") {
+		t.Error("Remove of missing path = true, want false")
+	}
+	if tr.Remove("/") {
+		t.Error("Remove(/) = true, want false (root is kept)")
+	}
+}
+
+func TestRemoveAnyNodeType(t *testing.T) {
+	tr := New()
+	must(t, tr.AddFile("/f", []byte("x"), 0o644, 0, 0, nil, ""))
+	must(t, tr.AddSymlink("/l", "f", 0, 0, nil, ""))
+	if !tr.Remove("/f") || !tr.Remove("/l") {
+		t.Fatal("Remove of file/symlink = false, want true")
+	}
+	if tr.Has("/f") || tr.Has("/l") {
+		t.Error("file/symlink still present after Remove")
+	}
+}
+
+func TestRemoveChildren(t *testing.T) {
+	tr := New()
+	must(t, tr.AddDirectory("/a", 0o755, 0, 0, nil))
+	must(t, tr.AddFile("/a/x", []byte("1"), 0o644, 0, 0, nil, ""))
+	must(t, tr.AddFile("/a/y", []byte("2"), 0o644, 0, 0, nil, ""))
+	must(t, tr.AddDirectory("/a/sub", 0o755, 0, 0, nil))
+	must(t, tr.AddFile("/a/sub/z", []byte("3"), 0o644, 0, 0, nil, ""))
+	must(t, tr.AddFile("/outside", []byte("4"), 0o644, 0, 0, nil, ""))
+
+	n := tr.RemoveChildren("/a")
+	if n != 4 {
+		t.Errorf("RemoveChildren removed %d entries, want 4", n)
+	}
+	for _, p := range []string{"/a/x", "/a/y", "/a/sub", "/a/sub/z"} {
+		if tr.Has(p) {
+			t.Errorf("%s still present after RemoveChildren", p)
+		}
+	}
+	if !tr.Has("/a") {
+		t.Error("/a itself removed by RemoveChildren")
+	}
+	if !tr.Has("/outside") {
+		t.Error("/outside removed by RemoveChildren of /a")
+	}
+	if err := tr.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
 	}
 }

@@ -355,6 +355,51 @@ func (t *Tree) Delete(path string) error {
 	return nil
 }
 
+// Remove deletes the node at path together with everything below it,
+// whatever its type. A missing path is not an error: docker whiteouts
+// may name paths that no lower layer provided. The root cannot be
+// removed. It reports whether a node was removed.
+func (t *Tree) Remove(path string) bool {
+	p, err := normalize(path)
+	if err != nil || p == "/" {
+		return false
+	}
+	if _, ok := t.nodes[p]; !ok {
+		return false
+	}
+	prefix := p + "/"
+	for child := range t.nodes {
+		if strings.HasPrefix(child, prefix) {
+			delete(t.nodes, child)
+		}
+	}
+	delete(t.nodes, p)
+	return true
+}
+
+// RemoveChildren deletes every entry below the directory at path in one
+// pass and returns how many were removed. The directory itself stays.
+// A missing path is not an error (0 removed); it mirrors the docker
+// opaque-directory marker, which may precede the directory entry.
+func (t *Tree) RemoveChildren(path string) int {
+	p, err := normalize(path)
+	if err != nil || p == "/" {
+		return 0
+	}
+	if _, ok := t.nodes[p]; !ok {
+		return 0
+	}
+	prefix := p + "/"
+	n := 0
+	for child := range t.nodes {
+		if strings.HasPrefix(child, prefix) {
+			delete(t.nodes, child)
+			n++
+		}
+	}
+	return n
+}
+
 // Node looks up the node at path.
 func (t *Tree) Node(path string) (*Node, bool) {
 	p, err := normalize(path)

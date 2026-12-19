@@ -5,6 +5,59 @@ authoritative plan; change it here, not in PR descriptions.
 
 ## Progress log
 
+### Phase 8a/8b complete (2026-12-19)
+
+Both spikes and both sub-phases are gated on the real ucore image
+(`localhost/ucore:latest`, 141 manifest-referenced layer tars; the saved
+archive stores each layer file twice, 282 files total).
+
+**8a — container-filesystem staging: DONE.**
+`internal/containerfs` flattens docker-save/OCI layer tars into a
+`stage.Tree`: manifest order, OCI whiteouts (`.wh.<name>`,
+`.wh..wh..opq`), the legacy overlayfs-upperdir whiteout form
+(char device 0/0), hardlinks (content shared, dangling = error),
+symlinks kept verbatim, type transitions across layers, PAX xattrs
+(`SCHILY.xattr.*` raw, `LIBARCHIVE.xattr.*` base64 — the ucore image
+ships 9 surviving `security.capability` xattrs), gzip layers, unsafe
+paths rejected, device/fifo entries rejected. 17 unit tests plus the
+env-gated podman-export oracle.
+
+- **Oracle gate: 67,560 entries match `podman export` exactly** — every
+  path, type, mode, uid/gid, symlink target and content sha256; zero
+  missing, zero extra, zero differing.
+- **Memory spike: heap 4.00 GiB, sys 4.86 GiB** for the real image
+  (3.34 GiB surviving content, 11,162 dirs, 46,429 files, 9,970
+  symlinks; 3,422 hardlink entries and 5 whiteouts + 1 opaque marker
+  applied). Flatten takes 873 ms. **Decision: the naive in-RAM
+  content model is fine; lazy content handles are not needed.**
+- New `stage.Tree.Remove` (any node + subtree, missing = no-op) and
+  `stage.Tree.RemoveChildren` (one pass) support the whiteout
+  semantics.
+
+**8b — SELinux labeling: DONE.** `internal/selinux` ports the
+libselinux 3.11 `selabel_file` backend faithfully: entries from
+file_contexts (input 0) + .homedirs (1) + .local (2), later
+inputs/lines override; exact-literal entries win before regexes;
+regexes are anchored `^(?:pattern)$` with dotall and scanned in
+(input, line) descending order (last matching line wins); the type
+column filters by file kind; `<<none>>` means no label; substitutions
+from .subs then .subs_dist (chained once, first matching rule,
+whole-component `*` wildcards, the "/" destination slash rule).
+20 unit tests plus the env-gated matchpathcon oracle.
+
+- **Oracle gate: 67,560/67,560 paths match `matchpathcon` exactly**
+  (4.25 s). The plan asked for ≥ 10,000 paths with zero mismatches;
+  the gate covers the whole image, zero mismatches, so the documented
+  permissive+autorelabel fallback is NOT needed.
+- Key discovery: `matchpathcon` lstats every path, and the paths exist
+  inside the image container, so the oracle is kind-aware
+  (S_IFREG/S_IFDIR/S_IFLNK). The pipeline must pass each node's real
+  kind to `Lookup` (it naturally has it); a mode-0 comparison produced
+  25+ false mismatches before this was understood.
+- The k3s labels flow from the image's own policy
+  (`/usr/s?bin/k3s -- container_runtime_exec_t`), proving the
+  "image's file_contexts is authoritative, no hardcoded labels" rule.
+
 ### Phase 8 scheduled (2026-12-19)
 
 Repository-less bootc images are the next phase: images that ship no
@@ -923,7 +976,12 @@ privileges. Everything after the synthesized repository exists is the
 existing pipeline (Phase 6b composefs emission, ESP, XFS/ext4 root,
 qcow2) and is reused unchanged.
 
-#### 8a — Container-filesystem staging (1–2 days, medium risk)
+#### 8a — Container-filesystem staging (1–2 days, medium risk) — COMPLETE 2026-12-19
+
+Done in `internal/containerfs`; see the "Phase 8a/8b complete" progress
+entry for the measured gates (podman-export oracle: 67,560/67,560;
+memory spike: 4.86 GiB — no lazy handles). The scope below is kept for
+history.
 
 Flatten the docker-save/OCI layer tars into the staged tree, streamed,
 never slurped:
@@ -946,7 +1004,12 @@ never slurped:
   full entry list (path, type, symlink target, mode, uid/gid) plus
   per-file content hashes; every difference is explained or fixed.
 
-#### 8b — SELinux labeling from the image's own policy (1.5–3 days, highest risk)
+#### 8b — SELinux labeling from the image's own policy (1.5–3 days, highest risk) — COMPLETE 2026-12-19
+
+Done in `internal/selinux`; see the "Phase 8a/8b complete" progress
+entry for the measured gate (matchpathcon oracle: 67,560/67,560 paths,
+zero mismatches — the fallback is not needed). The scope below is kept
+for history.
 
 Container layers carry no SELinux xattrs; bootc assigns labels at
 install time from the policy inside the image. Do the same:

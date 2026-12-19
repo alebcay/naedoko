@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Added — Phase 8a/8b: container-filesystem staging + SELinux
+labeling (2026-12-19)
+
+- `internal/containerfs` (Phase 8a): flattens docker-save/OCI layer
+  tars into the staged tree with full OCI semantics — whiteouts
+  (`.wh.<name>`, `.wh..wh..opq`, the legacy char-device-0/0 form),
+  hardlinks with shared content, verbatim symlink targets, cross-layer
+  type transitions, PAX xattrs (`SCHILY.xattr.*`, `LIBARCHIVE.xattr.*`),
+  gzip layers; unsafe paths and device entries are rejected. Gated
+  against `podman export` of the real ucore image: all 67,560 entries
+  (path, type, mode, uid/gid, symlink target, content sha256) match
+  exactly. Memory on the real image: 4.86 GiB sys, 873 ms flatten —
+  no lazy content handles needed.
+- `internal/selinux` (Phase 8b): a faithful port of the libselinux
+  3.11 `selabel_file` backend — literal-first matching, last-line
+  overrides, kind filtering, anchored dotall regexes, `<<none>>`,
+  substitution files with whole-component wildcards. Gated against
+  `matchpathcon` inside the image: 67,560/67,560 paths match exactly,
+  including the k3s policy labels from the image's own file_contexts.
+- `internal/stage`: `Tree.Remove` (subtree delete, missing path is a
+  no-op) and `Tree.RemoveChildren` (one-pass) for whiteout semantics.
+
 ### Added — Phase 8 scheduled: repository-less bootc images (2026-12-19)
 
 - Scoped the next phase (see `docs/plan-portable-offline.md`, "Phase 8
