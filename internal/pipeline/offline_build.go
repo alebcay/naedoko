@@ -201,6 +201,22 @@ func offlineConfigLabels(configJSON []byte) map[string]string {
 	return cfg.Config.Labels
 }
 
+// offlineConfigArchitecture extracts the OCI architecture ("amd64",
+// "arm64", ...) from the image config, mirroring offlineConfigLabels. An
+// empty string means the config does not say; the kernel version suffix is
+// then the only architecture signal.
+func offlineConfigArchitecture(configJSON []byte) string {
+	cfg := struct {
+		Config struct {
+			Architecture string `json:"architecture"`
+		} `json:"config"`
+	}{}
+	if len(configJSON) > 0 {
+		_ = json.Unmarshal(configJSON, &cfg)
+	}
+	return cfg.Config.Architecture
+}
+
 // ostreeImageRefPrefix is the signature-verification prefix of the
 // serialized OstreeImageReference written to the deployment origin.
 // ostree-rs-ext container/deploy.rs writes exactly one origin key
@@ -436,7 +452,7 @@ func buildOfflineTreeFromLayers(layers []string, configJSON, manifestJSON []byte
 	}
 
 	// 9. Boot loader configuration.
-	if err := writeLoaderEntriesTree(tree, commitPrefix, commit, kver, rootfsUUID); err != nil {
+	if err := writeLoaderEntriesTree(tree, commitPrefix, commit, kver, rootfsUUID, offlineConfigArchitecture(configJSON)); err != nil {
 		return nil, nil, fmt.Errorf("write boot loader entries: %w", err)
 	}
 
@@ -824,9 +840,26 @@ func syncKernelToTree(tree *stage.Tree, deployPrefix, kver, commit string) error
 	return nil
 }
 
+// blsOptions renders the kernel arguments of the BLS entry. x86_64 images
+// get a serial console: arm64 hands the kernel a console through the device
+// tree's stdout-path, but an x86_64 kernel without console= arguments
+// prints only to the VGA text console, so a headless machine (QEMU
+// -nographic, a cloud instance, a serial console) shows nothing after
+// GRUB. The pair mirrors the Fedora cloud-image convention: copy
+// everything to tty0 and make the serial port the primary console. tty0
+// exists on every x86_64 machine, so a machine without a serial port
+// keeps a working console.
+func blsOptions(uuid, commit, arch, kver string) string {
+	options := fmt.Sprintf("root=UUID=%s rw ostree=/ostree/boot.0/default/%s/0", uuid, commit)
+	if arch == "amd64" || strings.HasSuffix(kver, ".x86_64") {
+		options += " console=tty0 console=ttyS0,115200n8"
+	}
+	return options
+}
+
 // writeLoaderEntriesTree writes the BLS entry, grub2 configuration and the
 // loader symlink into the tree.
-func writeLoaderEntriesTree(tree *stage.Tree, deployPrefix, commit, kver, uuid string) error {
+func writeLoaderEntriesTree(tree *stage.Tree, deployPrefix, commit, kver, uuid, arch string) error {
 	loader := "/boot/loader.0"
 	entries := loader + "/entries"
 	if err := tree.AddDirectory(entries, 0o755, 0, 0, nil); err != nil {
@@ -850,8 +883,8 @@ func writeLoaderEntriesTree(tree *stage.Tree, deployPrefix, commit, kver, uuid s
 		return fmt.Errorf("expected initramfs at %s", kInitramfs)
 	}
 
-	bls := fmt.Sprintf("title %s (ostree:0)\nversion 0\noptions root=UUID=%s rw ostree=/ostree/boot.0/default/%s/0\nlinux /boot/ostree/default-%s/vmlinuz-%s\ninitrd %s\n",
-		pretty, uuid, commit, commit, kver, kInitramfs)
+	bls := fmt.Sprintf("title %s (ostree:0)\nversion 0\noptions %s\nlinux /boot/ostree/default-%s/vmlinuz-%s\ninitrd %s\n",
+		pretty, blsOptions(uuid, commit, arch, kver), commit, kver, kInitramfs)
 	if tree.Has("/boot/ostree/default-" + commit + "/dtb") {
 		bls += "fdtdir /boot/ostree/default-" + commit + "/dtb\n"
 	}

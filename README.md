@@ -70,7 +70,7 @@ The tool does **not** build bootc images itself. Build those first with
 | Test suite (`go test ./...`) | ✅ Passing, incl. end-to-end and qemu-img round-trip tests |
 | CLI end-to-end wiring (image → qcow2) | ✅ Complete — docker-save dir/archive, `oci://` layout, `docker://` via podman/docker |
 | SELinux/extended-attribute preservation | ✅ Byte-exact on the ext4 root |
-| Bootable image, offline & unprivileged | ✅ Implemented and booted to a login prompt (arm64, QEMU) |
+| Bootable image, offline & unprivileged | ✅ Implemented and booted to a login prompt (arm64 and x86_64, QEMU) |
 | Composefs backend | ✅ Complete — emits `.ostree.cfs` next to the classic deployment; boot gate passed |
 
 ## Requirements

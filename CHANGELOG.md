@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+### Fixed — x86_64 disks boot and use the serial console (2026-12-19)
+
+Two faults in the boot chain, both invisible on arm64 (the only
+architecture boot-tested until now) and both found by booting a real
+ucore-hci x86_64 disk under OVMF on the Bluefin build host:
+
+- GRUB aborted every BLS menuentry with `can't find command
+  'load_video'` and the machine never reached the kernel. The blscfg
+  module renders a load_video call into each menuentry it creates on
+  x86 (grub-core/commands/blscfg.c), and GRUB aborts a script at a
+  command it cannot resolve; the generated /boot/grub2/grub.cfg defined
+  no such function. It now carries the definition bootc-image-builder
+  writes (osbuild's org.osbuild.grub2 stage): `function load_video {
+  insmod all_video }`, before blscfg. arm64 does not emit the call,
+  which is why every arm64 boot passed.
+- The BLS options line carried no console= arguments. arm64 gets its
+  console through the device tree's stdout-path; an x86_64 kernel
+  without console= arguments prints only to the VGA text console, so a
+  headless machine (QEMU -nographic, a cloud instance, a serial
+  console) showed nothing after GRUB. x86_64 images now get
+  `console=tty0 console=ttyS0,115200n8` — the Fedora cloud-image
+  convention; tty0 exists on every machine, so one without a serial
+  port keeps a working console. arm64 is unchanged.
+
+Verified live: the rebuilt 10-GiB ucore-hci disk (ext4) boots to the
+login prompt under the stock QEMU/OVMF invocation, the whole boot
+visible on the serial console, k3s running, flannel up. The same
+verification exposed a pre-existing, separate defect in the XFS
+writer: extent startblocks are recorded as absolute disk blocks, which
+is invalid for bmbt records on a multi-AG filesystem once the tree
+outgrows the first allocation group (~2.4 GiB of content on a 10-GiB
+disk); the kernel rejects the read with EFSCORRUPTED and systemd
+freezes. See internal/disk/xfs_layout.go (xfsAllocator.alloc) and
+internal/disk/xfs_inode.go (xfsExtent.StartBlock). The ext4 path is
+unaffected. A trial build with a single allocation group
+(xfsAGCount = 1) writes startblocks that are valid by construction and
+boots the same image to a login prompt; that change is deliberately
+not part of this commit.
+
 ### Fixed — interrupted builds no longer leave staging directories behind (2026-12-19)
 
 Interrupting a build (SIGINT/SIGTERM) killed the process without
