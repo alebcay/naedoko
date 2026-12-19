@@ -10,12 +10,6 @@ const XattrsLinkATxt = "73656375726974792e73656c696e7578" +
 	"0073797374656d5f753a6f626a656374" +
 	"5f723a7573725f743a733000112d"
 
-// In a real bare-split-xattrs repository, a file's .file and
-// .file-xattrs-link objects share the same object name (the hash of the
-// file object). The fixture models that: the link object is stored under
-// the file object's name.
-const XattrsLinkATxtHash = FileHashATxt
-
 const DirMetaRoot = "0000000000000000000041ed"
 
 const DirMetaEtc = "0000000000000000000041e873656375" +
@@ -65,7 +59,27 @@ const DirMetaEtcHash = "7782de1155d1ff7bb505f54018dea4a6c0ca026a2504d7a83a61244a
 
 const DirMetaEmptyHash = "446a0ef11b7cc167f3b603e585c7eeeeb675faa412d5ec73f62988eb0b6c5488"
 
+// In a real bare-split-xattrs repository, a file's .file and
+// .file-xattrs-link objects share the same object name (the hash of the
+// file object). The fixture models that: the link object is stored under
+// the file object's name.
+const XattrsLinkATxtHash = FileHashATxt
+
 const RelatedHash = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+
+const FileHeaderReg = "00000040000000000000000000000000" +
+	"000081a4000000000073656375726974" +
+	"792e73656c696e75780073797374656d" +
+	"5f753a6f626a6563745f723a7573725f" +
+	"743a733000112d11"
+
+const FileHeaderRegChecksum = "7c491fb7c368485e746601b12f1c5c8953466258c9489d4b8e34b6e37d8350e3"
+
+const FileHeaderSymlink = "0000001c000000000000000000000000" +
+	"0000a1ff000000006574632f70617373" +
+	"7764001b"
+
+const FileHeaderSymlinkChecksum = "6360016f3a20ca5457979a73868a63a1c93b718af9f5883dde70ada44d4a94cd"
 
 const Commit = "76657273696f6e0034352e3230323631" +
 	"3231362e310000730800000000000000" +

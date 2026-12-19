@@ -7,6 +7,9 @@
 # invocation used to pull registry images (internal/image/extract.go).
 # Tests that feature-gate optional host tools must be listed here
 # explicitly; every entry must carry a comment explaining why it exists.
+# internal/pipeline/synth_e2e_test.go: env-gated (UCORE_IMAGE) Phase 8c
+# gate; runs the image's own ostree binary via podman, LookPath-guarded,
+# skipped without podman.
 #
 # Exits non-zero and prints every offending call site.
 set -eu
@@ -15,6 +18,7 @@ bad=$(grep -rn 'exec\.Command(' --include='*.go' . \
 	| grep -v '^\./third_party/' \
 	| grep -v -e '^\./internal/image/extract\.go:' \
 	          -e '^\./internal/esp/fat32_test\.go:' \
+	          -e '^\./internal/pipeline/synth_e2e_test\.go:' \
 	|| true)
 
 if [ -n "$bad" ]; then

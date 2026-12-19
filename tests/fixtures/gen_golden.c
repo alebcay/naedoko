@@ -118,8 +118,6 @@ int main(void) {
 
     /* .file-xattrs-link for a.txt */
     print_hex("XattrsLinkATxt", selinux_xattr("system_u:object_r:usr_t:s0"));
-    print_hash("XattrsLinkATxtHash", sha256_of(selinux_xattr("system_u:object_r:usr_t:s0")));
-
     /* dirmetas */
     print_hex("DirMetaRoot", dirmeta(0, 0, 0040755, empty_xattrs()));
     print_hex("DirMetaEtc", dirmeta(0, 0, 0040750, selinux_xattr("system_u:object_r:etc_t:s0")));
@@ -169,7 +167,65 @@ int main(void) {
     print_hash("DirMetaRootHash", meta_root_h);
     print_hash("DirMetaEtcHash", meta_etc_h);
     print_hash("DirMetaEmptyHash", meta_empty_h);
+    /* The xattrs-link alias is NOT generated: in a real
+       bare-split-xattrs repository, a file's .file and
+       .file-xattrs-link objects share the same object name (the hash
+       of the file object). The alias models that; keep it in sync
+       with the generator so regenerations preserve it. */
+    printf("// In a real bare-split-xattrs repository, a file's .file and\n");
+    printf("// .file-xattrs-link objects share the same object name (the hash of the\n");
+    printf("// file object). The fixture models that: the link object is stored under\n");
+    printf("// the file object's name.\n");
+    printf("const XattrsLinkATxtHash = FileHashATxt\n\n");
+
     print_hash("RelatedHash", hash_related);
+
+    /* File headers + checksums, mirroring libostree's
+       _ostree_file_header_new (ostree-core.c): the header GVariant
+       "(uuuus@a(ayay))" with big-endian uid/gid/mode, wrapped in
+       variant_to_lenprefixed_buffer (4-byte BE size + 4 NUL bytes),
+       hashed before the file content. The checksum is the .file object
+       name in bare-split-xattrs repositories. */
+    GVariant *fhdr_reg = g_variant_new("(uuuus@a(ayay))",
+        GUINT32_TO_BE(0), GUINT32_TO_BE(0), GUINT32_TO_BE(0100644), 0, "",
+        selinux_xattr("system_u:object_r:usr_t:s0"));
+    GVariant *fhdr_sym = g_variant_new("(uuuus@a(ayay))",
+        GUINT32_TO_BE(0), GUINT32_TO_BE(0), GUINT32_TO_BE(0120777), 0, "etc/passwd",
+        empty_xattrs());
+
+    /* helper closure via macros is ugly; just inline twice */
+#define PRINT_FILE_HEADER(name, variant, extra, extra_len)                   \
+    do {                                                                     \
+        GVariant *_v = (variant);                                            \
+        gsize _n = g_variant_get_size(_v);                                   \
+        guint32 _nbe = GUINT32_TO_BE((guint32)_n);                           \
+        GString *_s = g_string_new(NULL);                                    \
+        g_string_append_len(_s, (char *)&_nbe, 4);                           \
+        g_string_append_len(_s, "\0\0\0\0", 4);                              \
+        g_string_append_len(_s, g_variant_get_data(_v), _n);                 \
+        gsize _bn = _s->len;                                                 \
+        const guint8 *_bd = (const guint8 *)_s->str;                         \
+        printf("const %s =\n\t\"", name);                                    \
+        for (gsize _i = 0; _i < _bn; _i++) {                                 \
+            if (_i > 0 && _i % 16 == 0) printf("\" +\n\t\"");                 \
+            printf("%02x", _bd[_i]);                                          \
+        }                                                                    \
+        printf("\"\n\n");                                                    \
+        GChecksum *_cs = g_checksum_new(G_CHECKSUM_SHA256);                  \
+        g_checksum_update(_cs, _bd, _bn);                                    \
+        if ((extra_len) > 0)                                                 \
+            g_checksum_update(_cs, (const guchar *)(extra), (extra_len));    \
+        guint8 _digest[32];                                                  \
+        gsize _dl = 32;                                                      \
+        g_checksum_get_digest(_cs, _digest, &_dl);                           \
+        print_hash(name "Checksum", _digest);                                \
+        g_checksum_free(_cs);                                                \
+        g_string_free(_s, TRUE);                                             \
+    } while (0)
+
+    PRINT_FILE_HEADER("FileHeaderReg", fhdr_reg, content_a, strlen(content_a));
+    PRINT_FILE_HEADER("FileHeaderSymlink", fhdr_sym, NULL, 0);
+
 
     /* commit */
     GVariantBuilder md;

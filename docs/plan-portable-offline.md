@@ -5,6 +5,68 @@ authoritative plan; change it here, not in PR descriptions.
 
 ## Progress log
 
+### Phase 8c complete (2026-12-19)
+
+**OSTree object synthesis** — `internal/ostree/synth.go` +
+`gvariant_write.go`: deterministic, byte-exact encoders for every
+bare-split-xattrs object, plus the whole-tree synthesis.
+
+- **Encoders:** `SynthXattrsLink` (a(ayay), strcmp-sorted),
+  `SynthDirMeta` ((uuu@a(ayay)), BE uid/gid/mode), `SynthDirTree`
+  ((a(say)a(sayay)), insertion order), `SynthCommit`
+  ((a{sv}aya(say)sstayay), packed members, 8-aligned timestamp,
+  reverse-order tuple slots), `SynthFileChecksum` (the .file object
+  name: length-prefixed "(uuuus@a(ayay))" header + content, with the
+  mode word including type bits and the xattrs in the hash).
+  `SynthesizeRepo` walks a labeled stage.Tree bottom-up and emits
+  .file/.file-xattrs-link/.dirmeta/.dirtree/.commit objects
+  (content-addressed dedup; one link per file even when empty, like
+  the reference repository); `WriteRepo` lays out objects/, refs/,
+  config (umask cleared so BSD/macOS symlinks read back 0777).
+- **GVariant framing rules** were reverse-engineered from the GLib
+  golden fixtures and the reference repository and are documented in
+  gvariant_write.go: tuple members pack back to back (the commit's
+  timestamp is the one 8-aligned member), tuple offset slots sit at
+  the very end in REVERSE member order (slot 0 is the last byte),
+  arrays of variable-size elements align each element to the element
+  alignment (a{sv} entries to 8) and end with ASCENDING per-element
+  end offsets, offsets share the smallest width that fits the
+  container total (body + n*width — an off-by-one at the 256-byte
+  boundary reproduced only 3 of 47,097 reference objects wrong, which
+  is how the rule was pinned), and 'v' values serialize as child +
+  NUL + type string.
+- **Gates (all measured on real data):**
+  1. Always-on golden tests: every encoder byte-exact against the
+     GLib-generated fixtures, extended with file-header/checksum
+     vectors (gen_golden.c now mirrors libostree's
+     _ostree_file_header_new; regenerated in a Fedora container).
+  2. Round-trip: SynthesizeRepo → WriteRepo → tar → LoadObjectStore →
+     commit walk → the input tree reproduced exactly (modes, owners,
+     xattrs, content, symlink targets); determinism (two runs, same
+     commit checksum).
+  3. Env-gated reference gate (`OSTREE_REF_TAR`): **47,097/47,097
+     objects byte-exact** — all 61 dirmetas, 5,330 dirtrees, 38,353
+     xattrs-links re-encode identically and all 38,353 file checksums
+     match their object names.
+  4. Env-gated dress rehearsal (`UCORE_IMAGE`): the real ucore image
+     (141 layers) flattened (67,560 nodes), labeled (67,560/67,560
+     matched, zero without), synthesized (103,828 objects, commit
+     7562050863e4…) and validated by the image's own ostree 2026.4:
+     `fsck` passes full content integrity, `log`/`ls` work.
+- Bugs found by the gates (fixed): the 256-byte offset-width
+  boundary; macOS symlink mode 0755 (umask); Go's os.FileMode bit
+  layout silently dropping setuid (goFileMode helper); mode-0000
+  objects (/etc/shadow) confused with unset metadata modes; missing
+  Uid/Gid in the test tar headers; virtiofsd cannot read mode-0000
+  objects, so the dress rehearsal streams the repo as an in-memory
+  tar into the container.
+- Tests: 11 encoder unit tests, 2 synthesis/round-trip tests, 2
+  env-gated real-image gates. **Fail without 8c, pass with it —
+  verified in a scratch worktree at the pre-8c commit (5414338):
+  `undefined: SynthRepo`, `undefined: SynthDirMeta`,
+  `undefined: ostree.SynthesizeRepo` (build failures across both
+  packages).**
+
 ### Phase 8a/8b complete (2026-12-19)
 
 Both spikes and both sub-phases are gated on the real ucore image
@@ -1041,7 +1103,13 @@ install time from the policy inside the image. Do the same:
   (permissive first boot). Decision gate: the fallback ships only
   with the mismatch data attached.
 
-#### 8c — OSTree object synthesis (1.5–3 days, medium-high risk)
+#### 8c — OSTree object synthesis (1.5–3 days, medium-high risk) — COMPLETE 2026-12-19
+
+Done in `internal/ostree` (`synth.go`, `gvariant_write.go`); see the
+"Phase 8c complete" progress entry for the measured gates (golden
+byte-exact encoders; 47,097/47,097 reference objects reproduced; the
+real ucore image's synthesized repository passes the image's own
+`ostree fsck`). The scope below is kept for history.
 
 Write the objects the tool so far only reads
 (`docs/ostree-format-reference.md` is the format source):
