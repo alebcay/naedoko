@@ -16,7 +16,9 @@ This document reflects the actual state of the code (2026-12-18).
 cmd/bootc-qcow2-builder/   main.go — thin: flags → dispatch
 internal/cli/              command-line parsing, dispatch, usage (single mode)
 internal/image/            resolveImage: docker-save / OCI layout resolution
-internal/backend/          backend detection (OSTree vs composefs)
+internal/backend/          backend detection (OSTree vs composefs vs repo-less)
+internal/containerfs/      docker/OCI layer flattener → stage.Tree (8a)
+internal/selinux/          file_contexts labeler, libselinux-faithful (8b)
 internal/composefs/        composefs EROFS reader → stage.Tree (6a), writer (6b)
 internal/ostree/           pure-Go OSTree object-store reader
 internal/stage/            generic in-memory filesystem tree (no OSTree deps)
@@ -49,8 +51,43 @@ Single mode, no mode flags. Parses `--disk-size=N`, `-v`,
 
 - `detect.go` — `Detect(layerPaths)` examines layer tar headers (plain and
   gzip) and reports the image's backend: OSTree (a `sysroot/ostree/repo/config`
-  entry is present) or Composefs (a `sysroot/ostree/**` entry whose base name
-  ends in `.cfs` or `.composefs` is present, with a repository config to back it).
+  entry is present), Composefs (a composefs artifact — `.ostree.cfs` anywhere,
+  or `*.cfs`/`*.composefs` in the image root, `ostree/` or `sysroot/` areas —
+  together with a repository config to back it), or an actionable error.
+  bootc marker entries (`usr/bin/bootc`, `usr/lib/bootc/install/`) without a
+  repository produce the repo-less message (Phase 8); other images produce
+  the generic not-a-bootc-image error. The composefs tools under `usr/`
+  never count as artifacts.
+
+## internal/containerfs
+
+- `flatten.go` — `Flatten(layerPaths)` / `FlattenWithStats`: applies
+  docker-save/OCI layer tars in manifest order to a `stage.Tree` with
+  full OCI semantics — whiteouts (`.wh.<name>`, `.wh..wh..opq`, the
+  legacy char-device-0/0 form), hardlinks with shared content,
+  verbatim symlink targets, cross-layer type transitions, PAX xattrs
+  (`SCHILY.xattr.*` raw, `LIBARCHIVE.xattr.*` base64), gzip layers;
+  unsafe paths and device entries are rejected. Verified against
+  `podman export` of the real ucore image (all 67,560 entries match).
+- `flatten_oracle_test.go` — env-gated podman-export comparison
+  (`CONTAINERFS_IMAGE`, `CONTAINERFS_EXPORT`).
+
+## internal/selinux
+
+- `selinux.go` — a faithful port of the libselinux 3.11 `selabel_file`
+  backend: `NewLabeler(file_contexts, homedirs, local, subs, subsDist)`
+  and `Lookup(path, kind)` → context. Literal entries win before
+  regexes; regexes are anchored `^(?:pattern)$` with dotall and the
+  last matching line wins; the type column filters by file kind;
+  `<<none>>` means no label; substitutions apply `.subs` then
+  `.subs_dist` (chained once, first matching rule, whole-component `*`
+  wildcards, the `/` destination slash rule). Verified against
+  `matchpathcon` inside the real image: 67,560/67,560 paths match
+  exactly.
+- `oracle_test.go` — env-gated matchpathcon comparison
+  (`SELINUX_FCONTEXTS`, `SELINUX_HOMEDIRS`, `SELINUX_LOCAL`,
+  `SELINUX_SUBS`, `SELINUX_SUBS_DIST`, `SELINUX_ORACLE`,
+  `SELINUX_PATHS`).
 
 ## internal/composefs
 
