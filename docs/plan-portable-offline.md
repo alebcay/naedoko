@@ -5,6 +5,67 @@ authoritative plan; change it here, not in PR descriptions.
 
 ## Progress log
 
+### Phase 8d verification follow-up: the management plane as root (2026-12-19)
+
+One more QEMU boot of the same built ucore disk ran the root-level
+commands no gate had exercised. The health results and the
+generator-race fix are confirmed live:
+
+- `systemctl status var.mount` + `findmnt`: the SHIPPED unit
+  (`/usr/lib/systemd/system/var.mount`, not a generator /run unit)
+  mounted /var from `/dev/vda2[/ostree/deploy/default/var]` (rw);
+  `/boot` is the read-only `/sysroot/boot` bind from the injected
+  fstab. `systemctl --failed`: zero units.
+  `systemctl is-system-running`: running.
+- `ostree admin status` loads the sysroot and the synthesized
+  deployment, but prints `origin: <unknown origin type>` — the first
+  symptom of defect 1 below.
+
+Two real defects found — the tool stamps an origin and commit
+metadata that bootc and rpm-ostree cannot use:
+
+1. `bootc status` and `bootc upgrade --check` fail with `Reading
+   deployment metadata: Missing ':' in <input path>`. The origin
+   value is the raw input string
+   (`offline_build.go`: `container-image-reference=<imageRef>`).
+   bootc expects a serialized `OstreeImageReference`; ostree-rs-ext
+   `container/deploy.rs` writes exactly one origin key:
+   `container-image-reference=ostree-unverified-registry:<ref>`.
+   The bare tar path has no prefix, so the parse fails.
+2. `rpm-ostree status` aborts: `print_one_deployment` asserts
+   `(g_variant_dict_lookup (dict, "timestamp", "t", &t))`.
+   rpmostreed-deployment-utils.cxx inserts the `timestamp` key only
+   when `ostree_commit_get_timestamp (commit) > 0`; the synthesized
+   commit carries `Timestamp: 0` and an EMPTY metadata dict
+   (`repoless.go` passes only Subject) — no `timestamp`, no
+   `version`, no `ostree.bootable`, all of which real bootc commits
+   carry (verified against the reference commit in the golden
+   object tests).
+
+Fix direction (upstream sources verified): stamp
+`container-image-reference=ostree-unverified-registry:<ref>`, taking
+the ref from the input (registry-like input) or from the archive's
+RepoTags (docker-archive/dir; fedora-bootc-45.tar would then stamp
+`quay.io/fedora/fedora-bootc:45` — byte-identical to the BIB
+reference disk), and give the synthesized commit a nonzero
+deterministic timestamp (the image config's `created`) plus `version`
+and `ostree.bootable` metadata. Both changes alter output bytes on
+both paths, so the fedora regression baseline needs a documented
+re-bless and the boot gate must re-run. Until then, `bootc status`,
+`bootc upgrade` and `rpm-ostree status` do not work on built disks;
+boot, k3s, /var, /boot, SELinux and health are verified good.
+
+### Phase 9 scheduled — XFS `bigtime` (2026-12-19)
+
+Not started. The Phase 8d boot review left one known gap in the XFS
+writer: it emits legacy signed-32-bit-second timestamps and leaves the
+`bigtime` feature unset. Current `mkfs.xfs` on Fedora enables
+`bigtime` by default (confirm against the oracle image when
+implementing), so our filesystem differs from a native one at first
+`xfs_info`, and any future non-zero mtime is capped at
+2038-01-19T03:14:07Z. Scope, method and gates: see the Phase 9
+section below. Estimate: ~1 day, low risk.
+
 ### Phase 8d complete (2026-12-19)
 
 **Pipeline wiring + real-image gates** — `internal/backend` (the
@@ -1316,10 +1377,54 @@ Order: 8a → 8b → 8c → 8d. The 8a memory spike and the 8b
 matchpathcon sample run before anything else; both must pass before
 8c starts. Total: 5–10 days.
 
+### Phase 9 — XFS `bigtime` timestamps (½–1 day, low risk) — SCHEDULED 2026-12-19, not started
+
+The XFS writer (`internal/disk/xfs*.go`) writes a v5 filesystem with
+the deliberately minimal feature set recorded in `xfs.go` — no
+`bigtime` — and emits timestamps as legacy `{sec, nsec}` pairs, all
+zero (determinism). Legacy pairs cannot represent a time after
+2038-01-19T03:14:07Z, and current `mkfs.xfs` on Fedora enables
+`bigtime` by default, so our output diverges from a native filesystem
+at first `xfs_info`.
+
+Scope:
+
+- Superblock: set `XFS_SB_FEAT_INCOMPAT_BIGTIME` (bit 3 of
+  `sb_features_incompat`).
+- Inodes: set `XFS_DIFLAG2_BIGTIME` (bit 3 of `di_flags2`) and encode
+  `di_atime`, `di_mtime`, `di_ctime` and `di_crtime` with the bigtime
+  codec — each pair becomes one big-endian 64-bit nanosecond counter
+  since the bigtime epoch (S32_MIN seconds, 1901-12-13T20:45:52Z; see
+  `xfs_format.h`: `XFS_BIGTIME_EPOCH`, `xfs_inode_encode_bigtime`).
+  Timestamps stay the epoch; only the encoding and the feature bits
+  change, so output stays deterministic.
+- The verifier (`xfs_verify.go`) learns the codec: `VerifyXFSImage`
+  decodes both encodings and rejects mismatches.
+- No other feature bits change (`nrext64`, `needsrepair` stay off).
+
+Method (failing tests first, per house rules):
+
+1. Codec unit tests in `internal/disk`: round-trip the boundaries —
+   the bigtime epoch 1901-12-13T20:45:52Z, the 1970 epoch,
+   2038-01-19T03:14:07Z, 2038-01-20, and the ~2486 upper bound —
+   through encode/decode.
+2. Writer tests (`xfs_test.go`): the superblock bit and `di_flags2`
+   set, timestamps decoded back to the epoch. These fail today.
+3. Real-image gates: the `XFS_REAL_IMAGE` tests, plus `xfs_repair -n`
+   and `xfs_db` (timestamp decode) on the built image inside a Fedora
+   container.
+
+Gates: the ucore env-gated XFS build (`UCORE_IMAGE`) with
+`VerifyXFSImage`, `qemu-img check`, `xfs_repair -n` in a Fedora
+container, the in-image ostree `fsck`, and one QEMU boot to the login
+prompt (fc45 kernels have `bigtime` since 5.10). The ext4
+fedora-bootc regression gate is unaffected — ext4 output does not
+change.
+
 ## Total effort
 
 Phases 1–7: ~15–23 days of focused work. Phase 8 (scoped 2026-12-19)
-adds 5–10 days.
+adds 5–10 days. Phase 9 (scheduled 2026-12-19): ~1 day.
 
 ## Risk register
 
