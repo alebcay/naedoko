@@ -231,3 +231,4 @@ taken; the boot gate checks the console log for that line.
 
 1. ~~Composefs backend (Phase 6)~~ — done; see "Composefs" above.
 2. ~~XFS root filesystem (Phase 6c, `--filesystem=xfs`)~~ — done; ext4 stays default; Btrfs descoped.
+3. Repository-less bootc images (Phase 8; ucore and other layered CoreOS derivatives): synthesize the OSTree repository from the flattened container filesystem and label it with the image's own SELinux policy, in pure Go. Scheduled 2026-12-19; see `docs/plan-portable-offline.md`.
