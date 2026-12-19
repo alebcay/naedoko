@@ -207,10 +207,24 @@ func buildOfflineTreeFromLayers(layers []string, configJSON []byte, manifestSHA2
 	}
 	logf("image backend: %s", be)
 
-	// 1. Load the object store (with file contents — the tree needs them).
-	store, err := ostree.LoadObjectStore(layers)
-	if err != nil {
-		return nil, nil, err
+	// 1. Load the object store (with file contents — the tree needs
+	// them). Repo-backed images carry the repository in their layers;
+	// repo-less bootc images (Phase 8) get one synthesized from the
+	// flattened container filesystem: 8a flatten, 8b SELinux labels from
+	// the image's own policy, 8d bootc commit-tree semantics, 8c object
+	// synthesis.
+	var store *ostree.ObjectStore
+	var synth *ostree.SynthRepo
+	if be == backend.Repoless {
+		synth, store, err = buildRepolessStore(layers, logf)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		store, err = ostree.LoadObjectStore(layers)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	// Reachability: keep only objects reachable from the commits in the
@@ -229,19 +243,28 @@ func buildOfflineTreeFromLayers(layers []string, configJSON []byte, manifestSHA2
 	logf("objects: %d files, %d dirmetas, %d dirtrees, %d commits, %d xattrs-links",
 		len(store.Files), len(store.DirMetas), len(store.DirTrees), len(store.Commits), len(store.XattrsMap))
 
-	// 2. Select the commit: the image label wins, else the newest commit.
-	commit := labels["ostree.commit"]
-	if commit == "" {
-		sel, err := ostree.SelectCommit(store)
-		if err != nil {
-			return nil, nil, fmt.Errorf("no ostree.commit label and no commit in image: %w", err)
-		}
-		commit = sel
-		logf("no ostree.commit label; using newest commit %s", commit)
-	} else if store.Commits[commit] == nil {
-		return nil, nil, fmt.Errorf("image label ostree.commit=%s not found in repository objects", commit)
+	// 2. Select the commit: the image label wins, else the newest
+	// commit. A repo-less image always uses its single synthesized
+	// commit — any ostree.commit label it carries would be a stale
+	// leftover from a base image whose repository it does not ship.
+	var commit string
+	if synth != nil {
+		commit = synth.Commit
+		logf("using synthesized commit %s", commit)
 	} else {
-		logf("using commit %s (from image label)", commit)
+		commit = labels["ostree.commit"]
+		if commit == "" {
+			sel, err := ostree.SelectCommit(store)
+			if err != nil {
+				return nil, nil, fmt.Errorf("no ostree.commit label and no commit in image: %w", err)
+			}
+			commit = sel
+			logf("no ostree.commit label; using newest commit %s", commit)
+		} else if store.Commits[commit] == nil {
+			return nil, nil, fmt.Errorf("image label ostree.commit=%s not found in repository objects", commit)
+		} else {
+			logf("using commit %s (from image label)", commit)
+		}
 	}
 
 	commitPrefix := "/ostree/deploy/default/deploy/" + commit + ".0"
@@ -255,10 +278,20 @@ func buildOfflineTreeFromLayers(layers []string, configJSON []byte, manifestSHA2
 		}
 	}
 
-	// 3. Extract the OSTree repository into the tree.
-	logf("staging OSTree repository")
-	if err := stageRepositoryFromLayers(tree, layers, closure); err != nil {
-		return nil, nil, fmt.Errorf("stage repository: %w", err)
+	// 3. Extract the OSTree repository into the tree. The synthesized
+	// repository is staged from memory: writing its objects to the host
+	// and re-reading them would fail on mode-0000 objects (/etc/shadow)
+	// under the unprivileged build user.
+	if synth != nil {
+		logf("staging synthesized OSTree repository")
+		if err := stageSynthRepo(tree, synth, closure); err != nil {
+			return nil, nil, fmt.Errorf("stage repository: %w", err)
+		}
+	} else {
+		logf("staging OSTree repository")
+		if err := stageRepositoryFromLayers(tree, layers, closure); err != nil {
+			return nil, nil, fmt.Errorf("stage repository: %w", err)
+		}
 	}
 	if err := attachRepoObjectXattrs(tree, store); err != nil {
 		return nil, nil, fmt.Errorf("attach repository object xattrs: %w", err)

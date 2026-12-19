@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"testing"
 )
 
@@ -163,23 +162,56 @@ func TestDetectComposefsArtifactAtImageRoot(t *testing.T) {
 	}
 }
 
-func TestDetectRepolessBootcImageIsActionableError(t *testing.T) {
+func TestDetectRepolessBootcImage(t *testing.T) {
 	// A bootc image that does not ship its OSTree repository (ucore and
-	// other layered CoreOS derivatives) must fail with a message that
-	// names the missing repository, not the generic "not a bootc image".
+	// other layered CoreOS derivatives) is detected as the repo-less
+	// backend: the pipeline synthesizes the repository from the
+	// flattened container filesystem (Phase 8).
 	layer := writeLayerTar(t, "layer.tar", map[string][]byte{
 		"usr/bin/bootc": []byte("ELF-binary"),
 	}, false)
 
-	_, err := Detect([]string{layer})
-	if err == nil {
-		t.Fatal("Detect() expected error for repo-less bootc image, got nil")
+	got, err := Detect([]string{layer})
+	if err != nil {
+		t.Fatalf("Detect() error = %v", err)
 	}
-	msg := err.Error()
-	for _, want := range []string{"OSTree repository", "sysroot/ostree/repo/config", "Phase 8"} {
-		if !strings.Contains(msg, want) {
-			t.Errorf("error message %q does not mention %q", msg, want)
-		}
+	if got != Repoless {
+		t.Errorf("Detect() = %v, want Repoless", got)
+	}
+	if got.String() != "repoless" {
+		t.Errorf("Repoless.String() = %q, want %q", got.String(), "repoless")
+	}
+}
+
+func TestDetectRepolessBootcImageWithBootcLibDir(t *testing.T) {
+	// usr/lib/bootc/install/ is also a bootc marker.
+	layer := writeLayerTar(t, "layer.tar", map[string][]byte{
+		"usr/lib/bootc/install/README.md": []byte("doc"),
+	}, false)
+
+	got, err := Detect([]string{layer})
+	if err != nil {
+		t.Fatalf("Detect() error = %v", err)
+	}
+	if got != Repoless {
+		t.Errorf("Detect() = %v, want Repoless", got)
+	}
+}
+
+func TestDetectRepoTakesPrecedenceOverBootcMarker(t *testing.T) {
+	// An image that ships both the repository and the bootc marker is
+	// repo-backed: the repository is the payload source.
+	layer := writeLayerTar(t, "layer.tar", map[string][]byte{
+		"sysroot/ostree/repo/config": []byte("[core]\nrepo_version=1\nmode=bare-split-xattrs\n"),
+		"usr/bin/bootc":              []byte("ELF-binary"),
+	}, false)
+
+	got, err := Detect([]string{layer})
+	if err != nil {
+		t.Fatalf("Detect() error = %v", err)
+	}
+	if got != OSTree {
+		t.Errorf("Detect() = %v, want OSTree", got)
 	}
 }
 

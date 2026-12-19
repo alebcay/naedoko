@@ -1,11 +1,11 @@
 package pipeline
 
-// Phase 8c dress rehearsal (env-gated): flatten the real repo-less
-// bootc image (8a), label it with its own SELinux policy (8b),
-// synthesize the OSTree repository (8c), and validate the result with
-// the image's own ostree binary in a container — the plan's 8c gate
-// ("validates under the in-image ostree binary before any boot is
-// attempted").
+// Phase 8c/8d dress rehearsal (env-gated): run the production repo-less
+// path (8a flatten, 8b labeling, 8d bootc commit-tree transform, 8c
+// object synthesis) on the real repo-less bootc image and validate the
+// synthesized repository with the image's own ostree binary in a
+// container — the plan's pre-boot gate ("validates under the in-image
+// ostree binary before any boot is attempted").
 //
 //	UCORE_IMAGE=ucore-user.tar \
 //	UCORE_IMAGE_REF=localhost/ucore:latest \
@@ -18,11 +18,8 @@ import (
 	"os/exec"
 	"testing"
 
-	"github.com/bootc-qcow2-builder/internal/containerfs"
 	"github.com/bootc-qcow2-builder/internal/image"
 	"github.com/bootc-qcow2-builder/internal/ostree"
-	"github.com/bootc-qcow2-builder/internal/selinux"
-	"github.com/bootc-qcow2-builder/internal/stage"
 )
 
 func TestSynthesizedRepoPassesInImageOstree(t *testing.T) {
@@ -39,72 +36,17 @@ func TestSynthesizedRepoPassesInImageOstree(t *testing.T) {
 		t.Skip("podman not available")
 	}
 
-	// 8a: flatten the container filesystem.
+	// The production repo-less path: flatten, label with the image's own
+	// policy, apply the bootc commit-tree semantics, synthesize.
 	e, err := image.ResolveImage(imgPath)
 	if err != nil {
 		t.Fatalf("ResolveImage: %v", err)
 	}
 	defer e.Close()
-	tree, stats, err := containerfs.FlattenWithStats(e.LayerPaths)
+	logf := func(format string, args ...interface{}) { t.Logf(format, args...) }
+	repo, _, err := buildRepolessStore(e.LayerPaths, logf)
 	if err != nil {
-		t.Fatalf("Flatten: %v", err)
-	}
-	t.Logf("flattened: %+v", stats)
-
-	// 8b: label with the image's own policy.
-	policyFile := func(name string) []byte {
-		t.Helper()
-		n, ok := tree.Node("/etc/selinux/targeted/contexts/files/" + name)
-		if !ok || n.Type != stage.TypeFile {
-			return nil
-		}
-		return n.Content
-	}
-	labeler, err := selinux.NewLabeler(
-		policyFile("file_contexts"),
-		policyFile("file_contexts.homedirs"),
-		policyFile("file_contexts.local"),
-		policyFile("file_contexts.subs"),
-		policyFile("file_contexts.subs_dist"))
-	if err != nil {
-		t.Fatalf("NewLabeler: %v", err)
-	}
-	labeled, unlabeled := 0, 0
-	for _, p := range tree.Paths() {
-		if p == "/" {
-			continue
-		}
-		n, _ := tree.Node(p)
-		kind := selinux.KindReg
-		switch n.Type {
-		case stage.TypeDirectory:
-			kind = selinux.KindDir
-		case stage.TypeSymlink:
-			kind = selinux.KindLnk
-		}
-		ctx, ok, err := labeler.Lookup(p, kind)
-		if err != nil {
-			t.Fatalf("Lookup(%s): %v", p, err)
-		}
-		if !ok {
-			unlabeled++
-			continue
-		}
-		if n.Xattrs == nil {
-			n.Xattrs = map[string][]byte{}
-		}
-		n.Xattrs["security.selinux"] = append([]byte(ctx), 0)
-		labeled++
-	}
-	t.Logf("labeled %d nodes (%d without a policy match)", labeled, unlabeled)
-
-	// 8c: synthesize the repository.
-	repo, err := ostree.SynthesizeRepo(tree, ostree.SynthOptions{
-		Subject:   "bootc-qcow2-builder Phase 8 synthesis",
-		Timestamp: 0,
-	})
-	if err != nil {
-		t.Fatalf("SynthesizeRepo: %v", err)
+		t.Fatalf("buildRepolessStore: %v", err)
 	}
 	t.Logf("synthesized commit %s (%d objects)", repo.Commit, len(repo.Objects))
 
@@ -120,6 +62,7 @@ func TestSynthesizedRepoPassesInImageOstree(t *testing.T) {
 		"ostree --repo=/repo log default",
 		"ostree --repo=/repo ls " + repo.Commit,
 		"ostree --repo=/repo ls " + repo.Commit + " /usr",
+		"ostree --repo=/repo ls " + repo.Commit + " /usr/etc",
 	}
 	for _, check := range checks {
 		cmd := exec.Command(podman, "run", "--rm", "-i", imageRef,

@@ -53,11 +53,11 @@ Single mode, no mode flags. Parses `--disk-size=N`, `-v`,
   gzip) and reports the image's backend: OSTree (a `sysroot/ostree/repo/config`
   entry is present), Composefs (a composefs artifact — `.ostree.cfs` anywhere,
   or `*.cfs`/`*.composefs` in the image root, `ostree/` or `sysroot/` areas —
-  together with a repository config to back it), or an actionable error.
-  bootc marker entries (`usr/bin/bootc`, `usr/lib/bootc/install/`) without a
-  repository produce the repo-less message (Phase 8); other images produce
-  the generic not-a-bootc-image error. The composefs tools under `usr/`
-  never count as artifacts.
+  together with a repository config to back it), Repoless (a bootc marker
+  entry — `usr/bin/bootc`, `usr/libexec/bootc`, `usr/lib/bootc/install/` —
+  without a repository; Phase 8 synthesizes one), or an actionable error for
+  anything else. A repository config always wins over the bootc marker. The
+  composefs tools under `usr/` never count as artifacts.
 
 ## internal/containerfs
 
@@ -99,9 +99,11 @@ Single mode, no mode flags. Parses `--disk-size=N`, `-v`,
 - `synth.go` — Phase 8c encoders (`SynthXattrsLink`, `SynthDirMeta`,
   `SynthDirTree`, `SynthCommit`, `SynthFileChecksum`) plus
   `SynthesizeRepo` (labeled stage.Tree → complete bare-split-xattrs
-  repository, deterministic, content-addressed dedup) and `WriteRepo`
+  repository, deterministic, content-addressed dedup), `WriteRepo`
   (objects/, refs/, config; umask cleared so macOS symlinks read back
-  0777).
+  0777) and `StoreFromSynthRepo` (an `ObjectStore` view over the
+  synthesized repository so the repo-backed pipeline consumes it
+  unchanged; content slices shared, never copied).
 - `synth_realrepo_test.go` — env-gated gate against the real Fedora
   bootc repository (`OSTREE_REF_TAR`).
 
@@ -151,7 +153,22 @@ OSTree-specific materialization lives in `internal/pipeline/offline_materialize.
 ## internal/pipeline
 
 - `offline_build.go` — the build: tree construction, closure prune, kernel
-  sync, BLS, ESP, GPT, qcow2. `RunOfflineBootable` is the entry.
+  sync, BLS, ESP, GPT, qcow2. `RunOfflineBootable` is the entry. The
+  backend detection branches: repo-backed images load the object store
+  from their layers; repo-less bootc images (Phase 8d) get one
+  synthesized by `repoless.go` and then share every later step.
+- `repoless.go` — the Phase 8d repo-less path: `buildRepolessStore`
+  (flatten 8a → fstab/var.mount injection → label 8b → bootc
+  commit-tree transform → synthesize 8c), `injectRepolessFstab`
+  (the /boot bind fstab opt-out and the var.mount unit for images
+  that carry coreos-boot-mount-generator; see the Phase 8d progress
+  log for the generator-conflict analysis), `labelRepolessTree`
+  (contexts from the image's own policy, looked up on the container
+  paths before the `/etc` → `usr/etc` remap), `repolessCommitTree`
+  (the ostree-rs-ext `EXCLUDED_TOPLEVEL_PATHS` semantics verified
+  against the reference commit) and `stageSynthRepo` (repository
+  staged from memory; mode-0000 objects never touch the host
+  filesystem).
 - `offline_materialize.go` — commit → `*stage.Tree` (files, symlinks, dirs,
   xattrs from `.file-xattrs-link`).
 - `offline_disk.go` — GPT assembly + sparse qcow2 conversion.

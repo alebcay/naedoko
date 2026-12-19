@@ -456,6 +456,37 @@ func goFileMode(m uint32) os.FileMode {
 	return fm
 }
 
+// StoreFromSynthRepo builds an ObjectStore view over a synthesized
+// repository so the pipeline can consume it exactly like a repository
+// extracted from image layers: commit walks, reachability and xattrs-link
+// lookups all work unchanged. Content slices are shared, not copied.
+func StoreFromSynthRepo(r *SynthRepo) *ObjectStore {
+	store := newObjectStore()
+	store.Compression = "bare-split-xattrs"
+	for _, o := range r.Objects {
+		switch o.Type {
+		case ".file":
+			store.Files[o.Name] = &FileEntry{
+				Content:       o.Data,
+				Mode:          o.Mode,
+				UID:           o.UID,
+				GID:           o.GID,
+				SymlinkTarget: o.SymlinkTarget,
+				IsSymlink:     o.IsSymlink,
+			}
+		case ".file-xattrs-link":
+			store.XattrsMap[o.Name] = &FileEntry{Content: o.Data}
+		case ".dirtree":
+			store.DirTrees[o.Name] = &FileEntry{Content: o.Data}
+		case ".dirmeta":
+			store.DirMetas[o.Name] = &FileEntry{Content: o.Data}
+		case ".commit":
+			store.Commits[o.Name] = &FileEntry{Content: o.Data}
+		}
+	}
+	return store
+}
+
 func hashHex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])

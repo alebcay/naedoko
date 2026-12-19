@@ -5,6 +5,145 @@ authoritative plan; change it here, not in PR descriptions.
 
 ## Progress log
 
+### Phase 8d complete (2026-12-19)
+
+**Pipeline wiring + real-image gates** — `internal/backend` (the
+`Repoless` result) and `internal/pipeline/repoless.go` (the bootc
+commit-tree semantics, labeling, staging). A bootc container image that
+ships no OSTree repository now builds through the whole pipeline:
+flatten (8a) → label with the image's own policy (8b) → bootc
+commit-tree transform (8d) → object synthesis (8c) → the unchanged
+repo-backed pipeline (staging, checkout, /etc seeding, stateroot var,
+kernel sync, BLS entries, composefs, ESP, ext4/XFS root, qcow2).
+
+- **The `/etc` decision, from the bootc source** (ostree-rs-ext
+  `lib/src/tar/write.rs`, `normalize_validate_path` — the importer the
+  bootc/ostree-container tooling uses; cross-checked against
+  `ostree-rs-ext/container/store.rs` and the bootc deploy.rs
+  "composefs → ostree synthesis" notes): the container `/etc` is
+  remapped to the commit's `usr/etc`; children of the runtime
+  toplevels `run tmp proc sys dev` (`EXCLUDED_TOPLEVEL_PATHS`) are
+  dropped while the toplevel directories stay; everything else is
+  committed unchanged (`retain_var` semantics — `/var` stays in the
+  commit with modern ostree). Verified against the reference
+  fedora-bootc commit, which has exactly this shape: no `/etc`,
+  `/usr/etc` with 3,061 entries, empty `run/tmp/proc/sys/dev`, all
+  other toplevels present including the dangling
+  `ostree → sysroot/ostree` symlink (resolved at boot when
+  ostree-prepare-root binds the physical root at the deployment's
+  `/sysroot`; ucore's container tree has the identical symlink). The
+  existing pipeline step that seeds the deployment `/etc` from
+  `/usr/etc` then makes the container `/etc` the deployment `/etc` —
+  bootc semantics, unchanged code.
+- **Labels are computed before the remap** (on the container paths,
+  kind-aware), so `/usr/etc` carries the `/etc` contexts exactly like
+  the reference repositories (rpm-ostree labels before its rename).
+  The commit root dirmeta gets `root_t` (the reference commit root
+  carries it; the ucore policy has `/ -d root_t`).
+- **`backend.Detect` gains `Repoless`**: a bootc marker
+  (`usr/bin/bootc`, `usr/libexec/bootc`,
+  `usr/lib/bootc/install/…`) without a repository config returns
+  `Repoless`; a repo config still wins (an image with both is
+  repo-backed); plain non-bootc images still error. The repo-less
+  commit is always the synthesized one — a repo-less image can only
+  carry a stale `ostree.commit` label inherited from a base image
+  (ucore carries neither `ostree.commit` nor `ostree.linux`; the
+  kernel is derived from `/usr/lib/modules`).
+- **`ostree.StoreFromSynthRepo`** turns the synthesized repository
+  into an `ObjectStore` view, so reachability, commit selection,
+  xattrs-link attachment and the deployment checkout run unchanged.
+  Content slices are shared, not copied.
+- **`stageSynthRepo`** stages the repository into the sysroot tree
+  straight from memory: writing objects to the host and re-reading
+  them would fail on mode-0000 objects (`/etc/shadow`) under the
+  unprivileged build user. `.file-xattrs-link` objects are not staged
+  (same rule as the repo-backed path); shard directories come from
+  `ensureParents` (0755 root:root, like the reference).
+- **Determinism:** the synthesized commit carries timestamp 0 and
+  sorted children; two builds of the same image produce the same
+  commit checksum (asserted by an always-on test).
+- **Gates (all measured on real data):**
+  1. Always-on synthetic tests (repo-less fixture in
+     `internal/testutil/imagefixtures/repoless.go`): end-to-end ext4
+     and XFS builds plus tree-shape/determinism assertions — the
+     deployment `/etc` equals the container `/etc`, `/run`…`/sys` are
+     empty, the stateroot var carries the container `/var`, SELinux
+     labels carry the trailing NUL, the deployment payload is
+     hardlinked into the staged repository, setuid survives.
+  2. Real ucore (env-gated `UCORE_IMAGE`): **all 46,428 files,
+     11,159 directories and 9,970 symlinks of the flattened container
+     match the built deployment exactly** under the commit-tree
+     semantics — zero mismatches.
+  3. Real ucore `--filesystem=xfs` (env-gated): 30 GiB build,
+     `VerifyXFSImage` clean, `qemu-img check` clean, `xfs_repair -n`
+     clean (in a Fedora container against the extracted root
+     partition).
+  4. In-image ostree gate (the 8c rehearsal, now running the
+     production repo-less path): the image's own ostree `fsck`/`log`/
+     `ls` validate the exact commit the pipeline ships, `/usr/etc`
+     included.
+  5. Regression (env-gated, the TestXAttrDiff precedent):
+     fedora-bootc:45 built with the pre-8d code and with 8d —
+     **93,885 paths identical** (content, xattrs, modes, ownership,
+     symlink targets; only the random rootfs UUID differs, normalized
+     away). The repo-backed path is untouched.
+  6. Boot (QEMU, HVF, arm64): boots to the login prompt with SELinux
+     **enforcing** (`getenforce` inside the guest), `systemctl
+     is-system-running` returns **running** — zero failed units — and
+     the k3s stretch gate is **exceeded**: the node reports
+     `Ready control-plane` (`kubectl get nodes` works inside the
+     guest). The 7 audit denials are all from the image's own
+     `coreos-sshd-gen` generator running in the policy's permissive
+     `systemd_generic_generator_t` domain — none on boot-critical
+     paths, and identical on any install of this image (the 8b oracle
+     proved our labels match the image's own matchpathcon).
+- **The boot found a real upstream interaction, fixed for
+  FCOS-family images.** The first ucore boots reached the login
+  prompt but with 49 failed services: `/var` was read-only. Root
+  cause: ucore ships `coreos-boot-mount-generator` (the Fedora
+  CoreOS boot-partition machinery), and this tool's layout — like
+  `bootc install to-disk` — keeps `/boot` on the root filesystem
+  with no fstab entry. That generator and ostree 2026.x's own
+  `boot_mount_generator` both claim `boot.mount` (systemd runs
+  generators in parallel); the `EEXIST` from ostree's
+  `GLNX_LINK_TMPFILE_NOREPLACE` aborts `ostree-system-generator`
+  before `fstab_generator` runs, so `var.mount` is never generated
+  and `/var` stays the composefs read-only directory (dbus-broker,
+  logind, machined, k3s, ssh-host-keys, random-seed all fail). Two
+  additions, both applied only when the image carries the generator
+  (fedora-bootc and other plain bootc images are unaffected, and
+  their output stays regression-identical):
+  1. an `/etc/fstab` entry for `/boot`
+     (`/sysroot/boot /boot none ro,bind 0 0`) written into the
+     commit's `usr/etc` before labeling — the opt-out ostree's own
+     source documents. It makes the CoreOS generator exit before
+     creating its unit (removing its 90-second `LABEL=boot` device
+     wait), and its bind is the same mount ostree's own boot.mount
+     would create, so the unit the image's `RequiresMountsFor=/boot`
+     consumers pull in mounts successfully (referencing the root
+     device would fail: it is already mounted on /sysroot). No UUID
+     in the entry — the synthesized commit stays deterministic.
+  2. a `var.mount` unit shipped in the deployment
+     (`/usr/lib/systemd/system/var.mount` +
+     `local-fs.target.requires/var.mount`), mirroring the
+     ostree generator's own output. The parallel-generator race
+     makes the generator's boot.mount EEXIST nondeterministic; when
+     the generator survives, its /run unit takes precedence with
+     identical content, and when it aborts, the shipped unit mounts
+     /var anyway. The canonical `loader -> loader.0` symlink layout
+     is kept everywhere (rpm-ostree requires it:
+     `bootc status`/`rpm-ostree` fail with "Not a symbolic link:
+     boot/loader" without it).
+- **Fail-without/pass-with discipline** (verified in a scratch
+  worktree at the pre-8d commit `c575fa4`): `undefined: Repoless`
+  (backend), `undefined: buildRepolessStore` (pipeline), and the
+  compilable subset fails at runtime with the pre-8d "ships no OSTree
+  repository… not supported yet (Phase 8)" error.
+- Bugs caught while wiring: the synthesized-object staging created
+  shard directories twice (`ensureParents` already creates them —
+  "path already exists"); the ucore tree-match test initially
+  compared `/var` against the deployment instead of the stateroot.
+
 ### Phase 8c complete (2026-12-19)
 
 **OSTree object synthesis** — `internal/ostree/synth.go` +
@@ -1131,7 +1270,14 @@ Write the objects the tool so far only reads
   in-image `ostree` binary in a podman container (`ostree
   --repo=... fsck && ls && log`) before any boot is attempted.
 
-#### 8d — Pipeline wiring + real-image gates (1–2 days)
+#### 8d — Pipeline wiring + real-image gates (1–2 days) — COMPLETE 2026-12-19
+
+Done in `internal/backend` (`Repoless`) and `internal/pipeline/repoless.go`;
+see the "Phase 8d complete" progress entry for the measured gates (the
+whole ucore container filesystem matches the deployment; the XFS build
+passes verification; the in-image ostree validates the shipped commit;
+the repo-backed output is regression-identical). The scope below is kept
+for history.
 
 - `backend.Detect` gains a `Repoless` result for bootc images without
   a repository; the pipeline synthesizes the repository (8c) and

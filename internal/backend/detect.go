@@ -23,6 +23,13 @@ const (
 	// filesystem image) ships in the image and the backing files live
 	// in the OSTree repository.
 	Composefs
+	// Repoless is a bootc container image that ships no OSTree
+	// repository (ucore and other layered CoreOS derivatives). The
+	// pipeline synthesizes the repository from the flattened container
+	// filesystem (Phase 8): 8a flatten, 8b SELinux labeling from the
+	// image's own policy, 8c object synthesis, then the unchanged
+	// repo-backed pipeline.
+	Repoless
 )
 
 func (b Backend) String() string {
@@ -31,6 +38,8 @@ func (b Backend) String() string {
 		return "ostree"
 	case Composefs:
 		return "composefs"
+	case Repoless:
+		return "repoless"
 	default:
 		return fmt.Sprintf("backend(%d)", int(b))
 	}
@@ -79,8 +88,10 @@ func isBootcMarker(name string) bool {
 //   - any composefs artifact entry → composefs (requires a repo config
 //     to also be present; the repository is the backing store)
 //   - an ostree repo config entry → OSTree
-//   - otherwise → error (not a bootc/ostree image; a bootc image
-//     without a repository gets its own actionable message)
+//   - a bootc marker without a repository → Repoless (Phase 8: the
+//     repository is synthesized from the flattened container
+//     filesystem)
+//   - otherwise → error (not a bootc/ostree image)
 func Detect(layerPaths []string) (Backend, error) {
 	foundConfig := false
 	foundComposefs := false
@@ -153,10 +164,7 @@ func Detect(layerPaths []string) (Backend, error) {
 	case foundConfig:
 		return OSTree, nil
 	case foundBootc:
-		return 0, fmt.Errorf("the image is a bootc container image but ships no OSTree repository (no sysroot/ostree/repo/config in any layer). " +
-			"This tool builds the disk from the OSTree repository carried inside the image; images that do not ship one " +
-			"(for example ucore and other layered CoreOS derivatives) are not supported yet (Phase 8, see docs/plan-portable-offline.md). " +
-			"Use an image that keeps its repository (for example quay.io/fedora/fedora-bootc)")
+		return Repoless, nil
 	default:
 		return 0, fmt.Errorf("not an OSTree/bootc image: no repository config found in layers")
 	}
