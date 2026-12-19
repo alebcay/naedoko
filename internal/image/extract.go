@@ -19,8 +19,11 @@ import (
 type Extraction struct {
 	dir            string
 	LayerPaths     []string
-	ConfigJSON     []byte // image config (labels, ostree commit, ...)
+	ConfigJSON     []byte // image config (labels, created, ostree commit, ...)
 	ManifestSHA256 string // sha256 of the manifest json/blob
+	CanonicalRef   string // registry-style ref the deployment origin tracks (RepoTags or the input ref)
+	ManifestJSON   []byte // the OCI manifest bytes (real for OCI layouts; reconstructed for docker-save inputs)
+	ManifestDigest string // "sha256:<hex>" of ManifestJSON; the synthesized commit carries it as ostree.manifest-digest
 }
 
 // stashImageConfig records the image config JSON and the manifest sha256
@@ -34,6 +37,89 @@ func stashImageConfig(e *Extraction, manifestPath, configPath string) {
 	if cdata, err := os.ReadFile(configPath); err == nil {
 		e.ConfigJSON = cdata
 	}
+}
+
+// stashManifest records the OCI manifest bytes the synthesized commit
+// carries as ostree.manifest, with their digest
+// (ostree.manifest-digest). bootc status requires both keys (ostree-rs-ext
+// container/store.rs manifest_data_from_commitmeta).
+func stashManifest(e *Extraction, manifestBytes []byte) {
+	e.ManifestJSON = manifestBytes
+	sum := sha256.Sum256(manifestBytes)
+	e.ManifestDigest = "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// dockerSaveManifestJSON reconstructs an OCI manifest for a docker-save
+// image. A docker-save archive stores the config blob and the
+// (uncompressed) layer tars but NOT the OCI manifest blob, so one is
+// built from the digests and sizes of what is there — deterministic and
+// internally consistent, though not byte-identical to the original
+// registry manifest. OCI layout inputs keep their real manifest instead.
+func dockerSaveManifestJSON(configPath string, layers []string) ([]byte, error) {
+	cdata, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil, fmt.Errorf("read image config: %w", err)
+	}
+	type descriptor struct {
+		MediaType string `json:"mediaType"`
+		Digest    string `json:"digest"`
+		Size      int64  `json:"size"`
+	}
+	csum := sha256.Sum256(cdata)
+	m := struct {
+		SchemaVersion int          `json:"schemaVersion"`
+		MediaType     string       `json:"mediaType"`
+		Config        descriptor   `json:"config"`
+		Layers        []descriptor `json:"layers"`
+	}{
+		SchemaVersion: 2,
+		MediaType:     "application/vnd.docker.distribution.manifest.v2+json",
+		Config: descriptor{
+			MediaType: "application/vnd.docker.container.image.v1+json",
+			Digest:    "sha256:" + hex.EncodeToString(csum[:]),
+			Size:      int64(len(cdata)),
+		},
+	}
+	for _, l := range layers {
+		h, size, err := hashFile(l)
+		if err != nil {
+			return nil, fmt.Errorf("hash layer %s: %w", l, err)
+		}
+		m.Layers = append(m.Layers, descriptor{
+			MediaType: "application/vnd.docker.image.rootfs.diff.tar",
+			Digest:    "sha256:" + h,
+			Size:      size,
+		})
+	}
+	return json.Marshal(m)
+}
+
+func hashFile(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+// canonicalRefFromRepoTags picks the registry-style reference the
+// deployment origin should track. podman/docker save write every name the
+// image has as RepoTags; the first is the natural one. A missing tag is a
+// hard error: the origin must hold a serialized OstreeImageReference
+// (ostree-unverified-registry:<ref>), and bootc status/upgrade fail with
+// "Missing ':'" on anything else — failing the build loudly beats
+// shipping an unmanageable disk.
+func canonicalRefFromRepoTags(tags []string, source string) (string, error) {
+	if len(tags) == 0 || tags[0] == "" || tags[0] == "<none>:<none>" {
+		return "", fmt.Errorf("image %s carries no repository tag; pass the image by reference (e.g. localhost/ucore:latest) or tag it before saving", source)
+	}
+	return tags[0], nil
 }
 
 func (e *Extraction) Close() {
@@ -84,8 +170,17 @@ func resolveDockerSaveDir(dir string) (*Extraction, error) {
 	if err != nil {
 		return nil, fmt.Errorf("not a docker-save directory (%s): %w", dir, err)
 	}
-	e := &Extraction{LayerPaths: m.Layers}
+	ref, err := canonicalRefFromRepoTags(m.RepoTags, dir)
+	if err != nil {
+		return nil, err
+	}
+	manifestBytes, err := dockerSaveManifestJSON(m.Config, m.Layers)
+	if err != nil {
+		return nil, err
+	}
+	e := &Extraction{LayerPaths: m.Layers, CanonicalRef: ref}
 	stashImageConfig(e, manifestPath, m.Config)
+	stashManifest(e, manifestBytes)
 	return e, nil
 }
 
@@ -123,7 +218,20 @@ func resolveArchive(archivePath string) (*Extraction, error) {
 		os.RemoveAll(tmpDir)
 		return nil, err
 	}
-	return &Extraction{dir: tmpDir, LayerPaths: m.Layers}, nil
+	ref, err := canonicalRefFromRepoTags(m.RepoTags, archivePath)
+	if err != nil {
+		os.RemoveAll(tmpDir)
+		return nil, err
+	}
+	manifestBytes, err := dockerSaveManifestJSON(m.Config, m.Layers)
+	if err != nil {
+		os.RemoveAll(tmpDir)
+		return nil, err
+	}
+	e := &Extraction{dir: tmpDir, LayerPaths: m.Layers, CanonicalRef: ref}
+	stashImageConfig(e, manifestPath, m.Config)
+	stashManifest(e, manifestBytes)
+	return e, nil
 }
 
 // resolveViaContainerTool saves an image with podman or docker and extracts it.
@@ -170,12 +278,21 @@ func resolveViaContainerTool(imageRef string) (*Extraction, error) {
 		return nil, fmt.Errorf("extract saved image: %w", err)
 	}
 	os.Remove(target) // not needed anymore; layers are extracted on disk
-	m, err := ParseManifest(filepath.Join(imageDir, "manifest.json"))
+	manifestPath := filepath.Join(imageDir, "manifest.json")
+	m, err := ParseManifest(manifestPath)
 	if err != nil {
 		os.RemoveAll(tmpDir)
 		return nil, err
 	}
-	return &Extraction{dir: tmpDir, LayerPaths: m.Layers}, nil
+	manifestBytes, err := dockerSaveManifestJSON(m.Config, m.Layers)
+	if err != nil {
+		os.RemoveAll(tmpDir)
+		return nil, err
+	}
+	e := &Extraction{dir: tmpDir, LayerPaths: m.Layers, CanonicalRef: imageRef}
+	stashImageConfig(e, manifestPath, m.Config)
+	stashManifest(e, manifestBytes)
+	return e, nil
 }
 
 // resolveOCILayout materializes the layers of an OCI layout directory as tar files.
@@ -191,7 +308,8 @@ func resolveOCILayout(layoutDir string) (*Extraction, error) {
 	}
 	var index struct {
 		Manifests []struct {
-			Digest string `json:"digest"`
+			Digest      string            `json:"digest"`
+			Annotations map[string]string `json:"annotations"`
 		} `json:"manifests"`
 	}
 	if err := json.Unmarshal(indexData, &index); err != nil {
@@ -199,6 +317,13 @@ func resolveOCILayout(layoutDir string) (*Extraction, error) {
 	}
 	if len(index.Manifests) == 0 {
 		return nil, fmt.Errorf("index.json has no manifests")
+	}
+	ref := ""
+	if a := index.Manifests[0].Annotations; a != nil {
+		ref = a["org.opencontainers.image.ref.name"]
+	}
+	if ref == "" {
+		return nil, fmt.Errorf("OCI layout %s carries no org.opencontainers.image.ref.name annotation; the deployment origin needs a registry reference (pass the image by reference instead)", layoutDir)
 	}
 
 	blobPath := func(digest string) (string, error) {
@@ -251,9 +376,10 @@ func resolveOCILayout(layoutDir string) (*Extraction, error) {
 		}
 		layers = append(layers, dst)
 	}
-	e := &Extraction{dir: tmpDir, LayerPaths: layers}
+	e := &Extraction{dir: tmpDir, LayerPaths: layers, CanonicalRef: ref}
 	sum := sha256.Sum256(manifestData)
 	e.ManifestSHA256 = hex.EncodeToString(sum[:])
+	stashManifest(e, manifestData)
 	if cfgBlob, err := blobPath(manifest.Config.Digest); err == nil {
 		if cdata, err := os.ReadFile(cfgBlob); err == nil {
 			e.ConfigJSON = cdata

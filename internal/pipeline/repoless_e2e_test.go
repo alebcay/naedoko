@@ -17,6 +17,9 @@ package pipeline
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -27,6 +30,7 @@ import (
 	"github.com/bootc-qcow2-builder/internal/containerfs"
 	"github.com/bootc-qcow2-builder/internal/disk"
 	"github.com/bootc-qcow2-builder/internal/image"
+	"github.com/bootc-qcow2-builder/internal/ostree"
 	"github.com/bootc-qcow2-builder/internal/stage"
 )
 
@@ -95,6 +99,77 @@ func TestRepolessUCoreTreeMatchesContainer(t *testing.T) {
 	commit := meta.Commit
 	deploy := "/ostree/deploy/default/deploy/" + commit + ".0"
 	t.Logf("synthesized commit %s, kernel %s, %d tree entries", commit, meta.Kernel, tree.Len())
+
+	// The deployment origin carries the canonical image reference in the
+	// form bootc parses (ostree-unverified-registry:<ref>, from the
+	// archive's RepoTags — never the build-time input path), and the
+	// synthesized commit carries the management-plane metadata: a
+	// nonzero timestamp and the version label, both from the image
+	// config, plus ostree.bootable.
+	if e.CanonicalRef != "localhost/ucore:latest" {
+		t.Errorf("ResolveImage CanonicalRef = %q, want localhost/ucore:latest", e.CanonicalRef)
+	}
+	originN, ok := tree.Node(deploy + ".origin")
+	if !ok || originN.Type != stage.TypeFile {
+		t.Fatalf(".origin missing from the deployment")
+	}
+	if want := "container-image-reference=ostree-unverified-registry:" + e.CanonicalRef; !strings.Contains(string(originN.Content), want) {
+		t.Errorf(".origin = %q, want %s", string(originN.Content), want)
+	}
+	commitN, ok := tree.Node("/ostree/repo/objects/" + commit[:2] + "/" + commit[2:] + ".commit")
+	if !ok || commitN.Type != stage.TypeFile {
+		t.Fatalf("commit object missing from the staged repository")
+	}
+	parsedCommit, err := ostree.ParseCommitReal(commitN.Content)
+	if err != nil {
+		t.Fatalf("ParseCommitReal: %v", err)
+	}
+	if parsedCommit.Timestamp.Unix() <= 0 {
+		t.Errorf("commit timestamp = %d, want a nonzero image-config time", parsedCommit.Timestamp.Unix())
+	}
+	wantVersion := offlineConfigLabels(e.ConfigJSON)["org.opencontainers.image.version"]
+	if v, ok := parsedCommit.Metadata["version"]; !ok || v.Inner == nil || v.Inner.Str != wantVersion {
+		t.Errorf("commit metadata version = %+v, want %q", parsedCommit.Metadata["version"], wantVersion)
+	}
+	if b, ok := parsedCommit.Metadata["ostree.bootable"]; !ok || b.Inner == nil || !b.Inner.Bool {
+		t.Errorf("commit metadata ostree.bootable = %+v, want true", parsedCommit.Metadata["ostree.bootable"])
+	}
+	// bootc status requires ostree.manifest-digest + ostree.manifest
+	// (a parseable OCI manifest) and ostree-rs-ext also stamps the full
+	// image config on real merge commits. The digest must match the
+	// manifest bytes.
+	if v, ok := parsedCommit.Metadata["ostree.manifest-digest"]; !ok || v.Inner == nil {
+		t.Errorf("commit metadata ostree.manifest-digest missing")
+	} else {
+		if v.Inner.Str == "" || !strings.HasPrefix(v.Inner.Str, "sha256:") {
+			t.Errorf("commit metadata ostree.manifest-digest = %q, want sha256:<hex>", v.Inner.Str)
+		}
+		if m, ok := parsedCommit.Metadata["ostree.manifest"]; !ok || m.Inner == nil {
+			t.Errorf("commit metadata ostree.manifest missing")
+		} else {
+			sum := sha256.Sum256([]byte(m.Inner.Str))
+			if want := "sha256:" + hex.EncodeToString(sum[:]); v.Inner.Str != want {
+				t.Errorf("ostree.manifest-digest = %s, want the digest of ostree.manifest (%s)", v.Inner.Str, want)
+			}
+			var mf struct {
+				Config struct {
+					Digest string `json:"digest"`
+				} `json:"config"`
+				Layers []struct {
+					Digest string `json:"digest"`
+				} `json:"layers"`
+			}
+			if err := json.Unmarshal([]byte(m.Inner.Str), &mf); err != nil {
+				t.Errorf("ostree.manifest is not valid JSON: %v", err)
+			}
+			if len(mf.Layers) == 0 {
+				t.Error("ostree.manifest has no layers")
+			}
+		}
+	}
+	if v, ok := parsedCommit.Metadata["ostree.container.image-config"]; !ok || v.Inner == nil || v.Inner.Str != string(e.ConfigJSON) {
+		t.Errorf("commit metadata ostree.container.image-config = %+v, want the image config JSON", parsedCommit.Metadata["ostree.container.image-config"])
+	}
 
 	mismatch := func(format string, args ...interface{}) {
 		t.Errorf(format, args...)

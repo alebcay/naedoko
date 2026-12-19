@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/bootc-qcow2-builder/internal/testutil/imagefixtures"
@@ -61,7 +62,10 @@ func TestResolveImageExtractedDir(t *testing.T) {
 	dir := t.TempDir()
 	layer := []byte("not really a tar, but ParseManifest does not check")
 	if err := os.WriteFile(filepath.Join(dir, "manifest.json"),
-		[]byte(`[{"Config":"config.json","RepoTags":[],"Layers":["layer1.tar"]}]`), 0o644); err != nil {
+		[]byte(`[{"Config":"config.json","RepoTags":["dir-image:tag"],"Layers":["layer1.tar"]}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "layer1.tar"), layer, 0o644); err != nil {
@@ -78,6 +82,58 @@ func TestResolveImageExtractedDir(t *testing.T) {
 	}
 	if !filepath.IsAbs(ext.LayerPaths[0]) {
 		t.Errorf("layer path %q is not absolute", ext.LayerPaths[0])
+	}
+	if ext.CanonicalRef != "dir-image:tag" {
+		t.Errorf("CanonicalRef = %q, want dir-image:tag", ext.CanonicalRef)
+	}
+}
+
+// TestResolveImageArchiveCanonicalRef: a docker-save archive (the most
+// common input form) yields the canonical registry reference from its
+// RepoTags and stashes the image config JSON, which the pipeline needs
+// for the commit timestamp and version metadata.
+func TestResolveImageArchiveCanonicalRef(t *testing.T) {
+	dir := t.TempDir()
+	entries := map[string][]byte{
+		"manifest.json": []byte(`[{"Config":"config.json","RepoTags":["archive-image:tag"],"Layers":["layer1.tar"]}]`),
+		"config.json":   []byte(`{"created":"2026-12-19T05:18:17.6078647Z"}`),
+		"layer1.tar":    []byte("not really a tar, but ParseManifest does not check"),
+	}
+	archive := filepath.Join(dir, "image.tar")
+	if err := os.WriteFile(archive, tarOf(t, entries).Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ext, err := ResolveImage(archive)
+	if err != nil {
+		t.Fatalf("ResolveImage() error = %v", err)
+	}
+	defer ext.Close()
+	if ext.CanonicalRef != "archive-image:tag" {
+		t.Errorf("CanonicalRef = %q, want archive-image:tag", ext.CanonicalRef)
+	}
+	if len(ext.ConfigJSON) == 0 {
+		t.Error("ConfigJSON is empty; the archive's config must be stashed")
+	}
+}
+
+// TestResolveImageNoRepoTag: an image without a repository tag fails the
+// build loudly. The deployment origin must hold a parseable
+// OstreeImageReference (bootc status/upgrade fail with "Missing ':'"
+// otherwise), so shipping an unmanageable disk silently is worse.
+func TestResolveImageNoRepoTag(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"),
+		[]byte(`[{"Config":"config.json","RepoTags":null,"Layers":["layer1.tar"]}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "layer1.tar"), []byte("layer"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveImage(dir); err == nil {
+		t.Fatal("ResolveImage() succeeded for an image without RepoTags, want error")
+	} else if !strings.Contains(err.Error(), "no repository tag") {
+		t.Errorf("error = %v, want it to mention the missing repository tag", err)
 	}
 }
 

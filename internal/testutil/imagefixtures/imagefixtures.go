@@ -171,9 +171,10 @@ func WriteOCILayoutWithConfig(t *testing.T, dir string, layer []byte, config []b
 		"schemaVersion": 2,
 		"manifests": []map[string]interface{}{
 			{
-				"mediaType": "application/vnd.oci.image.manifest.v1+json",
-				"digest":    "sha256:" + hex.EncodeToString(manifestDigest[:]),
-				"size":      len(manifestJSON),
+				"mediaType":   "application/vnd.oci.image.manifest.v1+json",
+				"digest":      "sha256:" + hex.EncodeToString(manifestDigest[:]),
+				"size":        len(manifestJSON),
+				"annotations": map[string]string{"org.opencontainers.image.ref.name": "synthetic-oci:latest"},
 			},
 		},
 	}

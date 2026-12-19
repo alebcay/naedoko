@@ -44,7 +44,7 @@ func TestSynthesizedRepoPassesInImageOstree(t *testing.T) {
 	}
 	defer e.Close()
 	logf := func(format string, args ...interface{}) { t.Logf(format, args...) }
-	repo, _, err := buildRepolessStore(e.LayerPaths, logf)
+	repo, _, err := buildRepolessStore(e.LayerPaths, repolessCommitInfo(e.ConfigJSON, e.ManifestJSON, offlineConfigLabels(e.ConfigJSON)), logf)
 	if err != nil {
 		t.Fatalf("buildRepolessStore: %v", err)
 	}

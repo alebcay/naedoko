@@ -194,6 +194,10 @@ func TestOfflineBuildSyntheticImage(t *testing.T) {
 	if meta["kernel"] != kver {
 		t.Errorf("aleph kernel = %v, want %s", meta["kernel"], kver)
 	}
+	if meta["image"] != "synthetic:latest" || meta["target-image"] != "synthetic:latest" {
+		t.Errorf("aleph image fields = %v/%v, want synthetic:latest (the canonical ref)",
+			meta["image"], meta["target-image"])
+	}
 
 	// OSTree boot symlinks.
 	link := func(path string) string {
@@ -224,11 +228,15 @@ func TestOfflineBuildSyntheticImage(t *testing.T) {
 		t.Errorf("repo config = %q", config)
 	}
 
-	// The origin file records the source image reference.
+	// The origin file records the source image reference, in the
+	// ostree-container form bootc parses (ostree-rs-ext
+	// container/deploy.rs ORIGIN_CONTAINER:
+	// ostree-unverified-registry:<registry ref>). The ref comes from the
+	// archive's RepoTags, never the build-time input path.
 	originPath := deployPrefix + ".origin"
 	origin := readFile(originPath)
-	if !bytes.Contains(origin, []byte("container-image-reference="+imgDir)) {
-		t.Errorf("origin = %q, want container-image-reference=%s", origin, imgDir)
+	if want := "container-image-reference=ostree-unverified-registry:synthetic:latest"; !bytes.Contains(origin, []byte(want)) {
+		t.Errorf("origin = %q, want %s", origin, want)
 	}
 
 	// Deployment file ownership: bash is 4755 root:root in the fixture.

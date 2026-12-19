@@ -44,7 +44,7 @@ var repolessExcludedToplevels = []string{"run", "tmp", "proc", "sys", "dev"}
 // the OSTree objects (8c) and return the repository both as the
 // synthesized form (for staging) and as an ObjectStore (for the
 // unchanged checkout/reachability/xattrs code paths).
-func buildRepolessStore(layers []string, logf func(string, ...interface{})) (*ostree.SynthRepo, *ostree.ObjectStore, error) {
+func buildRepolessStore(layers []string, cm repolessCommitMeta, logf func(string, ...interface{})) (*ostree.SynthRepo, *ostree.ObjectStore, error) {
 	flat, stats, err := containerfs.FlattenWithStats(layers)
 	if err != nil {
 		return nil, nil, fmt.Errorf("flatten container filesystem: %w", err)
@@ -62,9 +62,47 @@ func buildRepolessStore(layers []string, logf func(string, ...interface{})) (*os
 		return nil, nil, err
 	}
 
+	// Commit metadata mirroring what real bootc commits carry. The
+	// timestamp must be nonzero: rpmostreed-deployment-utils.cxx only
+	// exposes the "timestamp" key when ostree_commit_get_timestamp()
+	// > 0, and rpm-ostree status aborts on its absence. The
+	// manifest-digest and image-config keys are what ostree-rs-ext
+	// stamps on merge commits; bootc status fails with
+	// "Missing ostree.manifest-digest metadata on merge commit"
+	// without the digest.
+	metadata := make([]ostree.SynthMetaEntry, 0, 4)
+	if cm.Version != "" {
+		metadata = append(metadata, ostree.SynthMetaEntry{
+			Key:   "version",
+			Value: ostree.SynthMetaValue{Type: "s", Str: cm.Version},
+		})
+	}
+	metadata = append(metadata, ostree.SynthMetaEntry{
+		Key:   "ostree.bootable",
+		Value: ostree.SynthMetaValue{Type: "b", Bool: true},
+	})
+	if cm.ManifestDigest != "" {
+		metadata = append(metadata, ostree.SynthMetaEntry{
+			Key:   "ostree.manifest-digest",
+			Value: ostree.SynthMetaValue{Type: "s", Str: cm.ManifestDigest},
+		})
+	}
+	if cm.ManifestJSON != "" {
+		metadata = append(metadata, ostree.SynthMetaEntry{
+			Key:   "ostree.manifest",
+			Value: ostree.SynthMetaValue{Type: "s", Str: cm.ManifestJSON},
+		})
+	}
+	if cm.ImageConfig != "" {
+		metadata = append(metadata, ostree.SynthMetaEntry{
+			Key:   "ostree.container.image-config",
+			Value: ostree.SynthMetaValue{Type: "s", Str: cm.ImageConfig},
+		})
+	}
 	repo, err := ostree.SynthesizeRepo(flat, ostree.SynthOptions{
 		Subject:   "bootc-qcow2-builder synthesized deployment",
-		Timestamp: 0,
+		Timestamp: cm.Timestamp,
+		Metadata:  metadata,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("synthesize OSTree repository: %w", err)

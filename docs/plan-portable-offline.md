@@ -5,6 +5,77 @@ authoritative plan; change it here, not in PR descriptions.
 
 ## Progress log
 
+### Phase 8e complete — the management plane works on built disks (2026-12-19)
+
+The verification entry below found two defects; fixing them uncovered
+the full chain of what bootc and rpm-ostree require from a deployment
+and its commit. Every requirement is traced to upstream source
+(ostree-rs-ext `container/deploy.rs` and `container/store.rs`,
+rpm-ostree `rpmostreed-deployment-utils.cxx`, the `refescape` encoding)
+and synthesized, tests first. Verified live as root on the built ucore
+disk:
+
+- `bootc status`: **works** — `Booted image: localhost/ucore:latest`,
+  `Digest: sha256:2b68c3d9…`, `Version: 45.20261201.3.2`. No errors.
+- `bootc upgrade --check`: parses everything and reaches the actual
+  registry fetch; it fails only because `localhost/ucore:latest` has
+  no registry behind it (the guest's own traefik answers on :443). The
+  local-image query path is fully wired — a real registry ref would
+  proceed.
+- `rpm-ostree status`: prints the complete deployment —
+  `ostree-unverified-registry:localhost/ucore:latest`, the digest, the
+  version and the commit timestamp. No abort, no "(error fetching
+  image metadata)".
+- `ostree admin status`: version shown; the origin prints as
+  `<unknown origin type>`, exactly what real bootc systems print for
+  container-origin deployments (libostree reads the refspec key, which
+  ostree-rs-ext deliberately does not write).
+- Health unchanged: zero failed units, `running`, the shipped
+  var.mount unit, the read-only /boot bind.
+
+What the fix adds:
+
+1. **Origin refspec** (both paths): the origin holds
+   `container-image-reference=ostree-unverified-registry:<ref>` — the
+   exact single-key form ostree-rs-ext `container/deploy.rs` writes.
+   The ref comes from the input (registry-like input) or the archive's
+   `RepoTags` (docker-save) / `org.opencontainers.image.ref.name` (OCI
+   layouts); a missing tag fails the build with guidance.
+   fedora-bootc:45 now stamps `quay.io/fedora/fedora-bootc:45` —
+   byte-identical to BIB's origin.
+2. **Commit metadata** (repo-less): a nonzero deterministic timestamp
+   (the image config's `created`, 2000-01-01 fallback), the `version`
+   label, `ostree.bootable`, and the ostree-rs-ext merge-commit trio
+   `ostree.manifest-digest` / `ostree.manifest` /
+   `ostree.container.image-config`. For docker-save inputs the
+   manifest is the tool's deterministic reconstruction (config + layer
+   digests; a docker-archive does not carry the OCI manifest blob), so
+   the digest is self-consistent rather than the original registry
+   digest; OCI layouts keep their real manifest. Caveat recorded: for
+   docker-save inputs `bootc upgrade` against a real registry will see
+   a digest mismatch and treat the deployed image as outdated —
+   acceptable next to a disk where the management plane does not run
+   at all, and unavoidable without the original manifest bytes.
+3. **Container-store refs** (repo-less):
+   `ostree/container/blob/<first layer digest>` and
+   `ostree/container/image/docker://<ref>` (exact refescape encoding)
+   both point at the synthesized commit — `query_image_commit`
+   requires the first to resolve, `query_image` uses the second.
+4. Docker-save archive inputs now stash the image config JSON like
+   directory inputs always did, so `.bootc-aleph.json` carries the
+   real digest and label set.
+
+Gates: behavioral red captured before each step (origin = raw input
+path; commit timestamp 0; metadata `<nil>`; the live boot errors
+walking the chain "Missing ':'" → "Missing ostree.manifest-digest" →
+"Failed to find ostree.manifest metadata key"); all always-on tests
+green; the ucore tree-match + XFS build gates pass with
+origin/metadata/ref assertions added; the image's own ostree fsck
+validates each new commit; the fedora-bootc:45 regression baseline
+re-blessed once (exactly two intended diffs: `.origin` and
+`.bootc-aleph.json`; 93,883 other paths identical) and green through
+the repo-less-only follow-ups.
+
 ### Phase 8d verification follow-up: the management plane as root (2026-12-19)
 
 One more QEMU boot of the same built ucore disk ran the root-level

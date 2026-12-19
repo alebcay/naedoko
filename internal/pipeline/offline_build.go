@@ -23,6 +23,8 @@ package pipeline
 import (
 	"archive/tar"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -30,6 +32,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/bootc-qcow2-builder/internal/backend"
 	"github.com/bootc-qcow2-builder/internal/composefs"
@@ -96,7 +99,7 @@ func RunOfflineBootableFS(imageRef, outputPath string, diskGiB int64, filesystem
 	logf("root filesystem UUID %s", rootfsUUID)
 
 	// 3. Build the sysroot tree entirely in memory.
-	tree, meta, err := buildOfflineTreeFromLayers(ext.LayerPaths, ext.ConfigJSON, ext.ManifestSHA256, imageRef, rootfsUUID, verbose, w)
+	tree, meta, err := buildOfflineTreeFromLayers(ext.LayerPaths, ext.ConfigJSON, ext.ManifestJSON, ext.ManifestSHA256, ext.CanonicalRef, rootfsUUID, verbose, w)
 	if err != nil {
 		return err
 	}
@@ -155,7 +158,7 @@ func buildOfflineTree(imageRef string, verbose bool, w io.Writer) (*stage.Tree, 
 	if err != nil {
 		return nil, nil, err
 	}
-	return buildOfflineTreeFromLayers(ext.LayerPaths, ext.ConfigJSON, ext.ManifestSHA256, imageRef, rootfsUUID, verbose, w)
+	return buildOfflineTreeFromLayers(ext.LayerPaths, ext.ConfigJSON, ext.ManifestJSON, ext.ManifestSHA256, ext.CanonicalRef, rootfsUUID, verbose, w)
 }
 
 // buildOfflineBootableImage is the worker-style entry point used by the
@@ -191,7 +194,68 @@ func offlineConfigLabels(configJSON []byte) map[string]string {
 	return cfg.Config.Labels
 }
 
-func buildOfflineTreeFromLayers(layers []string, configJSON []byte, manifestSHA256, imageRef, rootfsUUID string, verbose bool, w io.Writer) (*stage.Tree, *offlineImageMeta, error) {
+// ostreeImageRefPrefix is the signature-verification prefix of the
+// serialized OstreeImageReference written to the deployment origin.
+// ostree-rs-ext container/deploy.rs writes exactly one origin key
+// (container-image-reference) holding that value; bootc parses it as
+// transport:ref and fails with "Missing ':'" on a bare path. The
+// unverified-registry form is what bootc install and
+// bootc-image-builder stamp when no signature verification is
+// configured.
+const ostreeImageRefPrefix = "ostree-unverified-registry:"
+
+// repolessCommitMeta carries the deterministic commit metadata derived
+// from the image config and manifest. Real bootc commits have all of it,
+// and the management plane needs it: rpmostreed-deployment-utils.cxx only
+// exposes the "timestamp" key when ostree_commit_get_timestamp() > 0
+// (rpm-ostree status aborts on its absence) and copies the "version"
+// key into every deployment it prints. ostree.manifest-digest,
+// ostree.manifest and ostree.container.image-config are what
+// ostree-rs-ext stamps on every merge commit; bootc status fails
+// without them ("Reading manifest data from commit").
+type repolessCommitMeta struct {
+	Timestamp      uint64
+	Version        string
+	ManifestDigest string // "sha256:<hex>" of ManifestJSON
+	ManifestJSON   string // the OCI manifest as JSON text
+	ImageConfig    string // the image config as JSON text
+}
+
+// repolessCommitFallbackTimestamp is the commit timestamp when the image
+// config carries no created time: 2000-01-01T00:00:00Z. Deterministic
+// and clearly not wall-clock.
+const repolessCommitFallbackTimestamp = 946684800
+
+// repolessCommitInfo derives the synthesized commit's metadata from the
+// image config and manifest: the created timestamp, the version label,
+// the manifest digest and manifest/config JSON. For docker-save
+// archives the manifest is the tool's deterministic reconstruction
+// (the OCI manifest blob is not stored in a docker-archive); OCI layout
+// inputs carry their real manifest.
+func repolessCommitInfo(configJSON, manifestJSON []byte, labels map[string]string) repolessCommitMeta {
+	meta := repolessCommitMeta{
+		Timestamp:    repolessCommitFallbackTimestamp,
+		ImageConfig:  string(configJSON),
+		ManifestJSON: string(manifestJSON),
+	}
+	var cfg struct {
+		Created string `json:"created"`
+	}
+	if len(configJSON) > 0 {
+		_ = json.Unmarshal(configJSON, &cfg)
+	}
+	if created, err := time.Parse(time.RFC3339, cfg.Created); err == nil {
+		meta.Timestamp = uint64(created.Unix())
+	}
+	meta.Version = labels["org.opencontainers.image.version"]
+	if len(manifestJSON) > 0 {
+		sum := sha256.Sum256(manifestJSON)
+		meta.ManifestDigest = "sha256:" + hex.EncodeToString(sum[:])
+	}
+	return meta
+}
+
+func buildOfflineTreeFromLayers(layers []string, configJSON, manifestJSON []byte, manifestSHA256, canonicalRef, rootfsUUID string, verbose bool, w io.Writer) (*stage.Tree, *offlineImageMeta, error) {
 	logf := func(format string, args ...interface{}) {
 		if verbose {
 			fmt.Fprintf(w, format+"\n", args...)
@@ -216,7 +280,7 @@ func buildOfflineTreeFromLayers(layers []string, configJSON []byte, manifestSHA2
 	var store *ostree.ObjectStore
 	var synth *ostree.SynthRepo
 	if be == backend.Repoless {
-		synth, store, err = buildRepolessStore(layers, logf)
+		synth, store, err = buildRepolessStore(layers, repolessCommitInfo(configJSON, manifestJSON, labels), logf)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -377,14 +441,54 @@ func buildOfflineTreeFromLayers(layers []string, configJSON []byte, manifestSHA2
 		return nil, nil, err
 	}
 
-	// 11. .origin file for the deployment.
-	origin := fmt.Sprintf("[origin]\ncontainer-image-reference=%s\n", imageRef)
+	// 10b. Container-store refs (repo-less images only; repo-backed
+	// images ship their own). bootc status resolves the booted
+	// deployment's image state through ostree-rs-ext
+	// query_image_commit, which requires the manifest's first layer to
+	// resolve to a commit under ostree/container/blob/; query_image
+	// looks the image up under ostree/container/image/ (the
+	// ImageReference display form is docker://<ref>). Both refs point
+	// at the synthesized commit: it is the full merged tree, which is
+	// what a deployment needs.
+	if synth != nil {
+		var mf struct {
+			Layers []struct {
+				Digest string `json:"digest"`
+			} `json:"layers"`
+		}
+		if err := json.Unmarshal(manifestJSON, &mf); err != nil {
+			return nil, nil, fmt.Errorf("parse reconstructed manifest: %w", err)
+		}
+		if len(mf.Layers) > 0 {
+			ref, err := escapeForRef(mf.Layers[0].Digest)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := tree.AddFile("/ostree/repo/refs/heads/ostree/container/blob/"+ref, []byte(commit+"\n"), 0o644, 0, 0, nil, ""); err != nil {
+				return nil, nil, err
+			}
+		}
+		ref, err := escapeForRef("docker://" + canonicalRef)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := tree.AddFile("/ostree/repo/refs/heads/ostree/container/image/"+ref, []byte(commit+"\n"), 0o644, 0, 0, nil, ""); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	// 11. .origin file for the deployment: the serialized
+	// OstreeImageReference (ostree-rs-ext container/deploy.rs
+	// ORIGIN_CONTAINER — exactly that one key). bootc status/upgrade
+	// parse the value as transport:ref; a bare path fails with
+	// "Missing ':'" (the Phase 8d verification finding).
+	origin := fmt.Sprintf("[origin]\ncontainer-image-reference=%s\n", ostreeImageRefPrefix+canonicalRef)
 	if err := tree.AddFile(commitPrefix+".origin", []byte(origin), 0o644, 0, 0, nil, ""); err != nil {
 		return nil, nil, err
 	}
 
 	// 12. .bootc-aleph.json.
-	if err := writeAlephJSONTree(tree, manifestSHA256, imageRef, kver, labels); err != nil {
+	if err := writeAlephJSONTree(tree, manifestSHA256, canonicalRef, kver, labels); err != nil {
 		return nil, nil, fmt.Errorf("write .bootc-aleph.json: %w", err)
 	}
 

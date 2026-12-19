@@ -260,11 +260,12 @@ func RenderDockerSaveImage(t *testing.T, dir string, layer []byte, config []byte
 }
 
 // ConfigJSONForLabels builds the docker config JSON with labels, as docker
-// save would produce.
+// save would produce. The created timestamp is fixed so that builds stay
+// deterministic: the synthesized commit timestamp comes from it.
 func ConfigJSONForLabels(labels map[string]string) []byte {
 	q := `"`
 	var b strings.Builder
-	b.WriteString(`{"architecture":"arm64","os":"linux","config":{"Labels":{`)
+	b.WriteString(`{"created":"2026-12-19T00:00:00Z","architecture":"arm64","os":"linux","config":{"Labels":{`)
 	first := true
 	for k, v := range labels {
 		if !first {

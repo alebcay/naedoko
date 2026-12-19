@@ -20,11 +20,15 @@ package pipeline
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/diskfs/go-diskfs/backend"
 	"github.com/diskfs/go-diskfs/filesystem/ext4"
@@ -443,9 +447,108 @@ func TestRepolessTreeShapeAndSemantics(t *testing.T) {
 	if string(content("/ostree/repo/refs/heads/default")) != commit+"\n" {
 		t.Error("refs/heads/default does not point at the synthesized commit")
 	}
-	// .origin records the container image reference.
-	if !strings.Contains(string(content(deploy+".origin")), "container-image-reference=") {
-		t.Error("deployment .origin missing the container image reference")
+	// .origin records the container image reference in the ostree-container
+	// form bootc parses (ostree-rs-ext container/deploy.rs
+	// ORIGIN_CONTAINER): ostree-unverified-registry:<registry ref>. The ref
+	// comes from the archive's RepoTags, never the build-time input path —
+	// bootc fails with "Missing ':'" on a bare path.
+	if got := string(content(deploy + ".origin")); !strings.Contains(got, "container-image-reference=ostree-unverified-registry:synthetic:latest") {
+		t.Errorf("deployment .origin = %q, want the ostree-unverified-registry ref", got)
+	}
+	// The synthesized commit carries the metadata the management plane
+	// needs: a nonzero timestamp (rpmostreed-deployment-utils.cxx only
+	// exposes the timestamp key when ostree_commit_get_timestamp() > 0,
+	// and rpm-ostree status asserts when it is missing), the version
+	// label and ostree.bootable (both verified against the reference
+	// fedora-bootc commit in the golden object tests).
+	commitObj := content("/ostree/repo/objects/" + commit[:2] + "/" + commit[2:] + ".commit")
+	parsed, err := ostree.ParseCommitReal(commitObj)
+	if err != nil {
+		t.Fatalf("ParseCommitReal: %v", err)
+	}
+	wantTS := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC).Unix()
+	if got := parsed.Timestamp.Unix(); got != wantTS {
+		t.Errorf("commit timestamp = %d, want %d (the image config's created time)", got, wantTS)
+	}
+	if v, ok := parsed.Metadata["version"]; !ok || v.Inner == nil || v.Inner.Str != "45.test.1" {
+		t.Errorf("commit metadata version = %+v, want 45.test.1", parsed.Metadata["version"])
+	}
+	if b, ok := parsed.Metadata["ostree.bootable"]; !ok || b.Inner == nil || !b.Inner.Bool {
+		t.Errorf("commit metadata ostree.bootable = %+v, want true", parsed.Metadata["ostree.bootable"])
+	}
+	// ostree.manifest-digest and ostree.container.image-config: bootc
+	// status refuses to run without the digest ("Reading manifest data
+	// from commit: Missing ostree.manifest-digest metadata on merge
+	// commit"); ostree-rs-ext stamps both on every real merge commit.
+	manifestStr, ok := parsed.Metadata["ostree.manifest"]
+	if !ok || manifestStr.Inner == nil {
+		t.Fatalf("commit metadata ostree.manifest missing")
+	}
+	var m struct {
+		SchemaVersion int `json:"schemaVersion"`
+		Config        struct {
+			MediaType string `json:"mediaType"`
+			Digest    string `json:"digest"`
+			Size      int64  `json:"size"`
+		} `json:"config"`
+		Layers []struct {
+			MediaType string `json:"mediaType"`
+			Digest    string `json:"digest"`
+			Size      int64  `json:"size"`
+		} `json:"layers"`
+	}
+	if err := json.Unmarshal([]byte(manifestStr.Inner.Str), &m); err != nil {
+		t.Fatalf("ostree.manifest is not valid JSON: %v", err)
+	}
+	if m.SchemaVersion != 2 || len(m.Layers) != 1 {
+		t.Errorf("ostree.manifest schemaVersion=%d layers=%d, want 2/1", m.SchemaVersion, len(m.Layers))
+	}
+	configBytes, err := os.ReadFile(filepath.Join(imgDir, "config.json"))
+	if err != nil {
+		t.Fatalf("read fixture config.json: %v", err)
+	}
+	csum := sha256.Sum256(configBytes)
+	if want := "sha256:" + hex.EncodeToString(csum[:]); m.Config.Digest != want {
+		t.Errorf("ostree.manifest config digest = %s, want %s", m.Config.Digest, want)
+	}
+	layerBytes, err := os.ReadFile(filepath.Join(imgDir, "layer1.tar"))
+	if err != nil {
+		t.Fatalf("read fixture layer1.tar: %v", err)
+	}
+	lsum := sha256.Sum256(layerBytes)
+	if want := "sha256:" + hex.EncodeToString(lsum[:]); m.Layers[0].Digest != want {
+		t.Errorf("ostree.manifest layer digest = %s, want %s", m.Layers[0].Digest, want)
+	}
+	if v, ok := parsed.Metadata["ostree.manifest-digest"]; !ok || v.Inner == nil {
+		t.Errorf("commit metadata ostree.manifest-digest missing")
+	} else {
+		sum := sha256.Sum256([]byte(manifestStr.Inner.Str))
+		if want := "sha256:" + hex.EncodeToString(sum[:]); v.Inner.Str != want {
+			t.Errorf("commit metadata ostree.manifest-digest = %s, want the digest of ostree.manifest (%s)", v.Inner.Str, want)
+		}
+	}
+	if v, ok := parsed.Metadata["ostree.container.image-config"]; !ok || v.Inner == nil || v.Inner.Str != string(configBytes) {
+		t.Errorf("commit metadata ostree.container.image-config = %+v, want the image config JSON", parsed.Metadata["ostree.container.image-config"])
+	}
+	// The container-store refs bootc resolves (ostree-rs-ext
+	// query_image_commit requires the first manifest layer to resolve
+	// under ostree/container/blob/; query_image looks under
+	// ostree/container/image/). Both point at the synthesized commit.
+	blobEsc, err := escapeForRef("sha256:" + hex.EncodeToString(lsum[:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobRef := "/ostree/repo/refs/heads/ostree/container/blob/" + blobEsc
+	if got := string(content(blobRef)); got != commit+"\n" {
+		t.Errorf("%s = %q, want the synthesized commit", blobRef, got)
+	}
+	imgEsc, err := escapeForRef("docker://synthetic:latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	imageRef := "/ostree/repo/refs/heads/ostree/container/image/" + imgEsc
+	if got := string(content(imageRef)); got != commit+"\n" {
+		t.Errorf("%s = %q, want the synthesized commit", imageRef, got)
 	}
 
 	// Determinism: a second build produces the same commit.
