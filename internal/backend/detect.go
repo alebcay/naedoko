@@ -155,7 +155,7 @@ func Detect(layerPaths []string) (Backend, error) {
 	case foundBootc:
 		return 0, fmt.Errorf("the image is a bootc container image but ships no OSTree repository (no sysroot/ostree/repo/config in any layer). " +
 			"This tool builds the disk from the OSTree repository carried inside the image; images that do not ship one " +
-			"(for example ucore and other layered CoreOS derivatives) are not supported yet. " +
+			"(for example ucore and other layered CoreOS derivatives) are not supported yet (Phase 8, see docs/plan-portable-offline.md). " +
 			"Use an image that keeps its repository (for example quay.io/fedora/fedora-bootc)")
 	default:
 		return 0, fmt.Errorf("not an OSTree/bootc image: no repository config found in layers")

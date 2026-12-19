@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Added — Phase 8 scheduled: repository-less bootc images (2026-12-19)
+
+- Scoped the next phase (see `docs/plan-portable-offline.md`, "Phase 8
+  — Repository-less bootc images"): build bootable disks from images
+  that ship no OSTree repository (ucore and other layered CoreOS
+  derivatives) by synthesizing the repository from the flattened
+  container filesystem and labeling it with the image's own SELinux
+  policy, in pure Go. Sub-phases: container-filesystem staging (8a),
+  SELinux labeling (8b), OSTree object synthesis (8c), pipeline
+  wiring and real-image boot gates on `localhost/ucore:latest` (8d).
+  Estimated 5–10 days; spike-gated. Repo-backed images
+  (fedora-bootc) keep today's path byte-for-byte.
+
 ### Fixed — composefs tools no longer misdetect the backend; repo-less
 bootc images get an actionable error (2026-12-19)
 

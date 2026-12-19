@@ -176,7 +176,7 @@ func TestDetectRepolessBootcImageIsActionableError(t *testing.T) {
 		t.Fatal("Detect() expected error for repo-less bootc image, got nil")
 	}
 	msg := err.Error()
-	for _, want := range []string{"OSTree repository", "sysroot/ostree/repo/config"} {
+	for _, want := range []string{"OSTree repository", "sysroot/ostree/repo/config", "Phase 8"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("error message %q does not mention %q", msg, want)
 		}

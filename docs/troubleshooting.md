@@ -45,10 +45,11 @@ done; [ -n "$found" ] || echo "no repository in image"
 
 1. Use an image that keeps its repository (for example
    `quay.io/fedora/fedora-bootc`) as the input, or
-2. Wait for / help build repository-less image support: the tool would
-   have to synthesize the OSTree deployment from the flattened
-   container filesystem and label it with the image's own SELinux
-   policy, in pure Go.
+2. Wait for Phase 8 (repository-less image support): the tool will
+   synthesize the OSTree repository from the flattened container
+   filesystem and label it with the image's own SELinux policy. See
+   `docs/plan-portable-offline.md`, "Phase 8 — Repository-less bootc
+   images".
 
 ---
 

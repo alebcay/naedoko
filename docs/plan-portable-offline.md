@@ -5,6 +5,24 @@ authoritative plan; change it here, not in PR descriptions.
 
 ## Progress log
 
+### Phase 8 scheduled (2026-12-19)
+
+Repository-less bootc images are the next phase: images that ship no
+OSTree repository and are installed by `bootc` from the container
+filesystem itself. Scope: "Phase 8 — Repository-less bootc images" in
+the Phases section.
+
+Trigger: the real user image `localhost/ucore:latest` (k3s HCI
+Containerfile on `ghcr.io/ublue-os/ucore-hci:stable`) — 282 layers, no
+`sysroot/ostree/repo/config` in any layer, empty `sysroot`, dangling
+`ostree` symlink. The tool's backend detection was also fixed
+(2026-12-19): the composefs tools (`usr/bin/mount.composefs`) no
+longer count as composefs artifacts, and repo-less images fail with
+an actionable message instead of a misleading one. Building disks from
+such images is the Phase 8 deliverable; everything else about the
+pipeline (composefs emission, ESP, XFS/ext4, qcow2, gates) is reused
+unchanged.
+
 ### Scope reduction executed (2026-12-18)
 
 The tool now ships a single mode with no mode flags at all: the command
@@ -889,9 +907,133 @@ Original scope (kept for history):
    `--bootable`: Linux/macOS + podman); CONTRIBUTING updated (tests must be
    memory-backed); CHANGELOG 0.3.0.
 
+### Phase 8 — Repository-less bootc images: pure-Go "bootc install" (5–10 days, high risk, spike-gated)
+
+Scheduled 2026-12-19. Goal: `bootc-qcow2-builder --filesystem=xfs
+localhost/ucore:latest disk.qcow2` produces a bootable disk from an
+image that ships no OSTree repository. Repo-backed images
+(fedora-bootc) keep today's path byte-for-byte — this is a new input
+mode, not a rewrite of the output.
+
+`bootc install` does not need a repository in the image: it builds an
+OSTree commit **from the flattened container filesystem**, labels it
+with the image's own SELinux policy, and checks it out as the
+deployment. The tool must do the same, in pure Go, offline, without
+privileges. Everything after the synthesized repository exists is the
+existing pipeline (Phase 6b composefs emission, ESP, XFS/ext4 root,
+qcow2) and is reused unchanged.
+
+#### 8a — Container-filesystem staging (1–2 days, medium risk)
+
+Flatten the docker-save/OCI layer tars into the staged tree, streamed,
+never slurped:
+
+- Apply layers in manifest order; OCI whiteouts (`.wh.<name>` deletes,
+  `.wh..wh..opq` makes a directory opaque), symlinks with absolute
+  targets kept verbatim, hardlinks, char/block devices error loudly
+  (a bootc image has none), PAX extended headers ignored unless a
+  real image needs them.
+- No general whiteout code exists today (the composefs emitter's
+  whiteouts are a different concept). This is new code in
+  `internal/image`/`internal/pipeline`.
+- **Memory spike (must run first):** `stage.Node.Content []byte` holds
+  every file in RAM. The ucore image flattens to an estimated 8–11
+  GiB. Measure a naive flatten on the real image; if it exceeds a
+  ~16 GiB host budget, add lazy content handles (layer tar path +
+  offset + size, streamed at write time) to the stage model before
+  any other Phase 8 work starts.
+- Gate: the flattened tree equals `podman export` of the same image —
+  full entry list (path, type, symlink target, mode, uid/gid) plus
+  per-file content hashes; every difference is explained or fixed.
+
+#### 8b — SELinux labeling from the image's own policy (1.5–3 days, highest risk)
+
+Container layers carry no SELinux xattrs; bootc assigns labels at
+install time from the policy inside the image. Do the same:
+
+- Parse `etc/selinux/targeted/contexts/files/file_contexts` (plus
+  `file_contexts.local`) from the flattened tree: anchored POSIX
+  extended-regex entries, file-type qualifiers (`--`, `-d`, `-l`,
+  `-c`, `-b`, `-s`, `-p`), longest-match-wins as in libselinux's
+  `matchpathcon`.
+- The image's own file_contexts is authoritative — it already carries
+  the k3s-selinux entries the user's Containerfile adds. No hardcoded
+  labels.
+- Gate (measured, not eyeballed): for ≥ 10,000 paths sampled across
+  the ucore and fedora-bootc images, our labels match `matchpathcon`
+  executed inside the image container (path list piped into
+  `podman exec`), zero mismatches. Disagreements fix the matcher, not
+  the sample.
+- Fallback (documented, never silent): if regex fidelity falls short
+  after the matcher work, fall back to a first-boot autorelabel
+  (permissive first boot). Decision gate: the fallback ships only
+  with the mismatch data attached.
+
+#### 8c — OSTree object synthesis (1.5–3 days, medium-high risk)
+
+Write the objects the tool so far only reads
+(`docs/ostree-format-reference.md` is the format source):
+
+- Encoders for `.dirtree`, `.dirmeta`, `.file` (bare-split-xattrs: raw
+  content object + `.file-xattrs-link` object carrying the labels
+  from 8b), and `.commit` (GVariant, zlib-compressed metadata objects
+  like the reference repo). Deterministic: epoch mtimes, stable child
+  ordering — two builds of the same image produce the same commit
+  checksum.
+- The commit tree is the flattened container tree minus the runtime
+  mount points (`/dev`, `/proc`, `/sys`, `/tmp`, `/run`) — confirm the
+  exact exclusion set against the bootc source at 8c start.
+- Stateroot `default`; refs and `boot.0` links exactly as the current
+  writer emits them (`refs/heads/default`, `ostree/boot.0/...`), so
+  the deployment layout is unchanged.
+- Gate: the synthesized repo round-trips through our own readers (the
+  pipeline consumes it end-to-end) **and** validates under the
+  in-image `ostree` binary in a podman container (`ostree
+  --repo=... fsck && ls && log`) before any boot is attempted.
+
+#### 8d — Pipeline wiring + real-image gates (1–2 days)
+
+- `backend.Detect` gains a `Repoless` result for bootc images without
+  a repository; the pipeline synthesizes the repository (8c) and
+  labels the tree (8b), then enters the existing pipeline unchanged.
+- `/etc` handling differs from the repo-backed path (which seeds
+  `/etc` from `/usr/etc` and errors when it is absent): the container
+  `/etc` **is** the deployment `/etc` (bootc semantics; the user's
+  Containerfile relies on it), with `/usr/etc` defaults merged for
+  entries it lacks. Decide the merge details from the bootc source
+  and record the decision here.
+- Gates (hard, in order):
+  1. `localhost/ucore:latest` builds with `--filesystem=xfs`;
+     `qemu-img check` clean, `VerifyXFSImage` clean,
+     `xfs_repair -n` clean.
+  2. Boots to `fedora login:` with SELinux **enforcing**, zero
+     SELinux denials against boot-critical paths in the audit log.
+  3. Stretch: `k3s.service` reaches active state. If k3s fails for
+     environment reasons (QEMU lacks something a cluster needs), the
+     gate is "starts, fails for a stated non-SELinux reason".
+  4. Regression: `fedora-bootc:45` output is byte-identical to the
+     0.3.0 build (repo-backed path untouched).
+- The ucore image joins fedora-bootc:45 as a standing real-image gate
+  for future phases.
+
+#### Risks
+
+| Risk | Mitigation |
+|---|---|
+| matchpathcon fidelity (regex and longest-match edge cases) | 10k-path oracle against the image's own libselinux; permissive+autorelabel fallback with mismatch data attached |
+| Memory blow-up flattening 282 layers (~8–11 GiB tree) | 8a spike measures first; lazy content handles if the budget is exceeded |
+| rpm-ostree/bootc at runtime rejects the synthesized commit (metadata shape) | Validate with the in-image ostree before booting; match metadata to what the BIB reference disk carries |
+| /etc merge semantics differ from bootc | Read the bootc source; verify against a bootc-installed disk; record the decision |
+| Silent divergence from bootc install output | Optional oracle: BIB in a privileged podman container builds the same ucore image; compare deployment shape and labels |
+
+Order: 8a → 8b → 8c → 8d. The 8a memory spike and the 8b
+matchpathcon sample run before anything else; both must pass before
+8c starts. Total: 5–10 days.
+
 ## Total effort
 
-~15–23 days of focused work.
+Phases 1–7: ~15–23 days of focused work. Phase 8 (scoped 2026-12-19)
+adds 5–10 days.
 
 ## Risk register
 
@@ -900,11 +1042,13 @@ Original scope (kept for history):
 | ext4 xattr serialization (name hash/CRC ordering) yields silently bad images | Byte-compare vs reference image per entry; Linux boot gate at Phase 3 |
 | ext4 xattr write is the only piece needing kernel-compat semantics | Reference `fs/ext4/xattr.c` directly; our reader (`parser`-style) round-trips first |
 | Hardlink dedup conflates files sharing content | Dedup key = `.file` object hash — OSTree's own identity rule; same tuple (owner, mode, xattrs) required |
-| Windows CI rot / host-dependent tests sneak in | CONTRIBUTING rule + Windows CI job fails the PR |
-| Composefs generation (6b) turns out hard or requires disk staging | Spike at 6b kickoff; fallback = Linux-only staging for that path, or re-scope with user |
+| Windows CI rot / host-dependent tests sneak in | CONTRIBUTING rule + Windows CI job fails the PR || Composefs generation (6b) turns out hard or requires disk staging | Spike at 6b kickoff; fallback = Linux-only staging for that path, or re-scope with user |
 | Reference image is composefs-backed; our classic-OSTree test oracle is stale once 6b lands | Keep a known-good classic-OSTree reference image around; add composefs reference in Phase 6 |
 | Scope creep into `--bootable` (podman) mode | Out of scope; it stays as-is |
 | Renaming `github.com/bootc-qcow2-builder` later | Mechanical: single `go.mod` + sed |
+| Phase 8: matchpathcon fidelity (SELinux label matcher) | ≥ 10k-path oracle against the image's own libselinux; permissive + autorelabel fallback, never silent |
+| Phase 8: memory blow-up flattening a 282-layer image (~8–11 GiB tree) | 8a spike measures before design; lazy content handles if the budget is exceeded |
+| Phase 8: runtime rejects the synthesized commit | Validate with the in-image ostree before any boot; match metadata to the BIB reference disk |
 
 ## Out of scope
 
