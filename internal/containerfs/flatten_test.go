@@ -411,3 +411,143 @@ func TestFlattenLayerNotFound(t *testing.T) {
 		t.Fatal("missing layer accepted")
 	}
 }
+
+func TestFlattenWhiteoutDeletesSymlink(t *testing.T) {
+	base := writeLayer(t, "base.tar", []entry{
+		sym("usr/bin/python", "python3"),
+	}, false)
+	top := writeLayer(t, "top.tar", []entry{
+		wht("usr/bin/.wh.python"),
+	}, false)
+	tree, _, err := FlattenWithStats([]string{base, top})
+	if err != nil {
+		t.Fatalf("Flatten: %v", err)
+	}
+	if tree.Has("/usr/bin/python") {
+		t.Error("symlink survived its whiteout")
+	}
+	if !tree.Has("/usr/bin") {
+		t.Error("parent directory removed by the whiteout")
+	}
+}
+
+func TestFlattenHardlinkChain(t *testing.T) {
+	layer := writeLayer(t, "l.tar", []entry{
+		dir("usr/share/", 0o755),
+		{name: "usr/share/a", data: []byte("shared")},
+		hard("usr/share/b", "usr/share/a"),
+		hard("usr/share/c", "usr/share/b"), // links to a hardlink entry
+	}, false)
+	tree, stats, err := FlattenWithStats([]string{layer})
+	if err != nil {
+		t.Fatalf("Flatten: %v", err)
+	}
+	a, _ := tree.Node("/usr/share/a")
+	b, _ := tree.Node("/usr/share/b")
+	c, _ := tree.Node("/usr/share/c")
+	if a == nil || b == nil || c == nil {
+		t.Fatal("hardlink chain endpoints missing")
+	}
+	if unsafe.SliceData(a.Content) != unsafe.SliceData(b.Content) ||
+		unsafe.SliceData(b.Content) != unsafe.SliceData(c.Content) {
+		t.Error("hardlink chain does not share one backing array")
+	}
+	if stats.Hardlinks != 2 {
+		t.Errorf("stats.Hardlinks = %d, want 2", stats.Hardlinks)
+	}
+}
+
+func TestFlattenHardlinkDotSlashLinkname(t *testing.T) {
+	layer := writeLayer(t, "l.tar", []entry{
+		{name: "usr/x", data: []byte("v")},
+		hard("usr/y", "./usr/x"),
+	}, false)
+	tree, _, err := FlattenWithStats([]string{layer})
+	if err != nil {
+		t.Fatalf("Flatten: %v", err)
+	}
+	y, ok := tree.Node("/usr/y")
+	if !ok || y.Type != stage.TypeFile || string(y.Content) != "v" {
+		t.Errorf("/usr/y = %+v, want a file sharing /usr/x content", y)
+	}
+}
+
+func TestFlattenOpaqueMarkerOnMissingDir(t *testing.T) {
+	// The marker may precede the directory entry in its own layer; a
+	// missing directory is a no-op, and the later entries survive.
+	top := writeLayer(t, "top.tar", []entry{
+		wht("opt/new/.wh..wh..opq"),
+		dir("opt/new/", 0o755),
+		{name: "opt/new/file", data: []byte("x")},
+	}, false)
+	tree, _, err := FlattenWithStats([]string{top})
+	if err != nil {
+		t.Fatalf("Flatten: %v", err)
+	}
+	if !tree.Has("/opt/new") || !tree.Has("/opt/new/file") {
+		t.Error("directory or file lost to an opaque marker on a missing directory")
+	}
+}
+
+func TestFlattenStatsCounters(t *testing.T) {
+	base := writeLayer(t, "base.tar", []entry{
+		dir("a/", 0o755),
+		{name: "a/one", data: []byte("1")},
+		{name: "a/two", data: []byte("22")},
+		{name: "gone", data: []byte("333")},
+	}, false)
+	mid := writeLayer(t, "mid.tar", []entry{
+		wht("a/.wh.one"),
+		wht(".wh.gone"),
+		wht("a/.wh..wh..opq"),
+		{name: "a/three", data: []byte("4444")},
+	}, false)
+	top := writeLayer(t, "top.tar", []entry{
+		{name: "b", data: []byte("55555")},
+		hard("b-link", "b"),
+	}, false)
+	_, stats, err := FlattenWithStats([]string{base, mid, top})
+	if err != nil {
+		t.Fatalf("Flatten: %v", err)
+	}
+	if stats.Layers != 3 {
+		t.Errorf("stats.Layers = %d, want 3", stats.Layers)
+	}
+	if stats.Whiteouts != 2 {
+		t.Errorf("stats.Whiteouts = %d, want 2", stats.Whiteouts)
+	}
+	if stats.OpaqueDirs != 1 {
+		t.Errorf("stats.OpaqueDirs = %d, want 1", stats.OpaqueDirs)
+	}
+	if stats.Hardlinks != 1 {
+		t.Errorf("stats.Hardlinks = %d, want 1", stats.Hardlinks)
+	}
+	// Surviving files: a/three (4), b (5), b-link (5) => 14 bytes.
+	if stats.ContentBytes != 14 {
+		t.Errorf("stats.ContentBytes = %d, want 14", stats.ContentBytes)
+	}
+	if stats.Files != 3 {
+		t.Errorf("stats.Files = %d, want 3", stats.Files)
+	}
+}
+
+func TestFlattenPAXXattrsOnDirAndSymlink(t *testing.T) {
+	layer := writeLayer(t, "l.tar", []entry{
+		{name: "srv/", typeflag: tar.TypeDir, mode: 0o755,
+			pax: map[string]string{"SCHILY.xattr.user.marker": "dir"}},
+		{name: "srv/link", typeflag: tar.TypeSymlink, link: "target",
+			pax: map[string]string{"SCHILY.xattr.user.marker": "sym"}},
+	}, false)
+	tree, _, err := FlattenWithStats([]string{layer})
+	if err != nil {
+		t.Fatalf("Flatten: %v", err)
+	}
+	d, _ := tree.Node("/srv")
+	if got := string(d.Xattrs["user.marker"]); got != "dir" {
+		t.Errorf("dir xattr = %q, want dir", got)
+	}
+	s, _ := tree.Node("/srv/link")
+	if got := string(s.Xattrs["user.marker"]); got != "sym" {
+		t.Errorf("symlink xattr = %q, want sym", got)
+	}
+}

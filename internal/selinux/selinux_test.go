@@ -264,3 +264,120 @@ func TestDuplicateKindQualifiedEntriesAllowed(t *testing.T) {
 		t.Errorf("file: %q", got)
 	}
 }
+
+func TestStringToKind(t *testing.T) {
+	for s, want := range map[string]Kind{
+		"--": KindReg, "-d": KindDir, "-l": KindLnk, "-c": KindChr,
+		"-b": KindBlk, "-s": KindSoc, "-p": KindFifo,
+	} {
+		got, ok := stringToKind(s)
+		if !ok || got != want {
+			t.Errorf("stringToKind(%q) = %v,%v; want %v,true", s, got, ok, want)
+		}
+	}
+	for _, s := range []string{"", "-", "-x", "---", "d", "all", "--x", " -", "-D"} {
+		if _, ok := stringToKind(s); ok {
+			t.Errorf("stringToKind(%q) accepted an invalid type", s)
+		}
+	}
+}
+
+func TestLookupEmptyPathIsError(t *testing.T) {
+	l := mustLabeler(t, "/.*\tsystem_u:object_r:default_t:s0\n")
+	if _, _, err := l.Lookup("", KindAny); err == nil {
+		t.Error("Lookup(\"\") must fail")
+	}
+}
+
+func TestSubsFirstMatchingRuleWins(t *testing.T) {
+	l, err := NewLabeler([]byte(`
+/alpha(/.*)?	system_u:object_r:alpha_t:s0
+/beta(/.*)?	system_u:object_r:beta_t:s0
+`), nil, nil, []byte("/data /alpha\n/data /beta\n"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := lookup(t, l, "/data/x", KindAny); !ok || got != "system_u:object_r:alpha_t:s0" {
+		t.Errorf("first subs rule must win: %q,%v", got, ok)
+	}
+}
+
+func TestLiteralKindMismatchFallsThrough(t *testing.T) {
+	l := mustLabeler(t, `
+/srv/s	-d	system_u:object_r:dir_t:s0
+/srv/s	-l	system_u:object_r:lnk_t:s0
+`)
+	if got, _ := lookup(t, l, "/srv/s", KindLnk); got != "system_u:object_r:lnk_t:s0" {
+		t.Errorf("symlink literal: %q", got)
+	}
+	if got, _ := lookup(t, l, "/srv/s", KindDir); got != "system_u:object_r:dir_t:s0" {
+		t.Errorf("dir literal: %q", got)
+	}
+	// No regular-file literal and no regex: no match, not a fallthrough
+	// to a kind-mismatched literal.
+	if _, ok := lookup(t, l, "/srv/s", KindReg); ok {
+		t.Error("regular-file lookup matched a symlink/dir literal")
+	}
+	// KindAny: the highest-priority equal literal wins (the later line).
+	if got, _ := lookup(t, l, "/srv/s", KindAny); got != "system_u:object_r:lnk_t:s0" {
+		t.Errorf("any-kind literal: %q", got)
+	}
+}
+
+func TestHomedirsOverrideFileContexts(t *testing.T) {
+	l, err := NewLabeler(
+		[]byte("/home(/.*)?	system_u:object_r:base_t:s0\n"),
+		[]byte("/home(/.*)?	system_u:object_r:home_t:s0\n"),
+		nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := lookup(t, l, "/home/x", KindAny); got != "system_u:object_r:home_t:s0" {
+		t.Errorf("homedirs input must override file_contexts: %q", got)
+	}
+}
+
+func TestLocalOverridesHomedirs(t *testing.T) {
+	l, err := NewLabeler(
+		[]byte("/home(/.*)?	system_u:object_r:base_t:s0\n"),
+		[]byte("/home(/.*)?	system_u:object_r:home_t:s0\n"),
+		[]byte("/home(/.*)?	system_u:object_r:local_t:s0\n"),
+		nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := lookup(t, l, "/home/x", KindAny); got != "system_u:object_r:local_t:s0" {
+		t.Errorf("local input must override homedirs: %q", got)
+	}
+}
+
+func TestPerlDigitClassInRegex(t *testing.T) {
+	// \d is not a curated escape: the entry stays a regex (PCRE2 and
+	// RE2 both treat it as [0-9]).
+	l := mustLabeler(t, "/dev/pts/\\d+	-c	system_u:object_r:devpts_t:s0\n")
+	if got, ok := lookup(t, l, "/dev/pts/7", KindChr); !ok || got != "system_u:object_r:devpts_t:s0" {
+		t.Errorf("digit class: %q,%v", got, ok)
+	}
+	if _, ok := lookup(t, l, "/dev/pts/abc", KindChr); ok {
+		t.Error("digit class matched a non-digit")
+	}
+}
+
+func TestCuratedEscapesAreLiteral(t *testing.T) {
+	// \- and \_ and \, are curated escapes: entries using only them
+	// are exact literals.
+	l := mustLabeler(t, `/etc/my\-file	system_u:object_r:etc_t:s0`)
+	if got, ok := lookup(t, l, "/etc/my-file", KindAny); !ok || got != "system_u:object_r:etc_t:s0" {
+		t.Errorf("curated dash escape: %q,%v", got, ok)
+	}
+	if _, ok := lookup(t, l, "/etc/myxfile", KindAny); ok {
+		t.Error("curated escape matched as a wildcard")
+	}
+}
+
+func TestRootPathLookup(t *testing.T) {
+	l := mustLabeler(t, "/	-d	system_u:object_r:root_t:s0\n")
+	if got, ok := lookup(t, l, "/", KindDir); !ok || got != "system_u:object_r:root_t:s0" {
+		t.Errorf("root lookup: %q,%v", got, ok)
+	}
+}
