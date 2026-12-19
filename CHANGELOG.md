@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Fixed — composefs tools no longer misdetect the backend; repo-less
+bootc images get an actionable error (2026-12-19)
+
+- `internal/backend` matched any `*.cfs`/`*.composefs` file anywhere in
+  the image layers as a composefs artifact. Images that ship the
+  composefs tools (`usr/bin/mkcomposefs`, `usr/bin/mount.composefs`,
+  `usr/bin/composefs-info` — ucore and other layered Fedora CoreOS
+  derivatives) were misdetected as composefs-backed and failed with
+  "composefs artifact present but no OSTree repository config found in
+  layers". Artifact detection is now restricted to the artifact
+  locations: the image root, the `ostree/` and `sysroot/` areas, and
+  the unambiguous `.ostree.cfs` name. The composefs tools under `usr/`
+  never count.
+- Bootc container images that ship no OSTree repository at all (empty
+  `sysroot`, dangling `ostree` symlink — the shape of ucore and other
+  layered CoreOS images) now fail with a message that says exactly
+  that, instead of the generic "not an OSTree/bootc image". Building
+  disks from repository-less images remains unsupported; the message
+  says so.
+- Layer tar entry names with a `./` prefix are normalized before
+  matching (docker-save layers sometimes carry them).
+- Verified against the real images: `localhost/ucore:latest`
+  (repo-less, k3s Containerfile on ucore-hci) now reports the
+  repository gap; `fedora-bootc:45` still detects `ostree` and builds.
+
 ## 0.3.0 — 2026-12-18
 
 ### Added — Phase 7: Windows Tier 1 CI + hardening (2026-12-18)

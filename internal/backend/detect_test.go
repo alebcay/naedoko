@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -122,6 +123,63 @@ func TestDetectComposefsWithoutRepoIsError(t *testing.T) {
 	_, err := Detect([]string{layer})
 	if err == nil {
 		t.Fatal("Detect() expected error for composefs artifact without repo, got nil")
+	}
+}
+
+func TestDetectComposefsToolBinariesAreNotArtifacts(t *testing.T) {
+	// ucore and other CoreOS-derived images ship the composefs TOOLS
+	// (mkcomposefs, mount.composefs, composefs-info). They must not be
+	// mistaken for composefs artifacts: with the repository present the
+	// image is a plain OSTree image.
+	layer := writeLayerTar(t, "layer.tar", map[string][]byte{
+		"sysroot/ostree/repo/config":      []byte("[core]\nrepo_version=1\nmode=bare\n"),
+		"usr/bin/mount.composefs":         []byte("ELF-binary"),
+		"usr/bin/mkcomposefs":             []byte("ELF-binary"),
+		"usr/bin/composefs-info":          []byte("ELF-binary"),
+		"usr/lib64/libcomposefs.so.1.4.0": []byte("ELF-binary"),
+	}, false)
+
+	got, err := Detect([]string{layer})
+	if err != nil {
+		t.Fatalf("Detect() error = %v", err)
+	}
+	if got != OSTree {
+		t.Errorf("Detect() = %v, want OSTree (composefs tools are not artifacts)", got)
+	}
+}
+
+func TestDetectComposefsArtifactAtImageRoot(t *testing.T) {
+	layer := writeLayerTar(t, "layer.tar", map[string][]byte{
+		"sysroot/ostree/repo/config": []byte("[core]\nrepo_version=1\nmode=bare\n"),
+		"rootfs.composefs":           []byte("fake-erofs-image"),
+	}, false)
+
+	got, err := Detect([]string{layer})
+	if err != nil {
+		t.Fatalf("Detect() error = %v", err)
+	}
+	if got != Composefs {
+		t.Errorf("Detect() = %v, want Composefs", got)
+	}
+}
+
+func TestDetectRepolessBootcImageIsActionableError(t *testing.T) {
+	// A bootc image that does not ship its OSTree repository (ucore and
+	// other layered CoreOS derivatives) must fail with a message that
+	// names the missing repository, not the generic "not a bootc image".
+	layer := writeLayerTar(t, "layer.tar", map[string][]byte{
+		"usr/bin/bootc": []byte("ELF-binary"),
+	}, false)
+
+	_, err := Detect([]string{layer})
+	if err == nil {
+		t.Fatal("Detect() expected error for repo-less bootc image, got nil")
+	}
+	msg := err.Error()
+	for _, want := range []string{"OSTree repository", "sysroot/ostree/repo/config"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error message %q does not mention %q", msg, want)
+		}
 	}
 }
 

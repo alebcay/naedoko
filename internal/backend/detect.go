@@ -37,15 +37,38 @@ func (b Backend) String() string {
 }
 
 // isComposefsArtifact reports whether a tar entry name looks like an
-// EROFS composefs artifact. ostree emits `.ostree.cfs`; some tooling
-// emits `rootfs.composefs` or `*.composefs`. All are accepted.
+// EROFS composefs artifact: a filesystem image that carries the
+// deployment metadata. ostree emits `.ostree.cfs` inside the
+// deployment directory; some tooling emits `rootfs.composefs` or
+// `*.composefs` in the sysroot area or at the image root.
+//
+// The composefs TOOLS (mkcomposefs, mount.composefs, composefs-info,
+// libcomposefs) that many bootc images ship under usr/ are NOT
+// artifacts. Only the artifact locations count: the image root, the
+// ostree/ and sysroot/ areas, and the unambiguous `.ostree.cfs` name.
 func isComposefsArtifact(name string) bool {
 	base := name[strings.LastIndex(name, "/")+1:]
-	return strings.HasSuffix(base, ".cfs") || strings.HasSuffix(base, ".composefs")
+	if base == ".ostree.cfs" {
+		return true
+	}
+	if !strings.HasSuffix(base, ".cfs") && !strings.HasSuffix(base, ".composefs") {
+		return false
+	}
+	dir := name[:len(name)-len(base)]
+	return dir == "" ||
+		strings.HasPrefix(dir, "ostree/") ||
+		strings.HasPrefix(dir, "sysroot/")
 }
 
 func isRepoConfig(name string) bool {
 	return name == "sysroot/ostree/repo/config" || strings.HasSuffix(name, "/sysroot/ostree/repo/config")
+}
+
+// isBootcMarker reports whether a tar entry proves the image is a
+// bootc container image even when it ships no OSTree repository.
+func isBootcMarker(name string) bool {
+	return name == "usr/bin/bootc" || name == "usr/libexec/bootc" ||
+		strings.HasPrefix(name, "usr/lib/bootc/install/")
 }
 
 // Detect inspects the given layer tar paths and reports which backend
@@ -56,10 +79,12 @@ func isRepoConfig(name string) bool {
 //   - any composefs artifact entry → composefs (requires a repo config
 //     to also be present; the repository is the backing store)
 //   - an ostree repo config entry → OSTree
-//   - otherwise → error (not a bootc/ostree image)
+//   - otherwise → error (not a bootc/ostree image; a bootc image
+//     without a repository gets its own actionable message)
 func Detect(layerPaths []string) (Backend, error) {
 	foundConfig := false
 	foundComposefs := false
+	foundBootc := false
 	for _, path := range layerPaths {
 		f, err := os.Open(path)
 		if err != nil {
@@ -101,11 +126,16 @@ func Detect(layerPaths []string) (Backend, error) {
 			if hdr == nil {
 				continue
 			}
-			if isRepoConfig(hdr.Name) {
+			// docker-save layers sometimes carry a "./" prefix.
+			name := strings.TrimPrefix(hdr.Name, "./")
+			if isRepoConfig(name) {
 				foundConfig = true
 			}
+			if isBootcMarker(name) {
+				foundBootc = true
+			}
 			if hdr.Typeflag == tar.TypeReg || hdr.Typeflag == tar.TypeRegA {
-				if isComposefsArtifact(hdr.Name) {
+				if isComposefsArtifact(name) {
 					foundComposefs = true
 				}
 			}
@@ -119,9 +149,14 @@ func Detect(layerPaths []string) (Backend, error) {
 	case foundComposefs && foundConfig:
 		return Composefs, nil
 	case foundComposefs:
-		return 0, fmt.Errorf("composefs artifact present but no OSTree repository config found in layers")
+		return 0, fmt.Errorf("composefs artifact present but no OSTree repository config found in layers (the repository is the backing store for a composefs deployment)")
 	case foundConfig:
 		return OSTree, nil
+	case foundBootc:
+		return 0, fmt.Errorf("the image is a bootc container image but ships no OSTree repository (no sysroot/ostree/repo/config in any layer). " +
+			"This tool builds the disk from the OSTree repository carried inside the image; images that do not ship one " +
+			"(for example ucore and other layered CoreOS derivatives) are not supported yet. " +
+			"Use an image that keeps its repository (for example quay.io/fedora/fedora-bootc)")
 	default:
 		return 0, fmt.Errorf("not an OSTree/bootc image: no repository config found in layers")
 	}
