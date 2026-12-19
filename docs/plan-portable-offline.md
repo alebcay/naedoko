@@ -33,6 +33,13 @@ env-gated podman-export oracle.
 - New `stage.Tree.Remove` (any node + subtree, missing = no-op) and
   `stage.Tree.RemoveChildren` (one pass) support the whiteout
   semantics.
+- Tests: 22 flattener unit tests, 1 flatten-then-label integration
+  test (synthetic layered image carrying its own policy — the 8d
+  flow), plus the env-gated podman-export oracle. **Fail without the
+  8a/8b changes, pass with them — verified in a scratch worktree at
+  the pre-8a/8b commit (46aa045): the stage tests fail to build
+  (`tr.Remove undefined`), and the selinux/containerfs packages fail
+  to build (`undefined: Labeler`, `undefined: FlattenWithStats`).**
 
 **8b — SELinux labeling: DONE.** `internal/selinux` ports the
 libselinux 3.11 `selabel_file` backend faithfully: entries from
@@ -43,7 +50,9 @@ regexes are anchored `^(?:pattern)$` with dotall and scanned in
 column filters by file kind; `<<none>>` means no label; substitutions
 from .subs then .subs_dist (chained once, first matching rule,
 whole-component `*` wildcards, the "/" destination slash rule).
-20 unit tests plus the env-gated matchpathcon oracle.
+29 unit tests plus the env-gated matchpathcon oracle; the same
+fail-without/pass-with verification as 8a applies (the package does
+not exist at the pre-8a/8b commit).
 
 - **Oracle gate: 67,560/67,560 paths match `matchpathcon` exactly**
   (4.25 s). The plan asked for ≥ 10,000 paths with zero mismatches;
