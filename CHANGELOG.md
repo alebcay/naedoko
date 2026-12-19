@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+### Added — Phase 8c: OSTree object synthesis (2026-12-19)
+
+- `internal/ostree` gained deterministic, byte-exact encoders for
+  every bare-split-xattrs object — `.dirtree`, `.dirmeta`,
+  `.file-xattrs-link`, `.commit` and the `.file` checksum (the
+  length-prefixed file-header hash covering uid/gid/mode-with-type-
+  bits/symlink-target/xattrs + content) — plus `SynthesizeRepo`,
+  which turns a labeled stage.Tree into a complete repository
+  (objects, refs/heads/default, config), and `WriteRepo` for
+  directory output.
+- The GVariant framing rules (reverse-order tuple slots, per-element
+  array offsets, shared offset widths, variant type strings) were
+  reverse-engineered from the GLib golden fixtures and the reference
+  repository and are documented in the writer.
+- `tests/fixtures/gen_golden.c` gained file-header/checksum vectors
+  (mirroring libostree's `_ostree_file_header_new`); the golden
+  fixtures were regenerated with GLib 2.90.2 in a Fedora container.
+- Gates, all measured on real data: the golden fixtures pass
+  byte-exact; the synthesized repo round-trips through the existing
+  loader; the reference Fedora bootc repository reproduces
+  **47,097/47,097 objects byte-exactly** (env-gated:
+  `OSTREE_REF_TAR`); and the real ucore image — flattened (141
+  layers), labeled (67,560/67,560), synthesized (103,828 objects) —
+  passes the image's own `ostree fsck` (env-gated: `UCORE_IMAGE`,
+  `UCORE_IMAGE_REF`; the repo is streamed in as a tar because
+  virtiofsd cannot read mode-0000 objects like /etc/shadow).
+- Test discipline (the Phase 6b/8a/8b precedent): the tests fail
+  without 8c (verified in a scratch worktree at the pre-8c commit —
+  undefined `Synth*` symbols) and pass with it.
+
 ### Added — Phase 8a/8b: container-filesystem staging + SELinux
 labeling (2026-12-19)
 

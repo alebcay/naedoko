@@ -89,6 +89,22 @@ Single mode, no mode flags. Parses `--disk-size=N`, `-v`,
   `SELINUX_SUBS`, `SELINUX_SUBS_DIST`, `SELINUX_ORACLE`,
   `SELINUX_PATHS`).
 
+## internal/ostree (synthesis)
+
+- `gvariant_write.go` — the GVariant serializer for object synthesis:
+  packed tuple members, reverse-order tuple offset slots,
+  ascending per-element array offsets with shared widths, variant
+  values as child+NUL+type-string. Rules verified byte-exact against
+  the GLib goldens and the reference repository.
+- `synth.go` — Phase 8c encoders (`SynthXattrsLink`, `SynthDirMeta`,
+  `SynthDirTree`, `SynthCommit`, `SynthFileChecksum`) plus
+  `SynthesizeRepo` (labeled stage.Tree → complete bare-split-xattrs
+  repository, deterministic, content-addressed dedup) and `WriteRepo`
+  (objects/, refs/, config; umask cleared so macOS symlinks read back
+  0777).
+- `synth_realrepo_test.go` — env-gated gate against the real Fedora
+  bootc repository (`OSTREE_REF_TAR`).
+
 ## internal/composefs
 
 - `emit.go` — `EmitImage(tree, prefix)`: emits `.ostree.cfs` (EROFS) from
