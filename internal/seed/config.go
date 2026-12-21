@@ -122,12 +122,17 @@ func (c *Config) validate() error {
 	return nil
 }
 
-// GenerateToken returns the cluster token. When the table has none, it
-// generates one, stores it in the config, and prints it exactly once,
-// because no file keeps it.
+// GenerateToken returns the cluster token. When the table has none, a
+// single-node table gets a generated token that is printed exactly once,
+// because no file keeps it. A multi-node table must not generate one:
+// every node of the cluster needs the same value, so the operator pins
+// the token in the table.
 func (c *Config) GenerateToken(w io.Writer) (string, error) {
 	if c.Cluster.Token != "" {
 		return c.Cluster.Token, nil
+	}
+	if len(c.Nodes) > 1 {
+		return "", fmt.Errorf("the table has %d nodes and no token; put the same token in the [cluster] block before you build the other nodes (make one with: openssl rand -hex 16)", len(c.Nodes))
 	}
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {

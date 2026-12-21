@@ -202,8 +202,14 @@ authorized_keys = "/nonexistent/keys"`, 1)
 }
 
 func TestGenerateToken(t *testing.T) {
-	table := strings.Replace(validTable, `token = "tok"`, `token = ""`, 1)
-	c, err := Load(writeTable(t, table))
+	// A single-node table generates a token and prints it exactly once.
+	single := strings.Replace(validTable, `token = "tok"`, `token = ""`, 1)
+	single = strings.Replace(single, `[nodes.hci-02]
+role = "server"
+ip = "192.168.1.12/24"
+interface = "enp1s0"
+`, "", 1)
+	c, err := Load(writeTable(t, single))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -221,5 +227,22 @@ func TestGenerateToken(t *testing.T) {
 	}
 	if n := strings.Count(buf.String(), tok1); n != 1 {
 		t.Errorf("token printed %d times, want exactly 1", n)
+	}
+}
+
+func TestGenerateTokenMultiNodeRefused(t *testing.T) {
+	// A multi-node table must not generate a token: every node of the
+	// cluster needs the same value, so the operator pins it in the table.
+	table := strings.Replace(validTable, `token = "tok"`, `token = ""`, 1)
+	c, err := Load(writeTable(t, table))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	_, err = c.GenerateToken(nil)
+	if err == nil {
+		t.Fatal("GenerateToken must refuse a multi-node table with no token")
+	}
+	if !strings.Contains(err.Error(), "same token") {
+		t.Errorf("error = %q, want it to mention the same token", err)
 	}
 }
