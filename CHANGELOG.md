@@ -2,19 +2,51 @@
 
 ## Unreleased
 
+### Fixed — the built system repository is `mode=bare` (2026-12-21)
+
+The container-embedded repositories use `mode=bare-split-xattrs`. The
+builder copied that config into the built system repository. libostree
+refuses content-object writes into a `bare-split-xattrs` repository
+without an experimental environment variable, so `bootc switch` and
+`bootc upgrade` failed on every built disk with `Writing content object:
+Not allowed due to repo mode`. Both input paths (repo-backed and
+repoless) now write `[core]\nrepo_version=1\nmode=bare\n`. The `.file`
+objects are the same bytes in both modes; only the config differs.
+Verified end to end: `bootc switch` stages and boots a new deployment
+from a registry, and the machine identity survives.
+
+### Fixed — XFS single allocation-group geometry (2026-12-21)
+
+The XFS writer declared four allocation groups but numbered data blocks
+contiguously across the whole filesystem. The kernel decodes a
+filesystem block as `(agno << sb_agblklog) | agbno` and rejects any
+extent outside its own allocation group, so every extent in a window
+tail (`agblocks` to `2^agblklog` per group, about 28% of the block
+space) was invalid: on a real image every kernel module under
+`/usr/lib/modules` read EIO. The writer now declares one allocation
+group (`agcount=1`, `agblocks=dblocks`,
+`agblklog=bits.Len(dblocks-1)`), which makes the existing linear layout
+valid as-is. The Go verifier now rejects any extent whose window decode
+leaves the superblock's own numbers, closing the shared-assumption blind
+spot. Also two conformance fixes from `xfs_repair -n`: `sb_meta_uuid`
+and `agf_btreeblks` are zero, as mkfs.xfs writes them. Known remaining
+wart: the first allocation after a `xfs_growfs` logs
+`WARNING: Reset corrupted AGFL on AG 0 … blocks leaked` — the kernel
+resets the free list itself (a few KiB); a follow-up will write a
+conformant AGFL.
+
 ### Added — the repository ships `.file-xattrs-link` objects (2026-12-21)
 
-The built repository is `mode=bare-split-xattrs`. When `bootc switch`
-imports the container layers into it, ostree opens the matching
-`.file-xattrs-link` object for every reused `.file` object. The build
-wrote the `.file` objects but dropped their links, so the import failed
-with `Opening content object …file-xattrs-link: No such file or
-directory`. The build now writes the link objects for both input paths
-(repo-backed and repoless). A link shares its `.file` object's hash, so
-the commit closure keeps the links of kept `.file` objects and prunes
-the links of dropped ones. The links carry the static repository label
-(`system_conf_t`), never the file payload, and are never hardlinked to
-the deployment checkout.
+When `bootc switch` imports the container layers, ostree opens the
+matching `.file-xattrs-link` object for every reused `.file` object.
+The build wrote the `.file` objects but dropped their links, so the
+import failed with `Opening content object …file-xattrs-link: No such
+file or directory`. The build now writes the link objects for both input
+paths (repo-backed and repoless). A link shares its `.file` object's
+hash, so the commit closure keeps the links of kept `.file` objects and
+prunes the links of dropped ones. The links carry the static repository
+label (`system_conf_t`), never the file payload, and are never
+hardlinked to the deployment checkout.
 
 ### Added — `--seed`/`--node`: per-machine identity seeding (2026-12-21)
 
