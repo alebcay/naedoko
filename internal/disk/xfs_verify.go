@@ -360,6 +360,39 @@ func verifyInobtTree(img []byte, base int64, ag uint64, agi *xfsAGI, agLen uint6
 	return nil
 }
 
+// --- kernel extent validation ---
+
+// verifyFSB mirrors the kernel's xfs_verify_fsbno. The kernel decodes
+// a filesystem block number as (agno << sb_agblklog) | agbno and
+// accepts it only when agno < sb_agcount and agbno < sb_agblocks.
+// The writer and this walker once shared the assumption that fsbs
+// number allocation groups contiguously. An extent outside the
+// superblock's own window passed every check here, but the kernel
+// rejected it with "Bmap BTree record corruption" and returned EIO.
+func (w *xfsWalker) verifyFSB(path string, fsb uint64) error {
+	if w.sb.Agblklog >= 64 {
+		return fmt.Errorf("%s: superblock agblklog %d cannot decode any block", path, w.sb.Agblklog)
+	}
+	agno := fsb >> uint(w.sb.Agblklog)
+	agbno := fsb & ((uint64(1) << uint(w.sb.Agblklog)) - 1)
+	if agno >= uint64(w.sb.Agcount) || agbno >= uint64(w.sb.Agblocks) {
+		return fmt.Errorf("%s: filesystem block %d decodes as (agno %d, agbno %d); the superblock allows agno < %d and agbno < %d", path, fsb, agno, agbno, w.sb.Agcount, w.sb.Agblocks)
+	}
+	return nil
+}
+
+// verifyExtentFSB mirrors the kernel's xfs_verify_fsbext: an extent is
+// valid only when both its first and its last block decode valid.
+func (w *xfsWalker) verifyExtentFSB(path string, ex xfsExtent) error {
+	if ex.BlockCount == 0 {
+		return nil
+	}
+	if err := w.verifyFSB(path, ex.StartBlock); err != nil {
+		return err
+	}
+	return w.verifyFSB(path, ex.StartBlock+ex.BlockCount-1)
+}
+
 // --- directory decoding ---
 
 // decodeDataEntries decodes data entries linearly from a dir data
@@ -784,6 +817,14 @@ func (w *xfsWalker) walk(fn func(*xfsNodeInfo) error) error {
 			Mode:      n.mode,
 		}
 		node.Path = "/" + it.path
+
+		// Kernel extent check: every block of every extent must decode
+		// as a valid (agno, agbno) pair in the superblock's window.
+		for _, ex := range node.Extents {
+			if err := w.verifyExtentFSB(node.Path, ex); err != nil {
+				return err
+			}
+		}
 
 		// xattrs
 		if len(n.attrs) > 0 {

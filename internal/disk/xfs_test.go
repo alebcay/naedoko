@@ -3,6 +3,7 @@ package disk
 import (
 	"bytes"
 	"fmt"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"strings"
@@ -212,13 +213,17 @@ func TestXFSImageFeatureBits(t *testing.T) {
 		t.Errorf("superblock CRC mismatch: stored %#010x computed %#010x", stored, got)
 	}
 
-	// Secondary superblocks are byte-identical copies.
-	agbytes := int64(sb.Agblocks) * 4096
-	for agno := uint64(1); agno < uint64(sb.Agcount); agno++ {
-		off := int64(agno) * agbytes
-		if !bytes.Equal(img[off:off+512], img[:512]) {
-			t.Errorf("secondary superblock at AG %d differs from primary", agno)
-		}
+	// Single allocation group: the whole filesystem is one AG, so the
+	// kernel's (agno, agbno) window decode accepts every fsb below
+	// dblocks and there are no secondary superblocks.
+	if sb.Agcount != 1 {
+		t.Errorf("agcount = %d, want 1 (single allocation group)", sb.Agcount)
+	}
+	if uint64(sb.Agblocks) != sb.Dblocks {
+		t.Errorf("agblocks = %d, want %d (dblocks)", sb.Agblocks, sb.Dblocks)
+	}
+	if want := uint8(bits.Len(uint(sb.Dblocks - 1))); sb.Agblklog != want {
+		t.Errorf("agblklog = %d, want %d", sb.Agblklog, want)
 	}
 }
 
@@ -604,11 +609,11 @@ func TestXFSImageHugeDirectoryFallsBackToNode(t *testing.T) {
 }
 
 // TestXFSImageTooSmallForInternalLog verifies that images too small for
-// the 4 MiB internal log to fit after the last allocation group's
-// metadata are rejected with a clear error. The old unsigned arithmetic
+// the 4 MiB internal log to fit after the allocation group's metadata
+// are rejected with a clear error. The old unsigned arithmetic
 // wrapped and emitted a garbage sb_logstart without failing.
 func TestXFSImageTooSmallForInternalLog(t *testing.T) {
-	for _, size := range []int64{8 * 1024 * 1024, 16 * 1024 * 1024} {
+	for _, size := range []int64{1 * 1024 * 1024, 4 * 1024 * 1024} {
 		_, err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), xfsBasicFiles(), size, xfsTestUUID, nil)
 		if err == nil {
 			t.Errorf("size %d accepted; want a clear geometry error", size)
@@ -618,10 +623,10 @@ func TestXFSImageTooSmallForInternalLog(t *testing.T) {
 			t.Errorf("size %d: error = %q; want it to state the image is too small", size, err)
 		}
 	}
-	// Just above the floor the build works and verifies.
-	img := buildXFS(t, xfsBasicFiles(), 18*1024*1024, nil)
+	// Above the single-AG floor the build works and verifies.
+	img := buildXFS(t, xfsBasicFiles(), 5*1024*1024, nil)
 	if err := VerifyXFSImage(img); err != nil {
-		t.Fatalf("18 MiB image failed verification: %v", err)
+		t.Fatalf("5 MiB image failed verification: %v", err)
 	}
 }
 
@@ -655,5 +660,92 @@ func TestXFSImageRejectsSystemXattrs(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "system.") {
 		t.Errorf("error = %q; want it to name the system namespace", err)
+	}
+}
+
+// TestXFSImageExtentsPastAGWindow is the regression gate for the
+// allocation-group geometry mismatch. The kernel decodes a filesystem
+// block as (agno << sb_agblklog) | agbno and rejects every extent
+// whose window decode leaves the superblock's own numbers
+// (xfs_verify_fsbno). The old writer declared four AGs but numbered
+// blocks linearly, so extents past the first AG read EIO on a real
+// kernel. This test builds an image whose file extents cross fsb 2048
+// (the old 2^11 window edge of an 18 MiB image) and holds the writer
+// to the kernel decode plus full content read-back.
+func TestXFSImageExtentsPastAGWindow(t *testing.T) {
+	const size = 18 * 1024 * 1024 // dblocks = 4608
+	files := map[string]*FileEntry{
+		"/": {IsDir: true, Mode: 0o755, UID: 0, GID: 0},
+	}
+	// Three 700-block files. Under the old four-AG geometry
+	// (agblocks 1152, agblklog 11) the second file started at fsb
+	// 1168, which the kernel decodes as (agno 0, agbno 1168) with
+	// agbno >= agblocks - invalid.
+	const n = 700
+	want := map[string][]byte{}
+	for i := 0; i < 3; i++ {
+		blk := make([]byte, 4096)
+		for j := range blk {
+			blk[j] = byte(i*37 + j)
+		}
+		data := bytes.Repeat(blk, n)
+		name := fmt.Sprintf("/big%02d", i)
+		files[name] = &FileEntry{Data: data, Mode: 0o644, UID: 0, GID: 0}
+		want[name] = data
+	}
+	img := buildXFS(t, files, size, nil)
+	if err := VerifyXFSImage(img); err != nil {
+		t.Fatalf("VerifyXFSImage: %v", err)
+	}
+
+	sb, err := decodeXFSSuperBlock(img[:512])
+	if err != nil {
+		t.Fatalf("decode SB: %v", err)
+	}
+	// Single-AG geometry: the one AG spans the whole filesystem, so
+	// the kernel window decode accepts every fsb below dblocks.
+	if sb.Agcount != 1 {
+		t.Errorf("agcount = %d, want 1", sb.Agcount)
+	}
+	if uint64(sb.Agblocks) != sb.Dblocks {
+		t.Errorf("agblocks = %d, want %d (dblocks)", sb.Agblocks, sb.Dblocks)
+	}
+	if wantLog := uint8(bits.Len(uint(sb.Dblocks - 1))); sb.Agblklog != wantLog {
+		t.Errorf("agblklog = %d, want %d", sb.Agblklog, wantLog)
+	}
+
+	// Kernel window decode of every extent, using the superblock's
+	// own numbers, plus full content read-back.
+	var maxFSB uint64
+	checkFSB := func(path string, fsb uint64) {
+		agno := fsb >> uint(sb.Agblklog)
+		agbno := fsb & ((uint64(1) << uint(sb.Agblklog)) - 1)
+		if agno >= uint64(sb.Agcount) || agbno >= uint64(sb.Agblocks) {
+			t.Errorf("%s: fsb %d decodes as (agno %d, agbno %d); the superblock allows agno < %d and agbno < %d", path, fsb, agno, agbno, sb.Agcount, sb.Agblocks)
+		}
+		if fsb > maxFSB {
+			maxFSB = fsb
+		}
+	}
+	if err := walkXFSImage(img, func(node *xfsNodeInfo) error {
+		for _, ex := range node.Extents {
+			if ex.BlockCount == 0 {
+				continue
+			}
+			checkFSB(node.Path, ex.StartBlock)
+			checkFSB(node.Path, ex.StartBlock+ex.BlockCount-1)
+		}
+		if want, ok := want[node.Path]; ok && !bytes.Equal(node.Content, want) {
+			t.Errorf("%s: content mismatch (%d bytes read back)", node.Path, len(node.Content))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walkXFSImage: %v", err)
+	}
+	// The extents must cross the old geometry's window edge at 2^11
+	// blocks, so this test cannot pass on a layout that stays inside
+	// the first AG window.
+	if maxFSB < 2048 {
+		t.Errorf("greatest extent fsb = %d; want at least 2048 (the old 2^11 window edge)", maxFSB)
 	}
 }

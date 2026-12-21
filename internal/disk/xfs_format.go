@@ -47,7 +47,14 @@ const (
 	xfsBlockSize      = 4096
 	xfsInodesPerBlock = 8  // 512-byte inodes
 	xfsInodesPerChunk = 64 // XFS inode allocation chunk
-	xfsAGCount        = 4
+
+	// xfsAGCount is 1: the filesystem declares a single allocation
+	// group that spans the whole disk. The kernel decodes a
+	// filesystem block as (agno << sb_agblklog) | agbno and rejects
+	// any block whose agbno reaches sb_agblocks, so one AG makes the
+	// writer's linear block numbering valid for every block. mkfs.xfs
+	// uses the same geometry for small filesystems.
+	xfsAGCount = 1
 
 	xfsLogBlocks = 1024 // 4 MiB internal log, all zeros (mounts fine)
 

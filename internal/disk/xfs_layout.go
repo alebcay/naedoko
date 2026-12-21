@@ -11,97 +11,72 @@ type xfsCounters struct {
 	xattrs int
 }
 
-// xfsAllocator hands out absolute blocks, AG by AG, by a bump cursor.
-// Reserved regions (superblock metadata and inode chunks) are
-// pre-seeded into used ranges so free space is computed honestly.
+// xfsAllocator hands out filesystem blocks from the single allocation
+// group by a bump cursor. In one AG the agbno equals the fsb.
+// Reserved regions (AG metadata, inode chunks and the internal log)
+// are pre-seeded into used ranges so free space is computed honestly.
 type xfsAllocator struct {
-	dblocks  uint64
-	agblocks uint64
-	agCount  uint64
-
-	next  []uint64 // agbno cursor per AG
-	limit []uint64 // absolute block limit per AG (relative)
-	used  [][][2]uint64
+	dblocks uint64
+	next    uint64 // agbno cursor
+	limit   uint64 // first agbno of the internal log
+	used    [][2]uint64
 }
 
-// xfsMinDBlocks is the smallest data-block count for which the internal
-// log fits in the last allocation group for EVERY count at or above it:
-// dblocks - xfsLogBlocks - 3*ceil(dblocks/4) >= 16 first holds at 4169
-// blocks (4169*4096 bytes, about 16.3 MiB). Smaller images either overlap
-// the log with the last AG's reserved metadata blocks or wrap the offset
-// arithmetic past the filesystem end.
-const xfsMinDBlocks = 4169
+// xfsMinDBlocks is the smallest data-block count for which the
+// internal log fits into the single allocation group: 16 reserved
+// metadata blocks plus xfsLogBlocks. Smaller images place the log
+// over the AG headers or wrap the offset arithmetic past the
+// filesystem end.
+const xfsMinDBlocks = 16 + xfsLogBlocks
 
-// xfsLogStartRel returns the block offset of the internal log within the
-// last allocation group, computed in signed arithmetic so undersized
+// xfsLogStartRel returns the block offset of the internal log in the
+// single allocation group, computed in signed arithmetic so undersized
 // geometries are detected instead of wrapping around uint64. A negative
 // result means the log does not fit; 0..15 would overlap the AG's
 // reserved metadata blocks (headers in block 0, btrees up to block 15).
-func xfsLogStartRel(dblocks, agblocks uint64) int64 {
-	return int64(dblocks) - xfsLogBlocks - int64(xfsAGCount-1)*int64(agblocks)
+func xfsLogStartRel(dblocks uint64) int64 {
+	return int64(dblocks) - xfsLogBlocks
 }
 
-// xfsCheckLogGeometry validates that the internal log fits entirely in
-// the last allocation group, after that AG's reserved metadata blocks.
-func xfsCheckLogGeometry(dblocks, agblocks uint64) error {
-	if xfsLogStartRel(dblocks, agblocks) < 16 {
-		return fmt.Errorf("xfs image too small: %d blocks (%d bytes); the %d-block internal log must fit after the last allocation group's metadata (minimum %d blocks, a ~16.3 MiB image)", dblocks, dblocks*xfsBlockSize, xfsLogBlocks, xfsMinDBlocks)
+// xfsCheckLogGeometry validates that the internal log fits into the
+// single allocation group, after the reserved metadata blocks.
+func xfsCheckLogGeometry(dblocks uint64) error {
+	if xfsLogStartRel(dblocks) < 16 {
+		return fmt.Errorf("xfs image too small: %d blocks (%d bytes); the %d-block internal log must fit after the allocation group's metadata (minimum %d blocks, a ~4.1 MiB image)", dblocks, dblocks*xfsBlockSize, xfsLogBlocks, xfsMinDBlocks)
 	}
 	return nil
 }
 
-func newXFSAllocator(dblocks, agblocks uint64, chunkEndAG0 uint64) (*xfsAllocator, error) {
-	if err := xfsCheckLogGeometry(dblocks, agblocks); err != nil {
+func newXFSAllocator(dblocks uint64, chunkEnd uint64) (*xfsAllocator, error) {
+	if err := xfsCheckLogGeometry(dblocks); err != nil {
 		return nil, err
 	}
-	agCount := uint64(xfsAGCount)
-	// Signed check above guarantees logRel >= 16.
-	logRel := uint64(xfsLogStartRel(dblocks, agblocks))
-	a := &xfsAllocator{dblocks: dblocks, agblocks: agblocks, agCount: agCount}
-	for ag := uint64(0); ag < agCount; ag++ {
-		start := uint64(16)
-		limit := agblocks
-		if ag == 0 {
-			start = chunkEndAG0
-		}
-		if ag == agCount-1 {
-			limit = logRel
-		}
-		a.next = append(a.next, start)
-		a.limit = append(a.limit, limit)
-		used := [][2]uint64{{0, 16}}
-		if ag == 0 {
-			used = [][2]uint64{{0, start}}
-		}
-		if ag == agCount-1 {
-			used = append(used, [2]uint64{limit, agblocks})
-		}
-		a.used = append(a.used, used)
-	}
+	// The signed check above guarantees logRel >= 16.
+	logRel := uint64(xfsLogStartRel(dblocks))
+	a := &xfsAllocator{dblocks: dblocks, next: chunkEnd, limit: logRel}
+	// The AG metadata, the inode chunks and the log are not free space.
+	a.used = [][2]uint64{{0, chunkEnd}, {logRel, dblocks}}
 	return a, nil
 }
 
-// alloc allocates need contiguous blocks, returning the absolute
-// block number. It fails if no AG has room.
+// alloc allocates need contiguous blocks and returns the first fsb.
+// It fails when the free region before the log is full.
 func (a *xfsAllocator) alloc(need uint64) (uint64, error) {
-	for ag := uint64(0); ag < a.agCount; ag++ {
-		if a.next[ag]+need <= a.limit[ag] {
-			start := a.next[ag]
-			a.next[ag] += need
-			a.used[ag] = append(a.used[ag], [2]uint64{start, a.next[ag]})
-			return ag*a.agblocks + start, nil
-		}
+	if a.next+need <= a.limit {
+		start := a.next
+		a.next += need
+		a.used = append(a.used, [2]uint64{start, a.next})
+		return start, nil
 	}
 	return 0, fmt.Errorf("xfs image too small for the tree")
 }
 
-// freeExtents returns the sorted free extents of an AG as
-// [start, end) ranges relative to the AG.
-func (a *xfsAllocator) freeExtents(agno uint64) [][2]uint64 {
-	limit := a.agblocks
-	// Account for the log at the end of the last AG as used.
-	// (It is already in used[agCount-1].)
-	used := append([][2]uint64(nil), a.used[agno]...)
+// freeExtents returns the sorted free extents of the allocation group
+// as [start, end) ranges relative to the AG. The log region at the AG
+// end is already marked used.
+func (a *xfsAllocator) freeExtents() [][2]uint64 {
+	limit := a.dblocks
+	used := append([][2]uint64(nil), a.used...)
 	sort.Slice(used, func(i, j int) bool { return used[i][0] < used[j][0] })
 	var free [][2]uint64
 	prev := uint64(0)
@@ -134,10 +109,8 @@ func (a *xfsAllocator) freeExtents(agno uint64) [][2]uint64 {
 // freeBlocksTotal sums all free extents.
 func (a *xfsAllocator) freeBlocksTotal() uint64 {
 	var n uint64
-	for ag := uint64(0); ag < a.agCount; ag++ {
-		for _, r := range a.freeExtents(ag) {
-			n += r[1] - r[0]
-		}
+	for _, r := range a.freeExtents() {
+		n += r[1] - r[0]
 	}
 	return n
 }
@@ -239,7 +212,7 @@ func (p *xfsPlan) layout(dblocks, agblocks uint64, uuid [16]byte, cnt *xfsCounte
 	chunksNeeded := uint64(maxIno-128)/xfsInodesPerChunk + 1
 	chunkEndAG0 := uint64(16) + chunksNeeded*8
 
-	a, err := newXFSAllocator(dblocks, agblocks, chunkEndAG0)
+	a, err := newXFSAllocator(dblocks, chunkEndAG0)
 	if err != nil {
 		return err
 	}

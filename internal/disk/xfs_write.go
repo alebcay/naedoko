@@ -24,17 +24,15 @@ func buildSuperBlock(uuid [16]byte, dblocks, agblocks uint64, icount, ifree, fdb
 	copy(fname[:], "rootfs")
 	// sb_logstart is an fsbno, not an absolute block: the kernel and
 	// repair decode the log as (agno << sb_agblklog) | agbno. The log
-	// lives at the end of the last allocation group; computing the AG
-	// relative offset in signed arithmetic refuses geometries where the
-	// log does not fit (it would otherwise wrap and point outside the
-	// filesystem).
-	logRel := xfsLogStartRel(dblocks, agblocks)
+	// lives at the end of the single allocation group, so agno is 0
+	// and the fsb equals the agbno. Computing the offset in signed
+	// arithmetic refuses geometries where the log does not fit (it
+	// would otherwise wrap and point outside the filesystem).
+	logRel := xfsLogStartRel(dblocks)
 	if logRel < 16 {
-		return nil, fmt.Errorf("xfs image geometry: internal log offset %d is inside the last allocation group's reserved blocks (%d blocks, %d per AG)", logRel, dblocks, agblocks)
+		return nil, fmt.Errorf("xfs image geometry: internal log offset %d is inside the allocation group's reserved blocks (%d blocks)", logRel, dblocks)
 	}
-	aginfoLog := uint(bits.Len(uint(agblocks - 1)))
-	logAG := uint64(xfsAGCount - 1)
-	logFSB := (logAG << aginfoLog) | uint64(logRel)
+	logFSB := uint64(logRel)
 	sb := &xfsSuperBlock{
 		Magicnum:  xfsSBMagic,
 		Blocksize: xfsBlockSize,
@@ -112,25 +110,14 @@ func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks 
 	icount := chunksNeeded * xfsInodesPerChunk
 	ifree := icount - usedInodes
 
-	// Per-AG free extents and totals.
-	type agFreeInfo struct {
-		free    [][2]uint64
-		total   uint64
-		longest uint64
-	}
-	agFree := make([]agFreeInfo, xfsAGCount)
-	var fdblocks uint64
-	for ag := uint64(0); ag < xfsAGCount; ag++ {
-		fe := plan.alloc.freeExtents(ag)
-		var total, longest uint64
-		for _, r := range fe {
-			total += r[1] - r[0]
-			if r[1]-r[0] > longest {
-				longest = r[1] - r[0]
-			}
+	// Free extents of the single allocation group.
+	freeExtents := plan.alloc.freeExtents()
+	var fdblocks, longest uint64
+	for _, r := range freeExtents {
+		fdblocks += r[1] - r[0]
+		if r[1]-r[0] > longest {
+			longest = r[1] - r[0]
 		}
-		agFree[ag] = agFreeInfo{free: fe, total: total, longest: longest}
-		fdblocks += total
 	}
 
 	// --- write file data ---
@@ -253,183 +240,146 @@ func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks 
 	}
 	inobtRoot := uint32(3) + uint32(numInodeBlocks) - 1
 
-	// --- write AG metadata ---
-	totalFree := uint64(0)
-	for ag := uint64(0); ag < xfsAGCount; ag++ {
-		totalFree += agFree[ag].total
-	}
-	sbBytes, err := buildSuperBlock(uuid, dblocks, agblocks, icount, ifree, totalFree)
+	// --- write AG metadata (single allocation group) ---
+	sbBytes, err := buildSuperBlock(uuid, dblocks, agblocks, icount, ifree, fdblocks)
 	if err != nil {
 		return err
 	}
 
-	for ag := uint64(0); ag < xfsAGCount; ag++ {
-		agLen := agblocks
-		if ag == xfsAGCount-1 {
-			agLen = dblocks - (xfsAGCount-1)*agblocks
+	writeBlock := func(agbno uint64, data []byte) error {
+		if agbno >= dblocks {
+			return fmt.Errorf("block %d out of the allocation group (len %d)", agbno, dblocks)
 		}
-		base := ag * agblocks * xfsBlockSize
-		writeBlock := func(agbno uint64, data []byte) error {
-			if agbno >= agLen {
-				return fmt.Errorf("ag %d: block %d out of allocation group (len %d)", ag, agbno, agLen)
+		_, err := f.WriteAt(data, int64(agbno*xfsBlockSize))
+		return err
+	}
+
+	// BNOBT (agbno 1) and CNTBT (agbno 2), single leaf blocks.
+	bno := encodeBtreeBlockV5(xfsBtreeBlockV5{
+		Magic: xfsABTBMagic, Level: 0, Numrecs: uint16(len(freeExtents)),
+		Leftsib: xfsNullAgBlock, Rightsib: xfsNullAgBlock,
+		Block: 1 * 8, Owner: 0, UUID: uuid,
+	}, len(freeExtents), func(dst []byte) {
+		for i, r := range freeExtents {
+			putBE32(dst, i*8, uint32(r[0]))
+			putBE32(dst, i*8+4, uint32(r[1]-r[0]))
+		}
+	})
+	cntRecs := append([][2]uint64(nil), freeExtents...)
+	sort.Slice(cntRecs, func(i, j int) bool {
+		li, lj := cntRecs[i][1]-cntRecs[i][0], cntRecs[j][1]-cntRecs[j][0]
+		if li == lj {
+			return cntRecs[i][0] < cntRecs[j][0]
+		}
+		return li < lj
+	})
+	cntBlk := encodeBtreeBlockV5(xfsBtreeBlockV5{
+		Magic: xfsABTCMagic, Level: 0, Numrecs: uint16(len(cntRecs)),
+		Leftsib: xfsNullAgBlock, Rightsib: xfsNullAgBlock,
+		Block: 2 * 8, Owner: 0, UUID: uuid,
+	}, len(cntRecs), func(dst []byte) {
+		// The on-disk record for both alloc btrees is
+		// {ar_startblock, ar_blockcount}. Only the key order
+		// inside the cntbt leaf (by length) differs.
+		for i, r := range cntRecs {
+			putBE32(dst, i*8, uint32(r[0]))
+			putBE32(dst, i*8+4, uint32(r[1]-r[0]))
+		}
+	})
+	if err := writeBlock(1, bno); err != nil {
+		return err
+	}
+	if err := writeBlock(2, cntBlk); err != nil {
+		return err
+	}
+
+	// INOBT blocks (agbno 3+).
+	for b := uint64(0); b < nLeaf; b++ {
+		lo := b * uint64(maxInobtRec)
+		hi := lo + uint64(maxInobtRec)
+		if hi > uint64(len(inobtRecs)) {
+			hi = uint64(len(inobtRecs))
+		}
+		recs := inobtRecs[lo:hi]
+		// Leaves of a multi-leaf inobt must form a sibling chain;
+		// the kernel's btree increment walks rightsib across leaves.
+		leftSib := uint32(xfsNullAgBlock)
+		if b > 0 {
+			leftSib = uint32(3 + b - 1)
+		}
+		rightSib := uint32(xfsNullAgBlock)
+		if b+1 < nLeaf {
+			rightSib = uint32(3 + b + 1)
+		}
+		blk := encodeBtreeBlockV5(xfsBtreeBlockV5{
+			Magic: xfsIBTMagic, Level: 0, Numrecs: uint16(len(recs)),
+			Leftsib: leftSib, Rightsib: rightSib,
+			Block: (3 + b) * 8, Owner: 0, UUID: uuid,
+		}, len(recs), func(dst []byte) {
+			for i, r := range recs {
+				putBE32(dst, i*16, uint32(r[0]))
+				putBE32(dst, i*16+4, uint32(r[1]))
+				putBE64(dst, i*16+8, r[2])
 			}
-			_, err := f.WriteAt(data, int64(base+agbno*xfsBlockSize))
+		})
+		if err := writeBlock(3+b, blk); err != nil {
 			return err
 		}
-
-		free := agFree[ag]
-		// BNOBT (agbno 1) and CNTBT (agbno 2), single leaf blocks.
-		bno := encodeBtreeBlockV5(xfsBtreeBlockV5{
-			Magic: xfsABTBMagic, Level: 0, Numrecs: uint16(len(free.free)),
+	}
+	if nLeaf > 1 {
+		keys := make([]uint32, nLeaf)
+		befores := make([]uint32, nLeaf)
+		for b := uint64(0); b < nLeaf; b++ {
+			keys[b] = uint32(inobtRecs[b*uint64(maxInobtRec)][0])
+			befores[b] = uint32(3 + b)
+		}
+		root := encodeInodeBtreeRoot(xfsBtreeBlockV5{
+			Magic: xfsIBTMagic, Level: 1, Numrecs: uint16(len(keys)),
 			Leftsib: xfsNullAgBlock, Rightsib: xfsNullAgBlock,
-			Block: (ag*agblocks + 1) * 8, Owner: uint32(ag), UUID: uuid,
-		}, len(free.free), func(dst []byte) {
-			for i, r := range free.free {
-				putBE32(dst, i*8, uint32(r[0]))
-				putBE32(dst, i*8+4, uint32(r[1]-r[0]))
-			}
-		})
-		cntRecs := append([][2]uint64(nil), free.free...)
-		sort.Slice(cntRecs, func(i, j int) bool {
-			li, lj := cntRecs[i][1]-cntRecs[i][0], cntRecs[j][1]-cntRecs[j][0]
-			if li == lj {
-				return cntRecs[i][0] < cntRecs[j][0]
-			}
-			return li < lj
-		})
-		cntBlk := encodeBtreeBlockV5(xfsBtreeBlockV5{
-			Magic: xfsABTCMagic, Level: 0, Numrecs: uint16(len(cntRecs)),
-			Leftsib: xfsNullAgBlock, Rightsib: xfsNullAgBlock,
-			Block: (ag*agblocks + 2) * 8, Owner: uint32(ag), UUID: uuid,
-		}, len(cntRecs), func(dst []byte) {
-			// The on-disk record for both alloc btrees is
-			// {ar_startblock, ar_blockcount}. Only the key order
-			// inside the cntbt leaf (by length) differs.
-			for i, r := range cntRecs {
-				putBE32(dst, i*8, uint32(r[0]))
-				putBE32(dst, i*8+4, uint32(r[1]-r[0]))
-			}
-		})
-		if err := writeBlock(1, bno); err != nil {
+			Block: uint64(inobtRoot) * 8, Owner: 0, UUID: uuid,
+		}, keys, befores)
+		if err := writeBlock(uint64(inobtRoot), root); err != nil {
 			return err
 		}
-		if err := writeBlock(2, cntBlk); err != nil {
-			return err
-		}
+	}
 
-		// INOBT blocks (agbno 3+); AG 1-3 get a single empty leaf.
-		if ag == 0 {
-			for b := uint64(0); b < nLeaf; b++ {
-				lo := b * uint64(maxInobtRec)
-				hi := lo + uint64(maxInobtRec)
-				if hi > uint64(len(inobtRecs)) {
-					hi = uint64(len(inobtRecs))
-				}
-				recs := inobtRecs[lo:hi]
-				// Leaves of a multi-leaf inobt must form a sibling chain;
-				// the kernel's btree increment walks rightsib across leaves.
-				leftSib := uint32(xfsNullAgBlock)
-				if b > 0 {
-					leftSib = uint32(3 + b - 1)
-				}
-				rightSib := uint32(xfsNullAgBlock)
-				if b+1 < nLeaf {
-					rightSib = uint32(3 + b + 1)
-				}
-				blk := encodeBtreeBlockV5(xfsBtreeBlockV5{
-					Magic: xfsIBTMagic, Level: 0, Numrecs: uint16(len(recs)),
-					Leftsib: leftSib, Rightsib: rightSib,
-					Block: (ag*agblocks + 3 + b) * 8, Owner: uint32(ag), UUID: uuid,
-				}, len(recs), func(dst []byte) {
-					for i, r := range recs {
-						putBE32(dst, i*16, uint32(r[0]))
-						putBE32(dst, i*16+4, uint32(r[1]))
-						putBE64(dst, i*16+8, r[2])
-					}
-				})
-				if err := writeBlock(3+b, blk); err != nil {
-					return err
-				}
-			}
-			if nLeaf > 1 {
-				keys := make([]uint32, nLeaf)
-				befores := make([]uint32, nLeaf)
-				for b := uint64(0); b < nLeaf; b++ {
-					keys[b] = uint32(inobtRecs[b*uint64(maxInobtRec)][0])
-					befores[b] = uint32(3 + b)
-				}
-				root := encodeInodeBtreeRoot(xfsBtreeBlockV5{
-					Magic: xfsIBTMagic, Level: 1, Numrecs: uint16(len(keys)),
-					Leftsib: xfsNullAgBlock, Rightsib: xfsNullAgBlock,
-					Block: (ag*agblocks + uint64(inobtRoot)) * 8, Owner: uint32(ag), UUID: uuid,
-				}, keys, befores)
-				if err := writeBlock(uint64(inobtRoot), root); err != nil {
-					return err
-				}
-			}
-		} else {
-			blk := encodeBtreeBlockV5(xfsBtreeBlockV5{
-				Magic: xfsIBTMagic, Level: 0, Numrecs: 0,
-				Leftsib: xfsNullAgBlock, Rightsib: xfsNullAgBlock,
-				Block: (ag*agblocks + 3) * 8, Owner: uint32(ag), UUID: uuid,
-			}, 0, func(dst []byte) {})
-			if err := writeBlock(3, blk); err != nil {
-				return err
-			}
-		}
+	// AG headers.
+	var unlinked [64]uint32
+	for i := range unlinked {
+		unlinked[i] = 0xffffffff
+	}
+	agf := &xfsAGF{
+		Magicnum: xfsAGFmagic, Versionnum: 1, Seqno: 0, Length: uint32(dblocks),
+		BnoRoot: 1, CntRoot: 2, RmapRoot: xfsNullAgBlock,
+		BnoLevel: 1, CntLevel: 1, RmapLevel: 0,
+		Freeblks: uint32(fdblocks), Longest: uint32(longest), Btreeblks: 2,
+		UUID:         uuid,
+		RefCountRoot: xfsNullAgBlock,
+	}
+	agi := &xfsAGI{
+		Magicnum: xfsAGImagic, Versionnum: 1, Seqno: 0, Length: uint32(dblocks),
+		Root: inobtRoot, Level: uint32(inobtLevel),
+		Count: uint32(icount), Freecount: uint32(ifree), Newino: 128,
+		Dirino:   0xffffffff,
+		Unlinked: unlinked, UUID: uuid,
+		FreeRoot: xfsNullAgBlock, FreeLevel: 0,
+		Iblocks: uint32(numInodeBlocks), Fblocks: 0,
+	}
+	var agflBlocks [119]uint32
+	for i := range agflBlocks {
+		agflBlocks[i] = xfsNullAgBlock
+	}
+	agfl := &xfsAGFL{Magicnum: xfsAGFLmagic, Seqno: 0, UUID: uuid, Blocks: agflBlocks}
 
-		// AG headers
-		var unlinked [64]uint32
-		for i := range unlinked {
-			unlinked[i] = 0xffffffff
-		}
-		agf := &xfsAGF{
-			Magicnum: xfsAGFmagic, Versionnum: 1, Seqno: uint32(ag), Length: uint32(agLen),
-			BnoRoot: 1, CntRoot: 2, RmapRoot: xfsNullAgBlock,
-			BnoLevel: 1, CntLevel: 1, RmapLevel: 0,
-			Freeblks: uint32(free.total), Longest: uint32(free.longest), Btreeblks: 2,
-			UUID:         uuid,
-			RefCountRoot: xfsNullAgBlock,
-		}
-		agiRoot := inobtRoot
-		agiLevel := inobtLevel
-		agiIblocks := uint32(numInodeBlocks)
-		if ag != 0 {
-			agiRoot = 3
-			agiLevel = 1
-			agiIblocks = 1
-		}
-		agi := &xfsAGI{
-			Magicnum: xfsAGImagic, Versionnum: 1, Seqno: uint32(ag), Length: uint32(agLen),
-			Root: agiRoot, Level: uint32(agiLevel),
-			Newino: 0, Dirino: 0xffffffff,
-			Unlinked: unlinked, UUID: uuid,
-			FreeRoot: xfsNullAgBlock, FreeLevel: 0,
-			Iblocks: agiIblocks, Fblocks: 0,
-		}
-		if ag == 0 {
-			agi.Count = uint32(icount)
-			agi.Freecount = uint32(ifree)
-			agi.Newino = 128
-		}
-		var agflBlocks [119]uint32
-		for i := range agflBlocks {
-			agflBlocks[i] = xfsNullAgBlock
-		}
-		agfl := &xfsAGFL{Magicnum: xfsAGFLmagic, Seqno: uint32(ag), UUID: uuid, Blocks: agflBlocks}
-
-		// Sector-sized pieces of the AG's first block.
-		sb := make([]byte, 0, xfsBlockSize)
-		sb = append(sb, sbBytes...)
-		// primary superblock occupies the 512-byte sector; AGF/AGI/AGFL next
-		chunk := make([]byte, xfsBlockSize)
-		copy(chunk[0:512], sbBytes)
-		copy(chunk[512:1024], agf.encode())
-		copy(chunk[1024:1536], agi.encode())
-		copy(chunk[1536:2048], agfl.encode())
-		if _, err := f.WriteAt(chunk, int64(base)); err != nil {
-			return err
-		}
+	// Sector-sized pieces of the AG's first block.
+	// The primary superblock occupies the 512-byte sector; AGF/AGI/AGFL next.
+	chunk := make([]byte, xfsBlockSize)
+	copy(chunk[0:512], sbBytes)
+	copy(chunk[512:1024], agf.encode())
+	copy(chunk[1024:1536], agi.encode())
+	copy(chunk[1536:2048], agfl.encode())
+	if _, err := f.WriteAt(chunk, 0); err != nil {
+		return err
 	}
 
 	return nil

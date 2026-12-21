@@ -42,13 +42,16 @@ func WriteXFSImage(path string, files map[string]*FileEntry, size int64, uuidStr
 		return 0, fmt.Errorf("parse uuid %q: %w", uuidStr, err)
 	}
 	dblocks := uint64(size) / xfsBlockSize
-	agblocks := (dblocks + xfsAGCount - 1) / xfsAGCount
-	// Geometry floor: the 4 MiB internal log lives at the end of the
-	// last allocation group, after that AG's 16 reserved metadata
-	// blocks. Below ~16.3 MiB the log would overlap the AG headers or
-	// wrap the offset arithmetic past the filesystem end, which used to
+	// Single allocation group: agblocks equals dblocks, so every
+	// filesystem block decodes as (agno 0, agbno fsb) and the linear
+	// block numbering below is valid for the kernel.
+	agblocks := dblocks
+	// Geometry floor: the 4 MiB internal log sits at the end of the
+	// single allocation group, after the 16 reserved metadata blocks.
+	// Smaller images place the log over the AG headers or wrap the
+	// offset arithmetic past the filesystem end, which used to
 	// produce a silently unmountable image.
-	if err := xfsCheckLogGeometry(dblocks, agblocks); err != nil {
+	if err := xfsCheckLogGeometry(dblocks); err != nil {
 		return 0, err
 	}
 
