@@ -32,7 +32,8 @@ OSTree object store: commit / dirtree / dirmeta / .file / .file-xattrs-link
         │
         ▼  internal/ostree/closure.go — transitive closure from all commits
 Repository pruned to the commit(s)' closure (43,745 objects for a Fedora 45
-reference; .file-xattrs-link objects never shipped)
+reference; one .file-xattrs-link per kept .file object ships too, so
+bootc switch can import layers into the repository)
         │
         ▼  internal/pipeline (offline_build.go + offline_materialize.go)
 In-memory sysroot tree (internal/stage):

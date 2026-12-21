@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added — the repository ships `.file-xattrs-link` objects (2026-12-21)
+
+The built repository is `mode=bare-split-xattrs`. When `bootc switch`
+imports the container layers into it, ostree opens the matching
+`.file-xattrs-link` object for every reused `.file` object. The build
+wrote the `.file` objects but dropped their links, so the import failed
+with `Opening content object …file-xattrs-link: No such file or
+directory`. The build now writes the link objects for both input paths
+(repo-backed and repoless). A link shares its `.file` object's hash, so
+the commit closure keeps the links of kept `.file` objects and prunes
+the links of dropped ones. The links carry the static repository label
+(`system_conf_t`), never the file payload, and are never hardlinked to
+the deployment checkout.
+
 ### Added — `--seed`/`--node`: per-machine identity seeding (2026-12-21)
 
 `bootc-qcow2-builder --seed nodes.toml --node <name> <image-ref> <out.qcow2>`
