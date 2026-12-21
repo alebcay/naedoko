@@ -2,6 +2,87 @@
 
 ## Unreleased
 
+### Fixed — hostile input images can no longer crash the build or escape the extraction directory (2026-12-21)
+
+A full security and bug review (five package reviewers, every production file
+read) found three classes of defects: a path escape in the docker-save
+manifest parser, silent corruption in the XFS and composefs writers, and a
+family of crashes on crafted input. Every fix ships with a regression test
+that fails on the previous code.
+
+Security:
+
+- `manifest.json` in a docker-save archive could name `Config`/`Layers` paths
+  outside the extraction directory (`../../etc/passwd`, absolute paths). The
+  resolver read those host files, and the config was embedded verbatim into
+  the output image's commit metadata — an exfiltration channel from the build
+  host into a publishable artifact. `ParseManifest` now rejects absolute
+  paths and any path that escapes the manifest directory; the error names the
+  offending path.
+
+Crash / DoS — crafted images now fail with clear errors:
+
+- A dirtree object that references itself recursed forever in the tree walk
+  (fatal stack overflow). The walk now tracks ancestors on the current path;
+  legal DAG sharing still works (diamond test).
+- A composefs `.cfs` artifact with a self-referential dirent recursed forever
+  in `BuildTree`; `walkDir` now tracks directory nids and depth.
+- A GVariant object nested deeper than 128 levels crashed the process; the
+  decoder and type parser now enforce a depth cap.
+- LZMA/zlib metadata objects and `.cfs` artifacts decompressed into memory
+  without limits (bomb OOM); both are capped (64 MiB metadata, 1 GiB
+  artifact).
+- A directory with ~2048 data blocks panicked the XFS writer
+  (`leaf1Capacity` underflowed and the LEAF1 check wrapped through
+  `uint64`); the layout now falls back to NODE format with kernel-verified
+  multi-free-index-block support (`xfs_dir2_db_to_fdb`, `free_max_bests`).
+- An ESP payload larger than the partition panicked `writeFATs`; `allocate`
+  now returns a capacity error and the FSInfo free count cannot underflow.
+
+Silent corruption — builds that shipped bad disks now fail loudly:
+
+- The XFS shortform attr fork accepted names/values over 255 bytes and forks
+  larger than the inode literal area; the u8 length fields wrapped and the
+  fork overwrote the inode core with a valid CRC. All three cases now error.
+- File names over 255 bytes are rejected at `stage.normalize` and at the XFS
+  writer boundary (matching NAME_MAX and kernel `xfs_dir2_namecheck`); a dir
+  entry that cannot fit one block is an error, not a silent truncation.
+- `system.*` xattrs on the XFS path were stored in the security namespace,
+  silently dropping POSIX ACLs; the kernel keeps ACLs as trusted-namespace
+  `SGI_ACL_FILE` values (verified against `fs/xfs/xfs_acl.c`). They are now
+  rejected with an error naming that behavior; the ext4 path already stores
+  them correctly.
+- The composefs emitter hard-coded the root `..` dirent to nid 36; a root
+  padded past block 0 left every top-level `..` pointing at a zero-filled
+  hole, and the self-check passed it. The parent nid now resolves from the
+  node map, and `Parse` asserts every `.` and `..` nid.
+- XFS images below ~16.3 MiB underflowed the log/AG geometry and built
+  unmountable images without an error; the real minimum (4169 blocks) is now
+  enforced with signed arithmetic.
+
+Lifecycle / CLI:
+
+- Extraction temp directories register with `internal/cleanup` at creation
+  (previously only after the pull), and the `podman`/`docker save` child dies
+  on SIGINT/SIGTERM instead of surviving as an orphan.
+- The output qcow2 is written to a temp file next to the destination and
+  renamed into place; a failed or interrupted conversion no longer leaves a
+  truncated file with a valid qcow2 header at the final path.
+- The root partition type GUID follows the image architecture, not the build
+  host's, so amd64 images built on arm64 get the x86-64 root GUID.
+- A missing `vmlinuz` fails the build (the initramfs check was already loud).
+- FAT32: files beyond the 32-bit size field and case-insensitive name
+  collisions in one directory are rejected up front.
+- `--version` prints to stdout; `--disk-size` accepts 2..4096 so the usage
+  error fires at parse time.
+- `hack/check-exec-command.sh` now also catches `exec.CommandContext` call
+  sites.
+
+Known deferred: layer-content size caps in `containerfs`/`ostree` loader
+(must scale with `--disk-size`), a `parseWalk` cycle guard for untrusted
+composefs inputs, and the pre-existing multi-AG XFS extent defect recorded on
+2026-12-19.
+
 ### Fixed — x86_64 disks boot and use the serial console (2026-12-19)
 
 Two faults in the boot chain, both invisible on arm64 (the only

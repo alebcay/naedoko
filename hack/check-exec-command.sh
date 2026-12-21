@@ -14,7 +14,7 @@
 # Exits non-zero and prints every offending call site.
 set -eu
 
-bad=$(grep -rn 'exec\.Command(' --include='*.go' . \
+bad=$(grep -rnE 'exec\.Command(Context)?\(' --include='*.go' . \
 	| grep -v '^\./third_party/' \
 	| grep -v -e '^\./internal/image/extract\.go:' \
 	          -e '^\./internal/esp/fat32_test\.go:' \
