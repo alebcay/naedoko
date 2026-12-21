@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+### Changed — the seed is files-only; the tool is workload-blind (2026-12-21)
+
+`--seed` now works on any bootc image, k3s or not, ucore or not. The
+design: `docs/superpowers/specs/2026-12-21-files-only-seed-design.md`.
+
+- The manifest replaces the cluster table. A manifest holds machines;
+  each machine holds `machine_id` (32 hex characters, generated when
+  empty) and `[[machines.files]]` stanzas with `path`, `mode`
+  (default `0o600`), `content` or `source`, and an optional `label`.
+  The old `[cluster]`/`[nodes.<name>]` schema is gone, with no legacy
+  acceptance.
+- The stanza path names the booted machine and picks the destination:
+  `/var/...` lands in the stateroot var (add-only; a collision with
+  image content fails the build), `/etc/...` lands in the deployment
+  `/etc` and replaces the copy the image ships. Standard bootc images
+  keep `/etc` stateful across deployments, so the second channel needs
+  no image-side unit. A deployment whose `prepare-root.conf` declares a
+  transient `/etc` never reads that copy; the build refuses `/etc`
+  stanzas on it and points at `/var`.
+- Labels: an explicit `label` wins, then the build inherits a type from
+  the image tree (`/usr/etc` counterparts for `/etc` targets, the var
+  skeleton for `/var` targets), then a default (`etc_t`, `var_t`). The
+  built-in ucore label map is gone. The machine-id primitive keeps
+  `system_dbusd_var_lib_t` as its fallback, and its `/var/lib/dbus`
+  subtree ignores labels from outside the subtree. A fallback on an
+  image that ships a policy logs a warning that names the path.
+- The machine ID stays the one identity primitive: the
+  `/var/lib/dbus/machine-id` file plus the `systemd.machine_id=`
+  kernel argument.
+- The k3s and ucore knowledge moved to `ucore-seedgen` (`seedgen/` in
+  the main repository): token rules, roles, the k3s env file, the k3s
+  config merge, the hosts file, the NM keyfile, the credential files
+  (copied next to the manifests and referenced with `source`), the ucore
+  paths and the ucore label map. It reads `examples/nodes.toml` and
+  writes one manifest per machine; the tool reads the manifest and
+  knows nothing about any of that.
+- `--node` is optional when the manifest holds exactly one machine;
+  the generator emits exactly one machine per manifest, so its output
+  needs no `--node` at all.
+- Removed about 1,300 lines of workload code and tests from the tool;
+  they relocated to `seedgen` and still pass there.
+
 ### Fixed — second review pass: node-table validation, composefs walk budgets, boot-time scripts (2026-12-21)
 
 A follow-up review of the same branch found six smaller defects. Every

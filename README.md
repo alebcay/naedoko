@@ -180,24 +180,38 @@ xattrs; boots to a login prompt. Design, requirements and caveats:
 
 ## Seeding machine identity
 
+Two steps. First `ucore-seedgen` (in `seedgen/` of the main repository)
+writes one manifest per machine from a cluster table. Then this tool
+seeds the manifest into the disk:
+
 ```bash
 bootc-qcow2-builder \
-  --seed nodes.toml --node hci-01 \
+  --seed seeds/hci-01.toml \
   docker://localhost/ucore-hci-k3s:stable hci-01.qcow2
 ```
 
 One generic image serves many machines. Build one disk per machine and
 seed it with the identity of that machine: machine ID, host name, network
 profile, hosts file, k3s role, and the SSH keys of the `core` account.
-The node table format is `examples/nodes.toml` in the main repository.
+The manifest format is `examples/seed/hci-01.toml` in the main
+repository; the cluster table that feeds the generator is
+`examples/nodes.toml`. A manifest holds `machine_id` and file stanzas;
+each stanza path names the booted machine and picks the destination:
+`/var/...` lands in the stateroot var, `/etc/...` lands in the
+deployment `/etc` and replaces the image copy. Images with a transient
+`/etc` never read that copy, and the build refuses `/etc` stanzas there.
+The tool carries no k3s or ucore knowledge; the generator owns it.
+
 The seed files carry modes and SELinux labels, because the build host
-policy is never consulted. Never clone a disk that has booted: its
-`/var` holds the identity and cluster state of one machine. Convert to
-raw with `qemu-img convert` to write a physical disk. The machine ID also
-rides the `systemd.machine_id=` kernel argument of the BLS entry: with
-composefs, `/var` is not mounted when PID 1 establishes the machine ID,
-so the boot partition carries the value. The kernel argument is
-per-machine state written at seed time, never image content.
+policy is never consulted: an explicit `label` wins, then the build
+copies a type from the image tree, then a default applies. Never clone
+a disk that has booted: its `/var` holds the identity and cluster state
+of one machine. Convert to raw with `qemu-img convert` to write a
+physical disk. The machine ID also rides the `systemd.machine_id=`
+kernel argument of the BLS entry: with composefs, `/var` is not mounted
+when PID 1 establishes the machine ID, so the boot partition carries the
+value. The kernel argument is per-machine state written at seed time,
+never image content.
 
 ## Output validation
 
