@@ -93,11 +93,15 @@ func TestParseArgsSeed(t *testing.T) {
 			seed: "nodes.toml", node: "hci-01",
 		},
 		{
+			name: "seed without node",
+			args: []string{"--seed=nodes.toml", "img", "out"},
+			seed: "nodes.toml", node: "",
+		},
+		{
 			name: "seed and node in any order",
 			args: []string{"img", "out", "--node=hci-01", "--seed=nodes.toml"},
 			seed: "nodes.toml", node: "hci-01",
 		},
-		{name: "seed without node", args: []string{"--seed=nodes.toml", "img", "out"}, wantErr: true},
 		{name: "node without seed", args: []string{"--node=hci-01", "img", "out"}, wantErr: true},
 		{name: "empty seed", args: []string{"--seed=", "--node=hci-01", "img", "out"}, wantErr: true},
 		{name: "empty node", args: []string{"--seed=nodes.toml", "--node=", "img", "out"}, wantErr: true},
@@ -123,27 +127,59 @@ func TestParseArgsSeed(t *testing.T) {
 
 func TestRunSeedUsageErrors(t *testing.T) {
 	dir := t.TempDir()
-	table := filepath.Join(dir, "nodes.toml")
-	content := "[cluster]\nname = \"hci\"\ntoken = \"t\"\ndns = false\n\n[nodes.hci-01]\nrole = \"init\"\nip = \"192.168.1.1/24\"\ninterface = \"ens3\"\n"
-	if err := os.WriteFile(table, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
+	write := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
 	}
+	one := write("one.toml", `
+[[machines]]
+name = "hci-01"
+
+  [[machines.files]]
+  path = "/var/lib/ucore/hostname"
+  content = "hci-01\n"
+`)
+	two := write("two.toml", `
+[[machines]]
+name = "hci-01"
+
+  [[machines.files]]
+  path = "/var/lib/ucore/hostname"
+  content = "hci-01\n"
+
+[[machines]]
+name = "hci-02"
+
+  [[machines.files]]
+  path = "/var/lib/ucore/hostname"
+  content = "hci-02\n"
+`)
 	cases := []struct {
-		name    string
-		args    []string
-		wantOut string
+		name     string
+		args     []string
+		wantOut  string
+		wantExit int
 	}{
-		{"unknown node", []string{"--seed=" + table, "--node=zzz", "img", "out"}, "zzz"},
-		{"missing table", []string{"--seed=" + filepath.Join(dir, "absent.toml"), "--node=hci-01", "img", "out"}, "absent.toml"},
+		{"unknown node", []string{"--seed=" + one, "--node=zzz", "img", "out"}, "zzz", 2},
+		{"missing manifest", []string{"--seed=" + filepath.Join(dir, "absent.toml"), "--node=hci-01", "img", "out"}, "absent.toml", 2},
+		// Review Focus 3: --seed without --node on a multi-machine
+		// manifest is a usage error.
+		{"no node, two machines", []string{"--seed=" + two, "img", "out"}, "--node", 2},
+		// One machine: selection passes, the build itself fails on the
+		// missing image, so the exit code is 1, not a usage error.
+		{"single machine, no node", []string{"--seed=" + one, "docker-archive:" + filepath.Join(dir, "absent.tar"), "out"}, "", 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			code := Run("prog", tc.args, &stdout, &stderr)
-			if code != 2 {
-				t.Fatalf("Run() exit = %d, want 2 (usage error)", code)
+			if code != tc.wantExit {
+				t.Fatalf("Run() exit = %d, want %d (stderr: %s)", code, tc.wantExit, stderr.String())
 			}
-			if !strings.Contains(stderr.String(), tc.wantOut) {
+			if tc.wantOut != "" && !strings.Contains(stderr.String(), tc.wantOut) {
 				t.Errorf("stderr = %q, want it to mention %q", stderr.String(), tc.wantOut)
 			}
 		})

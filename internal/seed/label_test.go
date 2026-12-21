@@ -21,6 +21,18 @@ func addLabeled(t *testing.T, tree *stage.Tree, path string, label string) {
 	}
 }
 
+// addLabeledDir adds a labeled directory to the tree.
+func addLabeledDir(t *testing.T, tree *stage.Tree, path string, label string) {
+	t.Helper()
+	xa := map[string][]byte{}
+	if label != "" {
+		xa["security.selinux"] = []byte("system_u:object_r:" + label + ":s0\x00")
+	}
+	if err := tree.AddDirectory(path, 0o755, 0, 0, xa); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSelinuxTypeFromXattr(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -99,6 +111,18 @@ func TestResolveLabel(t *testing.T) {
 			"machine id parent fallback",
 			func(t *testing.T) *stage.Tree { return stage.New() },
 			"/var/lib/dbus", "system_dbusd_var_lib_t", true,
+		},
+		{
+			// The primitive owns the /var/lib/dbus subtree: a label on
+			// the var root, outside the subtree, never applies to it.
+			"machine id ignores labels outside the subtree",
+			func(t *testing.T) *stage.Tree {
+				tree := stage.New()
+				addLabeledDir(t, tree, StaterootVar, "var_t")
+				addLabeledDir(t, tree, StaterootVar+"/lib", "var_lib_t")
+				return tree
+			},
+			"/var/lib/dbus/machine-id", "system_dbusd_var_lib_t", true,
 		},
 	}
 	for _, tc := range cases {

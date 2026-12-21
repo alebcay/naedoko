@@ -15,19 +15,23 @@ import (
 	"github.com/diskfs/go-diskfs/filesystem/ext4"
 )
 
-// TestRunOfflineBootableSeeded builds a synthetic image that carries a
-// k3s config, seeds one node, and reads the seeded files back from the
-// ext4 root filesystem.
+// TestRunOfflineBootableSeeded builds a synthetic image that carries no
+// k3s config at all, seeds one machine from a files-only manifest, and
+// reads the seeded files back from the ext4 root filesystem. This test
+// fails on the previous seeder, which required a k3s config in every
+// seeded image.
 func TestRunOfflineBootableSeeded(t *testing.T) {
 	img := imagefixtures.DefaultSyntheticBootcImage()
 	asselinux := func(s string) [][2][]byte {
 		return [][2][]byte{{[]byte("security.selinux"), []byte(s + "\x00")}}
 	}
+	// The /usr/etc copy gives the /etc stanza something to replace and
+	// a label to inherit.
 	img.Files = append(img.Files, imagefixtures.SyntheticFile{
-		Path:    "/usr/etc/rancher/k3s/config.yaml",
-		Content: []byte("write-kubeconfig-mode: \"0600\"\nselinux: true\n"),
+		Path:    "/usr/etc/hosts",
+		Content: []byte("image hosts\n"),
 		Mode:    0o644,
-		Xattrs:  asselinux("system_u:object_r:etc_t:s0"),
+		Xattrs:  asselinux("system_u:object_r:net_conf_t:s0"),
 	})
 	layer := imagefixtures.BuildLayer(t, img)
 
@@ -36,19 +40,36 @@ func TestRunOfflineBootableSeeded(t *testing.T) {
 	imagefixtures.RenderDockerSaveImage(t, imgDir, layer,
 		imagefixtures.ConfigJSONForLabels(img.ConfigLabels))
 
-	cfg := &seed.Config{
-		Cluster: seed.Cluster{Name: "hci", Token: "tok", DNS: false},
-		Nodes: map[string]*seed.Node{
-			"hci-01": {
-				Name:      "hci-01",
-				Role:      "init",
-				IP:        "192.168.1.11/24",
-				Gateway:   "192.168.1.1",
-				Interface: "ens3",
-			},
-		},
+	const machineID = "0123456789abcdef0123456789abcdef"
+	manifest := `
+[[machines]]
+name = "hci-01"
+machine_id = "` + machineID + `"
+
+  [[machines.files]]
+  path = "/var/lib/ucore/hostname"
+  mode = 0o600
+  content = "hci-01\n"
+  label = "var_lib_t"
+
+  [[machines.files]]
+  path = "/etc/hosts"
+  mode = 0o644
+  content = "127.0.0.1 localhost\n"
+`
+	manifestPath := filepath.Join(t.TempDir(), "seed.toml")
+	if err := os.WriteFile(manifestPath, []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	spec := &SeedSpec{Config: cfg, Node: "hci-01"}
+	m, err := seed.Load(manifestPath)
+	if err != nil {
+		t.Fatalf("seed.Load: %v", err)
+	}
+	machine, err := m.Select("")
+	if err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+	spec := &SeedSpec{Machine: machine}
 
 	out := filepath.Join(t.TempDir(), "out.qcow2")
 	if err := RunOfflineBootableFS(imgDir, out, 2, "ext4", spec, false, io.Discard); err != nil {
@@ -95,85 +116,36 @@ func TestRunOfflineBootableSeeded(t *testing.T) {
 		}
 		return v
 	}
+	wantLabel := func(path, label string) {
+		t.Helper()
+		if got := mustXattr(path, "security.selinux"); string(got) != "system_u:object_r:"+label+":s0\x00" {
+			t.Errorf("%s: selinux = %q, want type %s", path, got, label)
+		}
+	}
 
 	const varRoot = "/ostree/deploy/default/var"
+	deployEtc := "/ostree/deploy/default/deploy/" + img.CommitHash + ".0/etc"
 
-	// Machine ID: 32 lowercase hex characters, mode 0600, labeled var_lib_t.
-	mid := readFile(varRoot + "/lib/dbus/machine-id")
-	if !strings.HasSuffix(string(mid), "\n") || len(mid) != 33 {
-		t.Errorf("machine-id = %q, want 32 hex chars and a newline", mid)
-	}
-	if got := mustXattr(varRoot+"/lib/dbus/machine-id", "security.selinux"); string(got) != "system_u:object_r:system_dbusd_var_lib_t:s0\x00" {
-		t.Errorf("machine-id selinux = %q", got)
-	}
-
-	// Hostname.
+	// The /var stanza lands in the stateroot var with its explicit label.
 	if got := readFile(varRoot + "/lib/ucore/hostname"); string(got) != "hci-01\n" {
 		t.Errorf("hostname = %q", got)
 	}
+	wantLabel(varRoot+"/lib/ucore/hostname", "var_lib_t")
 
-	// k3s env: init role.
-	env := string(readFile(varRoot + "/lib/k3s/env"))
-	for _, want := range []string{"K3S_TOKEN=tok\n", "K3S_CLUSTER_INIT=true\n", "K3S_NODE_NAME=hci-01\n"} {
-		if !strings.Contains(env, want) {
-			t.Errorf("env missing %q:\n%s", want, env)
-		}
+	// The /etc stanza replaces the copy cloned from /usr/etc and
+	// inherits its label.
+	if got := readFile(deployEtc + "/hosts"); string(got) != "127.0.0.1 localhost\n" {
+		t.Errorf("hosts = %q, want the seeded content", got)
 	}
+	wantLabel(deployEtc+"/hosts", "net_conf_t")
 
-	// k3s config merge: image defaults plus node keys.
-	conf := string(readFile(varRoot + "/lib/k3s/config.yaml"))
-	for _, want := range []string{"selinux: true", "flannel-iface: ens3", "node-ip: 192.168.1.11"} {
-		if !strings.Contains(conf, want) {
-			t.Errorf("config missing %q:\n%s", want, conf)
-		}
+	// The machine-id primitive: the file and its kernel argument.
+	if got := readFile(varRoot + "/lib/dbus/machine-id"); string(got) != machineID+"\n" {
+		t.Errorf("machine-id = %q", got)
 	}
-
-	// NM keyfile and hosts file.
-	nm := string(readFile(varRoot + "/etc/NetworkManager/system-connections/hci-01.nmconnection"))
-	if !strings.Contains(nm, "address1=192.168.1.11/24") || !strings.Contains(nm, "interface-name=ens3") {
-		t.Errorf("nm keyfile = %s", nm)
-	}
-	hosts := string(readFile(varRoot + "/etc/hosts"))
-	if !strings.Contains(hosts, "192.168.1.11 hci-01") {
-		t.Errorf("hosts = %s", hosts)
-	}
-
-	// The machine ID also rides the BLS entry as a kernel argument:
-	// /var is not visible when PID 1 establishes the machine ID on this
-	// layout, so the boot partition carries the value too.
+	wantLabel(varRoot+"/lib/dbus/machine-id", "system_dbusd_var_lib_t")
 	bls := string(readFile("/boot/loader.0/entries/ostree-0.conf"))
-	if !strings.Contains(bls, "systemd.machine_id="+strings.TrimSpace(string(mid))) {
+	if !strings.Contains(bls, "systemd.machine_id="+machineID) {
 		t.Errorf("BLS entry lacks the machine-id kernel argument:\n%s", bls)
-	}
-
-	// The deployment /etc is untouched by the seeder: the image k3s config
-	// still has its original content and label.
-	deployPrefix := "/ostree/deploy/default/deploy/" + img.CommitHash + ".0"
-	if got := readFile(deployPrefix + "/etc/rancher/k3s/config.yaml"); string(got) != "write-kubeconfig-mode: \"0600\"\nselinux: true\n" {
-		t.Errorf("deployment k3s config changed: %q", got)
-	}
-}
-
-// TestRunOfflineBootableSeedFailsWithoutK3sConfig seeds an image that
-// carries no k3s config; the build must fail loudly.
-func TestRunOfflineBootableSeedFailsWithoutK3sConfig(t *testing.T) {
-	img := imagefixtures.DefaultSyntheticBootcImage()
-	layer := imagefixtures.BuildLayer(t, img)
-	srcDir := t.TempDir()
-	imgDir := filepath.Join(srcDir, "image")
-	imagefixtures.RenderDockerSaveImage(t, imgDir, layer,
-		imagefixtures.ConfigJSONForLabels(img.ConfigLabels))
-
-	cfg := &seed.Config{
-		Cluster: seed.Cluster{Name: "hci", Token: "tok"},
-		Nodes: map[string]*seed.Node{
-			"hci-01": {Name: "hci-01", Role: "init", IP: "192.168.1.11/24", Interface: "ens3"},
-		},
-	}
-	spec := &SeedSpec{Config: cfg, Node: "hci-01"}
-	out := filepath.Join(t.TempDir(), "out.qcow2")
-	err := RunOfflineBootableFS(imgDir, out, 2, "ext4", spec, false, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "k3s config") {
-		t.Errorf("error = %v, want a k3s config failure", err)
 	}
 }

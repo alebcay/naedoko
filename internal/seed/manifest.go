@@ -48,7 +48,11 @@ type Manifest struct {
 // stanza may not name it.
 const reservedMachineIDPath = "/var/lib/dbus/machine-id"
 
-var labelRe = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+var (
+	nameRe      = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+	machineIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	labelRe     = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+)
 
 // rawManifest mirrors the TOML layout. Content and Source are pointers,
 // so an absent field differs from an empty one.
@@ -70,9 +74,9 @@ type rawFileStanza struct {
 	Label   string  `toml:"label"`
 }
 
-// LoadManifest reads and validates a seed manifest. It resolves every
+// Load reads and validates a seed manifest. It resolves every
 // source= reference, so a missing file fails here, not at seed time.
-func LoadManifest(path string) (*Manifest, error) {
+func Load(path string) (*Manifest, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read seed manifest: %w", err)

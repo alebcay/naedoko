@@ -45,11 +45,10 @@ import (
 	"github.com/bootc-qcow2-builder/internal/stage"
 )
 
-// SeedSpec selects the node to seed into the image. A nil SeedSpec builds
-// an unseeded, generic image.
+// SeedSpec selects the machine to seed into the image. A nil SeedSpec
+// builds an unseeded, generic image.
 type SeedSpec struct {
-	Config *seed.Config
-	Node   string
+	Machine *seed.Machine
 }
 
 // RunOfflineBootable is the entry point of the tool (the only mode). The whole
@@ -121,40 +120,25 @@ func RunOfflineBootableFS(imageRef, outputPath string, diskGiB int64, filesystem
 	commit := meta.Commit
 	logf("staged deployment for commit %s (kernel %s)", commit, meta.Kernel)
 
-	// 3a. Seed the machine identity into the stateroot var. The image
-	// k3s config comes from the deployment /etc that the tree build
-	// seeded; the merged per-node config must carry its defaults.
+	// 3a. Seed the machine identity. A stanza path under /var lands in
+	// the stateroot var; a path under /etc replaces the deployment copy
+	// that the tree build cloned from /usr/etc.
+	deployPrefix := "/ostree/deploy/default/deploy/" + commit + ".0"
 	if seedSpec != nil {
-		deployEtc := "/ostree/deploy/default/deploy/" + commit + ".0/etc"
-		var imageK3sConfig []byte
-		if n, ok := tree.Node(deployEtc + "/rancher/k3s/config.yaml"); ok {
-			imageK3sConfig = n.Content
-		}
-		if _, err := seedSpec.Config.GenerateToken(w); err != nil {
-			return fmt.Errorf("seed: %w", err)
-		}
-		files, err := seedSpec.Config.FilesFor(seedSpec.Node, imageK3sConfig)
+		machineID, err := seed.Seed(tree, seedSpec.Machine, deployPrefix, logf)
 		if err != nil {
-			return fmt.Errorf("seed: %w", err)
-		}
-		if err := seed.Inject(tree, files); err != nil {
 			return err
 		}
-		// The machine ID also rides the BLS entry as a kernel argument;
-		// see InjectMachineIDKarg. /var keeps the seeded file.
-		midNode, ok := tree.Node(seed.StaterootVar + "/lib/dbus/machine-id")
-		if !ok {
-			return fmt.Errorf("seed: machine-id missing after injection")
-		}
-		machineID := strings.TrimSpace(string(midNode.Content))
+		// The machine ID also rides the BLS entry as a kernel argument:
+		// with composefs, /var is not mounted when PID 1 establishes the
+		// machine ID, so the boot partition must carry the value too.
 		if err := seed.InjectMachineIDKarg(tree, machineID, "/boot/loader.0/entries/ostree-0.conf"); err != nil {
 			return err
 		}
-		logf("seeded node %s (%d identity files)", seedSpec.Node, len(files))
+		logf("seeded machine %s (%d files)", seedSpec.Machine.Name, len(seedSpec.Machine.Files))
 	}
 
 	// 4. Build the ESP from the image's EFI payloads.
-	deployPrefix := "/ostree/deploy/default/deploy/" + commit + ".0"
 	espFiles := espFilesFromTree(tree, deployPrefix)
 	espPath := filepath.Join(workDir, "esp.img")
 	logf("building EFI system partition")

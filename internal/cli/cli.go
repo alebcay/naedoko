@@ -88,8 +88,8 @@ func parseArgs(args []string) (cliOptions, error) {
 			o.positional = append(o.positional, arg)
 		}
 	}
-	if (o.seedPath == "") != (o.seedNode == "") {
-		return o, fmt.Errorf("use --seed and --node together")
+	if o.seedNode != "" && o.seedPath == "" {
+		return o, fmt.Errorf("--node needs --seed; name the manifest file")
 	}
 	return o, nil
 }
@@ -149,23 +149,25 @@ func Run(prog string, args []string, stdout, stderr io.Writer) int {
 	imageRef := opts.positional[0]
 	outputPath := opts.positional[1]
 
-	// Seeding: load the node table and check the node before any build
-	// work starts, so a bad table is a usage error.
+	// Seeding: load the manifest and select the machine before any build
+	// work starts, so a bad manifest is a usage error. A manifest with
+	// one machine needs no --node.
 	var seedSpec *pipeline.SeedSpec
 	if opts.seedPath != "" {
-		cfg, err := seed.Load(opts.seedPath)
+		manifest, err := seed.Load(opts.seedPath)
 		if err != nil {
 			fmt.Fprintf(stderr, "Error: %v\n\n", err)
 			printUsage(stderr, prog)
 			return 2
 		}
-		if _, ok := cfg.Nodes[opts.seedNode]; !ok {
-			fmt.Fprintf(stderr, "Error: node table %s has no node %q\n\n", opts.seedPath, opts.seedNode)
+		machine, err := manifest.Select(opts.seedNode)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n\n", err)
 			printUsage(stderr, prog)
 			return 2
 		}
-		seedSpec = &pipeline.SeedSpec{Config: cfg, Node: opts.seedNode}
-		fmt.Fprintf(stderr, "seeding node %s from %s\n", opts.seedNode, opts.seedPath)
+		seedSpec = &pipeline.SeedSpec{Machine: machine}
+		fmt.Fprintf(stderr, "seeding machine %s from %s\n", machine.Name, opts.seedPath)
 	}
 
 	// The tool has a single mode: offline bootable image construction.

@@ -31,7 +31,7 @@ func writeManifest(t *testing.T, content string) string {
 	return p
 }
 
-func TestLoadManifestValid(t *testing.T) {
+func TestLoadValid(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "hosts"), []byte("127.0.0.1 localhost\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -61,9 +61,9 @@ machine_id = "0123456789abcdef0123456789abcdef"
 		t.Fatal(err)
 	}
 
-	m, err := LoadManifest(p)
+	m, err := Load(p)
 	if err != nil {
-		t.Fatalf("LoadManifest: %v", err)
+		t.Fatalf("Load: %v", err)
 	}
 	if len(m.Machines) != 1 {
 		t.Fatalf("machines = %d, want 1", len(m.Machines))
@@ -89,7 +89,7 @@ machine_id = "0123456789abcdef0123456789abcdef"
 	}
 }
 
-func TestLoadManifestRejects(t *testing.T) {
+func TestLoadRejects(t *testing.T) {
 	twoMachines := `
 [[machines]]
 name = "hci-01"
@@ -191,9 +191,9 @@ name = "hci-02"
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := LoadManifest(writeManifest(t, tc.manifest))
+			_, err := Load(writeManifest(t, tc.manifest))
 			if err == nil {
-				t.Fatalf("LoadManifest accepted an invalid manifest (%s)", tc.name)
+				t.Fatalf("Load accepted an invalid manifest (%s)", tc.name)
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Errorf("error = %q, want it to mention %q", err, tc.wantErr)
@@ -208,7 +208,7 @@ name = "hci-02"
 func TestLoadRejectsBadPathPrefix(t *testing.T) {
 	for _, p := range []string{"/etcy/hosts", "/varfoo/x", "/etc", "/var"} {
 		manifest := strings.Replace(validManifest, `path = "/var/lib/ucore/hostname"`, `path = "`+p+`"`, 1)
-		_, err := LoadManifest(writeManifest(t, manifest))
+		_, err := Load(writeManifest(t, manifest))
 		if err == nil {
 			t.Errorf("path %q was accepted; the prefix rule must match /var/ or /etc/ exactly", p)
 		} else if !strings.Contains(err.Error(), "must start with /var/ or /etc/") {
@@ -218,7 +218,7 @@ func TestLoadRejectsBadPathPrefix(t *testing.T) {
 }
 
 func TestSelect(t *testing.T) {
-	one := LoadManifestOrFatal(t, validManifest)
+	one := LoadOrFatal(t, validManifest)
 	if mc, err := one.Select(""); err != nil || mc.Name != "hci-01" {
 		t.Errorf("Select(\"\") on one machine = %v, %v; want hci-01", mc, err)
 	}
@@ -242,7 +242,7 @@ name = "hci-02"
   path = "/var/lib/ucore/hostname"
   content = "b\n"
 `
-	m2 := LoadManifestOrFatal(t, two)
+	m2 := LoadOrFatal(t, two)
 	if _, err := m2.Select(""); err == nil || !strings.Contains(err.Error(), "--node") {
 		t.Errorf("Select(\"\") on two machines error = %v, want it to name --node", err)
 	}
@@ -251,10 +251,10 @@ name = "hci-02"
 	}
 }
 
-// LoadManifestOrFatal loads a manifest that must be valid.
-func LoadManifestOrFatal(t *testing.T, content string) *Manifest {
+// LoadOrFatal loads a manifest that must be valid.
+func LoadOrFatal(t *testing.T, content string) *Manifest {
 	t.Helper()
-	m, err := LoadManifest(writeManifest(t, content))
+	m, err := Load(writeManifest(t, content))
 	if err != nil {
 		t.Fatal(err)
 	}

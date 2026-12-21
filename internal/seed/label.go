@@ -48,14 +48,22 @@ func selinuxTypeFromXattr(v []byte) (string, bool) {
 // image: an /etc target maps to the /usr/etc subtree, a /var target
 // maps to the stateroot var. The second return value reports whether
 // no image node supplied a type and the default was used.
+//
+// The machine-id primitive owns the /var/lib/dbus subtree: the walk
+// stops at the subtree root, so a label on a directory outside the
+// subtree never decides the type of the files inside it.
 func resolveLabel(tree *stage.Tree, target string, deployUsrEtc string) (string, bool) {
 	var root string
 	var suffix string
+	floor := ""
 	switch {
 	case strings.HasPrefix(target, "/etc/"):
 		root, suffix = deployUsrEtc, strings.TrimPrefix(target, "/etc")
 	case strings.HasPrefix(target, "/var/"):
 		root, suffix = StaterootVar, strings.TrimPrefix(target, "/var")
+		if strings.HasPrefix(target, "/var/lib/dbus") {
+			floor = "/lib/dbus"
+		}
 	default:
 		// Load rejects every other prefix.
 		return "var_t", true
@@ -66,7 +74,7 @@ func resolveLabel(tree *stage.Tree, target string, deployUsrEtc string) (string,
 				return typ, false
 			}
 		}
-		if suffix == "" {
+		if suffix == "" || suffix == floor {
 			break
 		}
 		i := strings.LastIndexByte(suffix, '/')

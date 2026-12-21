@@ -1,5 +1,5 @@
-// Package seed: Inject and Seed write identity files into the staged
-// tree. See the design document for the files-only contract.
+// Package seed writes the machine identity of one machine into the
+// staged tree. See the design document for the files-only contract.
 
 package seed
 
@@ -14,8 +14,8 @@ import (
 )
 
 // StaterootVar is the stateroot var directory inside the image. ostree
-// mounts it at /var at boot, so a seed file at VarPath lands at /var plus
-// VarPath on the booted machine.
+// mounts it at /var at boot, so a stanza path /var/x lands at
+// StaterootVar plus /x on the built tree.
 const StaterootVar = "/ostree/deploy/default/var"
 
 // selinuxXattr builds the security.selinux attribute value for a type.
@@ -63,30 +63,6 @@ func InjectMachineIDKarg(tree *stage.Tree, machineID, blsPath string) error {
 	content := []byte(strings.Join(lines, "\n"))
 	if err := tree.UpsertFile(blsPath, content, bls.Mode, bls.UID, bls.GID, bls.Xattrs, bls.ObjectHash); err != nil {
 		return fmt.Errorf("seed: write %s: %w", blsPath, err)
-	}
-	return nil
-}
-
-// Inject writes the seed files into the stateroot var of the tree. Every
-// parent directory that the image does not carry is created with a label,
-// because an unlabeled directory blocks the readers of the files below it.
-// A VarPath of /var/lib/x lands at StaterootVar plus /lib/x, because
-// StaterootVar already ends in /var.
-func Inject(tree *stage.Tree, files []File) error {
-	for _, f := range files {
-		for _, dir := range ancestorsOf(f.VarPath) {
-			treePath := StaterootVar + strings.TrimPrefix(dir, "/var")
-			if tree.Has(treePath) {
-				continue
-			}
-			if err := tree.AddDirectory(treePath, 0o755, 0, 0, selinuxXattr(labelFor(dir))); err != nil {
-				return fmt.Errorf("seed: create directory %s: %w", dir, err)
-			}
-		}
-		treePath := StaterootVar + strings.TrimPrefix(f.VarPath, "/var")
-		if err := tree.AddFile(treePath, f.Content, f.Mode, 0, 0, selinuxXattr(f.Label), ""); err != nil {
-			return fmt.Errorf("seed: write %s: %w", f.VarPath, err)
-		}
 	}
 	return nil
 }
