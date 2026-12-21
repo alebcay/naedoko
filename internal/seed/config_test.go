@@ -116,6 +116,17 @@ machine_id = "NotHex"`, 1),
 			strings.Replace(validTable, `name = "hci"`, `name = ""`, 1),
 			"cluster name",
 		},
+		{
+			"token with a control character",
+			strings.Replace(validTable, `token = "tok"`, `token = "to\x01k"`, 1),
+			"token",
+		},
+		{
+			"extra_env with a newline",
+			strings.Replace(validTable, `dns_servers = ["192.168.1.1"]`, `dns_servers = ["192.168.1.1"]
+extra_env = ["K3S_TOKEN=evil\nK3S_URL=x"]`, 1),
+			"extra_env",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

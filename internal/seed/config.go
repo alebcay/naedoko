@@ -53,9 +53,22 @@ type Config struct {
 }
 
 var (
-	nameRe     = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+	nameRe      = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
 	machineIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 )
+
+// hasControlChar reports whether s holds a character that systemd cannot
+// parse in an environment file: bytes below space, or DEL. A newline in a
+// value would inject a second variable line, so the build fails on such
+// values instead of writing a broken environment file.
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
 
 // Load reads and validates a node table.
 func Load(path string) (*Config, error) {
@@ -82,6 +95,9 @@ func (c *Config) validate() error {
 	if strings.TrimSpace(c.Cluster.Name) == "" {
 		return fmt.Errorf("cluster name is empty")
 	}
+	if hasControlChar(c.Cluster.Token) {
+		return fmt.Errorf("the cluster token holds a control character")
+	}
 	if len(c.Nodes) == 0 {
 		return fmt.Errorf("node table has no nodes")
 	}
@@ -107,6 +123,11 @@ func (c *Config) validate() error {
 		}
 		if n.MachineID != "" && !machineIDRe.MatchString(n.MachineID) {
 			return fmt.Errorf("node %s: machine_id %q must be 32 lowercase hex characters", name, n.MachineID)
+		}
+		for _, e := range n.ExtraEnv {
+			if hasControlChar(e) {
+				return fmt.Errorf("node %s: extra_env %q holds a control character", name, e)
+			}
 		}
 	}
 	if initCount != 1 {
