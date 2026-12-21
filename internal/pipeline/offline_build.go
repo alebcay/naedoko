@@ -140,7 +140,8 @@ func RunOfflineBootableFS(imageRef, outputPath string, diskGiB int64, filesystem
 	// 6. Assemble the GPT disk and convert to qcow2.
 	rawPath := filepath.Join(workDir, "disk.raw")
 	logf("assembling GPT disk")
-	if err := assembleDisk(rawPath, espPath, rootImage, diskGiB, verbose, w); err != nil {
+	rootType := rootPartitionType(offlineConfigArchitecture(ext.ConfigJSON), meta.Kernel)
+	if err := assembleDisk(rawPath, espPath, rootImage, diskGiB, rootType, verbose, w); err != nil {
 		return fmt.Errorf("assemble disk: %w", err)
 	}
 
@@ -878,6 +879,10 @@ func writeLoaderEntriesTree(tree *stage.Tree, deployPrefix, commit, kver, uuid, 
 	}
 	pretty := prettyNameFromOSRelease(string(osRelease.Content))
 
+	kVmlinuz := "/boot/ostree/default-" + commit + "/vmlinuz-" + kver
+	if !tree.Has(kVmlinuz) {
+		return fmt.Errorf("expected kernel at %s", kVmlinuz)
+	}
 	kInitramfs := "/boot/ostree/default-" + commit + "/initramfs-" + kver + ".img"
 	if !tree.Has(kInitramfs) {
 		return fmt.Errorf("expected initramfs at %s", kInitramfs)

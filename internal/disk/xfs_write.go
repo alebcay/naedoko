@@ -19,16 +19,22 @@ func stModeForEntry(e *xfsPlanEntry) uint16 {
 	}
 }
 
-func buildSuperBlock(uuid [16]byte, dblocks, agblocks uint64, icount, ifree, fdblocks uint64) []byte {
+func buildSuperBlock(uuid [16]byte, dblocks, agblocks uint64, icount, ifree, fdblocks uint64) ([]byte, error) {
 	var fname [12]byte
 	copy(fname[:], "rootfs")
 	// sb_logstart is an fsbno, not an absolute block: the kernel and
 	// repair decode the log as (agno << sb_agblklog) | agbno. The log
-	// lives at the end of the last allocation group.
+	// lives at the end of the last allocation group; computing the AG
+	// relative offset in signed arithmetic refuses geometries where the
+	// log does not fit (it would otherwise wrap and point outside the
+	// filesystem).
+	logRel := xfsLogStartRel(dblocks, agblocks)
+	if logRel < 16 {
+		return nil, fmt.Errorf("xfs image geometry: internal log offset %d is inside the last allocation group's reserved blocks (%d blocks, %d per AG)", logRel, dblocks, agblocks)
+	}
 	aginfoLog := uint(bits.Len(uint(agblocks - 1)))
 	logAG := uint64(xfsAGCount - 1)
-	logAbs := dblocks - xfsLogBlocks
-	logFSB := (logAG << aginfoLog) | (logAbs - logAG*agblocks)
+	logFSB := (logAG << aginfoLog) | uint64(logRel)
 	sb := &xfsSuperBlock{
 		Magicnum:  xfsSBMagic,
 		Blocksize: xfsBlockSize,
@@ -56,7 +62,7 @@ func buildSuperBlock(uuid [16]byte, dblocks, agblocks uint64, icount, ifree, fdb
 		LSN:        0,
 		MetaUUID:   uuid,
 	}
-	return sb.encode()
+	return sb.encode(), nil
 }
 
 func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks uint64, cnt *xfsCounters) error {
@@ -196,7 +202,7 @@ func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks 
 			}
 			attrs, err := buildXattrList(e.xattrs)
 			if err != nil {
-				return err
+				return fmt.Errorf("file %q: %w", "/"+e.rel, err)
 			}
 			n.attrs = attrs
 			absOff := int64(chunkAgbno+slot/xfsInodesPerBlock) * xfsBlockSize
@@ -252,7 +258,10 @@ func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks 
 	for ag := uint64(0); ag < xfsAGCount; ag++ {
 		totalFree += agFree[ag].total
 	}
-	sbBytes := buildSuperBlock(uuid, dblocks, agblocks, icount, ifree, totalFree)
+	sbBytes, err := buildSuperBlock(uuid, dblocks, agblocks, icount, ifree, totalFree)
+	if err != nil {
+		return err
+	}
 
 	for ag := uint64(0); ag < xfsAGCount; ag++ {
 		agLen := agblocks

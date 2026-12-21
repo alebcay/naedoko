@@ -573,3 +573,41 @@ func TestOfflineBuildPrunesUnreachableObjects(t *testing.T) {
 		t.Errorf("reachable object missing: %s", repoObjPath)
 	}
 }
+
+// TestWriteLoaderEntriesTreeRequiresKernel: the BLS entry references
+// /boot/ostree/default-<commit>/vmlinuz-<kver>, so a missing kernel must
+// fail the build. Pre-fix only the initramfs was checked, and an image
+// with an initramfs but no kernel built "successfully" into an
+// unbootable disk.
+func TestWriteLoaderEntriesTreeRequiresKernel(t *testing.T) {
+	const commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const kver = "6.12.0-1.fc45.x86_64"
+	deploy := "/ostree/deploy/default/deploy/" + commit + ".0"
+
+	build := func(withKernel bool) *stage.Tree {
+		tree := stage.New()
+		if err := tree.AddFile(deploy+"/usr/lib/os-release", []byte("PRETTY_NAME=\"Test\"\n"), 0o644, 0, 0, nil, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := tree.AddFile("/boot/ostree/default-"+commit+"/initramfs-"+kver+".img", []byte("initrd"), 0o644, 0, 0, nil, ""); err != nil {
+			t.Fatal(err)
+		}
+		if withKernel {
+			if err := tree.AddFile("/boot/ostree/default-"+commit+"/vmlinuz-"+kver, []byte("kernel"), 0o644, 0, 0, nil, ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return tree
+	}
+
+	err := writeLoaderEntriesTree(build(false), deploy, commit, kver, "abcd-1234", "amd64")
+	if err == nil {
+		t.Fatal("expected a missing-kernel error, got nil")
+	}
+	if !strings.Contains(err.Error(), "vmlinuz") {
+		t.Fatalf("missing-kernel error %q does not name the kernel", err)
+	}
+	if err := writeLoaderEntriesTree(build(true), deploy, commit, kver, "abcd-1234", "amd64"); err != nil {
+		t.Fatalf("a complete boot set must pass: %v", err)
+	}
+}

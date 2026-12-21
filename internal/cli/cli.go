@@ -76,7 +76,10 @@ func parseArgs(args []string) (cliOptions, error) {
 	return o, nil
 }
 
-// parseDiskSize parses a size argument like "10" or "10GiB" into GiB.
+// parseDiskSize parses a size argument like "10" or "10GiB" into GiB. The
+// minimum is 2: pipeline.RunOfflineBootableFS refuses smaller disks (no room
+// for ESP + root), so the usage error fires at parse time instead of failing
+// the build later.
 func parseDiskSize(s string) (int64, error) {
 	s = strings.TrimSpace(strings.ToLower(s))
 	s = strings.TrimSuffix(s, "gib")
@@ -85,8 +88,8 @@ func parseDiskSize(s string) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("invalid disk size %q (want a number of GiB, e.g. 10)", s)
 	}
-	if n < 1 || n > 4096 {
-		return 0, fmt.Errorf("disk size %d GiB out of range (1..4096)", n)
+	if n < 2 || n > 4096 {
+		return 0, fmt.Errorf("disk size %d GiB out of range (2..4096)", n)
 	}
 	return n, nil
 }
@@ -110,7 +113,7 @@ func Run(prog string, args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if opts.version {
-		fmt.Fprintf(stderr, "bootc-qcow2-builder %s\n", Version)
+		fmt.Fprintf(stdout, "bootc-qcow2-builder %s\n", Version)
 		return 0
 	}
 	if opts.diskSizeGiB == 0 {

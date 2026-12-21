@@ -92,8 +92,19 @@ var basicTypeSizes = map[uint8]basicScalar{
 	'g': {0, 1, false},
 }
 
+// maxGVDepth caps GVariant structural recursion (type-string parsing
+// and value decoding). Each nesting level costs only a few bytes on
+// the wire, so a hostile object can be millions of levels deep and
+// would otherwise exhaust the goroutine stack with a fatal error.
+// Real OSTree metadata nests a few dozen levels at most.
+const maxGVDepth = 128
+
 func parseGVariantType(s string) (*GVariantType, error) {
-	t, remaining, err := parseType(s, 0)
+	return parseGVariantTypeAt(s, 0)
+}
+
+func parseGVariantTypeAt(s string, depth int) (*GVariantType, error) {
+	t, remaining, err := parseType(s, 0, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +115,10 @@ func parseGVariantType(s string) (*GVariantType, error) {
 	return t, nil
 }
 
-func parseType(s string, pos int) (*GVariantType, int, error) {
+func parseType(s string, pos, depth int) (*GVariantType, int, error) {
+	if depth > maxGVDepth {
+		return nil, pos, fmt.Errorf("gvariant type nesting too deep (more than %d levels)", maxGVDepth)
+	}
 	if pos >= len(s) {
 		return nil, pos, fmt.Errorf("unexpected end of GVariant type string")
 	}
@@ -115,7 +129,7 @@ func parseType(s string, pos int) (*GVariantType, int, error) {
 		pos++
 		var members []*GVariantType
 		for pos < len(s) && s[pos] != ')' {
-			m, n, err := parseType(s, pos)
+			m, n, err := parseType(s, pos, depth+1)
 			if err != nil {
 				return nil, pos, err
 			}
@@ -144,7 +158,7 @@ func parseType(s string, pos int) (*GVariantType, int, error) {
 		}
 		pos++
 		k := &GVariantType{Raw: string(keyByte), Kind: GvKindBasic}
-		v, m, err := parseType(s, pos)
+		v, m, err := parseType(s, pos, depth+1)
 		if err != nil {
 			return nil, pos, err
 		}
@@ -157,7 +171,7 @@ func parseType(s string, pos int) (*GVariantType, int, error) {
 	}
 	// Array / maybe
 	if c == 'a' || c == 'm' {
-		e, n, err := parseType(s, pos+1)
+		e, n, err := parseType(s, pos+1, depth+1)
 		if err != nil {
 			return nil, pos, err
 		}
@@ -292,17 +306,24 @@ func readLE(b []byte, size int) uint64 {
 
 // decodeGVariant decodes a GVariant value of the given type from data.
 func decodeGVariant(typ *GVariantType, data []byte) (*Variant, error) {
+	return decodeGVariantAt(typ, data, 0)
+}
+
+func decodeGVariantAt(typ *GVariantType, data []byte, depth int) (*Variant, error) {
+	if depth > maxGVDepth {
+		return nil, fmt.Errorf("gvariant nesting too deep (more than %d levels)", maxGVDepth)
+	}
 	switch typ.Kind {
 	case GvKindBasic:
 		return decodeBasic(typ, data)
 	case GvKindMaybe:
-		return decodeMaybe(typ, data)
+		return decodeMaybe(typ, data, depth)
 	case GvKindArray:
-		return decodeArray(typ, data)
+		return decodeArray(typ, data, depth)
 	case GvKindTuple:
-		return decodeTuple(typ, data)
+		return decodeTuple(typ, data, depth)
 	case GvKindVariant:
-		return decodeVariant(typ, data)
+		return decodeVariant(typ, data, depth)
 	}
 	return nil, fmt.Errorf("unsupported GVariant kind %d", typ.Kind)
 }
@@ -379,7 +400,7 @@ func lastByte(b []byte) int {
 }
 
 // decodeMaybe decodes a maybe type.
-func decodeMaybe(typ *GVariantType, data []byte) (*Variant, error) {
+func decodeMaybe(typ *GVariantType, data []byte, depth int) (*Variant, error) {
 	if len(data) == 0 {
 		return &Variant{Kind: "maybe"}, nil
 	}
@@ -388,7 +409,7 @@ func decodeMaybe(typ *GVariantType, data []byte) (*Variant, error) {
 		if uint64(len(data)) != typ.Element.FixedSize {
 			return nil, fmt.Errorf("invalid fixed maybe value (size %d, element size %d)", len(data), typ.Element.FixedSize)
 		}
-		child, err := decodeGVariant(typ.Element, data)
+		child, err := decodeGVariantAt(typ.Element, data, depth+1)
 		if err != nil {
 			return nil, err
 		}
@@ -397,7 +418,7 @@ func decodeMaybe(typ *GVariantType, data []byte) (*Variant, error) {
 	// Variable-element maybe: child data followed by a NUL byte
 	if data[len(data)-1] == 0 {
 		childSlice := data[:len(data)-1]
-		child, err := decodeGVariant(typ.Element, childSlice)
+		child, err := decodeGVariantAt(typ.Element, childSlice, depth+1)
 		if err != nil {
 			return nil, err
 		}
@@ -407,7 +428,7 @@ func decodeMaybe(typ *GVariantType, data []byte) (*Variant, error) {
 }
 
 // decodeArray decodes an array value.
-func decodeArray(typ *GVariantType, data []byte) (*Variant, error) {
+func decodeArray(typ *GVariantType, data []byte, depth int) (*Variant, error) {
 	elem := typ.Element
 	// Fixed-size elements: simple concatenation
 	if elem.FixedSize > 0 {
@@ -421,7 +442,7 @@ func decodeArray(typ *GVariantType, data []byte) (*Variant, error) {
 		offset := uint64(0)
 		for i := uint64(0); i < n; i++ {
 			end := offset + elemSize
-			v, err := decodeGVariant(elem, data[offset:end])
+			v, err := decodeGVariantAt(elem, data[offset:end], depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -466,7 +487,7 @@ func decodeArray(typ *GVariantType, data []byte) (*Variant, error) {
 			}
 			continue
 		}
-		v, err := decodeGVariant(elem, data[start:endPos])
+		v, err := decodeGVariantAt(elem, data[start:endPos], depth+1)
 		if err != nil {
 			return nil, err
 		}
@@ -479,7 +500,7 @@ func decodeArray(typ *GVariantType, data []byte) (*Variant, error) {
 }
 
 // decodeTuple decodes a tuple (including dictionary entries).
-func decodeTuple(typ *GVariantType, data []byte) (*Variant, error) {
+func decodeTuple(typ *GVariantType, data []byte, depth int) (*Variant, error) {
 	n := len(typ.Members)
 	if n == 0 {
 		return &Variant{Kind: "tuple", Children: []*Variant{}}, nil
@@ -544,7 +565,7 @@ func decodeTuple(typ *GVariantType, data []byte) (*Variant, error) {
 			return nil, fmt.Errorf("invalid tuple member %d bounds (pos=%d end=%d headEnd=%d nSlots=%d offsetSize=%d)", idx, start, end, headEnd, nSlots, offsetSize)
 		}
 		childData := data[start:end]
-		v, err := decodeGVariant(typ.Members[idx], childData)
+		v, err := decodeGVariantAt(typ.Members[idx], childData, depth+1)
 		if err != nil {
 			return nil, fmt.Errorf("member %d (%s): %w", idx, typ.Members[idx].Raw, err)
 		}
@@ -614,18 +635,18 @@ func computeTupleInfo(typ *GVariantType) ([]tupleMemberInfo, error) {
 }
 
 // decodeVariant decodes a variant value.
-func decodeVariant(typ *GVariantType, data []byte) (*Variant, error) {
+func decodeVariant(typ *GVariantType, data []byte, depth int) (*Variant, error) {
 	// Find NUL byte that separates child data from type string
 	// The type string is at the end of the data
 	for i := len(data) - 1; i >= 0; i-- {
 		if data[i] == 0 {
 			typeString := string(data[i+1:])
 			childSlice := data[:i]
-			childType, err := parseGVariantType(typeString)
+			childType, err := parseGVariantTypeAt(typeString, depth+1)
 			if err != nil {
 				return nil, fmt.Errorf("error parsing variant child type %q: %w", typeString, err)
 			}
-			v, err := decodeGVariant(childType, childSlice)
+			v, err := decodeGVariantAt(childType, childSlice, depth+1)
 			if err != nil {
 				return nil, fmt.Errorf("error decoding variant child: %w", err)
 			}

@@ -454,3 +454,206 @@ func TestXFSImageSymlinkLong(t *testing.T) {
 		t.Fatalf("symlink = %+v", lnk)
 	}
 }
+
+// TestXFSImageXattrForkTooBigFailsCleanly verifies that xattrs which do
+// not fit the shortform attribute fork fail the build with a clear error.
+// Shortform entries store name and value lengths in single bytes and the
+// fork lives in the 512-byte inode's literal area; an oversized fork used
+// to make di_forkoff wrap negative and silently produce an invalid inode.
+func TestXFSImageXattrForkTooBigFailsCleanly(t *testing.T) {
+	base := func(xattrs map[string][]byte) map[string]*FileEntry {
+		return map[string]*FileEntry{
+			"/": {IsDir: true, Mode: 0o755, UID: 0, GID: 0},
+			// Empty regular file: no extents, so the data payload is
+			// zero and only the attr fork limits apply.
+			"/big": {Mode: 0o644, UID: 0, GID: 0, Xattrs: xattrs},
+		}
+	}
+	manySmall := map[string][]byte{}
+	for i := 0; i < 12; i++ {
+		manySmall[fmt.Sprintf("user.attr%02d", i)] = bytes.Repeat([]byte("v"), 60)
+	}
+	cases := []struct {
+		name    string
+		xattrs  map[string][]byte
+		wantSub string
+	}{
+		{
+			"single value larger than the literal area",
+			map[string][]byte{"user.big": bytes.Repeat([]byte("v"), 400)},
+			"255",
+		},
+		{
+			"value over 255 bytes",
+			map[string][]byte{"user.big": bytes.Repeat([]byte("v"), 256)},
+			"255",
+		},
+		{
+			"name over 255 bytes",
+			map[string][]byte{"user." + strings.Repeat("n", 300): []byte("v")},
+			"255",
+		},
+		{
+			"many small attrs overflow the fork",
+			manySmall,
+			"attribute fork",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), base(tc.xattrs), 64*1024*1024, xfsTestUUID, nil)
+			if err == nil {
+				t.Fatal("build succeeded; want a clear error")
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("error = %q; want it to mention %q", err, tc.wantSub)
+			}
+		})
+	}
+}
+
+// TestXFSImageRejectsOverlongNames verifies that directory entry names
+// longer than 255 bytes are rejected: the on-disk entry header stores the
+// name length in a single byte, so longer names used to wrap that byte and
+// silently corrupt directory blocks. 255 bytes is the kernel's NAME_MAX.
+func TestXFSImageRejectsOverlongNames(t *testing.T) {
+	for _, nameLen := range []int{256, 300, 5000} {
+		files := map[string]*FileEntry{
+			"/":                                  {IsDir: true, Mode: 0o755, UID: 0, GID: 0},
+			"/d":                                 {IsDir: true, Mode: 0o755, UID: 0, GID: 0},
+			"/d/" + strings.Repeat("x", nameLen): {Data: []byte("x"), Mode: 0o644, UID: 0, GID: 0},
+		}
+		_, err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), files, 64*1024*1024, xfsTestUUID, nil)
+		if err == nil {
+			t.Errorf("name of %d bytes accepted; want rejection (NAME_MAX is 255)", nameLen)
+			continue
+		}
+		if !strings.Contains(err.Error(), "255") {
+			t.Errorf("name of %d bytes: error = %q; want it to mention the 255-byte limit", nameLen, err)
+		}
+	}
+
+	// A component of exactly 255 bytes still works and round-trips.
+	name := strings.Repeat("y", 255)
+	files := map[string]*FileEntry{
+		"/":          {IsDir: true, Mode: 0o755, UID: 0, GID: 0},
+		"/d":         {IsDir: true, Mode: 0o755, UID: 0, GID: 0},
+		"/d/" + name: {Data: []byte("x"), Mode: 0o644, UID: 0, GID: 0},
+	}
+	img := buildXFS(t, files, 64*1024*1024, nil)
+	if err := VerifyXFSImage(img); err != nil {
+		t.Fatalf("VerifyXFSImage: %v", err)
+	}
+}
+
+// TestXFSImageHugeDirectoryFallsBackToNode builds one directory whose
+// entries pack into more than ~2048 data blocks (28,700 children with
+// 255-byte names make ndata=2050). leaf1Capacity(2050) is negative, and
+// the old uint64() conversion made the LEAF1 check always true, panicking
+// inside encodeDirLeafBlock. The directory must instead use NODE format,
+// whose free index needs one XDF3 block per 2016 data blocks.
+func TestXFSImageHugeDirectoryFallsBackToNode(t *testing.T) {
+	// 250 bytes + 5-digit suffix = exactly 255 bytes (NAME_MAX).
+	name := strings.Repeat("f", 250)
+	files := map[string]*FileEntry{
+		"/":        {IsDir: true, Mode: 0o755, UID: 0, GID: 0},
+		"/usr":     {IsDir: true, Mode: 0o755, UID: 0, GID: 0},
+		"/usr/bin": {IsDir: true, Mode: 0o755, UID: 0, GID: 0},
+	}
+	const n = 28700
+	for i := 0; i < n; i++ {
+		files[fmt.Sprintf("/usr/bin/%s%05d", name, i)] = &FileEntry{Mode: 0o644, UID: 0, GID: 0}
+	}
+	img := buildXFS(t, files, 64*1024*1024, nil)
+	if err := VerifyXFSImage(img); err != nil {
+		t.Fatalf("VerifyXFSImage: %v", err)
+	}
+	var bin *xfsNodeInfo
+	if err := walkXFSImage(img, func(node *xfsNodeInfo) error {
+		if node.Path == "/usr/bin" {
+			bin = node
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk: %v", err)
+	}
+	if bin == nil {
+		t.Fatal("/usr/bin missing")
+	}
+	if len(bin.Children) != n {
+		t.Errorf("/usr/bin children = %d, want %d", len(bin.Children), n)
+	}
+	// With ndata > 2016 the free index spans multiple XDF3 blocks
+	// (kernel xfs_dir2_db_to_fdb); the extent at dblock 16777216 must
+	// cover ceil(ndata/2016) of them, not one.
+	var dataBlocks, freeBlocks uint64
+	for _, ex := range bin.Extents {
+		if ex.StartOff == 0 {
+			dataBlocks = ex.BlockCount
+		}
+		if ex.StartOff == xfsDirFreeDBlock {
+			freeBlocks = ex.BlockCount
+		}
+	}
+	if dataBlocks <= 2016 {
+		t.Errorf("data extent = %d blocks; want more than one free-index block's worth", dataBlocks)
+	}
+	if want := (dataBlocks + dirFreeBestsMax - 1) / dirFreeBestsMax; freeBlocks != want {
+		t.Errorf("free index extent covers %d blocks, want %d", freeBlocks, want)
+	}
+}
+
+// TestXFSImageTooSmallForInternalLog verifies that images too small for
+// the 4 MiB internal log to fit after the last allocation group's
+// metadata are rejected with a clear error. The old unsigned arithmetic
+// wrapped and emitted a garbage sb_logstart without failing.
+func TestXFSImageTooSmallForInternalLog(t *testing.T) {
+	for _, size := range []int64{8 * 1024 * 1024, 16 * 1024 * 1024} {
+		_, err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), xfsBasicFiles(), size, xfsTestUUID, nil)
+		if err == nil {
+			t.Errorf("size %d accepted; want a clear geometry error", size)
+			continue
+		}
+		if !strings.Contains(err.Error(), "too small") {
+			t.Errorf("size %d: error = %q; want it to state the image is too small", size, err)
+		}
+	}
+	// Just above the floor the build works and verifies.
+	img := buildXFS(t, xfsBasicFiles(), 18*1024*1024, nil)
+	if err := VerifyXFSImage(img); err != nil {
+		t.Fatalf("18 MiB image failed verification: %v", err)
+	}
+}
+
+// TestPackDirDataBlocksRejectsOversizeEntry unit-tests the block-fit guard
+// that keeps a single directory entry from being silently truncated by
+// copy() when it cannot fit one 4096-byte data block.
+func TestPackDirDataBlocksRejectsOversizeEntry(t *testing.T) {
+	entries := []xfsDirEntry{
+		{Name: strings.Repeat("x", 5000), Ino: 1, Ftype: xfsFtRegFile},
+	}
+	_, _, err := packDirDataBlocks(entries, 1, [16]byte{}, 0)
+	if err == nil {
+		t.Error("packDirDataBlocks accepted an entry that cannot fit a data block")
+	}
+}
+
+// TestXFSImageRejectsSystemXattrs verifies that system.* xattrs are
+// rejected fail-loud: the kernel stores POSIX ACLs on XFS as
+// trusted-namespace SGI_ACL_FILE/SGI_ACL_DEFAULT attributes
+// (fs/xfs/xfs_acl.c), so storing system.posix_acl_access as a
+// secure-namespace attr would silently drop the ACL.
+func TestXFSImageRejectsSystemXattrs(t *testing.T) {
+	files := map[string]*FileEntry{
+		"/": {IsDir: true, Mode: 0o755, UID: 0, GID: 0},
+		"/f": {Data: []byte("x"), Mode: 0o644, UID: 0, GID: 0,
+			Xattrs: map[string][]byte{"system.posix_acl_access": {1, 2, 3}}},
+	}
+	_, err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), files, 64*1024*1024, xfsTestUUID, nil)
+	if err == nil {
+		t.Fatal("system.* xattr accepted; want fail-loud rejection")
+	}
+	if !strings.Contains(err.Error(), "system.") {
+		t.Errorf("error = %q; want it to name the system namespace", err)
+	}
+}

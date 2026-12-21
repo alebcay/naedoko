@@ -4,6 +4,7 @@ package ostree
 import (
 	"bytes"
 	"compress/zlib"
+	"strings"
 	"testing"
 
 	"github.com/ulikunitz/xz/lzma"
@@ -100,4 +101,39 @@ func compressZlib(data []byte) []byte {
 	w.Write(data)
 	w.Close()
 	return buf.Bytes()
+}
+
+// TestDecompressObjectRejectsZlibBomb: a tiny zlib object that expands
+// past maxMetadataBytes must fail with a clear error. Without the cap,
+// DecompressObject buffers the full expansion in memory.
+func TestDecompressObjectRejectsZlibBomb(t *testing.T) {
+	payload := make([]byte, maxMetadataBytes+1) // zeros compress very well
+	compressed := compressZlib(payload)
+	if len(compressed) > maxMetadataBytes/100 {
+		t.Fatalf("bomb compressed to %d bytes; want a small fraction of the cap", len(compressed))
+	}
+
+	got, err := DecompressObject(compressed)
+	if err == nil {
+		t.Fatalf("DecompressObject() decoded %d bytes without error; want the size-limit error", len(got))
+	}
+	if !strings.Contains(err.Error(), "limit") {
+		t.Errorf("DecompressObject() error = %v, want it to name the size limit", err)
+	}
+}
+
+// TestDecompressObjectAllowsUpToLimit: an object that decompresses to
+// exactly the cap must decode unchanged. The cap must not cut one byte
+// early.
+func TestDecompressObjectAllowsUpToLimit(t *testing.T) {
+	payload := make([]byte, maxMetadataBytes)
+	compressed := compressZlib(payload)
+
+	got, err := DecompressObject(compressed)
+	if err != nil {
+		t.Fatalf("DecompressObject() error = %v", err)
+	}
+	if len(got) != maxMetadataBytes {
+		t.Errorf("DecompressObject() decoded %d bytes, want %d", len(got), maxMetadataBytes)
+	}
 }

@@ -541,27 +541,31 @@ func (w *xfsWalker) nodeBlockEntries(absBlock uint64) ([]dirLeafEntry, uint16, e
 	return entries, level, nil
 }
 
-func (w *xfsWalker) freeBlockBests(absBlock uint64) ([]uint16, error) {
+func (w *xfsWalker) freeBlockBests(absBlock uint64) (firstdb uint32, bests []uint16, err error) {
 	blk := w.image[int64(absBlock)*xfsBlockSize : (int64(absBlock)+1)*xfsBlockSize]
 	if u32be(blk, 0) != xfsDir3FreeMagic {
-		return nil, fmt.Errorf("free block magic %#010x, want XDF3", u32be(blk, 0))
+		return 0, nil, fmt.Errorf("free block magic %#010x, want XDF3", u32be(blk, 0))
 	}
 	stored := u32le(blk, 4)
 	zeroed := append([]byte(nil), blk...)
 	zeroed[4], zeroed[5], zeroed[6], zeroed[7] = 0, 0, 0, 0
 	if got := crc32c(zeroed); got != stored {
-		return nil, fmt.Errorf("free block crc mismatch: stored %#010x computed %#010x", stored, got)
+		return 0, nil, fmt.Errorf("free block crc mismatch: stored %#010x computed %#010x", stored, got)
 	}
+	firstdb = u32be(blk, 48)
 	nvalid := u32be(blk, 52)
 	nused := u32be(blk, 56)
 	if nvalid != nused {
-		return nil, fmt.Errorf("free block nvalid %d != nused %d", nvalid, nused)
+		return 0, nil, fmt.Errorf("free block nvalid %d != nused %d", nvalid, nused)
 	}
-	bests := make([]uint16, nvalid)
+	if nvalid > dirFreeBestsMax {
+		return 0, nil, fmt.Errorf("free block nvalid %d exceeds the %d-entry block", nvalid, dirFreeBestsMax)
+	}
+	bests = make([]uint16, nvalid)
 	for i := range bests {
 		bests[i] = u16be(blk, 64+i*2)
 	}
-	return bests, nil
+	return firstdb, bests, nil
 }
 
 // readDirAll decodes all data entries of a directory inode (including
@@ -682,12 +686,28 @@ func (w *xfsWalker) readDirAll(n *xfsInode) ([]xfsDirEntry, error) {
 		}
 	}
 	if freeExtent != nil {
-		bests, err := w.freeBlockBests(freeExtent.StartBlock)
-		if err != nil {
-			return nil, fmt.Errorf("inode %d: %w", n.ino, err)
+		// Free index blocks: free block k covers data blocks
+		// [k*dirFreeBestsMax, ...) and sits at dblock
+		// xfsDirFreeDBlock+k (kernel xfs_dir2_db_to_fdb). The header
+		// check mirrors xfs_dir3_free_header_check: firstdb == k*
+		// dirFreeBestsMax, nvalid <= dirFreeBestsMax.
+		wantFree := (dataExtent.BlockCount + dirFreeBestsMax - 1) / dirFreeBestsMax
+		if freeExtent.BlockCount != wantFree {
+			return nil, fmt.Errorf("inode %d: free index covers %d blocks, want %d", n.ino, freeExtent.BlockCount, wantFree)
 		}
-		if uint64(len(bests)) != dataExtent.BlockCount {
-			return nil, fmt.Errorf("inode %d: free block tracks %d blocks, want %d", n.ino, len(bests), dataExtent.BlockCount)
+		var seenBests uint64
+		for k := uint64(0); k < freeExtent.BlockCount; k++ {
+			firstdb, bests, err := w.freeBlockBests(freeExtent.StartBlock + k)
+			if err != nil {
+				return nil, fmt.Errorf("inode %d free block %d: %w", n.ino, k, err)
+			}
+			if want := uint32(k * dirFreeBestsMax); firstdb != want {
+				return nil, fmt.Errorf("inode %d free block %d: firstdb = %d, want %d", n.ino, k, firstdb, want)
+			}
+			seenBests += uint64(len(bests))
+		}
+		if seenBests != dataExtent.BlockCount {
+			return nil, fmt.Errorf("inode %d: free index tracks %d data blocks, want %d", n.ino, seenBests, dataExtent.BlockCount)
 		}
 	}
 

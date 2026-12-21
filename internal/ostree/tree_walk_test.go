@@ -3,10 +3,12 @@ package ostree
 import (
 	"encoding/hex"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/bootc-qcow2-builder/internal/testutil/golden"
+	"github.com/bootc-qcow2-builder/internal/testutil/gvfixtures"
 )
 
 // syntheticRepo holds an in-memory OSTree object store built from the
@@ -216,5 +218,166 @@ func TestWalkCommitMissingFile(t *testing.T) {
 	err := WalkCommit(w, r.commit)
 	if err == nil || !strings.Contains(err.Error(), "file") {
 		t.Fatalf("error = %v, want file failure", err)
+	}
+}
+
+// newStoreWalker returns a TreeWalker backed by an ObjectStore, with the
+// same loader callbacks CollectClosure uses. dirs and entries (when
+// non-nil) record the visited paths in walk order.
+func newStoreWalker(store *ObjectStore, dirs *[]string, entries *[]string) *TreeWalker {
+	return &TreeWalker{
+		ObjectLoader: func(hash, suffix string) ([]byte, error) {
+			entry := storeEntry(store, hash, suffix)
+			if entry == nil {
+				return nil, fmt.Errorf("missing %s object %s", suffix, hash)
+			}
+			if suffix == ".file" || strings.HasPrefix(store.Compression, "bare") {
+				return entry.Content, nil
+			}
+			return DecompressObject(entry.Content)
+		},
+		FileResolver: func(hash string) ([]byte, uint32, int, int, string, bool, error) {
+			e := store.Files[hash]
+			if e == nil {
+				return nil, 0, 0, 0, "", false, fmt.Errorf("missing .file object %s", hash)
+			}
+			return e.Content, e.Mode, e.UID, e.GID, e.SymlinkTarget, e.IsSymlink, nil
+		},
+		OnDir: func(absPath string, meta *DirMetaInfo) error {
+			if dirs != nil {
+				*dirs = append(*dirs, absPath)
+			}
+			return nil
+		},
+		OnEntry: func(e WalkerEntry) error {
+			if entries != nil {
+				*entries = append(*entries, e.Path)
+			}
+			return nil
+		},
+	}
+}
+
+// cycleTestHash builds a 64-character hex object name from a hex prefix,
+// padded with zeros. The loader keys objects by name only, so test
+// fixtures may pick any valid name.
+func cycleTestHash(prefix string) string {
+	return prefix + strings.Repeat("0", 64-len(prefix))
+}
+
+func containsPath(paths []string, want string) bool {
+	for _, p := range paths {
+		if p == want {
+			return true
+		}
+	}
+	return false
+}
+
+// TestWalkCommitDirtreeCycleIsRejected: the loader keys objects by their
+// tar path name and never checks the content against that name. A
+// dirtree that references its own object name is therefore easy to
+// build. Without a cycle guard the walk recurses forever: every level
+// gets a new path, so no "path already exists" check fires, and the
+// process dies with a fatal stack overflow. The guard must turn this
+// into a clear error instead.
+func TestWalkCommitDirtreeCycleIsRejected(t *testing.T) {
+	treeHash := cycleTestHash("c0ffee")
+	metaHash := cycleTestHash("dada")
+	commitHash := cycleTestHash("ce")
+
+	dirtree := gvfixtures.DirTree(nil, []gvfixtures.TreeDirEntry{{
+		Name:     "loop",
+		TreeHash: mustHex(t, treeHash),
+		MetaHash: mustHex(t, metaHash),
+	}})
+	dirmeta := gvfixtures.DirMeta(0, 0, 0o40755, nil)
+	commit := gvfixtures.Commit(mustHex(t, treeHash), mustHex(t, metaHash), 0)
+
+	layer := filepath.Join(t.TempDir(), "layer.tar")
+	writeLayerTar(t, layer, map[string][]byte{
+		objectPath(treeHash, ".dirtree"):  dirtree,
+		objectPath(metaHash, ".dirmeta"):  dirmeta,
+		objectPath(commitHash, ".commit"): commit,
+	})
+	store, err := LoadObjectStore([]string{layer})
+	if err != nil {
+		t.Fatalf("LoadObjectStore() error = %v", err)
+	}
+
+	err = WalkCommit(newStoreWalker(store, nil, nil), commitHash)
+	if err == nil {
+		t.Fatal("WalkCommit() succeeded on a self-referential dirtree, want a cycle error")
+	}
+	if !strings.Contains(err.Error(), "cycle") {
+		t.Errorf("WalkCommit() error = %v, want it to report the cycle", err)
+	}
+	if !strings.Contains(err.Error(), treeHash) {
+		t.Errorf("WalkCommit() error = %v, want it to name dirtree %s", err, treeHash)
+	}
+
+	// The closure walk must fail the same way, not hang.
+	if _, err := CollectClosure(store, []string{commitHash}); err == nil || !strings.Contains(err.Error(), "cycle") {
+		t.Errorf("CollectClosure() error = %v, want a cycle error", err)
+	}
+}
+
+// TestWalkCommitDiamondDAGStillWalks: the cycle guard must not block
+// legal sharing. The same subtree under two parents is a DAG, not a
+// cycle. Both paths must walk, and the closure must keep every object.
+func TestWalkCommitDiamondDAGStillWalks(t *testing.T) {
+	rootTree := cycleTestHash("11")
+	rootMeta := cycleTestHash("22")
+	sharedTree := cycleTestHash("33")
+	sharedMeta := cycleTestHash("44")
+	fileHash := cycleTestHash("55")
+	commitHash := cycleTestHash("66")
+
+	shared := gvfixtures.DirTree([]gvfixtures.TreeFileEntry{{
+		Name: "leaf",
+		Hash: mustHex(t, fileHash),
+	}}, nil)
+	root := gvfixtures.DirTree(nil, []gvfixtures.TreeDirEntry{
+		{Name: "a", TreeHash: mustHex(t, sharedTree), MetaHash: mustHex(t, sharedMeta)},
+		{Name: "b", TreeHash: mustHex(t, sharedTree), MetaHash: mustHex(t, sharedMeta)},
+	})
+
+	layer := filepath.Join(t.TempDir(), "layer.tar")
+	writeLayerTar(t, layer, map[string][]byte{
+		objectPath(rootTree, ".dirtree"):   root,
+		objectPath(sharedTree, ".dirtree"): shared,
+		objectPath(rootMeta, ".dirmeta"):   gvfixtures.DirMeta(0, 0, 0o40755, nil),
+		objectPath(sharedMeta, ".dirmeta"): gvfixtures.DirMeta(0, 0, 0o700, nil),
+		objectPath(fileHash, ".file"):      []byte("leaf-content\n"),
+		objectPath(commitHash, ".commit"):  gvfixtures.Commit(mustHex(t, rootTree), mustHex(t, rootMeta), 0),
+	})
+	store, err := LoadObjectStore([]string{layer})
+	if err != nil {
+		t.Fatalf("LoadObjectStore() error = %v", err)
+	}
+
+	var dirs, entries []string
+	if err := WalkCommit(newStoreWalker(store, &dirs, &entries), commitHash); err != nil {
+		t.Fatalf("WalkCommit() error = %v", err)
+	}
+	for _, want := range []string{"/", "/a", "/b"} {
+		if !containsPath(dirs, want) {
+			t.Errorf("walked dirs %v, want %s among them", dirs, want)
+		}
+	}
+	for _, want := range []string{"/a/leaf", "/b/leaf"} {
+		if !containsPath(entries, want) {
+			t.Errorf("walked entries %v, want %s among them", entries, want)
+		}
+	}
+
+	closure, err := CollectClosure(store, []string{commitHash})
+	if err != nil {
+		t.Fatalf("CollectClosure() error = %v", err)
+	}
+	for _, h := range []string{rootTree, sharedTree, rootMeta, sharedMeta, fileHash, commitHash} {
+		if !closure[h] {
+			t.Errorf("closure missing %s", h)
+		}
 	}
 }

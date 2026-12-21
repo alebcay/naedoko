@@ -501,11 +501,18 @@ func layoutNodes(nodes []*emitNode) (*layout, error) {
 		if n.typ != nodeDir {
 			continue
 		}
-		parent := uint64(36)
-		if pr := parentRelOf(n.rel); pr != "/" {
-			if p, ok := byRel[pr]; ok {
-				parent = p.nid
+		// The root's ".." is the root itself; every other directory
+		// points at its parent's real nid. Never use a positional
+		// constant here: the root's nid is 36 only while its
+		// inode+ibody fits the rest of block 0 — a large root ibody
+		// block-pads the root to a later nid.
+		parent := n.nid
+		if pr := parentRelOf(n.rel); pr != "" {
+			p, ok := byRel[pr]
+			if !ok {
+				return nil, fmt.Errorf("node %s: parent %s not found", n.rel, pr)
 			}
+			parent = p.nid
 		}
 		entries := make([]dirent, 0, len(n.children)+2)
 		entries = append(entries,

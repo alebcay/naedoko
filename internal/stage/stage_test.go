@@ -14,6 +14,26 @@ func must(t *testing.T, err error) {
 	}
 }
 
+// TestNormalizeRejectsOverlongNameComponents verifies that path components
+// longer than 255 bytes are rejected: Linux NAME_MAX is 255 and every
+// filesystem writer stores entry name lengths in a single byte, so a
+// longer component would silently truncate on disk.
+func TestNormalizeRejectsOverlongNameComponents(t *testing.T) {
+	tr := New()
+	tooLong := strings.Repeat("a", 256)
+	if err := tr.AddFile("/"+tooLong, []byte("x"), 0o644, 0, 0, nil, ""); err == nil {
+		t.Error("AddFile accepted a 256-byte name component; want NAME_MAX rejection")
+	}
+	if err := tr.UpsertFile("/usr/"+tooLong, []byte("x"), 0o644, 0, 0, nil, ""); err == nil {
+		t.Error("UpsertFile accepted a 256-byte name component; want NAME_MAX rejection")
+	}
+
+	// A component of exactly 255 bytes is legal, per component.
+	ok := strings.Repeat("a", 255)
+	must(t, tr.AddFile("/"+ok, []byte("x"), 0o644, 0, 0, nil, ""))
+	ok2 := strings.Repeat("b", 255)
+	must(t, tr.AddDirectory("/"+ok2+"/"+ok2, 0o755, 0, 0, nil))
+}
 func TestNewTreeHasRoot(t *testing.T) {
 	tr := New()
 	n, ok := tr.Node("/")

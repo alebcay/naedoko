@@ -3,6 +3,7 @@ package image
 import (
 	"archive/tar"
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,6 +170,137 @@ func TestResolveImageMissingManifest(t *testing.T) {
 	if _, err := ResolveImage(t.TempDir()); err == nil {
 		t.Fatal("expected error for directory without manifest.json/index.json")
 	}
+}
+
+// TestResolveImageArchiveRejectsEscapingLayerPath: the extraction temp dir
+// sits directly inside os.TempDir(), so "../<name>" in a crafted manifest
+// reaches a host file outside the extraction. The file is planted here so
+// the pre-fix code would happily resolve and hash it; the resolver must
+// reject the manifest instead of reading host paths.
+func TestResolveImageArchiveRejectsEscapingLayerPath(t *testing.T) {
+	outside, err := os.CreateTemp("", "bootc-outside-*.tar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outsidePath := outside.Name()
+	defer os.Remove(outsidePath)
+	if _, err := outside.WriteString("host file content that must not become a layer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := outside.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	entries := map[string][]byte{
+		"manifest.json": []byte(`[{"Config":"config.json","RepoTags":["evil:tag"],"Layers":["../` + filepath.Base(outsidePath) + `"]}]`),
+		"config.json":   []byte(`{}`),
+	}
+	archive := filepath.Join(dir, "image.tar")
+	if err := os.WriteFile(archive, tarOf(t, entries).Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ext, err := ResolveImage(archive)
+	if err == nil {
+		leaked := ""
+		if len(ext.LayerPaths) > 0 {
+			leaked = ext.LayerPaths[0]
+		}
+		ext.Close()
+		t.Fatalf("ResolveImage() resolved an escaping layer path %q; the manifest must be confined to the archive", leaked)
+	}
+}
+
+// TestResolveImageDockerSaveDirRejectsEscapingConfig: the attack from the
+// security review — a manifest whose Config points at a host file outside
+// the image directory ("../../etc/passwd"). The target file is planted so
+// the pre-fix code would read it as the image config; the resolver must
+// reject the manifest instead.
+func TestResolveImageDockerSaveDirRejectsEscapingConfig(t *testing.T) {
+	root := t.TempDir()
+	imgDir := filepath.Join(root, "nested", "deep") // ../../etc/passwd from here = root/etc/passwd
+	if err := os.MkdirAll(imgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "etc", "passwd"), []byte("victim-host-file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(imgDir, "manifest.json"),
+		[]byte(`[{"Config":"../../etc/passwd","RepoTags":["evil:tag"],"Layers":["layer1.tar"]}]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(imgDir, "layer1.tar"), []byte("layer"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ResolveImage(imgDir); err == nil {
+		t.Fatal("ResolveImage() accepted an escaping Config path; the manifest must be confined to the image directory")
+	}
+}
+
+// TestResolveImageArchiveRejectsAbsoluteLayerPath: absolute Layers entries
+// pass through unchanged today and point anywhere on the host; they must be
+// rejected. The target exists so the pre-fix resolve would succeed.
+func TestResolveImageArchiveRejectsAbsoluteLayerPath(t *testing.T) {
+	dir := t.TempDir()
+	absLayer := filepath.Join(dir, "absolute-layer.tar")
+	if err := os.WriteFile(absLayer, []byte("host file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	entries := map[string][]byte{
+		"manifest.json": []byte(fmt.Sprintf(`[{"Config":"config.json","RepoTags":["evil:tag"],"Layers":[%q]}]`, absLayer)),
+		"config.json":   []byte(`{}`),
+	}
+	archive := filepath.Join(dir, "image.tar")
+	if err := os.WriteFile(archive, tarOf(t, entries).Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ResolveImage(archive); err == nil {
+		t.Fatal("ResolveImage() accepted an absolute layer path; the manifest must be confined to the archive")
+	}
+}
+
+// TestFailingResolveLeavesNoTempDir: the lifecycle contract observable
+// without real signals — a resolve that fails after creating its temp dir
+// must remove it again. Snapshots os.TempDir() before and after and asserts
+// no new bootc-qcow2-builder-* directory survives.
+func TestFailingResolveLeavesNoTempDir(t *testing.T) {
+	before := workDirsInTempDir(t)
+
+	dir := t.TempDir()
+	badArchive := filepath.Join(dir, "image.tar")
+	if err := os.WriteFile(badArchive, []byte("this is not a tar archive"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveImage(badArchive); err == nil {
+		t.Fatal("ResolveImage() succeeded on a corrupt archive, want error")
+	}
+
+	for name := range workDirsInTempDir(t) {
+		if !before[name] {
+			t.Errorf("failed resolve left a temp dir behind: %s", filepath.Join(os.TempDir(), name))
+		}
+	}
+}
+
+func workDirsInTempDir(t *testing.T) map[string]bool {
+	t.Helper()
+	entries, err := os.ReadDir(os.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]bool{}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "bootc-qcow2-builder-") {
+			found[e.Name()] = true
+		}
+	}
+	return found
 }
 
 func TestResolveImageOCILayoutDetection(t *testing.T) {

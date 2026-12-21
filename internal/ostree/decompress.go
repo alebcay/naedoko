@@ -15,6 +15,12 @@ import (
 	"github.com/ulikunitz/xz/lzma"
 )
 
+// maxMetadataBytes caps the decompressed size of one OSTree metadata
+// object (commit, dirtree, dirmeta, xattrs-link). Real objects are a few
+// kilobytes. A small compressed object can expand far beyond that, so
+// decompression stops at this size and reports an error.
+const maxMetadataBytes = 64 << 20
+
 // DecompressObject decompresses an OSTree object based on its magic bytes.
 // OSTree objects can be:
 // - Raw (uncompressed)
@@ -49,9 +55,12 @@ func decompressLZMA(data []byte) ([]byte, error) {
 	}
 
 	var buf bytes.Buffer
-	_, err = io.Copy(&buf, lzmaReader)
+	n, err := io.Copy(&buf, io.LimitReader(lzmaReader, maxMetadataBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to decompress LZMA: %w", err)
+	}
+	if n > maxMetadataBytes {
+		return nil, fmt.Errorf("LZMA object expands past %d byte limit", maxMetadataBytes)
 	}
 
 	return buf.Bytes(), nil
@@ -65,9 +74,12 @@ func decompressZlib(data []byte) ([]byte, error) {
 	defer r.Close()
 
 	var buf bytes.Buffer
-	_, err = io.Copy(&buf, r)
+	n, err := io.Copy(&buf, io.LimitReader(r, maxMetadataBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to decompress zlib: %w", err)
+	}
+	if n > maxMetadataBytes {
+		return nil, fmt.Errorf("zlib object expands past %d byte limit", maxMetadataBytes)
 	}
 
 	return buf.Bytes(), nil

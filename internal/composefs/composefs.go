@@ -91,7 +91,7 @@ func BuildTree(image []byte, resolve ObjectResolver, prefix string) (*stage.Tree
 			}
 		}
 	}
-	if err := walkDir(image, sb, fsys, ".", tree, resolve, prefix); err != nil {
+	if err := walkDir(image, sb, fsys, ".", uint64(sb.rootNID), tree, resolve, prefix, map[uint64]bool{}, 0); err != nil {
 		return nil, err
 	}
 
@@ -164,13 +164,30 @@ func modeFromFileMode(fm fs.FileMode) uint32 {
 	return mode
 }
 
+// maxWalkDepth caps directory recursion into a composefs image. A
+// legal deployment tree is a few dozen levels deep; the cap backs up
+// the cycle guard in walkDir.
+const maxWalkDepth = 512
+
 // walkDir recursively adds the EROFS directory at dirPath (a
-// filesystem-relative path, "." for the root) to the tree.
-func walkDir(image []byte, sb *superblockInfo, fsys *erofs.FileSystem, dirPath string, tree *stage.Tree, resolve ObjectResolver, prefix string) error {
+// filesystem-relative path, "." for the root) to the tree. dirNID is
+// the directory's inode; ancestors holds the inode numbers on the path
+// from the root, so a dirent that leads back to an ancestor fails fast
+// instead of recursing forever (a hostile artifact can contain such
+// cycles — nothing else in the EROFS reader rejects them).
+func walkDir(image []byte, sb *superblockInfo, fsys *erofs.FileSystem, dirPath string, dirNID uint64, tree *stage.Tree, resolve ObjectResolver, prefix string, ancestors map[uint64]bool, depth int) error {
+	if depth > maxWalkDepth {
+		return fmt.Errorf("composefs: directory nesting deeper than %d levels at %q", maxWalkDepth, dirPath)
+	}
+	if ancestors[dirNID] {
+		return fmt.Errorf("composefs: directory cycle at %q (inode %d is already an ancestor on this path)", dirPath, dirNID)
+	}
 	entries, err := fsys.ReadDir(dirPath)
 	if err != nil {
 		return fmt.Errorf("read dir %s: %w", dirPath, err)
 	}
+	ancestors[dirNID] = true
+	defer delete(ancestors, dirNID)
 	for _, e := range entries {
 		name := e.Name()
 		if name == "." || name == ".." {
@@ -199,7 +216,7 @@ func walkDir(image []byte, sb *superblockInfo, fsys *erofs.FileSystem, dirPath s
 			if err := tree.AddDirectory(sp, mode, int(sys.UID), int(sys.GID), withoutComposefsXattrs(xattrs)); err != nil {
 				return fmt.Errorf("mkdir %s: %w", sp, err)
 			}
-			if err := walkDir(image, sb, fsys, p, tree, resolve, prefix); err != nil {
+			if err := walkDir(image, sb, fsys, p, sys.Inode, tree, resolve, prefix, ancestors, depth+1); err != nil {
 				return err
 			}
 

@@ -24,9 +24,39 @@ type xfsAllocator struct {
 	used  [][][2]uint64
 }
 
-func newXFSAllocator(dblocks, agblocks uint64, chunkEndAG0 uint64) *xfsAllocator {
+// xfsMinDBlocks is the smallest data-block count for which the internal
+// log fits in the last allocation group for EVERY count at or above it:
+// dblocks - xfsLogBlocks - 3*ceil(dblocks/4) >= 16 first holds at 4169
+// blocks (4169*4096 bytes, about 16.3 MiB). Smaller images either overlap
+// the log with the last AG's reserved metadata blocks or wrap the offset
+// arithmetic past the filesystem end.
+const xfsMinDBlocks = 4169
+
+// xfsLogStartRel returns the block offset of the internal log within the
+// last allocation group, computed in signed arithmetic so undersized
+// geometries are detected instead of wrapping around uint64. A negative
+// result means the log does not fit; 0..15 would overlap the AG's
+// reserved metadata blocks (headers in block 0, btrees up to block 15).
+func xfsLogStartRel(dblocks, agblocks uint64) int64 {
+	return int64(dblocks) - xfsLogBlocks - int64(xfsAGCount-1)*int64(agblocks)
+}
+
+// xfsCheckLogGeometry validates that the internal log fits entirely in
+// the last allocation group, after that AG's reserved metadata blocks.
+func xfsCheckLogGeometry(dblocks, agblocks uint64) error {
+	if xfsLogStartRel(dblocks, agblocks) < 16 {
+		return fmt.Errorf("xfs image too small: %d blocks (%d bytes); the %d-block internal log must fit after the last allocation group's metadata (minimum %d blocks, a ~16.3 MiB image)", dblocks, dblocks*xfsBlockSize, xfsLogBlocks, xfsMinDBlocks)
+	}
+	return nil
+}
+
+func newXFSAllocator(dblocks, agblocks uint64, chunkEndAG0 uint64) (*xfsAllocator, error) {
+	if err := xfsCheckLogGeometry(dblocks, agblocks); err != nil {
+		return nil, err
+	}
 	agCount := uint64(xfsAGCount)
-	logAbs := dblocks - xfsLogBlocks
+	// Signed check above guarantees logRel >= 16.
+	logRel := uint64(xfsLogStartRel(dblocks, agblocks))
 	a := &xfsAllocator{dblocks: dblocks, agblocks: agblocks, agCount: agCount}
 	for ag := uint64(0); ag < agCount; ag++ {
 		start := uint64(16)
@@ -35,7 +65,7 @@ func newXFSAllocator(dblocks, agblocks uint64, chunkEndAG0 uint64) *xfsAllocator
 			start = chunkEndAG0
 		}
 		if ag == agCount-1 {
-			limit = logAbs - (agCount-1)*agblocks
+			limit = logRel
 		}
 		a.next = append(a.next, start)
 		a.limit = append(a.limit, limit)
@@ -48,7 +78,7 @@ func newXFSAllocator(dblocks, agblocks uint64, chunkEndAG0 uint64) *xfsAllocator
 		}
 		a.used = append(a.used, used)
 	}
-	return a
+	return a, nil
 }
 
 // alloc allocates need contiguous blocks, returning the absolute
@@ -167,19 +197,24 @@ func (p *xfsPlan) dirNlink(e *xfsPlanEntry) uint32 {
 }
 
 // dataForkBytes returns how much room the data fork has with these xattrs.
-func dataForkBytes(xattrs map[string][]byte) int {
+// An attr fork that leaves no data-fork slot is an error, not a silent
+// corruption: di_forkoff would wrap to 0 (or negative) and the kernel
+// would reject the inode.
+func dataForkBytes(xattrs map[string][]byte) (int, error) {
 	n := xfsInodeSize - xfsInodeCoreSize
 	if len(xattrs) == 0 {
-		return n
+		return n, nil
 	}
 	attrs, err := buildXattrList(xattrs)
 	if err != nil {
-		// Should not happen: xattr names were validated when the entry
-		// was emitted; be conservative.
-		return n - 64
+		return 0, err
 	}
 	aligned := (len(serializeSfattr(attrs)) + 7) &^ 7
-	return n - aligned
+	fork := n - aligned
+	if fork < 8 {
+		return 0, fmt.Errorf("shortform attribute fork of %d bytes leaves no data fork space in the %d-byte inode literal area", aligned, n)
+	}
+	return fork, nil
 }
 
 // layout computes formats, allocates blocks and fills in per-entry
@@ -204,7 +239,10 @@ func (p *xfsPlan) layout(dblocks, agblocks uint64, uuid [16]byte, cnt *xfsCounte
 	chunksNeeded := uint64(maxIno-128)/xfsInodesPerChunk + 1
 	chunkEndAG0 := uint64(16) + chunksNeeded*8
 
-	a := newXFSAllocator(dblocks, agblocks, chunkEndAG0)
+	a, err := newXFSAllocator(dblocks, agblocks, chunkEndAG0)
+	if err != nil {
+		return err
+	}
 
 	// BFS iteration order for locality.
 	bfs := []*xfsPlanEntry{}
@@ -239,7 +277,10 @@ func (p *xfsPlan) layout(dblocks, agblocks uint64, uuid [16]byte, cnt *xfsCounte
 			e.fileSize = uint64(len(e.data))
 			e.nblocks = e.extentsBlocks()
 		case e.isSy:
-			fork := dataForkBytes(e.xattrs)
+			fork, err := dataForkBytes(e.xattrs)
+			if err != nil {
+				return fmt.Errorf("symlink %q: %w", e.rel, err)
+			}
 			if len(e.linkTarget) > fork {
 				return fmt.Errorf("symlink %q target too long for inline storage", e.rel)
 			}
@@ -286,7 +327,11 @@ func (p *xfsPlan) layoutDir(e *xfsPlanEntry, a *xfsAllocator, uuid [16]byte, cnt
 	}
 	sfEntries, fullEntries := p.dirEntryLists(e)
 	sf := encodeShortformDir(sfEntries, parentIno)
-	if len(sf) <= dataForkBytes(e.xattrs) {
+	fork, err := dataForkBytes(e.xattrs)
+	if err != nil {
+		return fmt.Errorf("directory %q: %w", e.rel, err)
+	}
+	if len(sf) <= fork {
 		e.format = xfsFmtLocal
 		e.localData = sf
 		e.fileSize = uint64(len(sf))
@@ -313,20 +358,33 @@ func (p *xfsPlan) layoutDir(e *xfsPlanEntry, a *xfsAllocator, uuid [16]byte, cnt
 	}
 
 	// Count data blocks first (size pass with absolute base 0).
-	packed, placements := packDirDataBlocks(fullEntries, e.ino, uuid, 0)
+	packed, _, err := packDirDataBlocks(fullEntries, e.ino, uuid, 0)
+	if err != nil {
+		return err
+	}
 	ndata := uint64(len(packed))
 	nEnt := uint64(len(fullEntries))
 
-	if nEnt <= uint64(leaf1Capacity(int(ndata))) {
+	// LEAF1 only when its tail (one bests entry per data block plus the
+	// bestcount) leaves room for every entry; a negative capacity must
+	// NOT wrap through uint64 — that used to pick LEAF1 for huge dirs
+	// and panic writing past the block. Fall through to NODE instead.
+	if c := leaf1Capacity(int(ndata)); c > 0 && nEnt <= uint64(c) {
 		// LEAF1: data blocks at file offset 0, leaf at dblock 8388608.
 		absData, err := a.alloc(ndata + 1)
 		if err != nil {
 			return err
 		}
-		blocks, placements := packDirDataBlocks(fullEntries, e.ino, uuid, absData)
+		blocks, placements, err := packDirDataBlocks(fullEntries, e.ino, uuid, absData)
+		if err != nil {
+			return err
+		}
 		leafBlock := absData + ndata
-		leaf := encodeDirLeafBlock(leafEntriesFor(fullEntries, placements), leafBlock*8,
+		leaf, err := encodeDirLeafBlock(leafEntriesFor(fullEntries, placements), leafBlock*8,
 			e.ino, uuid, 0, 0, true, dirBestfrees(blocks))
+		if err != nil {
+			return err
+		}
 		e.dirBlocks = concatBlocks(blocks)
 		e.dirBlocks = append(e.dirBlocks, leaf)
 		e.extents = []xfsExtent{
@@ -339,17 +397,28 @@ func (p *xfsPlan) layoutDir(e *xfsPlanEntry, a *xfsAllocator, uuid [16]byte, cnt
 		return nil
 	}
 
-	// NODE: data blocks, node root at dblock 8388608, leaves, free block.
+	// NODE: data blocks, node root at dblock 8388608, leaves, free index.
 	nleaf := int((nEnt + dirLeafNMax - 1) / dirLeafNMax)
-	total := ndata + uint64(nleaf) + 2
+	if nleaf > dirLeafNMax {
+		return fmt.Errorf("directory %q needs %d leaf blocks; the node root holds at most %d", e.rel, nleaf, dirLeafNMax)
+	}
+	// One XDF3 free-index block tracks dirFreeBestsMax data blocks:
+	// free block k sits at dblock xfsDirFreeDBlock+k and covers data
+	// blocks [k*dirFreeBestsMax, (k+1)*dirFreeBestsMax) — the kernel's
+	// xfs_dir2_db_to_fdb/xfs_dir2_db_to_fdindex mapping.
+	nfree := int((ndata + dirFreeBestsMax - 1) / dirFreeBestsMax)
+	total := ndata + uint64(nleaf) + uint64(nfree) + 1
 	absData, err := a.alloc(total)
 	if err != nil {
 		return err
 	}
-	blocks, placements := packDirDataBlocks(fullEntries, e.ino, uuid, absData)
+	blocks, placements, err := packDirDataBlocks(fullEntries, e.ino, uuid, absData)
+	if err != nil {
+		return err
+	}
 	nodeBlock := absData + ndata
 	leaf0 := nodeBlock + 1
-	freeBlock := leaf0 + uint64(nleaf)
+	free0 := leaf0 + uint64(nleaf)
 
 	leafEnts := leafEntriesFor(fullEntries, placements)
 	// Split hash-sorted entries into even, deterministic chunks.
@@ -363,7 +432,10 @@ func (p *xfsPlan) layoutDir(e *xfsPlanEntry, a *xfsAllocator, uuid [16]byte, cnt
 		if i > 0 {
 			back = uint32(xfsDirLeafDBlock + 1 + i - 1)
 		}
-		leafBytes[i] = encodeDirLeafBlock(chunk, (leaf0+uint64(i))*8, e.ino, uuid, forw, back, false, nil)
+		leafBytes[i], err = encodeDirLeafBlock(chunk, (leaf0+uint64(i))*8, e.ino, uuid, forw, back, false, nil)
+		if err != nil {
+			return err
+		}
 	}
 	keys := make([]dirLeafEntry, nleaf)
 	befores := make([]uint32, nleaf)
@@ -373,20 +445,34 @@ func (p *xfsPlan) layoutDir(e *xfsPlanEntry, a *xfsAllocator, uuid [16]byte, cnt
 		keys[i] = chunk[len(chunk)-1]
 		befores[i] = uint32(xfsDirLeafDBlock + 1 + i)
 	}
-	nodeBytes := encodeDirNodeBlock(keys, befores, nodeBlock*8, e.ino, uuid, 1)
+	nodeBytes, err := encodeDirNodeBlock(keys, befores, nodeBlock*8, e.ino, uuid, 1)
+	if err != nil {
+		return err
+	}
 	bests := dirBestfrees(blocks)
-	freeBytes := encodeDirFreeBlock(bests, freeBlock*8, e.ino, uuid)
+	freeBytes := make([][]byte, nfree)
+	for k := 0; k < nfree; k++ {
+		lo := k * dirFreeBestsMax
+		hi := lo + dirFreeBestsMax
+		if hi > len(bests) {
+			hi = len(bests)
+		}
+		freeBytes[k], err = encodeDirFreeBlock(uint32(lo), bests[lo:hi], (free0+uint64(k))*8, e.ino, uuid)
+		if err != nil {
+			return err
+		}
+	}
 
 	e.dirBlocks = concatBlocks(blocks)
 	e.dirBlocks = append(e.dirBlocks, nodeBytes)
 	e.dirBlocks = append(e.dirBlocks, leafBytes...)
-	e.dirBlocks = append(e.dirBlocks, freeBytes)
+	e.dirBlocks = append(e.dirBlocks, freeBytes...)
 
 	e.extents = []xfsExtent{
 		{StartOff: 0, StartBlock: absData, BlockCount: ndata},
 		{StartOff: xfsDirLeafDBlock, StartBlock: nodeBlock, BlockCount: 1},
 		{StartOff: xfsDirLeafDBlock + 1, StartBlock: leaf0, BlockCount: uint64(nleaf)},
-		{StartOff: xfsDirFreeDBlock, StartBlock: freeBlock, BlockCount: 1},
+		{StartOff: xfsDirFreeDBlock, StartBlock: free0, BlockCount: uint64(nfree)},
 	}
 	e.format = xfsFmtExtents
 	e.fileSize = ndata * xfsBlockSize

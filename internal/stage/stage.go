@@ -90,6 +90,12 @@ func normalize(path string) (string, error) {
 		if p == "" || p == "." || p == ".." {
 			return "", fmt.Errorf("invalid path %q: bad segment %q", path, p)
 		}
+		// Linux NAME_MAX: every filesystem writer stores entry name
+		// lengths in a single byte, so a longer component would wrap
+		// that byte and silently corrupt directory entries on disk.
+		if len(p) > 255 {
+			return "", fmt.Errorf("invalid path %q: segment %q is %d bytes; name components are limited to 255 bytes (NAME_MAX)", path, p, len(p))
+		}
 		out = append(out, p)
 	}
 	return "/" + strings.Join(out, "/"), nil

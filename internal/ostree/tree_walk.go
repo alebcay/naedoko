@@ -70,12 +70,41 @@ func WalkCommit(walker *TreeWalker, commitHash string) error {
 	if walker.Logger != nil {
 		walker.Logger("root tree=%s dirmeta=%s", c.TreeHash, c.DirMetaHash)
 	}
-	return walkDirTree(walker, c.TreeHash, c.DirMetaHash, "/")
+	return walkDirTree(walker, c.TreeHash, c.DirMetaHash, "/", nil)
+}
+
+// hashStack is an immutable stack of dirtree hashes on the current
+// root-to-leaf path. Each recursion level pushes its own tree hash onto a
+// fresh head, so sibling branches never see each other's hashes: a
+// dirtree reachable through two parents is a legal DAG and keeps walking.
+type hashStack struct {
+	hash   string
+	parent *hashStack
+}
+
+// contains reports whether h is on the stack.
+func (s *hashStack) contains(h string) bool {
+	for n := s; n != nil; n = n.parent {
+		if n.hash == h {
+			return true
+		}
+	}
+	return false
 }
 
 // walkDirTree walks one directory and all of its subdirectories.
 // dirPath is absolute without a trailing slash; the root is "/".
-func walkDirTree(walker *TreeWalker, treeHash, dirMetaHash, dirPath string) error {
+// ancestors holds the dirtree hashes of the current root-to-leaf path.
+func walkDirTree(walker *TreeWalker, treeHash, dirMetaHash, dirPath string, ancestors *hashStack) error {
+	// A dirtree that points back at a tree already on the current path
+	// is a cycle: recursing would walk it forever, because every level
+	// gets a new path. The loader keys objects by name and never checks
+	// the content against that name, so such repositories exist.
+	if ancestors.contains(treeHash) {
+		return fmt.Errorf("dirtree %s forms a cycle at %s", treeHash, dirPath)
+	}
+	ancestors = &hashStack{hash: treeHash, parent: ancestors}
+
 	// Load dirmeta
 	dmeta, err := loadDirMeta(walker, dirMetaHash)
 	if err != nil {
@@ -108,7 +137,7 @@ func walkDirTree(walker *TreeWalker, treeHash, dirMetaHash, dirPath string) erro
 
 		if entry.IsDir {
 			// Need child dirmeta (already in MetaHash) and dirtree
-			if err := walkDirTree(walker, entry.TreeHash, entry.MetaHash, fullPath); err != nil {
+			if err := walkDirTree(walker, entry.TreeHash, entry.MetaHash, fullPath, ancestors); err != nil {
 				return fmt.Errorf("walk dir %s: %w", fullPath, err)
 			}
 			continue

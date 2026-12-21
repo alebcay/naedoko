@@ -247,7 +247,7 @@ type dirDataBlock struct {
 // blocks. absBlockBase is the absolute filesystem block of the first
 // data block, used only for the blkno header fields; pass 0 for a
 // size-count pass.
-func packDirDataBlocks(entries []xfsDirEntry, owner uint64, uuid [16]byte, absBlockBase uint64) ([]*dirDataBlock, []dirPlacement) {
+func packDirDataBlocks(entries []xfsDirEntry, owner uint64, uuid [16]byte, absBlockBase uint64) ([]*dirDataBlock, []dirPlacement, error) {
 	var blocks []*dirDataBlock
 	placements := make([]dirPlacement, len(entries))
 	cur := &dirDataBlock{data: make([]byte, 4096)}
@@ -255,6 +255,11 @@ func packDirDataBlocks(entries []xfsDirEntry, owner uint64, uuid [16]byte, absBl
 	off := 64
 	for i, e := range entries {
 		size := dirDataEntsize(len(e.Name))
+		// A single entry must fit one block; copy() would otherwise
+		// silently truncate it and desynchronize the block parser.
+		if 64+size > 4096 {
+			return nil, nil, fmt.Errorf("directory entry %q does not fit a data block: encoded size %d bytes", e.Name, size)
+		}
 		if off+size > 4096 {
 			blocks = append(blocks, finishDirDataBlock(cur, curIndex, off, owner, uuid, absBlockBase, xfsDir3DataMagic))
 			cur = &dirDataBlock{data: make([]byte, 4096)}
@@ -265,7 +270,7 @@ func packDirDataBlocks(entries []xfsDirEntry, owner uint64, uuid [16]byte, absBl
 		placements[i] = dirPlacement{db: uint64(curIndex), offset: uint64(off)}
 		off += size
 	}
-	return append(blocks, finishDirDataBlock(cur, curIndex, off, owner, uuid, absBlockBase, xfsDir3DataMagic)), placements
+	return append(blocks, finishDirDataBlock(cur, curIndex, off, owner, uuid, absBlockBase, xfsDir3DataMagic)), placements, nil
 }
 
 func finishDirDataBlock(b *dirDataBlock, index, endOff int, owner uint64, uuid [16]byte, absBlockBase uint64, magic uint32) *dirDataBlock {
@@ -312,6 +317,16 @@ func leafEntriesFor(entries []xfsDirEntry, placements []dirPlacement) []dirLeafE
 }
 
 const dirLeafNMax = (4096 - 64) / 8 // 504 entries per LEAFN block
+
+// dirFreeBestsMax is the number of bests entries one XDF3 free-index
+// block holds: (blocksize - sizeof(xfs_dir3_free_hdr)) / 2 = 2016 for a
+// 4096-byte block. The kernel derives the same value (xfs_da_mount:
+// geo->free_max_bests) and maps data block db to free block
+// XFS_DIR2_FREE_OFFSET + db/dirFreeBestsMax at index db%dirFreeBestsMax
+// (xfs_dir2_db_to_fdb / xfs_dir2_db_to_fdindex), requiring
+// hdr.firstdb == k*dirFreeBestsMax for free block k
+// (xfs_dir3_free_header_check).
+const dirFreeBestsMax = (xfsBlockSize - 64) / 2
 
 const dirLeaf1TailReserve = 4 // bestcount BE32 at the very end
 
@@ -376,7 +391,16 @@ func encodeDirBlockFormat(entries []xfsDirEntry, owner uint64, uuid [16]byte, ab
 
 // encodeDirLeafBlock renders a DA3 leaf block (LEAF1 or LEAFN).
 // entries must already be hash-sorted. bests is non-nil iff isLeaf1.
-func encodeDirLeafBlock(entries []dirLeafEntry, blknoBytes uint64, owner uint64, uuid [16]byte, forw, back uint32, isLeaf1 bool, bests []uint16) []byte {
+func encodeDirLeafBlock(entries []dirLeafEntry, blknoBytes uint64, owner uint64, uuid [16]byte, forw, back uint32, isLeaf1 bool, bests []uint16) ([]byte, error) {
+	// Belt and braces: entries start at 64 and, for LEAF1, the bests
+	// tail (2 bytes per data block) plus bestcount end the block.
+	tail := 0
+	if isLeaf1 {
+		tail = 4 + 2*len(bests)
+	}
+	if 64+len(entries)*8+tail > 4096 {
+		return nil, fmt.Errorf("directory leaf block overflow: %d entries plus a %d-byte tail need %d bytes of one block", len(entries), tail, 64+len(entries)*8+tail)
+	}
 	b := make([]byte, 4096)
 	putBE32(b, 0, forw)
 	putBE32(b, 4, back)
@@ -406,13 +430,16 @@ func encodeDirLeafBlock(entries []dirLeafEntry, blknoBytes uint64, owner uint64,
 		putBE32(b, 4096-4, uint32(len(bests)))
 	}
 	finalizeDa3Block(b)
-	return b
+	return b, nil
 }
 
 // encodeDirNodeBlock renders a DA3 node block (the btree root).
 // keys[i] is the lowest hash in child i; befores[i] is the child's
 // dblock. level is 1 for the root above leaves.
-func encodeDirNodeBlock(keys []dirLeafEntry, befores []uint32, blknoBytes uint64, owner uint64, uuid [16]byte, level uint16) []byte {
+func encodeDirNodeBlock(keys []dirLeafEntry, befores []uint32, blknoBytes uint64, owner uint64, uuid [16]byte, level uint16) ([]byte, error) {
+	if 64+len(keys)*8 > 4096 {
+		return nil, fmt.Errorf("directory node block overflow: %d keys exceed one block", len(keys))
+	}
 	b := make([]byte, 4096)
 	// forw/back at 0/4 = 0: the root has no siblings
 	putBE16(b, 8, xfsDir3NodeMagic)
@@ -429,18 +456,24 @@ func encodeDirNodeBlock(keys []dirLeafEntry, befores []uint32, blknoBytes uint64
 		putBE32(b, 64+i*8+4, befores[i])
 	}
 	finalizeDa3Block(b)
-	return b
+	return b, nil
 }
 
-// encodeDirFreeBlock renders an XDF3 free index block.
-func encodeDirFreeBlock(bests []uint16, blknoBytes uint64, owner uint64, uuid [16]byte) []byte {
+// encodeDirFreeBlock renders an XDF3 free index block. firstdb is the
+// data-block number of bests[0]; the kernel requires firstdb == k*
+// dirFreeBestsMax for the k-th free block (xfs_dir3_free_header_check),
+// and nvalid (== nused here) must not exceed dirFreeBestsMax.
+func encodeDirFreeBlock(firstdb uint32, bests []uint16, blknoBytes uint64, owner uint64, uuid [16]byte) ([]byte, error) {
+	if len(bests) > dirFreeBestsMax {
+		return nil, fmt.Errorf("free index block overflow: %d bests exceed the %d-entry block", len(bests), dirFreeBestsMax)
+	}
 	b := make([]byte, 4096)
 	putBE32(b, 0, xfsDir3FreeMagic)
 	putBE64(b, 8, blknoBytes)
 	// lsn at 16 = 0
 	copy(b[24:40], uuid[:])
 	putBE64(b, 40, owner)
-	putBE32(b, 48, 0)                  // firstdb
+	putBE32(b, 48, firstdb)
 	putBE32(b, 52, uint32(len(bests))) // nvalid
 	putBE32(b, 56, uint32(len(bests))) // nused
 	putBE32(b, 60, 0)                  // pad
@@ -448,7 +481,7 @@ func encodeDirFreeBlock(bests []uint16, blknoBytes uint64, owner uint64, uuid [1
 		putBE16(b, 64+i*2, v)
 	}
 	finalizeDir3Block(b)
-	return b
+	return b, nil
 }
 
 // dirBestfrees extracts bestfree lengths from packed data blocks.

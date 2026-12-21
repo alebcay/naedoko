@@ -43,8 +43,13 @@ func WriteXFSImage(path string, files map[string]*FileEntry, size int64, uuidStr
 	}
 	dblocks := uint64(size) / xfsBlockSize
 	agblocks := (dblocks + xfsAGCount - 1) / xfsAGCount
-	if dblocks < 2048 {
-		return 0, fmt.Errorf("xfs image too small: %d blocks (need at least 2048, an 8 MiB image)", dblocks)
+	// Geometry floor: the 4 MiB internal log lives at the end of the
+	// last allocation group, after that AG's 16 reserved metadata
+	// blocks. Below ~16.3 MiB the log would overlap the AG headers or
+	// wrap the offset arithmetic past the filesystem end, which used to
+	// produce a silently unmountable image.
+	if err := xfsCheckLogGeometry(dblocks, agblocks); err != nil {
+		return 0, err
 	}
 
 	plan, err := planXFSTree(files, hardlinks)
@@ -116,6 +121,9 @@ func planXFSTree(files map[string]*FileEntry, hardlinks [][]string) (*xfsPlan, e
 	sort.Strings(normalized)
 
 	for _, rel := range normalized {
+		if err := validateXFSName(rel); err != nil {
+			return nil, fmt.Errorf("file %q: %w", "/"+rel, err)
+		}
 		e := files["/"+rel]
 		pe := &xfsPlanEntry{
 			rel:     rel,
@@ -214,6 +222,23 @@ func parentOfRel(rel string) string {
 		return ""
 	}
 	return rel[:idx]
+}
+
+// validateXFSName rejects name components the XFS on-disk format cannot
+// store. Shortform and data-block entries keep the name length in a
+// single byte (kernel NAME_MAX is 255, and xfs_dir2_namecheck also
+// rejects NUL bytes), so a longer component would wrap that byte and
+// silently desynchronize the directory block parser.
+func validateXFSName(rel string) error {
+	for _, comp := range strings.Split(rel, "/") {
+		if len(comp) > 255 {
+			return fmt.Errorf("name component is %d bytes; XFS limits name components to 255 bytes", len(comp))
+		}
+		if strings.IndexByte(comp, 0) >= 0 {
+			return fmt.Errorf("name component %q contains a NUL byte", comp)
+		}
+	}
+	return nil
 }
 
 func indexOfEntry(entries []*xfsPlanEntry, e *xfsPlanEntry) int {

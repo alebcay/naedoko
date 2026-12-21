@@ -4,17 +4,46 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"runtime"
+	"path/filepath"
+	"strings"
 
+	"github.com/bootc-qcow2-builder/internal/cleanup"
 	"github.com/bootc-qcow2-builder/internal/disk"
 
 	"github.com/diskfs/go-diskfs"
 	"github.com/diskfs/go-diskfs/partition/gpt"
 )
 
+// rootPartitionType returns the GPT type GUID for the root partition of
+// an image of the given architecture. arch is the OCI config
+// architecture ("amd64", "arm64", ...); when it is empty, the kernel
+// version suffix decides — the same fallback signal blsOptions uses.
+// The type must describe the image, never the build host: an amd64
+// image built on an arm64 host still gets the x86-64 root GUID.
+// Architectures without a root GUID keep the generic Linux filesystem
+// type, which every tool accepts.
+func rootPartitionType(arch, kver string) gpt.Type {
+	if arch == "" {
+		if strings.HasSuffix(kver, ".x86_64") {
+			arch = "amd64"
+		} else if strings.HasSuffix(kver, ".aarch64") {
+			arch = "arm64"
+		}
+	}
+	switch arch {
+	case "amd64":
+		return gpt.LinuxRootX86_64
+	case "arm64", "aarch64":
+		return gpt.LinuxRootArm64
+	default:
+		return gpt.LinuxFilesystem
+	}
+}
+
 // assembleDisk creates the raw GPT disk image at rawPath containing the ESP
-// and the root disk.
-func assembleDisk(rawPath, espPath, rootPath string, diskGiB int64, verbose bool, w io.Writer) error {
+// and the root disk. rootType is the root partition's GPT type GUID (see
+// rootPartitionType).
+func assembleDisk(rawPath, espPath, rootPath string, diskGiB int64, rootType gpt.Type, verbose bool, w io.Writer) error {
 	logf := func(format string, args ...interface{}) {
 		if verbose {
 			fmt.Fprintf(w, format+"\n", args...)
@@ -60,11 +89,6 @@ func assembleDisk(rawPath, espPath, rootPath string, diskGiB int64, verbose bool
 	d, err := diskfs.Create(rawPath, total, diskfs.SectorSizeDefault)
 	if err != nil {
 		return fmt.Errorf("create disk: %w", err)
-	}
-
-	rootType := gpt.LinuxFilesystem
-	if runtime.GOARCH == "arm64" {
-		rootType = gpt.LinuxRootArm64
 	}
 
 	espGUID, err := randomUUID()
@@ -187,7 +211,12 @@ func copyAt(dst *os.File, srcPath string, offset int64) error {
 }
 
 // convertToQCOW2 converts the raw disk at rawPath to a sparse qcow2 at
-// outputPath.
+// outputPath. The conversion is atomic: it streams into a temporary file
+// next to outputPath (the same directory, so the final rename cannot
+// cross a filesystem) and moves it into place as the last step. A
+// failure — or a signal, through internal/cleanup — leaves a
+// pre-existing outputPath untouched and removes the partial temporary
+// file; no truncated qcow2 ever appears at the destination.
 func convertToQCOW2(rawPath, outputPath string, virtualSize int64, verbose bool, w io.Writer) error {
 	rawFile, err := os.Open(rawPath)
 	if err != nil {
@@ -195,16 +224,31 @@ func convertToQCOW2(rawPath, outputPath string, virtualSize int64, verbose bool,
 	}
 	defer rawFile.Close()
 
-	out, err := os.OpenFile(outputPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	tmp, err := os.CreateTemp(filepath.Dir(outputPath), ".bootc-qcow2-*")
 	if err != nil {
+		return fmt.Errorf("create temporary output next to %s: %w", outputPath, err)
+	}
+	tmpPath := tmp.Name()
+	// A signal skips every defer; the registry removes the partial file.
+	cleanup.Register(tmpPath)
+	defer func() {
+		tmp.Close()
+		_ = os.Remove(tmpPath) // gone already after a successful rename
+		cleanup.Unregister(tmpPath)
+	}()
+
+	if err := disk.ConvertRawToQCOW2(tmp, rawFile, virtualSize, disk.QCOW2DefaultBits); err != nil {
 		return err
 	}
-	if err := disk.ConvertRawToQCOW2(out, rawFile, virtualSize, disk.QCOW2DefaultBits); err != nil {
-		out.Close()
+	// CreateTemp uses 0600; the previous writer produced 0644.
+	if err := tmp.Chmod(0o644); err != nil {
 		return err
 	}
-	if err := out.Close(); err != nil {
+	if err := tmp.Close(); err != nil {
 		return err
+	}
+	if err := os.Rename(tmpPath, outputPath); err != nil {
+		return fmt.Errorf("move qcow2 into place: %w", err)
 	}
 	return nil
 }

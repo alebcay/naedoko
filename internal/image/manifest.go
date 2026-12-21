@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Manifest is the top-level docker/podman save manifest.
@@ -43,16 +44,36 @@ func ParseManifest(manifestPath string) (*Manifest, error) {
 		return nil, fmt.Errorf("manifest has no layers")
 	}
 	dir := filepath.Dir(manifestPath)
+	// resolveInDir turns a manifest Config/Layers entry into an absolute
+	// path confined to dir. The manifest contents are attacker-controlled
+	// (a crafted docker-save archive): extractTar sanitizes the tar ENTRY
+	// names, but nothing else validates what manifest.json itself says, so
+	// an absolute path or one that escapes after Join must be rejected
+	// here — belt and braces, like extractTar's containment check.
+	resolveInDir := func(p, what string) (string, error) {
+		if filepath.IsAbs(p) {
+			return "", fmt.Errorf("unsafe %s path in manifest: %q is absolute", what, p)
+		}
+		joined := filepath.Join(dir, p)
+		if !strings.HasPrefix(joined, filepath.Clean(dir)+string(os.PathSeparator)) {
+			return "", fmt.Errorf("unsafe %s path in manifest: %q escapes %s", what, p, dir)
+		}
+		return joined, nil
+	}
 	layers := make([]string, len(first.Layers))
 	for i, l := range first.Layers {
-		if filepath.IsAbs(l) {
-			layers[i] = l
-			continue
+		resolved, err := resolveInDir(l, fmt.Sprintf("layer %d", i))
+		if err != nil {
+			return nil, err
 		}
-		layers[i] = filepath.Join(dir, l)
+		layers[i] = resolved
+	}
+	config, err := resolveInDir(first.Config, "config")
+	if err != nil {
+		return nil, err
 	}
 	return &Manifest{
-		Config:   filepath.Join(dir, first.Config),
+		Config:   config,
 		RepoTags: first.RepoTags,
 		Layers:   layers,
 	}, nil

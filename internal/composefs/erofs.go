@@ -46,7 +46,10 @@ type dirent struct {
 }
 
 // Parse decodes img with the kernel's on-disk rules and returns all
-// nodes keyed by absolute path. Any format violation is an error.
+// nodes keyed by absolute path. Any format violation is an error. The
+// "." and ".." dirents are validated, not skipped: "." must point at
+// the directory's own inode and ".." at the parent's (the root's ".."
+// is the root itself); both must be present in every directory.
 func Parse(img []byte) (map[string]*Node, error) {
 	// composefs header at offset 0 — required by libcomposefs, which
 	// refuses to mount an image without it.
@@ -79,7 +82,8 @@ func Parse(img []byte) (map[string]*Node, error) {
 		return nil, fmt.Errorf("erofs blocks_lo %d does not match image size %d", sb.blocksLo, len(img))
 	}
 	nodes := map[string]*Node{}
-	if err := parseWalk(img, sb, "/", uint64(sb.rootNID), nodes); err != nil {
+	// The root directory's ".." is the root itself.
+	if err := parseWalk(img, sb, "/", uint64(sb.rootNID), uint64(sb.rootNID), nodes); err != nil {
 		return nil, err
 	}
 	if uint64(len(nodes)) != sb.inos {
@@ -156,7 +160,7 @@ func modeToFT(mode uint16) uint8 {
 	return 0
 }
 
-func parseWalk(img []byte, sb *superblockInfo, path string, nid uint64, nodes map[string]*Node) error {
+func parseWalk(img []byte, sb *superblockInfo, path string, nid uint64, parentNID uint64, nodes map[string]*Node) error {
 	u16 := func(off uint64) uint16 { return uint16(img[off]) | uint16(img[off+1])<<8 }
 	u32 := func(off uint64) uint32 {
 		return uint32(img[off]) | uint32(img[off+1])<<8 | uint32(img[off+2])<<16 | uint32(img[off+3])<<24
@@ -243,23 +247,37 @@ func parseWalk(img []byte, sb *superblockInfo, path string, nid uint64, nodes ma
 		default:
 			return fmt.Errorf("dir %s (nid %d): unexpected layout %d", path, nid, layout)
 		}
+		dotSeen, dotDotSeen := false, false
 		for bi, block := range dirBlocks {
 			entries, err := parseDirentBlock(block, fmt.Sprintf("%s[%d]", path, bi))
 			if err != nil {
 				return err
 			}
 			for _, e := range entries {
-				if e.name == "." || e.name == ".." {
-					continue
-				}
-				child := joinEROFSPath(path, e.name)
-				if err := parseWalk(img, sb, child, e.nid, nodes); err != nil {
-					return err
-				}
-				if got, want := modeToFT(nodes[child].Mode), e.ftype; got != want {
-					return fmt.Errorf("dir %s: dirent %q file_type %d, but child inode has file type %d", path, e.name, want, got)
+				switch e.name {
+				case ".":
+					dotSeen = true
+					if e.nid != nid {
+						return fmt.Errorf("dir %s: '.' points at nid %d, want the directory's own nid %d", path, e.nid, nid)
+					}
+				case "..":
+					dotDotSeen = true
+					if e.nid != parentNID {
+						return fmt.Errorf("dir %s: '..' points at nid %d, want the parent nid %d", path, e.nid, parentNID)
+					}
+				default:
+					child := joinEROFSPath(path, e.name)
+					if err := parseWalk(img, sb, child, e.nid, nid, nodes); err != nil {
+						return err
+					}
+					if got, want := modeToFT(nodes[child].Mode), e.ftype; got != want {
+						return fmt.Errorf("dir %s: dirent %q file_type %d, but child inode has file type %d", path, e.name, want, got)
+					}
 				}
 			}
+		}
+		if !dotSeen || !dotDotSeen {
+			return fmt.Errorf("dir %s: missing '.' or '..' dirent", path)
 		}
 	case 0xa000: // symlink
 		if layout != 2 {

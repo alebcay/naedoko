@@ -37,6 +37,11 @@ const (
 	attrDirectory          = 0x10
 	attrArchive            = 0x20
 
+	// fat32MaxFileSize is the largest file the 32-bit directory size
+	// field can express; the FAT32 spec marks values above 0xFFFFFFF0
+	// invalid.
+	fat32MaxFileSize = 0xFFFFFFF0
+
 	dirEntryAttrOffset         = 11
 	dirEntryCrtTimeTenthOffset = 13 // 1 byte
 	dirEntryCrtTimeOffset      = 14 // 2 bytes
@@ -68,6 +73,10 @@ type fat32Image struct {
 	fatSectors        uint32
 	hiddenSectors     uint32
 	totalSectors      uint32
+	// maxClusters is the number of usable data clusters. Cluster numbers
+	// run from fat32Cluster0 to fat32Cluster0+maxClusters-1; anything
+	// allocated beyond that does not fit the partition.
+	maxClusters uint32
 
 	root        *fat32Dir
 	fat         map[uint32]uint32 // cluster -> next cluster or EOC
@@ -89,12 +98,15 @@ func newFAT32Image(sizeBytes int64, hiddenSectors uint32) (*fat32Image, error) {
 	}
 	// Solve for the FAT size: dataSectors = total - reserved - 2*fat;
 	// clusters = dataSectors / spc; fat >= ceil(clusters*4/512).
+	// The +8 covers the two reserved FAT entries (clusters 0 and 1) plus
+	// one entry of headroom, so the FAT always holds every usable cluster.
 	for fat := uint32(1); ; fat++ {
 		dataSectors := img.totalSectors - img.reservedSectors - 2*fat
 		clusters := dataSectors / img.sectorsPerCluster
-		need := (clusters*4 + 511) / 512
+		need := (clusters*4 + 8 + 511) / 512
 		if need <= fat {
 			img.fatSectors = fat
+			img.maxClusters = clusters
 			break
 		}
 		if fat > 65536 {
@@ -105,8 +117,13 @@ func newFAT32Image(sizeBytes int64, hiddenSectors uint32) (*fat32Image, error) {
 }
 
 // addFile inserts a file at a slash-separated path, creating directories as
-// needed. Filenames on the path must be 8.3 compliant.
+// needed. Filenames on the path must be 8.3 compliant. Two entries whose
+// 8.3 names collide (FAT names are case-insensitive) would corrupt the
+// directory, so a collision is an error, not a second entry.
 func (img *fat32Image) addFile(path string, data []byte) error {
+	if len(data) > fat32MaxFileSize {
+		return fmt.Errorf("file %q is %d bytes; the FAT32 size field holds at most %d bytes", path, len(data), fat32MaxFileSize)
+	}
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	dir := img.root
 	for i, p := range parts {
@@ -118,8 +135,23 @@ func (img *fat32Image) addFile(path string, data []byte) error {
 			return err
 		}
 		if i == len(parts)-1 {
+			for _, f := range dir.files {
+				if f.name == name {
+					return fmt.Errorf("FAT32 name %q collides with an existing file in the same directory (path %q)", name, path)
+				}
+			}
+			for _, c := range dir.children {
+				if c.name == name {
+					return fmt.Errorf("FAT32 name %q collides with a subdirectory in the same directory (path %q)", name, path)
+				}
+			}
 			dir.files = append(dir.files, &fat32File{name: name, data: data})
 			return nil
+		}
+		for _, f := range dir.files {
+			if f.name == name {
+				return fmt.Errorf("FAT32 name %q collides with an existing file in the same directory (path %q)", name, path)
+			}
 		}
 		var child *fat32Dir
 		for _, c := range dir.children {
@@ -187,13 +219,20 @@ func (img *fat32Image) allFiles() []*fat32File {
 }
 
 // allocate assigns clusters. Directories come first (breadth-first), then
-// files in deterministic (sorted path) order.
-func (img *fat32Image) allocate() {
+// files in deterministic (sorted path) order. It fails with a clear error
+// as soon as the payload needs more clusters than the partition holds;
+// over-allocating would write past the image and leave FAT entries that
+// point outside the filesystem.
+func (img *fat32Image) allocate() error {
 	// BFS over directories so parents get lower cluster numbers.
 	queue := []*fat32Dir{img.root}
 	for len(queue) > 0 {
 		d := queue[0]
 		queue = queue[1:]
+		used := img.nextCluster - fat32Cluster0
+		if used >= img.maxClusters {
+			return fmt.Errorf("ESP payload exceeds partition capacity: need %d clusters, have %d", used+1, img.maxClusters)
+		}
 		d.cluster = img.nextCluster
 		img.nextCluster++
 		img.fat[d.cluster] = fat32EOC // single-cluster directories
@@ -224,15 +263,19 @@ func (img *fat32Image) allocate() {
 	}
 	collect(img.root, "")
 	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
-	bytesPerCluster := uint32(img.sectorsPerCluster * 512)
+	bytesPerCluster := int(img.sectorsPerCluster) * 512
 	for _, p := range files {
 		f := p.f
-		count := uint32(len(f.data)+int(bytesPerCluster)-1) / bytesPerCluster
+		count := (len(f.data) + bytesPerCluster - 1) / bytesPerCluster
 		if count == 0 {
 			count = 1
 		}
+		used := img.nextCluster - fat32Cluster0
+		if used+uint32(count) > img.maxClusters {
+			return fmt.Errorf("ESP payload exceeds partition capacity: need %d clusters, have %d", used+uint32(count), img.maxClusters)
+		}
 		f.cluster = img.nextCluster
-		for i := uint32(0); i < count; i++ {
+		for i := 0; i < count; i++ {
 			if i == count-1 {
 				img.fat[img.nextCluster] = fat32EOC
 			} else {
@@ -241,6 +284,7 @@ func (img *fat32Image) allocate() {
 			img.nextCluster++
 		}
 	}
+	return nil
 }
 
 func (img *fat32Image) dataStartSector() uint32 {
@@ -257,7 +301,9 @@ func (img *fat32Image) clusterOffset(cluster uint32) int64 {
 
 // write serializes the image. It does not truncate the backing file.
 func (img *fat32Image) write(w io.WriterAt) error {
-	img.allocate()
+	if err := img.allocate(); err != nil {
+		return err
+	}
 	if err := img.writeDirectories(w); err != nil {
 		return err
 	}
@@ -448,9 +494,13 @@ func (img *fat32Image) writeBootSectors(w io.WriterAt) error {
 	fsInfo := make([]byte, 512)
 	binary.LittleEndian.PutUint32(fsInfo[0:4], 0x41615252)     // "RRaA"
 	binary.LittleEndian.PutUint32(fsInfo[484:488], 0x61417272) // "rrAa"
-	totalClusters := (img.totalSectors - img.dataStartSector()) / img.sectorsPerCluster
 	usedClusters := img.nextCluster - fat32Cluster0
-	freeClusters := totalClusters - usedClusters
+	// allocate() rejects over-capacity payloads, so used <= maxClusters
+	// here; the guard keeps the subtraction from ever underflowing anyway.
+	var freeClusters uint32
+	if img.maxClusters > usedClusters {
+		freeClusters = img.maxClusters - usedClusters
+	}
 	binary.LittleEndian.PutUint32(fsInfo[488:492], freeClusters)
 	binary.LittleEndian.PutUint32(fsInfo[492:496], img.nextCluster) // next free cluster
 	binary.LittleEndian.PutUint32(fsInfo[508:512], 0xAA550000)

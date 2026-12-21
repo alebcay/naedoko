@@ -3,6 +3,7 @@ package image
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,8 +11,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/bootc-qcow2-builder/internal/cleanup"
 )
@@ -193,17 +196,28 @@ func resolveArchive(archivePath string) (*Extraction, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create temp dir: %w", err)
 	}
+	// Register the moment the directory exists: a SIGINT/SIGTERM skips
+	// every defer, so internal/cleanup (not a defer) covers the signal
+	// window during the extraction. The defer covers every failure path;
+	// on success Extraction.Close stays the single owner (RemoveAll +
+	// Unregister), so exactly one registration is ever alive.
+	cleanup.Register(tmpDir)
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.RemoveAll(tmpDir)
+			cleanup.Unregister(tmpDir)
+		}
+	}()
 
 	f, err := os.Open(archivePath)
 	if err != nil {
-		os.RemoveAll(tmpDir)
 		return nil, fmt.Errorf("open archive: %w", err)
 	}
 	defer f.Close()
 
 	r, err := maybeGzip(f)
 	if err != nil {
-		os.RemoveAll(tmpDir)
 		return nil, fmt.Errorf("read archive: %w", err)
 	}
 	if rc, ok := r.(io.Closer); ok {
@@ -211,30 +225,26 @@ func resolveArchive(archivePath string) (*Extraction, error) {
 	}
 
 	if err := extractTar(tmpDir, r); err != nil {
-		os.RemoveAll(tmpDir)
 		return nil, fmt.Errorf("extract %s: %w", archivePath, err)
 	}
 
 	manifestPath := filepath.Join(tmpDir, "manifest.json")
 	m, err := ParseManifest(manifestPath)
 	if err != nil {
-		os.RemoveAll(tmpDir)
 		return nil, err
 	}
 	ref, err := canonicalRefFromRepoTags(m.RepoTags, archivePath)
 	if err != nil {
-		os.RemoveAll(tmpDir)
 		return nil, err
 	}
 	manifestBytes, err := dockerSaveManifestJSON(m.Config, m.Layers)
 	if err != nil {
-		os.RemoveAll(tmpDir)
 		return nil, err
 	}
 	e := &Extraction{dir: tmpDir, LayerPaths: m.Layers, CanonicalRef: ref}
 	stashImageConfig(e, manifestPath, m.Config)
 	stashManifest(e, manifestBytes)
-	cleanup.Register(tmpDir)
+	keep = true
 	return e, nil
 }
 
@@ -255,22 +265,36 @@ func resolveViaContainerTool(imageRef string) (*Extraction, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create temp dir: %w", err)
 	}
+	// Same lifecycle as resolveArchive: registered for signal-time removal
+	// at creation, the defer owns failure paths, Close owns success.
+	cleanup.Register(tmpDir)
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.RemoveAll(tmpDir)
+			cleanup.Unregister(tmpDir)
+		}
+	}()
 	target := filepath.Join(tmpDir, "image.tar")
 
-	cmd := exec.Command(tool, "save", "-o", target, imageRef)
+	// Kill the child when a termination signal arrives: cli.Run's own
+	// handler drains the cleanup registry and exits the process;
+	// NotifyContext adds a second listener so podman/docker save dies
+	// before that exit instead of continuing as an orphan writing into
+	// the temp dir.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	cmd := exec.CommandContext(ctx, tool, "save", "-o", target, imageRef)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		os.RemoveAll(tmpDir)
 		return nil, fmt.Errorf("%s save %s failed: %w\n%s", filepath.Base(tool), imageRef, err, out)
 	}
 	f, err := os.Open(target)
 	if err != nil {
-		os.RemoveAll(tmpDir)
 		return nil, fmt.Errorf("open saved image: %w", err)
 	}
 	defer f.Close()
 	r, err := maybeGzip(f)
 	if err != nil {
-		os.RemoveAll(tmpDir)
 		return nil, fmt.Errorf("read saved image: %w", err)
 	}
 	if rc, ok := r.(io.Closer); ok {
@@ -278,25 +302,22 @@ func resolveViaContainerTool(imageRef string) (*Extraction, error) {
 	}
 	imageDir := filepath.Join(tmpDir, "extracted")
 	if err := extractTar(imageDir, r); err != nil {
-		os.RemoveAll(tmpDir)
 		return nil, fmt.Errorf("extract saved image: %w", err)
 	}
 	os.Remove(target) // not needed anymore; layers are extracted on disk
 	manifestPath := filepath.Join(imageDir, "manifest.json")
 	m, err := ParseManifest(manifestPath)
 	if err != nil {
-		os.RemoveAll(tmpDir)
 		return nil, err
 	}
 	manifestBytes, err := dockerSaveManifestJSON(m.Config, m.Layers)
 	if err != nil {
-		os.RemoveAll(tmpDir)
 		return nil, err
 	}
 	e := &Extraction{dir: tmpDir, LayerPaths: m.Layers, CanonicalRef: imageRef}
 	stashImageConfig(e, manifestPath, m.Config)
 	stashManifest(e, manifestBytes)
-	cleanup.Register(tmpDir)
+	keep = true
 	return e, nil
 }
 
@@ -366,17 +387,25 @@ func resolveOCILayout(layoutDir string) (*Extraction, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create temp dir: %w", err)
 	}
+	// Same lifecycle as resolveArchive: registered for signal-time removal
+	// at creation, the defer owns failure paths, Close owns success.
+	cleanup.Register(tmpDir)
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.RemoveAll(tmpDir)
+			cleanup.Unregister(tmpDir)
+		}
+	}()
 
 	layers := make([]string, 0, len(manifest.Layers))
 	for i, l := range manifest.Layers {
 		src, err := blobPath(l.Digest)
 		if err != nil {
-			os.RemoveAll(tmpDir)
 			return nil, err
 		}
 		dst := filepath.Join(tmpDir, fmt.Sprintf("layer-%d.tar", i))
 		if err := linkOrCopy(src, dst); err != nil {
-			os.RemoveAll(tmpDir)
 			return nil, fmt.Errorf("materialize layer %d (%s): %w", i, l.Digest, err)
 		}
 		layers = append(layers, dst)
@@ -385,12 +414,12 @@ func resolveOCILayout(layoutDir string) (*Extraction, error) {
 	sum := sha256.Sum256(manifestData)
 	e.ManifestSHA256 = hex.EncodeToString(sum[:])
 	stashManifest(e, manifestData)
-	cleanup.Register(tmpDir)
 	if cfgBlob, err := blobPath(manifest.Config.Digest); err == nil {
 		if cdata, err := os.ReadFile(cfgBlob); err == nil {
 			e.ConfigJSON = cdata
 		}
 	}
+	keep = true
 	return e, nil
 }
 

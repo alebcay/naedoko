@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 )
@@ -31,6 +32,7 @@ func TestParseArgs(t *testing.T) {
 		{name: "disk-size G suffix", args: []string{"--disk-size=20g", "img", "out"}, diskGiB: 20, positional: []string{"img", "out"}},
 		{name: "disk-size bad value", args: []string{"--disk-size=big", "img"}, wantErr: true},
 		{name: "disk-size zero rejected", args: []string{"--disk-size=0", "img"}, wantErr: true},
+		{name: "disk-size one rejected", args: []string{"--disk-size=1", "img"}, wantErr: true},
 		{name: "disk-size negative rejected", args: []string{"--disk-size=-1", "img"}, wantErr: true},
 		{name: "bootable-offline rejected (no mode flags)", args: []string{"--bootable-offline", "img", "out"}, wantErr: true},
 		{name: "bootable-offline after positional rejected", args: []string{"img", "out", "--bootable-offline"}, wantErr: true},
@@ -87,7 +89,8 @@ func TestParseDiskSize(t *testing.T) {
 		{name: "G suffix", in: "20G", want: 20},
 		{name: "lowercase", in: "8g", want: 8},
 		{name: "spaces", in: " 16 ", want: 16},
-		{name: "one GiB", in: "1", want: 1},
+		{name: "one GiB rejected", in: "1", wantErr: true},
+		{name: "two GiB accepted", in: "2", want: 2},
 		{name: "empty rejected", in: "", wantErr: true},
 		{name: "text rejected", in: "big", wantErr: true},
 		{name: "decimal rejected", in: "1.5", wantErr: true},
@@ -105,5 +108,21 @@ func TestParseDiskSize(t *testing.T) {
 				t.Errorf("parseDiskSize(%q) = %d, want %d", tt.in, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestRunVersionGoesToStdout: --version is a query, its output belongs on
+// stdout like --help (scripts pipe stdout; tests/test_basic.sh and CI use
+// "2>&1" so both streams work for them).
+func TestRunVersionGoesToStdout(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := Run("bootc-qcow2-builder", []string{"--version"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("Run(--version) exit code = %d, want 0", code)
+	}
+	if !strings.Contains(stdout.String(), "bootc-qcow2-builder") {
+		t.Errorf("stdout = %q, want it to contain the version banner", stdout.String())
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want empty", stderr.String())
 	}
 }

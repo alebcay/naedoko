@@ -57,7 +57,16 @@ func xattrFlagsFor(name string) (uint8, error) {
 	case strings.HasPrefix(name, "user."):
 		return 0, nil
 	case strings.HasPrefix(name, "system."):
-		return xfsAttrSecure, nil
+		// Fail loud rather than mis-namespace: the kernel reads POSIX
+		// ACLs from trusted-namespace attributes named SGI_ACL_FILE /
+		// SGI_ACL_DEFAULT with the XFS on-disk ACL value format
+		// (fs/xfs/xfs_acl.c: attr_filter = XFS_ATTR_ROOT, name =
+		// SGI_ACL_FILE). Storing system.posix_acl_access as a
+		// secure-namespace attribute would make the kernel's ACL
+		// lookup miss it, silently dropping the access rules. The
+		// correct mapping needs a value-format converter; until one
+		// exists, reject.
+		return 0, fmt.Errorf("xattr %q: the xfs writer does not support system.* extended attributes; the kernel would silently ignore them (POSIX ACLs are stored as trusted.SGI_ACL_FILE/SGI_ACL_DEFAULT)", name)
 	}
 	return 0, fmt.Errorf("unsupported xattr name %q", name)
 }
@@ -92,9 +101,19 @@ func buildXattrList(xattrs map[string][]byte) ([]xfsAttr, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Shortform entries store the name and value lengths in single
+		// bytes (xfs_attr_sf_entry: __u8 namelen, __u8 valuelen).
+		// Longer values would wrap those bytes and corrupt the fork.
+		if len(short) > 255 {
+			return nil, fmt.Errorf("xattr %q: name is %d bytes after the namespace prefix; shortform attribute names are limited to 255 bytes", full, len(short))
+		}
+		v := xattrs[full]
+		if len(v) > 255 {
+			return nil, fmt.Errorf("xattr %q: value is %d bytes; shortform attribute values are limited to 255 bytes", full, len(v))
+		}
 		// On-disk shortform entries carry namespace flags only;
 		// LOCAL is an in-memory concept (see xfs_attr_shortform_verify).
-		out = append(out, xfsAttr{Name: short, Value: xattrs[full], Flags: flags})
+		out = append(out, xfsAttr{Name: short, Value: v, Flags: flags})
 	}
 	return out, nil
 }
@@ -231,6 +250,13 @@ func encodeXFSIno(n *xfsInode, uuid [16]byte) ([]byte, error) {
 		attrSF := serializeSfattr(n.attrs)
 		aAligned := (len(attrSF) + 7) &^ 7
 		dataSize := xfsInodeSize - xfsInodeCoreSize - aAligned
+		// The attr fork lives in the tail of the literal area:
+		// forkoff*8 bytes of data fork before it. A fork that leaves
+		// less than one 8-byte slot would make forkoff wrap to 0 (or
+		// negative), marking the inode bad for the kernel and repair.
+		if dataSize < 8 {
+			return nil, fmt.Errorf("inode %d (%s): shortform attribute fork of %d bytes does not fit the %d-byte inode literal area", n.ino, n.path, aAligned, xfsInodeSize-xfsInodeCoreSize)
+		}
 		// data payload that must fit the data fork
 		var pAligned int
 		if n.format == xfsFmtLocal {

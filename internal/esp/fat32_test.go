@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -52,6 +53,103 @@ func TestFAT32ImageRoundTrip(t *testing.T) {
 	} else {
 		t.Log("fsck_msdos not present, skipping OS-level validation")
 	}
+}
+
+// TestFAT32OverCapacityFailsCleanly: a payload that does not fit the
+// partition's data area must fail with a clear error. Pre-fix,
+// allocate() handed out cluster numbers beyond the FAT and writeFATs
+// panicked on a slice out of range, after writeFileData had already
+// written past the image size.
+func TestFAT32OverCapacityFailsCleanly(t *testing.T) {
+	dir := t.TempDir()
+	// A 512 KiB image holds 123 usable clusters of 4096 bytes (~492 KiB
+	// net). Three directories (root, EFI, BOOT) plus a 600000-byte file
+	// need 150 clusters.
+	files := map[string][]byte{
+		"EFI/BOOT/BIG.BIN": bytes.Repeat([]byte{0x01}, 600000),
+	}
+	err := WriteFAT32Image(filepath.Join(dir, "esp.img"), 512*1024, 0, files)
+	if err == nil {
+		t.Fatal("expected a capacity error, got nil")
+	}
+	for _, want := range []string{"exceeds partition capacity", "need 150 clusters, have 123"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("capacity error %q does not contain %q", err, want)
+		}
+	}
+}
+
+// TestFAT32FSInfoFreeCount: the FSInfo free-cluster count must never
+// underflow; after a valid build it is exactly capacity minus used
+// (512 KiB image: 123 clusters, 2 used for the root directory and one
+// single-cluster file).
+func TestFAT32FSInfoFreeCount(t *testing.T) {
+	dir := t.TempDir()
+	img := filepath.Join(dir, "esp.img")
+	files := map[string][]byte{"A.TXT": []byte("hello")}
+	if err := WriteFAT32Image(img, 512*1024, 0, files); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	free := binary.LittleEndian.Uint32(data[512+488 : 512+492])
+	if free != 121 {
+		t.Fatalf("FSInfo free clusters = %d, want 121", free)
+	}
+}
+
+// TestFAT32RejectsFileBeyondSizeField: a single file larger than the
+// FAT32 32-bit directory size field must fail loudly. Pre-fix, the
+// cluster count wrapped around uint32, the file was silently truncated
+// to a few kilobytes and the size field wrapped to a bogus value.
+func TestFAT32RejectsFileBeyondSizeField(t *testing.T) {
+	// 0xFFFFFFF1 bytes: one past the FAT32 size-field limit
+	// (0xFFFFFFF0). make() gives lazily-backed zero pages; the rejected
+	// file is never read.
+	big := make([]byte, 0xFFFFFFF1)
+	files := map[string][]byte{"EFI/BOOT/BIG.BIN": big}
+	err := WriteFAT32Image(filepath.Join(t.TempDir(), "esp.img"), 512*1024, 0, files)
+	if err == nil {
+		t.Fatal("expected a size error, got nil")
+	}
+	if !strings.Contains(err.Error(), "size field") {
+		t.Fatalf("size error %q does not mention the size field", err)
+	}
+}
+
+// TestFAT32RejectsCaseInsensitiveNameCollisions: two files whose 8.3
+// names collide after uppercasing would end up as two identical
+// directory entries; the writer must reject them instead. The same
+// applies to a file colliding with a directory name.
+func TestFAT32RejectsCaseInsensitiveNameCollisions(t *testing.T) {
+	t.Run("file vs file", func(t *testing.T) {
+		files := map[string][]byte{
+			"EFI/BOOT/BOOTX64.EFI": []byte("A"),
+			"EFI/boot/bootx64.efi": []byte("B"),
+		}
+		err := WriteFAT32Image(filepath.Join(t.TempDir(), "a.img"), 512*1024, 0, files)
+		if err == nil {
+			t.Fatal("expected a collision error, got nil")
+		}
+		if !strings.Contains(err.Error(), "collides") {
+			t.Fatalf("collision error %q does not contain %q", err, "collides")
+		}
+	})
+	t.Run("file vs directory", func(t *testing.T) {
+		files := map[string][]byte{
+			"EFI":                   []byte("X"),
+			"EFI/BOOT/BOOTAA64.EFI": []byte("Y"),
+		}
+		err := WriteFAT32Image(filepath.Join(t.TempDir(), "b.img"), 512*1024, 0, files)
+		if err == nil {
+			t.Fatal("expected a collision error, got nil")
+		}
+		if !strings.Contains(err.Error(), "collides") {
+			t.Fatalf("collision error %q does not contain %q", err, "collides")
+		}
+	})
 }
 
 func TestTo83(t *testing.T) {
