@@ -125,8 +125,9 @@ machine_id = ""
   missing file fails the build.
 - `label`: optional, matches `^[A-Za-z0-9_]+$`.
 - Owner is always `0:0`. Not a field.
-- A machine with no file stanzas and no `machine_id` is an error (the
-  seed would be empty).
+- A machine may hold only a `machine_id`; the build then seeds the
+  machine-id file and the kernel argument. A manifest must hold at
+  least one machine.
 
 ### Destinations
 
