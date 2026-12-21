@@ -600,10 +600,11 @@ func rootPartitionSectors(diskGiB int64) uint64 {
 // ownership. Only the repository is staged; anything else under
 // sysroot/ostree (e.g. deployments in composefs-backed inputs) is
 // ignored.
-// Only objects in keep (the commit closure) are written; .file-xattrs-link
-// objects are never written — they exist only to carry xattrs at build
-// time and the deployed system does not need them. Shard directories that
-// become empty after pruning are removed.
+// Only objects in keep (the commit closure) are written. A
+// .file-xattrs-link object shares its .file object's hash, so the links
+// of every kept .file object are written too; bootc switch reads them
+// when it imports the image layers into this repository. Shard
+// directories that become empty after pruning are removed.
 func stageRepositoryFromLayers(tree *stage.Tree, layers []string, keep map[string]bool) error {
 	shardDirs := map[string]bool{}
 	for i, layerPath := range layers {
@@ -688,19 +689,23 @@ func stageRepoFromLayer(tree *stage.Tree, path string, keep map[string]bool, sha
 				shardDirs[dst] = true
 			}
 		case tar.TypeReg, tar.TypeRegA:
-			// .file-xattrs-link objects carry xattrs at checkout time
-			// only; nothing in the deployed system reads them.
-			if strings.HasSuffix(clean, ".file-xattrs-link") {
-				continue
-			}
-			if h := objectHashFromPath(dst); h != "" && !keep[h] {
+			h := objectHashFromPath(dst)
+			if h != "" && !keep[h] {
 				continue // unreachable object; the closure keeps the payload
 			}
 			data, err := io.ReadAll(tr)
 			if err != nil {
 				return fmt.Errorf("read %s: %w", hdr.Name, err)
 			}
-			if err := tree.UpsertFile(dst, data, uint32(hdr.Mode)&0o7777, int(hdr.Uid), int(hdr.Gid), nil, objectHashFromPath(dst)); err != nil {
+			// The .file-xattrs-link object shares its .file object's
+			// hash. It must not join the checkout hardlink groups: its
+			// content is the GVariant xattr serialization, not the
+			// payload, so it never carries the ObjectHash.
+			objHash := h
+			if strings.HasSuffix(dst, ".file-xattrs-link") {
+				objHash = ""
+			}
+			if err := tree.UpsertFile(dst, data, uint32(hdr.Mode)&0o7777, int(hdr.Uid), int(hdr.Gid), nil, objHash); err != nil {
 				return err
 			}
 		case tar.TypeSymlink:
@@ -756,11 +761,16 @@ func objectHashFromPath(p string) string {
 // attachRepoObjectXattrs attaches the .file-xattrs-link xattrs recorded
 // for repository objects to the staged object files, mirroring the
 // checkout behavior (the objects are the same inodes as the deployment's
-// files in a real hardlinked checkout).
+// files in a real hardlinked checkout). The .file-xattrs-link objects
+// themselves are skipped: they are separate files, not checkout
+// hardlinks, and carry the static repository label instead.
 func attachRepoObjectXattrs(tree *stage.Tree, store *ostree.ObjectStore) error {
 	for _, p := range tree.Paths() {
 		hash := objectHashFromPath(p)
 		if hash == "" {
+			continue
+		}
+		if strings.HasSuffix(p, ".file-xattrs-link") {
 			continue
 		}
 		link := store.XattrsMap[hash]
@@ -1045,9 +1055,12 @@ func applySysrootLabels(tree *stage.Tree, commit string, logf func(string, ...in
 		skipped += apply([]string{fmt.Sprintf("%s/objects/%02x", repo, i)}, "system_u:object_r:system_conf_t:s0")
 	}
 
-	// Repository metadata objects (.dirtree/.dirmeta/.commit) carry the
-	// static repo label, matching the reference image. File payload
-	// objects keep their committed contexts (set at staging time).
+	// Repository metadata objects (.dirtree/.dirmeta/.commit/
+	// .file-xattrs-link) carry the static repo label, matching the
+	// reference image. File payload objects keep their committed
+	// contexts (set at staging time); the xattrs-link objects are
+	// separate files, never checkout hardlinks, so the policy label for
+	// repository paths applies to them.
 	for _, p := range tree.Paths() {
 		rest, ok := strings.CutPrefix(p, repo+"/objects/")
 		if !ok {
@@ -1059,7 +1072,7 @@ func applySysrootLabels(tree *stage.Tree, commit string, logf func(string, ...in
 		}
 		ext := filepath.Ext(rest[slash:])
 		switch ext {
-		case ".dirtree", ".dirmeta", ".commit":
+		case ".dirtree", ".dirmeta", ".commit", ".file-xattrs-link":
 			n, ok := tree.Node(p)
 			if !ok {
 				continue

@@ -487,7 +487,9 @@ func TestOfflineBuildXattrsInTree(t *testing.T) {
 
 // TestOfflineBuildPrunesUnreachableObjects verifies phase 5a: the image
 // must contain exactly the closure of the repository's commits — no
-// unreachable payload objects, and no .file-xattrs-link objects at all.
+// unreachable payload objects. The .file-xattrs-link objects of the
+// kept .file objects ship too (bootc switch reads them at import time);
+// the links of unreachable .file objects are pruned with them.
 func TestOfflineBuildPrunesUnreachableObjects(t *testing.T) {
 	img := imagefixtures.DefaultSyntheticBootcImage()
 	unreachableFile := []byte("unreachable payload\n")
@@ -525,8 +527,10 @@ func TestOfflineBuildPrunesUnreachableObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Walk the repository: no .file-xattrs-link anywhere; the planted
-	// unreachable objects are gone; reachable objects are still there.
+	// Walk the repository: every shipped .file-xattrs-link has a kept
+	// .file sibling; the planted unreachable objects are gone; the
+	// reachable objects (payload and links) are still there.
+	links := 0
 	var walk func(prefix string) error
 	walk = func(prefix string) error {
 		entries, err := fsys.ReadDir(prefix)
@@ -542,13 +546,20 @@ func TestOfflineBuildPrunesUnreachableObjects(t *testing.T) {
 				continue
 			}
 			if strings.HasSuffix(p, ".file-xattrs-link") {
-				t.Errorf(".file-xattrs-link shipped in image: %s", p)
+				links++
+				sibling := strings.TrimSuffix(p, ".file-xattrs-link") + ".file"
+				if _, err := fsys.Stat(sibling); err != nil {
+					t.Errorf("shipped .file-xattrs-link has no .file sibling: %s", p)
+				}
 			}
 		}
 		return nil
 	}
 	if err := walk("ostree/repo/objects"); err != nil {
 		t.Fatal(err)
+	}
+	if links == 0 {
+		t.Error("no .file-xattrs-link objects shipped; the kept .file objects' links must ship")
 	}
 
 	for _, tc := range []struct {
@@ -566,11 +577,15 @@ func TestOfflineBuildPrunesUnreachableObjects(t *testing.T) {
 		}
 	}
 
-	// The reachable bash object must still exist.
+	// The reachable bash payload object and its link must still exist.
 	bashObjHash := sha256.Sum256([]byte("synthetic-bash"))
 	repoObjPath := fmt.Sprintf("ostree/repo/objects/%x/%s.file", bashObjHash[:1], fmt.Sprintf("%x", bashObjHash)[2:])
 	if _, err := fsys.Stat(repoObjPath); err != nil {
 		t.Errorf("reachable object missing: %s", repoObjPath)
+	}
+	repoLinkPath := fmt.Sprintf("ostree/repo/objects/%x/%s.file-xattrs-link", bashObjHash[:1], fmt.Sprintf("%x", bashObjHash)[2:])
+	if _, err := fsys.Stat(repoLinkPath); err != nil {
+		t.Errorf("reachable object link missing: %s", repoLinkPath)
 	}
 }
 

@@ -10,10 +10,12 @@ import (
 // commit → dirtree → dirmeta → file. The hashes are recorded as keys of the
 // returned map (without any file extension).
 //
-// The .file-xattrs-link objects are deliberately not part of the closure:
-// they exist only to carry xattrs at checkout time and are not needed at
-// runtime. Walking with the stock walker records every object file the
-// walk touches, which is exactly the set a deployed system needs.
+// The keys cover the .file-xattrs-link objects of every kept .file
+// object: in the bare-split-xattrs layout a link object carries the
+// same name as its .file object, and the staging code keeps a link when
+// its hash is in the set. Walking with the stock walker records every
+// object file the walk touches, which is exactly the set a deployed
+// system needs.
 //
 // If roots is empty, every commit present in the store is used as a root,
 // which keeps both the container wrapper commit and the payload commit in
