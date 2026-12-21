@@ -137,6 +137,70 @@ gateway = "192.168.1.1"
 	}
 }
 
+func TestLoadExampleNodesToml(t *testing.T) {
+	// The example file in the main repository is the input contract of
+	// the seeder; it must load with the parser as-is.
+	path := filepath.Join("..", "..", "..", "examples", "nodes.toml")
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load(examples/nodes.toml): %v", err)
+	}
+	if c.Cluster.Name != "hci" {
+		t.Errorf("cluster name = %q, want hci", c.Cluster.Name)
+	}
+	if len(c.Nodes) != 2 {
+		t.Errorf("nodes = %d, want 2", len(c.Nodes))
+	}
+	if n := c.Nodes["hci-01"]; n == nil || n.Role != "init" || n.Interface != "enp1s0" {
+		t.Errorf("hci-01 = %+v", n)
+	}
+}
+
+func TestCredentialFiles(t *testing.T) {
+	dir := t.TempDir()
+	keys := filepath.Join(dir, "authorized_keys")
+	if err := os.WriteFile(keys, []byte("ssh-ed25519 AAAA test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shadow := filepath.Join(dir, "shadow-core")
+	if err := os.WriteFile(shadow, []byte("$y$hash\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	table := strings.Replace(validTable, `token = "tok"`,
+		`token = "tok"
+authorized_keys = "`+keys+`"
+shadow_core = "`+shadow+`"`, 1)
+	c, err := Load(writeTable(t, table))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	files, err := c.FilesFor("hci-01", []byte(imageK3sConfig))
+	if err != nil {
+		t.Fatalf("FilesFor: %v", err)
+	}
+	k := fileByPath(t, files, "/var/lib/ucore/authorized_keys")
+	if string(k.Content) != "ssh-ed25519 AAAA test\n" || k.Mode != 0o600 {
+		t.Errorf("authorized_keys = %q mode %o", k.Content, k.Mode)
+	}
+	s := fileByPath(t, files, "/var/lib/ucore/shadow-core")
+	if string(s.Content) != "$y$hash\n" || s.Mode != 0o600 {
+		t.Errorf("shadow-core = %q mode %o", s.Content, s.Mode)
+	}
+}
+
+func TestCredentialFileMissing(t *testing.T) {
+	table := strings.Replace(validTable, `token = "tok"`,
+		`token = "tok"
+authorized_keys = "/nonexistent/keys"`, 1)
+	c, err := Load(writeTable(t, table))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if _, err := c.FilesFor("hci-01", []byte(imageK3sConfig)); err == nil {
+		t.Error("FilesFor must fail when the authorized_keys file is missing")
+	}
+}
+
 func TestGenerateToken(t *testing.T) {
 	table := strings.Replace(validTable, `token = "tok"`, `token = ""`, 1)
 	c, err := Load(writeTable(t, table))

@@ -130,6 +130,14 @@ Options (may appear anywhere on the command line):
 - `--filesystem=FS` — root filesystem: `ext4` (default), `xfs`
   (pure-Go XFS root; verified boot to `fedora login:` on the real Fedora 45
   image; `xfs_repair -n` clean) or `btrfs` (descoped: fails loudly)
+- `--seed=PATH` — seed the machine identity of one node from a node table
+  (TOML, see `examples/nodes.toml` in the main repository). Use together
+  with `--node`. The identity files (machine ID, host name, network
+  profile, hosts file, k3s role, credentials) land in the stateroot
+  `/var` of the image, with modes and SELinux labels. The image k3s
+  config is read from the image and merged, so its defaults stay in
+  force.
+- `--node=NAME` — the node from the table to seed
 - `--` — stop flag parsing; everything after it is a positional argument
 
 Exit codes:
@@ -169,6 +177,23 @@ without running the image's installer. Works natively on macOS and Linux.
 Verified byte-exact SELinux contexts and `security.capability`
 xattrs; boots to a login prompt. Design, requirements and caveats:
 [`docs/bootable-offline.md`](docs/bootable-offline.md).
+
+## Seeding machine identity
+
+```bash
+bootc-qcow2-builder \
+  --seed nodes.toml --node hci-01 \
+  docker://localhost/ucore-hci-k3s:stable hci-01.qcow2
+```
+
+One generic image serves many machines. Build one disk per machine and
+seed it with the identity of that machine: machine ID, host name, network
+profile, hosts file, k3s role, and the SSH keys of the `core` account.
+The node table format is `examples/nodes.toml` in the main repository.
+The seed files carry modes and SELinux labels, because the build host
+policy is never consulted. Never clone a disk that has booted: its
+`/var` holds the identity and cluster state of one machine. Convert to
+raw with `qemu-img convert` to write a physical disk.
 
 ## Output validation
 

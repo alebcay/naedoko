@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 
@@ -193,6 +194,31 @@ func (c *Config) FilesFor(nodeName string, imageK3sConfig []byte) ([]File, error
 			VarPath: "/var/etc/hosts",
 			Content: []byte(c.hostsFile()),
 			Mode:    0o644,
+		})
+	}
+	// The credential files of the existing provisioning channel. The
+	// table names files on the build host; the image stays free of
+	// credentials. An empty path seeds nothing.
+	if c.Cluster.AuthorizedKeys != "" {
+		content, err := os.ReadFile(c.Cluster.AuthorizedKeys)
+		if err != nil {
+			return nil, fmt.Errorf("node %s: read authorized_keys: %w", nodeName, err)
+		}
+		files = append(files, File{
+			VarPath: "/var/lib/ucore/authorized_keys",
+			Content: content,
+			Mode:    0o600,
+		})
+	}
+	if c.Cluster.ShadowCore != "" {
+		content, err := os.ReadFile(c.Cluster.ShadowCore)
+		if err != nil {
+			return nil, fmt.Errorf("node %s: read shadow_core: %w", nodeName, err)
+		}
+		files = append(files, File{
+			VarPath: "/var/lib/ucore/shadow-core",
+			Content: content,
+			Mode:    0o600,
 		})
 	}
 	for i := range files {
