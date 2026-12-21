@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added — `--seed`/`--node`: per-machine identity seeding (2026-12-21)
+
+`bootc-qcow2-builder --seed nodes.toml --node <name> <image-ref> <out.qcow2>`
+writes the machine identity of one node into the stateroot `/var` of the
+disk image it builds: machine ID, host name, static NetworkManager profile,
+hosts file, k3s role (embedded-etcd init or join), and the `core` account
+credentials named by the table. One generic image now serves a fleet of
+bare-metal machines. Files carry modes and SELinux labels computed at seed
+time (the build host policy is never consulted). The image's
+`/etc/rancher/k3s/config.yaml` is read from the image and merged into the
+per-node config, so image defaults like `selinux: true` stay in force. A
+bad table (two init nodes, a non-CIDR address, an init node on DHCP without
+DNS) fails the build before any disk is written.
+
 ### Fixed — hostile input images can no longer crash the build or escape the extraction directory (2026-12-21)
 
 A full security and bug review (five package reviewers, every production file
