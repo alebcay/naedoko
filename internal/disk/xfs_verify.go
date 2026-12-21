@@ -144,7 +144,11 @@ func (w *xfsWalker) loadMeta() error {
 		if uint64(agi.Seqno) != ag {
 			return fmt.Errorf("ag %d: agi seqno = %d", ag, agi.Seqno)
 		}
-		if _, err := decodeXFSAGFL(w.image[base+1536 : base+2048]); err != nil {
+		agfl, err := decodeXFSAGFL(w.image[base+1536 : base+2048])
+		if err != nil {
+			return fmt.Errorf("ag %d: %w", ag, err)
+		}
+		if err := checkAGFL(agLen, agf, agfl); err != nil {
 			return fmt.Errorf("ag %d: %w", ag, err)
 		}
 		// Free space btrees: CRC and bounds.
@@ -219,6 +223,42 @@ func (w *xfsWalker) loadMeta() error {
 
 func (w *xfsWalker) aginoLog() int {
 	return bits.Len64(uint64(w.sb.Agblocks)*uint64(xfsInodesPerBlock) - 1)
+}
+
+// checkAGFL ports the kernel's freelist checks: the state rule of
+// xfs_agfl_needs_reset (fs/xfs/libxfs/xfs_alloc.c) and the entry rule
+// of xfs_agfl_verify. The kernel keeps a filesystem that fails these
+// online with a warning and a block leak; the verifier must reject the
+// state outright, so the writer can never ship it.
+func checkAGFL(agLen uint64, agf *xfsAGF, agfl *xfsAGFL) error {
+	f := uint64(agf.FlFirst)
+	l := uint64(agf.FlLast)
+	c := uint64(agf.FlCount)
+	agflSize := uint64(len(agfl.Blocks))
+	if f >= agflSize || l >= agflSize || c > agflSize {
+		return fmt.Errorf("agfl freelist state flfirst=%d fllast=%d flcount=%d exceeds the %d-entry array", f, l, c, agflSize)
+	}
+	var active uint64
+	switch {
+	case c == 0:
+		active = 0
+	case l >= f:
+		active = l - f + 1
+	default:
+		active = agflSize - f + l + 1
+	}
+	if active != c {
+		return fmt.Errorf("agfl freelist state is inconsistent: flfirst=%d fllast=%d gives %d active entries but flcount=%d", f, l, active, c)
+	}
+	for i, bno := range agfl.Blocks {
+		if bno == xfsNullAgBlock {
+			continue
+		}
+		if uint64(bno) >= agLen {
+			return fmt.Errorf("agfl entry %d = block %d, out of range for %d ag blocks", i, bno, agLen)
+		}
+	}
+	return nil
 }
 
 func (w *xfsWalker) loadInodes() error {

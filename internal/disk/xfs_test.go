@@ -644,6 +644,70 @@ func TestXFSImageTooSmallForInternalLog(t *testing.T) {
 	}
 }
 
+// TestXFSImageAGFLConformant: the AGF freelist state must match the
+// kernel's own AG initializer (xfs_agfblock_init): flfirst=1, fllast=0,
+// flcount=0, and every AGFL entry NULLAGBLOCK. The builder used to
+// write flfirst=0; both states pass the kernel's static check, but only
+// the initializer's values are canonical, and the one observed
+// "Reset corrupted AGFL" warning came from a non-canonical freelist.
+func TestXFSImageAGFLConformant(t *testing.T) {
+	img := buildXFS(t, xfsBasicFiles(), 64*1024*1024, nil)
+	agf, err := decodeXFSAGF(img[512:1024])
+	if err != nil {
+		t.Fatalf("decode AGF: %v", err)
+	}
+	if agf.FlFirst != 1 || agf.FlLast != 0 || agf.FlCount != 0 {
+		t.Errorf("agf freelist = flfirst %d, fllast %d, flcount %d; want the kernel initializer state 1, 0, 0", agf.FlFirst, agf.FlLast, agf.FlCount)
+	}
+	agfl, err := decodeXFSAGFL(img[1536:2048])
+	if err != nil {
+		t.Fatalf("decode AGFL: %v", err)
+	}
+	for i, bno := range agfl.Blocks {
+		if bno != xfsNullAgBlock {
+			t.Errorf("agfl entry %d = block %d; want NULLAGBLOCK in a fresh image", i, bno)
+		}
+	}
+}
+
+// TestXFSImageRejectsInconsistentAGFL: the verifier must reject an AGF
+// whose freelist state trips the kernel's xfs_agfl_needs_reset rule,
+// and an AGFL entry outside the allocation group. The kernel keeps such
+// a filesystem online with a warning and a leak; the verifier must
+// catch it before any kernel does.
+func TestXFSImageRejectsInconsistentAGFL(t *testing.T) {
+	img := buildXFS(t, xfsBasicFiles(), 64*1024*1024, nil)
+	if err := VerifyXFSImage(img); err != nil {
+		t.Fatalf("baseline image failed verification: %v", err)
+	}
+
+	// Inconsistent state: flcount=4 with flfirst=1, fllast=0 wraps the
+	// array and yields 119 active entries, not 4.
+	agf, err := decodeXFSAGF(img[512:1024])
+	if err != nil {
+		t.Fatalf("decode AGF: %v", err)
+	}
+	agf.FlCount = 4
+	copy(img[512:1024], agf.encode())
+	err = VerifyXFSImage(img)
+	if err == nil || !strings.Contains(err.Error(), "agfl") {
+		t.Errorf("error = %v; want an agfl consistency failure", err)
+	}
+
+	// Out-of-range entry: a block past the end of the allocation group.
+	img = buildXFS(t, xfsBasicFiles(), 64*1024*1024, nil)
+	agfl, err := decodeXFSAGFL(img[1536:2048])
+	if err != nil {
+		t.Fatalf("decode AGFL: %v", err)
+	}
+	agfl.Blocks[0] = 0x7ffffff0
+	copy(img[1536:2048], agfl.encode())
+	err = VerifyXFSImage(img)
+	if err == nil || !strings.Contains(err.Error(), "agfl entry") {
+		t.Errorf("error = %v; want an agfl entry failure", err)
+	}
+}
+
 // TestXFSImageRejectsChunkLogOverlap: the inode chunks must end before
 // the internal log starts. At 1044 blocks the log starts at block 20
 // and one inode chunk ends at block 24. An empty root directory is

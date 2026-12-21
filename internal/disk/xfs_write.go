@@ -355,6 +355,10 @@ func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks 
 		Magicnum: xfsAGFmagic, Versionnum: 1, Seqno: 0, Length: uint32(dblocks),
 		BnoRoot: 1, CntRoot: 2, RmapRoot: xfsNullAgBlock,
 		BnoLevel: 1, CntLevel: 1, RmapLevel: 0,
+		// The freelist state matches the kernel's own AG initializer
+		// (xfs_agfblock_init): flfirst=1, fllast=0, flcount=0. The
+		// list is empty; the entries stay NULLAGBLOCK.
+		FlFirst: 1, FlLast: 0, FlCount: 0,
 		// agf_btreeblks counts the rmapbt and refcountbt blocks.
 		// Both features are off, so it stays zero (mkfs.xfs writes 0).
 		Freeblks: uint32(fdblocks), Longest: uint32(longest), Btreeblks: 0,

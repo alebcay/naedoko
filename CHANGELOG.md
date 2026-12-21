@@ -34,11 +34,13 @@ group (`agcount=1`, `agblocks=dblocks`,
 valid as-is. The Go verifier now rejects any extent whose window decode
 leaves the superblock's own numbers, closing the shared-assumption blind
 spot. Also two conformance fixes from `xfs_repair -n`: `sb_meta_uuid`
-and `agf_btreeblks` are zero, as mkfs.xfs writes them. Known remaining
-wart: the first allocation after a `xfs_growfs` logs
-`WARNING: Reset corrupted AGFL on AG 0 … blocks leaked` — the kernel
-resets the free list itself (a few KiB); a follow-up will write a
-conformant AGFL.
+and `agf_btreeblks` are zero, as mkfs.xfs writes them. The AGF freelist
+state now matches the kernel's own AG initializer (`flfirst=1`,
+`fllast=0`, `flcount=0`, every AGFL entry `NULLAGBLOCK`), and the
+verifier ports the kernel's `xfs_agfl_needs_reset` and entry-range
+checks, so a freelist state the kernel would reset with a block-leak
+warning fails the build instead. Verified live: a full grow-and-boot
+cycle logs zero AGFL lines.
 
 ### Added — `--seed`/`--node`: per-machine identity seeding (2026-12-21)
 
