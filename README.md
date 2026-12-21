@@ -193,7 +193,11 @@ The node table format is `examples/nodes.toml` in the main repository.
 The seed files carry modes and SELinux labels, because the build host
 policy is never consulted. Never clone a disk that has booted: its
 `/var` holds the identity and cluster state of one machine. Convert to
-raw with `qemu-img convert` to write a physical disk.
+raw with `qemu-img convert` to write a physical disk. The machine ID also
+rides the `systemd.machine_id=` kernel argument of the BLS entry: with
+composefs, `/var` is not mounted when PID 1 establishes the machine ID,
+so the boot partition carries the value. The kernel argument is
+per-machine state written at seed time, never image content.
 
 ## Output validation
 
