@@ -77,7 +77,7 @@ func New() *Tree {
 // normalize validates and canonicalizes an absolute slash-separated path.
 // The root is "/"; there is no trailing slash. Any segment that is empty,
 // ".", or ".." is rejected.
-func normalize(path string) (string, error) {
+func Normalize(path string) (string, error) {
 	if !strings.HasPrefix(path, "/") {
 		return "", fmt.Errorf("path must be absolute: %q", path)
 	}
@@ -168,7 +168,7 @@ func (t *Tree) upsertEntry(path string, n *Node) error {
 // mode (masked to 0o7777). Missing parents are created with mode 0755 and
 // root ownership; an existing directory is an error.
 func (t *Tree) AddDirectory(path string, mode uint32, uid, gid int, xattrs map[string][]byte) error {
-	p, err := normalize(path)
+	p, err := Normalize(path)
 	if err != nil {
 		return err
 	}
@@ -197,7 +197,7 @@ func (t *Tree) AddDirectory(path string, mode uint32, uid, gid int, xattrs map[s
 // .file object in the OSTree repository ("" for synthesized content); two
 // files with the same ObjectHash share the content slice.
 func (t *Tree) AddFile(path string, content []byte, mode uint32, uid, gid int, xattrs map[string][]byte, objectHash string) error {
-	p, err := normalize(path)
+	p, err := Normalize(path)
 	if err != nil {
 		return err
 	}
@@ -220,7 +220,7 @@ func (t *Tree) AddFile(path string, content []byte, mode uint32, uid, gid int, x
 
 // AddSymlink creates a symbolic link at path.
 func (t *Tree) AddSymlink(path string, target string, uid, gid int, xattrs map[string][]byte, objectHash string) error {
-	p, err := normalize(path)
+	p, err := Normalize(path)
 	if err != nil {
 		return err
 	}
@@ -246,7 +246,7 @@ func (t *Tree) AddSymlink(path string, target string, uid, gid int, xattrs map[s
 // parents are created with mode 0755 and root ownership. It is an error to
 // replace a non-directory node.
 func (t *Tree) UpsertDirectory(path string, mode uint32, uid, gid int, xattrs map[string][]byte) error {
-	p, err := normalize(path)
+	p, err := Normalize(path)
 	if err != nil {
 		return err
 	}
@@ -276,7 +276,7 @@ func (t *Tree) UpsertDirectory(path string, mode uint32, uid, gid int, xattrs ma
 // UpsertFile creates a regular file at path, or replaces an existing file
 // (docker layer semantics). Replacing a non-file node is an error.
 func (t *Tree) UpsertFile(path string, content []byte, mode uint32, uid, gid int, xattrs map[string][]byte, objectHash string) error {
-	p, err := normalize(path)
+	p, err := Normalize(path)
 	if err != nil {
 		return err
 	}
@@ -309,7 +309,7 @@ func (t *Tree) UpsertFile(path string, content []byte, mode uint32, uid, gid int
 // symlink (docker layer semantics). Replacing a non-symlink node is an
 // error.
 func (t *Tree) UpsertSymlink(path string, target string, uid, gid int, xattrs map[string][]byte, objectHash string) error {
-	p, err := normalize(path)
+	p, err := Normalize(path)
 	if err != nil {
 		return err
 	}
@@ -340,7 +340,7 @@ func (t *Tree) UpsertSymlink(path string, target string, uid, gid int, xattrs ma
 // Delete removes the directory at path. It is an error to delete a
 // non-directory node or a directory that still has children.
 func (t *Tree) Delete(path string) error {
-	p, err := normalize(path)
+	p, err := Normalize(path)
 	if err != nil {
 		return err
 	}
@@ -366,7 +366,7 @@ func (t *Tree) Delete(path string) error {
 // may name paths that no lower layer provided. The root cannot be
 // removed. It reports whether a node was removed.
 func (t *Tree) Remove(path string) bool {
-	p, err := normalize(path)
+	p, err := Normalize(path)
 	if err != nil || p == "/" {
 		return false
 	}
@@ -388,7 +388,7 @@ func (t *Tree) Remove(path string) bool {
 // A missing path is not an error (0 removed); it mirrors the docker
 // opaque-directory marker, which may precede the directory entry.
 func (t *Tree) RemoveChildren(path string) int {
-	p, err := normalize(path)
+	p, err := Normalize(path)
 	if err != nil || p == "/" {
 		return 0
 	}
@@ -408,7 +408,7 @@ func (t *Tree) RemoveChildren(path string) int {
 
 // Node looks up the node at path.
 func (t *Tree) Node(path string) (*Node, bool) {
-	p, err := normalize(path)
+	p, err := Normalize(path)
 	if err != nil {
 		return nil, false
 	}
@@ -418,7 +418,7 @@ func (t *Tree) Node(path string) (*Node, bool) {
 
 // Has reports whether path exists in the tree.
 func (t *Tree) Has(path string) bool {
-	p, err := normalize(path)
+	p, err := Normalize(path)
 	if err != nil {
 		return false
 	}
@@ -543,11 +543,11 @@ func (t *Tree) Validate() error {
 // entry is kept (children are merged into it, matching the behavior of
 // copying onto an existing tree); any other conflict is an error.
 func (t *Tree) CloneSubtree(srcPrefix, dstPrefix string) error {
-	srcPrefix, err := normalize(srcPrefix)
+	srcPrefix, err := Normalize(srcPrefix)
 	if err != nil {
 		return err
 	}
-	dstPrefix, err = normalize(dstPrefix)
+	dstPrefix, err = Normalize(dstPrefix)
 	if err != nil {
 		return err
 	}
@@ -586,7 +586,7 @@ func (t *Tree) CloneSubtree(srcPrefix, dstPrefix string) error {
 			}
 			continue
 		}
-		dstNorm, err := normalize(dst)
+		dstNorm, err := Normalize(dst)
 		if err != nil {
 			return err
 		}
@@ -614,11 +614,11 @@ func (t *Tree) CloneSubtree(srcPrefix, dstPrefix string) error {
 // Missing destination parents are created with mode 0755 and root
 // ownership. It is an error for a destination path to already exist.
 func (t *Tree) MoveSubtree(srcPrefix, dstPrefix string) error {
-	srcPrefix, err := normalize(srcPrefix)
+	srcPrefix, err := Normalize(srcPrefix)
 	if err != nil {
 		return err
 	}
-	dstPrefix, err = normalize(dstPrefix)
+	dstPrefix, err = Normalize(dstPrefix)
 	if err != nil {
 		return err
 	}
@@ -646,7 +646,7 @@ func (t *Tree) MoveSubtree(srcPrefix, dstPrefix string) error {
 	for _, p := range deletes {
 		rel := strings.TrimPrefix(p, srcPrefix)
 		dst := dstPrefix + rel
-		dstNorm, err := normalize(dst)
+		dstNorm, err := Normalize(dst)
 		if err != nil {
 			return err
 		}
