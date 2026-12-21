@@ -174,6 +174,12 @@ Unchanged mechanics, now the only identity primitive:
 - Deployment kernel arguments persist in the sysroot, so the argument
   survives `bootc switch`/`bootc upgrade` (verified live by the
   machine-identity plan, Task 9).
+- The file and its parent directories take the SELinux type
+  `system_dbusd_var_lib_t` when neither the manifest nor the image
+  supplies one; the resolution order is the one below, with this type
+  as the final fallback instead of `var_t`. The label is part of the
+  primitive, like the path and the mode. The anti-goal bans a per-image
+  label map, not the one type of the one file the tool owns.
 
 ### CLI
 
@@ -184,11 +190,22 @@ Unchanged mechanics, now the only identity primitive:
 ### Validation (tool side, the complete list)
 
 Manifest structure, field rules above, path safety, machine-id format,
-label charset, source readability. Nothing else. There are no cluster
-rules, no role rules, no address rules: file content is opaque bytes,
-so the value-level injection risks (newlines in keyfiles, token control
-characters) move to the generator, which is the layer that interprets
-values.
+label charset, source readability, and one destination rule:
+
+- An `/etc` stanza is an error when the target deployment declares a
+  transient `/etc`. ostree's `prepare-root` then builds `/etc` as an
+  overlay over `usr/etc` and never reads the deployment `/etc`
+  (`otcore_mount_etc`), so the stanza would silently do nothing. The
+  tool detects the regime from the deployment's
+  `/usr/lib/ostree/prepare-root.conf`: ucore-hci writes
+  `transient = true` there (Containerfile). No file or no transient
+  key means a persistent `/etc`, and the stanza is allowed. The error
+  message points the operator at `/var`.
+
+Nothing else. There are no cluster rules, no role rules, no address
+rules: file content is opaque bytes, so the value-level injection risks
+(newlines in keyfiles, token control characters) move to the generator,
+which is the layer that interprets values.
 
 ### The companion generator (main repository)
 
@@ -204,9 +221,11 @@ A small Go program, module in the main repository (name:
   token generation and the multi-node refusal, roles and the
   one-init-node rule, the init-needs-static-IP rule, the k3s env file,
   the k3s config merge (flannel-iface, node-ip, tls-san), the hosts
-  file, the NetworkManager keyfile, the ucore paths, the ucore label
-  map, and the value validation (device-name rules, IP rules, control
-  character rules).
+  file, the NetworkManager keyfile, the credential files
+  (`authorized_keys`, `shadow_core` become `source` stanzas at
+  `/var/lib/ucore/`), the ucore paths, the ucore label map, and the
+  value validation (device-name rules, IP rules, control character
+  rules).
 - Its test suite is the relocated `internal/seed` test set, adapted.
 
 ### What is deleted from the tool
@@ -222,11 +241,18 @@ machine-id handling, `InjectMachineIDKarg`. The package name stays
 
 - Unit: parsing, every field rule, both destinations, add-only vs
   upsert, label resolution (explicit, inherited, default), machine-id
-  generation, the reserved-path conflict.
+  generation, the reserved-path conflict, the transient-/etc refusal.
 - End to end: a synthetic image without any k3s content, seeded, must
   build and the seeded files must appear in the ext4 root with the
   right modes, labels and BLS argument. This test fails on the current
   code; it is the motivating red test.
+- Live acceptance (gates the /etc destination): boot a seeded disk
+  under QEMU from an image with a persistent /etc, confirm the seeded
+  /etc files and their `security.selinux` labels on the booted machine,
+  run `bootc upgrade`, and confirm both survive. The design's /etc
+  claim — the three-way merge carries content and labels across
+  upgrades — is verified this way, not assumed. The prior plan's
+  two-node QEMU harness is the base.
 - The existing seeded e2e test (`seed_pipeline_test.go`) is rewritten
   against a manifest and moves its k3s expectations to the generator's
   suite.
@@ -243,7 +269,8 @@ One break, no legacy acceptance:
 4. Docs: tool README seed section, main README, CHANGELOG.
    `examples/provision.bu` is unchanged.
 
-Sizing: tool about 2-3 days, generator about 1-2 days.
+Sizing: tool about 3-4 days (the live acceptance test included),
+generator about 1-2 days.
 
 ## What is left to the builder
 
