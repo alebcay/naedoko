@@ -605,6 +605,14 @@ func rootPartitionSectors(diskGiB int64) uint64 {
 // of every kept .file object are written too; bootc switch reads them
 // when it imports the image layers into this repository. Shard
 // directories that become empty after pruning are removed.
+// The repository config for a booted system. The container-embedded
+// repositories use mode=bare-split-xattrs, and libostree only permits
+// content-object writes for bare repositories without an experimental
+// environment variable. A system repository in bare-split-xattrs mode
+// therefore breaks bootc switch and bootc upgrade. The .file objects are
+// identical in both modes; only this config differs.
+const bareRepoConfig = "[core]\nrepo_version=1\nmode=bare\n"
+
 func stageRepositoryFromLayers(tree *stage.Tree, layers []string, keep map[string]bool) error {
 	shardDirs := map[string]bool{}
 	for i, layerPath := range layers {
@@ -620,6 +628,11 @@ func stageRepositoryFromLayers(tree *stage.Tree, layers []string, keep map[strin
 	sort.Strings(dirs)
 	for i := len(dirs) - 1; i >= 0; i-- {
 		_ = tree.Delete(dirs[i]) // not empty or missing is fine
+	}
+	// The layers carry the container-embedded config, which names
+	// bare-split-xattrs. Replace it with the booted-system config.
+	if err := tree.UpsertFile("/ostree/repo/config", []byte(bareRepoConfig), 0o644, 0, 0, nil, ""); err != nil {
+		return fmt.Errorf("write the repository config: %w", err)
 	}
 	return nil
 }

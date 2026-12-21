@@ -256,8 +256,13 @@ func TestOfflineBuildSyntheticImage(t *testing.T) {
 		t.Errorf("repo ref = %q, want %q", ref, commit)
 	}
 	config := readFile("/ostree/repo/config")
-	if !bytes.Contains(config, []byte("bare-split-xattrs")) {
-		t.Errorf("repo config = %q", config)
+	// The system repository must be mode=bare: libostree only permits
+	// content-object writes for bare repos without an experimental
+	// environment variable, so bootc switch/upgrade fails on
+	// bare-split-xattrs system repositories (the container-embedded
+	// format).
+	if !bytes.Contains(config, []byte("mode=bare")) || bytes.Contains(config, []byte("bare-split-xattrs")) {
+		t.Errorf("repo config = %q, want mode=bare", config)
 	}
 
 	// The origin file records the source image reference, in the

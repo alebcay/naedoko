@@ -1,7 +1,7 @@
 package pipeline
 
 // The repository in the built image must ship the .file-xattrs-link
-// objects. The repo is mode=bare-split-xattrs; bootc switch imports the
+// objects. The repo is mode=bare; bootc switch imports the
 // container layers into that repo at runtime and opens the
 // .file-xattrs-link object of every reused .file object. A repository
 // without the links fails the import with "Opening content object

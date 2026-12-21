@@ -313,8 +313,8 @@ func stageSynthRepo(tree *stage.Tree, repo *ostree.SynthRepo, keep map[string]bo
 	if err := tree.AddDirectory("/ostree/repo/extensions", 0o755, 0, 0, nil); err != nil {
 		return err
 	}
-	config := "[core]\nrepo_version=1\nmode=bare-split-xattrs\n"
-	if err := tree.AddFile("/ostree/repo/config", []byte(config), 0o644, 0, 0, nil, ""); err != nil {
+	// The synthesized repository config is mode=bare; see bareRepoConfig.
+	if err := tree.AddFile("/ostree/repo/config", []byte(bareRepoConfig), 0o644, 0, 0, nil, ""); err != nil {
 		return err
 	}
 	// refs/heads/default is written later by the shared pipeline step
