@@ -41,19 +41,27 @@ import (
 	"github.com/bootc-qcow2-builder/internal/esp"
 	"github.com/bootc-qcow2-builder/internal/image"
 	"github.com/bootc-qcow2-builder/internal/ostree"
+	"github.com/bootc-qcow2-builder/internal/seed"
 	"github.com/bootc-qcow2-builder/internal/stage"
 )
 
+// SeedSpec selects the node to seed into the image. A nil SeedSpec builds
+// an unseeded, generic image.
+type SeedSpec struct {
+	Config *seed.Config
+	Node   string
+}
+
 // RunOfflineBootable is the entry point of the tool (the only mode). The whole
 // build is unprivileged and needs no external tools.
-func RunOfflineBootable(imageRef, outputPath string, diskGiB int64, verbose bool, w io.Writer) error {
-	return RunOfflineBootableFS(imageRef, outputPath, diskGiB, "ext4", verbose, w)
+func RunOfflineBootable(imageRef, outputPath string, diskGiB int64, seedSpec *SeedSpec, verbose bool, w io.Writer) error {
+	return RunOfflineBootableFS(imageRef, outputPath, diskGiB, "ext4", seedSpec, verbose, w)
 }
 
 // RunOfflineBootableFS is like RunOfflineBootable but selects the root
 // filesystem: "ext4" (default), "xfs" or "btrfs" (btrfs is not yet
 // implemented and fails with a clear error).
-func RunOfflineBootableFS(imageRef, outputPath string, diskGiB int64, filesystem string, verbose bool, w io.Writer) error {
+func RunOfflineBootableFS(imageRef, outputPath string, diskGiB int64, filesystem string, seedSpec *SeedSpec, verbose bool, w io.Writer) error {
 	if diskGiB < 2 {
 		return fmt.Errorf("disk size must be at least 2 GiB")
 	}
@@ -113,6 +121,28 @@ func RunOfflineBootableFS(imageRef, outputPath string, diskGiB int64, filesystem
 	commit := meta.Commit
 	logf("staged deployment for commit %s (kernel %s)", commit, meta.Kernel)
 
+	// 3a. Seed the machine identity into the stateroot var. The image
+	// k3s config comes from the deployment /etc that the tree build
+	// seeded; the merged per-node config must carry its defaults.
+	if seedSpec != nil {
+		deployEtc := "/ostree/deploy/default/deploy/" + commit + ".0/etc"
+		var imageK3sConfig []byte
+		if n, ok := tree.Node(deployEtc + "/rancher/k3s/config.yaml"); ok {
+			imageK3sConfig = n.Content
+		}
+		if _, err := seedSpec.Config.GenerateToken(w); err != nil {
+			return fmt.Errorf("seed: %w", err)
+		}
+		files, err := seedSpec.Config.FilesFor(seedSpec.Node, imageK3sConfig)
+		if err != nil {
+			return fmt.Errorf("seed: %w", err)
+		}
+		if err := seed.Inject(tree, files); err != nil {
+			return err
+		}
+		logf("seeded node %s (%d identity files)", seedSpec.Node, len(files))
+	}
+
 	// 4. Build the ESP from the image's EFI payloads.
 	deployPrefix := "/ostree/deploy/default/deploy/" + commit + ".0"
 	espFiles := espFilesFromTree(tree, deployPrefix)
@@ -171,14 +201,14 @@ func buildOfflineTree(imageRef string, verbose bool, w io.Writer) (*stage.Tree, 
 
 // buildOfflineBootableImage is the worker-style entry point used by the
 // top-level RunOfflineBootable and the end-to-end tests.
-func buildOfflineBootableImage(imageRef, outputPath string, diskGiB int64, verbose bool, w io.Writer) error {
+func buildOfflineBootableImage(imageRef, outputPath string, diskGiB int64, seedSpec *SeedSpec, verbose bool, w io.Writer) error {
 	logf := func(format string, args ...interface{}) {
 		if verbose {
 			fmt.Fprintf(w, format+"\n", args...)
 		}
 	}
 	logf("building bootable image %s", imageRef)
-	return RunOfflineBootable(imageRef, outputPath, diskGiB, verbose, w)
+	return RunOfflineBootable(imageRef, outputPath, diskGiB, seedSpec, verbose, w)
 }
 
 // offlineImageMeta carries the values the build resolves (the deployment

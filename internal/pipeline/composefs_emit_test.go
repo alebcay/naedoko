@@ -42,7 +42,7 @@ func buildSyntheticQCOW2(t *testing.T) (raw []byte, commit string) {
 	imagefixtures.RenderDockerSaveImage(t, dir, layer, config)
 
 	out := filepath.Join(t.TempDir(), "out.qcow2")
-	if err := RunOfflineBootable(dir, out, 2, false, io.Discard); err != nil {
+	if err := RunOfflineBootable(dir, out, 2, nil, false, io.Discard); err != nil {
 		t.Fatalf("RunOfflineBootable: %v", err)
 	}
 	data, err := os.ReadFile(out)

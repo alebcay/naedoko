@@ -113,7 +113,7 @@ func TestEndToEndDockerSave(t *testing.T) {
 		imagefixtures.ConfigJSONForLabels(img.ConfigLabels))
 
 	out := filepath.Join(t.TempDir(), "out.qcow2")
-	if err := RunOfflineBootable(imgDir, out, 2, false, io.Discard); err != nil {
+	if err := RunOfflineBootable(imgDir, out, 2, nil, false, io.Discard); err != nil {
 		t.Fatalf("RunOfflineBootable() error = %v", err)
 	}
 	checkOfflineDeploymentImage(t, img, out)
@@ -127,7 +127,7 @@ func TestEndToEndOCILayout(t *testing.T) {
 		imagefixtures.ConfigJSONForLabels(img.ConfigLabels))
 
 	out := filepath.Join(t.TempDir(), "out.qcow2")
-	if err := RunOfflineBootable("oci://"+imgDir, out, 2, false, io.Discard); err != nil {
+	if err := RunOfflineBootable("oci://"+imgDir, out, 2, nil, false, io.Discard); err != nil {
 		t.Fatalf("RunOfflineBootable() error = %v", err)
 	}
 	checkOfflineDeploymentImage(t, img, out)
@@ -172,7 +172,7 @@ func TestEndToEndDockerArchiveTar(t *testing.T) {
 	}
 
 	out := filepath.Join(t.TempDir(), "out.qcow2")
-	if err := RunOfflineBootable(archivePath, out, 2, false, io.Discard); err != nil {
+	if err := RunOfflineBootable(archivePath, out, 2, nil, false, io.Discard); err != nil {
 		t.Fatalf("RunOfflineBootable() error = %v", err)
 	}
 	checkOfflineDeploymentImage(t, img, out)

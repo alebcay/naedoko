@@ -24,7 +24,7 @@ func buildSyntheticXFSImage(t *testing.T) []byte {
 	imagefixtures.RenderDockerSaveImage(t, dir, layer, config)
 
 	out := filepath.Join(t.TempDir(), "out.qcow2")
-	if err := RunOfflineBootableFS(dir, out, 2, "xfs", false, io.Discard); err != nil {
+	if err := RunOfflineBootableFS(dir, out, 2, "xfs", nil, false, io.Discard); err != nil {
 		t.Fatalf("RunOfflineBootableFS(xfs): %v", err)
 	}
 	qcow2, err := os.ReadFile(out)
@@ -71,7 +71,7 @@ func TestOfflineBuildBtrfsFailsLoudly(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "image")
 	imagefixtures.RenderDockerSaveImage(t, dir, layer, config)
 
-	err := RunOfflineBootableFS(dir, filepath.Join(t.TempDir(), "out.qcow2"), 2, "btrfs", false, io.Discard)
+	err := RunOfflineBootableFS(dir, filepath.Join(t.TempDir(), "out.qcow2"), 2, "btrfs", nil, false, io.Discard)
 	if err == nil {
 		t.Fatal("btrfs build succeeded; want a loud error")
 	}

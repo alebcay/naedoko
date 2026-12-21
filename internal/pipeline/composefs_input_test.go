@@ -197,7 +197,7 @@ func readDeploymentTree(t *testing.T, raw []byte, relPrefix string) map[string]s
 func buildAndLog(t *testing.T, dir, out string) *bytes.Buffer {
 	t.Helper()
 	var log bytes.Buffer
-	if err := RunOfflineBootable(dir, out, 2, true, &log); err != nil {
+	if err := RunOfflineBootable(dir, out, 2, nil, true, &log); err != nil {
 		t.Fatalf("RunOfflineBootable: %v\n%s", err, log.String())
 	}
 	return &log

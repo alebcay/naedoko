@@ -407,7 +407,7 @@ func TestRepolessUCoreBuildsXFS(t *testing.T) {
 		}
 	}
 	t.Logf("building %s (--filesystem=xfs, %d GiB)", out, diskGiB)
-	if err := RunOfflineBootableFS(imgPath, out, diskGiB, "xfs", true, os.Stdout); err != nil {
+	if err := RunOfflineBootableFS(imgPath, out, diskGiB, "xfs", nil, true, os.Stdout); err != nil {
 		t.Fatalf("RunOfflineBootableFS(xfs) error = %v (repo-less path must be implemented)", err)
 	}
 	data, err := os.ReadFile(out)

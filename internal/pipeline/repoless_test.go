@@ -233,7 +233,7 @@ func checkRepolessDeploymentImage(t *testing.T, out string) {
 func TestRepolessEndToEndDockerSave(t *testing.T) {
 	imgDir := renderRepolessImage(t)
 	out := filepath.Join(t.TempDir(), "out.qcow2")
-	if err := RunOfflineBootable(imgDir, out, 2, false, io.Discard); err != nil {
+	if err := RunOfflineBootable(imgDir, out, 2, nil, false, io.Discard); err != nil {
 		t.Fatalf("RunOfflineBootable() error = %v", err)
 	}
 	checkRepolessDeploymentImage(t, out)
@@ -245,7 +245,7 @@ func TestRepolessEndToEndDockerSave(t *testing.T) {
 func TestRepolessEndToEndXFS(t *testing.T) {
 	imgDir := renderRepolessImage(t)
 	out := filepath.Join(t.TempDir(), "out.qcow2")
-	if err := RunOfflineBootableFS(imgDir, out, 2, "xfs", false, io.Discard); err != nil {
+	if err := RunOfflineBootableFS(imgDir, out, 2, "xfs", nil, false, io.Discard); err != nil {
 		t.Fatalf("RunOfflineBootableFS(xfs) error = %v", err)
 	}
 	data, err := os.ReadFile(out)

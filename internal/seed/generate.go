@@ -30,7 +30,7 @@ func labelFor(varPath string) string {
 	switch {
 	case varPath == "/var/lib/k3s/config.yaml":
 		return "container_etc_t"
-	case strings.HasPrefix(varPath, "/var/lib/"):
+	case varPath == "/var/lib" || strings.HasPrefix(varPath, "/var/lib/"):
 		return "var_lib_t"
 	default:
 		return "var_t"

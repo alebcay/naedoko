@@ -1,0 +1,88 @@
+package seed
+
+import (
+	"testing"
+
+	"github.com/bootc-qcow2-builder/internal/stage"
+)
+
+func TestInjectCreatesLabeledFilesAndDirs(t *testing.T) {
+	tree := stage.New()
+	if err := tree.AddDirectory("/ostree/deploy/default/var", 0o755, 0, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	files := []File{
+		{VarPath: "/var/lib/dbus/machine-id", Content: []byte("0123456789abcdef0123456789abcdef\n"), Mode: 0o600, Label: "var_lib_t"},
+		{VarPath: "/var/etc/hosts", Content: []byte("127.0.0.1 localhost\n"), Mode: 0o644, Label: "var_t"},
+		{VarPath: "/var/etc/NetworkManager/system-connections/hci-01.nmconnection", Content: []byte("[connection]\n"), Mode: 0o600, Label: "var_t"},
+	}
+	if err := Inject(tree, files); err != nil {
+		t.Fatalf("Inject: %v", err)
+	}
+
+	fileCases := []struct {
+		path  string
+		mode  uint32
+		label string
+	}{
+		{"/ostree/deploy/default/var/lib/dbus/machine-id", 0o600, "var_lib_t"},
+		{"/ostree/deploy/default/var/etc/hosts", 0o644, "var_t"},
+		{"/ostree/deploy/default/var/etc/NetworkManager/system-connections/hci-01.nmconnection", 0o600, "var_t"},
+	}
+	for _, tc := range fileCases {
+		n, ok := tree.Node(tc.path)
+		if !ok {
+			t.Fatalf("no node at %s", tc.path)
+		}
+		if n.Type != stage.TypeFile {
+			t.Errorf("%s: type = %v, want file", tc.path, n.Type)
+		}
+		if n.Mode != tc.mode {
+			t.Errorf("%s: mode = %o, want %o", tc.path, n.Mode, tc.mode)
+		}
+		if n.UID != 0 || n.GID != 0 {
+			t.Errorf("%s: uid/gid = %d/%d, want 0/0", tc.path, n.UID, n.GID)
+		}
+		want := "system_u:object_r:" + tc.label + ":s0\x00"
+		if got := string(n.Xattrs["security.selinux"]); got != want {
+			t.Errorf("%s: selinux = %q, want %q", tc.path, got, want)
+		}
+	}
+
+	dirCases := []struct {
+		path  string
+		label string
+	}{
+		{"/ostree/deploy/default/var/lib", "var_lib_t"},
+		{"/ostree/deploy/default/var/lib/dbus", "var_lib_t"},
+		{"/ostree/deploy/default/var/etc", "var_t"},
+		{"/ostree/deploy/default/var/etc/NetworkManager", "var_t"},
+		{"/ostree/deploy/default/var/etc/NetworkManager/system-connections", "var_t"},
+	}
+	for _, tc := range dirCases {
+		n, ok := tree.Node(tc.path)
+		if !ok {
+			t.Fatalf("no parent dir at %s", tc.path)
+		}
+		if n.Type != stage.TypeDirectory {
+			t.Errorf("%s: type = %v, want directory", tc.path, n.Type)
+		}
+		want := "system_u:object_r:" + tc.label + ":s0\x00"
+		if got := string(n.Xattrs["security.selinux"]); got != want {
+			t.Errorf("%s: selinux = %q, want %q", tc.path, got, want)
+		}
+	}
+}
+
+func TestInjectFailsOnExistingFile(t *testing.T) {
+	tree := stage.New()
+	files := []File{
+		{VarPath: "/var/lib/dbus/machine-id", Content: []byte("x\n"), Mode: 0o600, Label: "var_lib_t"},
+	}
+	if err := Inject(tree, files); err != nil {
+		t.Fatalf("first Inject: %v", err)
+	}
+	if err := Inject(tree, files); err == nil {
+		t.Error("Inject must fail when a seed file already exists in the tree")
+	}
+}

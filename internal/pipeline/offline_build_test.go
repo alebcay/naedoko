@@ -69,7 +69,7 @@ func TestKeepWorkOptOut(t *testing.T) {
 
 	out := filepath.Join(outDir, "out.qcow2")
 	var buildLog strings.Builder
-	if err := buildOfflineBootableImage(imgDir, out, 2, false, &buildLog); err != nil {
+	if err := buildOfflineBootableImage(imgDir, out, 2, nil, false, &buildLog); err != nil {
 		t.Fatalf("buildOfflineBootableImage: %v\n%s", err, buildLog.String())
 	}
 	leftovers, err := filepath.Glob(filepath.Join(outDir, ".bootc-offline-*"))
@@ -102,7 +102,7 @@ func TestOfflineBuildSyntheticImage(t *testing.T) {
 
 	out := filepath.Join(t.TempDir(), "out.qcow2")
 	var buildLog strings.Builder
-	if err := buildOfflineBootableImage(imgDir, out, 2, false, &buildLog); err != nil {
+	if err := buildOfflineBootableImage(imgDir, out, 2, nil, false, &buildLog); err != nil {
 		t.Fatalf("buildOfflineBootableImage: %v\n%s", err, buildLog.String())
 	}
 
@@ -506,7 +506,7 @@ func TestOfflineBuildPrunesUnreachableObjects(t *testing.T) {
 		imagefixtures.ConfigJSONForLabels(img.ConfigLabels))
 
 	out := filepath.Join(t.TempDir(), "out.qcow2")
-	if err := buildOfflineBootableImage(imgDir, out, 2, false, io.Discard); err != nil {
+	if err := buildOfflineBootableImage(imgDir, out, 2, nil, false, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 

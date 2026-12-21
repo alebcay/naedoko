@@ -199,7 +199,7 @@ func TestOfflineBuildRootPartitionTypeFollowsImageArchitecture(t *testing.T) {
 	imagefixtures.RenderDockerSaveImage(t, imgDir, layer, []byte(config))
 
 	out := filepath.Join(t.TempDir(), "out.qcow2")
-	if err := buildOfflineBootableImage(imgDir, out, 2, false, io.Discard); err != nil {
+	if err := buildOfflineBootableImage(imgDir, out, 2, nil, false, io.Discard); err != nil {
 		t.Fatalf("buildOfflineBootableImage: %v", err)
 	}
 	data, err := os.ReadFile(out)

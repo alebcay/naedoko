@@ -133,7 +133,7 @@ func Run(prog string, args []string, stdout, stderr io.Writer) int {
 
 	// The tool has a single mode: offline bootable image construction.
 	// There are no mode flags; the command line is just image + output.
-	if err := pipeline.RunOfflineBootableFS(imageRef, outputPath, opts.diskSizeGiB, opts.filesystem, opts.verbose, stderr); err != nil {
+	if err := pipeline.RunOfflineBootableFS(imageRef, outputPath, opts.diskSizeGiB, opts.filesystem, nil, opts.verbose, stderr); err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
 	}
