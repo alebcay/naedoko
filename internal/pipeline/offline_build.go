@@ -595,6 +595,14 @@ func rootPartitionSectors(diskGiB int64) uint64 {
 	return total - rootStartSector - gptBackupSectors
 }
 
+// The repository config for a booted system. The container-embedded
+// repositories use mode=bare-split-xattrs, and libostree only permits
+// content-object writes for bare repositories without an experimental
+// environment variable. A system repository in bare-split-xattrs mode
+// therefore breaks bootc switch and bootc upgrade. The .file objects are
+// identical in both modes; only this config differs.
+const bareRepoConfig = "[core]\nrepo_version=1\nmode=bare\n"
+
 // stageRepositoryFromLayers streams every layer and emits the
 // sysroot/ostree/repo subtree into the tree, preserving modes and
 // ownership. Only the repository is staged; anything else under
@@ -605,14 +613,6 @@ func rootPartitionSectors(diskGiB int64) uint64 {
 // of every kept .file object are written too; bootc switch reads them
 // when it imports the image layers into this repository. Shard
 // directories that become empty after pruning are removed.
-// The repository config for a booted system. The container-embedded
-// repositories use mode=bare-split-xattrs, and libostree only permits
-// content-object writes for bare repositories without an experimental
-// environment variable. A system repository in bare-split-xattrs mode
-// therefore breaks bootc switch and bootc upgrade. The .file objects are
-// identical in both modes; only this config differs.
-const bareRepoConfig = "[core]\nrepo_version=1\nmode=bare\n"
-
 func stageRepositoryFromLayers(tree *stage.Tree, layers []string, keep map[string]bool) error {
 	shardDirs := map[string]bool{}
 	for i, layerPath := range layers {
