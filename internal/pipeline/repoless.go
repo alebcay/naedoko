@@ -294,12 +294,13 @@ func repolessCommitTree(tree *stage.Tree, logf func(string, ...interface{})) err
 }
 
 // stageSynthRepo stages the synthesized repository into the sysroot tree
-// at /ostree/repo, mirroring stageRepositoryFromLayers: the object files
-// (the .file-xattrs-link objects included — bootc switch reads them when
-// it imports the image layers into this repository), the repository
-// config, and the refs/tmp/extensions skeleton. Everything stays in
-// memory: writing the objects to the host and re-reading them would fail
-// on mode-0000 objects (/etc/shadow) under an unprivileged build user.
+// at /ostree/repo, mirroring stageRepositoryFromLayers: the object files,
+// the repository config, and the refs/tmp/extensions skeleton. The
+// .file-xattrs-link objects are NOT staged: the repository is mode=bare,
+// so the xattrs live on the .file objects themselves, and a booted
+// system never reads the links. Everything stays in memory: writing the
+// objects to the host and re-reading them would fail on mode-0000
+// objects (/etc/shadow) under an unprivileged build user.
 func stageSynthRepo(tree *stage.Tree, repo *ostree.SynthRepo, keep map[string]bool) error {
 	if err := tree.AddDirectory("/ostree/repo/refs/heads", 0o755, 0, 0, nil); err != nil {
 		return err
@@ -327,6 +328,11 @@ func stageSynthRepo(tree *stage.Tree, repo *ostree.SynthRepo, keep map[string]bo
 		if !keep[o.Name] {
 			continue
 		}
+		// The .file-xattrs-link objects are the container-embedded
+		// format. The repository is mode=bare, so they never ship.
+		if o.Type == ".file-xattrs-link" {
+			continue
+		}
 		dst := "/ostree/repo/objects/" + o.Name[:2] + "/" + o.Name[2:] + o.Type
 		if o.IsSymlink {
 			if err := tree.AddSymlink(dst, o.SymlinkTarget, o.UID, o.GID, nil, o.Name); err != nil {
@@ -336,17 +342,9 @@ func stageSynthRepo(tree *stage.Tree, repo *ostree.SynthRepo, keep map[string]bo
 		}
 		mode := o.Mode
 		if !o.HasMode && mode == 0 {
-			mode = 0o644 // metadata objects (.dirtree/.dirmeta/.commit/.file-xattrs-link)
+			mode = 0o644 // metadata objects (.dirtree/.dirmeta/.commit)
 		}
-		// The .file-xattrs-link object shares its .file object's hash.
-		// It must not join the checkout hardlink groups: its content is
-		// the GVariant xattr serialization, not the payload, so it
-		// never carries the ObjectHash.
-		objHash := o.Name
-		if o.Type == ".file-xattrs-link" {
-			objHash = ""
-		}
-		if err := tree.AddFile(dst, o.Data, mode, o.UID, o.GID, nil, objHash); err != nil {
+		if err := tree.AddFile(dst, o.Data, mode, o.UID, o.GID, nil, o.Name); err != nil {
 			return err
 		}
 	}

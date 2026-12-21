@@ -608,11 +608,10 @@ const bareRepoConfig = "[core]\nrepo_version=1\nmode=bare\n"
 // ownership. Only the repository is staged; anything else under
 // sysroot/ostree (e.g. deployments in composefs-backed inputs) is
 // ignored.
-// Only objects in keep (the commit closure) are written. A
-// .file-xattrs-link object shares its .file object's hash, so the links
-// of every kept .file object are written too; bootc switch reads them
-// when it imports the image layers into this repository. Shard
-// directories that become empty after pruning are removed.
+// Only objects in keep (the commit closure) are written. The
+// .file-xattrs-link objects are the container-embedded format; the
+// repository is mode=bare, so they never ship. Shard directories that
+// become empty after pruning are removed.
 func stageRepositoryFromLayers(tree *stage.Tree, layers []string, keep map[string]bool) error {
 	shardDirs := map[string]bool{}
 	for i, layerPath := range layers {
@@ -702,6 +701,11 @@ func stageRepoFromLayer(tree *stage.Tree, path string, keep map[string]bool, sha
 				shardDirs[dst] = true
 			}
 		case tar.TypeReg, tar.TypeRegA:
+			// The .file-xattrs-link objects are the container-embedded
+			// format. The repository is mode=bare, so they never ship.
+			if strings.HasSuffix(dst, ".file-xattrs-link") {
+				continue
+			}
 			h := objectHashFromPath(dst)
 			if h != "" && !keep[h] {
 				continue // unreachable object; the closure keeps the payload
@@ -710,15 +714,7 @@ func stageRepoFromLayer(tree *stage.Tree, path string, keep map[string]bool, sha
 			if err != nil {
 				return fmt.Errorf("read %s: %w", hdr.Name, err)
 			}
-			// The .file-xattrs-link object shares its .file object's
-			// hash. It must not join the checkout hardlink groups: its
-			// content is the GVariant xattr serialization, not the
-			// payload, so it never carries the ObjectHash.
-			objHash := h
-			if strings.HasSuffix(dst, ".file-xattrs-link") {
-				objHash = ""
-			}
-			if err := tree.UpsertFile(dst, data, uint32(hdr.Mode)&0o7777, int(hdr.Uid), int(hdr.Gid), nil, objHash); err != nil {
+			if err := tree.UpsertFile(dst, data, uint32(hdr.Mode)&0o7777, int(hdr.Uid), int(hdr.Gid), nil, h); err != nil {
 				return err
 			}
 		case tar.TypeSymlink:
@@ -772,11 +768,11 @@ func objectHashFromPath(p string) string {
 }
 
 // attachRepoObjectXattrs attaches the .file-xattrs-link xattrs recorded
-// for repository objects to the staged object files, mirroring the
-// checkout behavior (the objects are the same inodes as the deployment's
-// files in a real hardlinked checkout). The .file-xattrs-link objects
-// themselves are skipped: they are separate files, not checkout
-// hardlinks, and carry the static repository label instead.
+// for repository objects to the staged object files: the repository is
+// mode=bare, so a file object IS the metadata store, and its xattrs must
+// sit on the object as real filesystem attributes. The
+// .file-xattrs-link objects themselves never enter the tree; the suffix
+// check stays as a guard.
 func attachRepoObjectXattrs(tree *stage.Tree, store *ostree.ObjectStore) error {
 	for _, p := range tree.Paths() {
 		hash := objectHashFromPath(p)
@@ -1068,12 +1064,11 @@ func applySysrootLabels(tree *stage.Tree, commit string, logf func(string, ...in
 		skipped += apply([]string{fmt.Sprintf("%s/objects/%02x", repo, i)}, "system_u:object_r:system_conf_t:s0")
 	}
 
-	// Repository metadata objects (.dirtree/.dirmeta/.commit/
-	// .file-xattrs-link) carry the static repo label, matching the
-	// reference image. File payload objects keep their committed
-	// contexts (set at staging time); the xattrs-link objects are
-	// separate files, never checkout hardlinks, so the policy label for
-	// repository paths applies to them.
+	// Repository metadata objects (.dirtree/.dirmeta/.commit) carry the
+	// static repo label, matching the reference image. File payload
+	// objects keep their committed contexts (set at staging time). The
+	// .file-xattrs-link objects never enter the tree: the repository is
+	// mode=bare, so they do not ship.
 	for _, p := range tree.Paths() {
 		rest, ok := strings.CutPrefix(p, repo+"/objects/")
 		if !ok {
@@ -1085,7 +1080,7 @@ func applySysrootLabels(tree *stage.Tree, commit string, logf func(string, ...in
 		}
 		ext := filepath.Ext(rest[slash:])
 		switch ext {
-		case ".dirtree", ".dirmeta", ".commit", ".file-xattrs-link":
+		case ".dirtree", ".dirmeta", ".commit":
 			n, ok := tree.Node(p)
 			if !ok {
 				continue

@@ -218,9 +218,9 @@ kernel sync, BLS entries, composefs, ESP, ext4/XFS root, qcow2).
 - **`stageSynthRepo`** stages the repository into the sysroot tree
   straight from memory: writing objects to the host and re-reading
   them would fail on mode-0000 objects (`/etc/shadow`) under the
-  unprivileged build user. `.file-xattrs-link` objects are staged too
-  (same rule as the repo-backed path since Task 9 of the
-  machine-identity plan, 2026-12-21); shard directories come from
+  unprivileged build user. `.file-xattrs-link` objects are never
+  staged (the repository is `mode=bare`, so the xattrs sit on the
+  `.file` objects themselves); shard directories come from
   `ensureParents` (0755 root:root, like the reference).
 - **Determinism:** the synthesized commit carries timestamp 0 and
   sorted children; two builds of the same image produce the same
@@ -1039,13 +1039,11 @@ Delivered:
   closure (commit → dirtree → dirmeta → file) over every commit in the
   repository (union of closures — keeps wrapper and payload commits in
   multi-commit images).
-- `stageRepositoryFromLayers` writes only closure objects; a
-  `.file-xattrs-link` object shares its `.file` object's hash, so the
-  links of every kept `.file` object are written too. (Task 9 of the
-  machine-identity plan, 2026-12-21, reversed the earlier decision to
-  drop them: `bootc switch` opens each reused link object when it
-  imports the image layers into this repository, and the import fails
-  when a link is missing.) Empty shard
+- `stageRepositoryFromLayers` writes only closure objects. The
+  `.file-xattrs-link` objects are never written: the repository is
+  `mode=bare`, so the xattrs sit on the `.file` objects themselves
+  (attached at staging time by `attachRepoObjectXattrs`), and a booted
+  system never reads the links. Empty shard
   directories after pruning are removed (`stage.Delete`, empty
   directories only).
 - `internal/testutil/imagefixtures`: `ExtraObjects` plants unreachable
