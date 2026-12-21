@@ -22,15 +22,25 @@ type File struct {
 }
 
 // labelFor maps a /var-rooted path to its SELinux type. The types come
-// from the policy of the target image; the smoke test verifies them.
-// Files under /var/lib keep the default var_lib_t; files under /var/etc
-// keep the default var_t. The k3s config takes the same type as
-// /etc/rancher/k3s on a normal system, so the confined k3s domain can
-// read it. See the design document.
+// from the policy of the target image, read with matchpathcon on the
+// built ucore image (2026-12-21); a restorecon on a booted machine sets
+// the same types. The k3s config takes the type the policy gives
+// /etc/rancher/k3s/config.yaml, so the confined k3s domain reads its own
+// config type. See the design document.
 func labelFor(varPath string) string {
 	switch {
+	case varPath == "/var/lib/dbus" || strings.HasPrefix(varPath, "/var/lib/dbus/"):
+		return "system_dbusd_var_lib_t"
 	case varPath == "/var/lib/k3s/config.yaml":
-		return "container_etc_t"
+		return "etc_t"
+	case varPath == "/var/etc/hosts":
+		return "net_conf_t"
+	case varPath == "/var/etc/NetworkManager":
+		return "NetworkManager_etc_t"
+	case strings.HasPrefix(varPath, "/var/etc/NetworkManager/"):
+		return "NetworkManager_etc_rw_t"
+	case varPath == "/var/etc" || strings.HasPrefix(varPath, "/var/etc/"):
+		return "etc_t"
 	case varPath == "/var/lib" || strings.HasPrefix(varPath, "/var/lib/"):
 		return "var_lib_t"
 	default:

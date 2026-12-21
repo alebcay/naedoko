@@ -103,7 +103,7 @@ func TestRunOfflineBootableSeeded(t *testing.T) {
 	if !strings.HasSuffix(string(mid), "\n") || len(mid) != 33 {
 		t.Errorf("machine-id = %q, want 32 hex chars and a newline", mid)
 	}
-	if got := mustXattr(varRoot+"/lib/dbus/machine-id", "security.selinux"); string(got) != "system_u:object_r:var_lib_t:s0\x00" {
+	if got := mustXattr(varRoot+"/lib/dbus/machine-id", "security.selinux"); string(got) != "system_u:object_r:system_dbusd_var_lib_t:s0\x00" {
 		t.Errorf("machine-id selinux = %q", got)
 	}
 

@@ -12,9 +12,9 @@ func TestInjectCreatesLabeledFilesAndDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := []File{
-		{VarPath: "/var/lib/dbus/machine-id", Content: []byte("0123456789abcdef0123456789abcdef\n"), Mode: 0o600, Label: "var_lib_t"},
-		{VarPath: "/var/etc/hosts", Content: []byte("127.0.0.1 localhost\n"), Mode: 0o644, Label: "var_t"},
-		{VarPath: "/var/etc/NetworkManager/system-connections/hci-01.nmconnection", Content: []byte("[connection]\n"), Mode: 0o600, Label: "var_t"},
+		{VarPath: "/var/lib/dbus/machine-id", Content: []byte("0123456789abcdef0123456789abcdef\n"), Mode: 0o600, Label: "system_dbusd_var_lib_t"},
+		{VarPath: "/var/etc/hosts", Content: []byte("127.0.0.1 localhost\n"), Mode: 0o644, Label: "net_conf_t"},
+		{VarPath: "/var/etc/NetworkManager/system-connections/hci-01.nmconnection", Content: []byte("[connection]\n"), Mode: 0o600, Label: "NetworkManager_etc_rw_t"},
 	}
 	if err := Inject(tree, files); err != nil {
 		t.Fatalf("Inject: %v", err)
@@ -25,9 +25,9 @@ func TestInjectCreatesLabeledFilesAndDirs(t *testing.T) {
 		mode  uint32
 		label string
 	}{
-		{"/ostree/deploy/default/var/lib/dbus/machine-id", 0o600, "var_lib_t"},
-		{"/ostree/deploy/default/var/etc/hosts", 0o644, "var_t"},
-		{"/ostree/deploy/default/var/etc/NetworkManager/system-connections/hci-01.nmconnection", 0o600, "var_t"},
+		{"/ostree/deploy/default/var/lib/dbus/machine-id", 0o600, "system_dbusd_var_lib_t"},
+		{"/ostree/deploy/default/var/etc/hosts", 0o644, "net_conf_t"},
+		{"/ostree/deploy/default/var/etc/NetworkManager/system-connections/hci-01.nmconnection", 0o600, "NetworkManager_etc_rw_t"},
 	}
 	for _, tc := range fileCases {
 		n, ok := tree.Node(tc.path)
@@ -54,10 +54,10 @@ func TestInjectCreatesLabeledFilesAndDirs(t *testing.T) {
 		label string
 	}{
 		{"/ostree/deploy/default/var/lib", "var_lib_t"},
-		{"/ostree/deploy/default/var/lib/dbus", "var_lib_t"},
-		{"/ostree/deploy/default/var/etc", "var_t"},
-		{"/ostree/deploy/default/var/etc/NetworkManager", "var_t"},
-		{"/ostree/deploy/default/var/etc/NetworkManager/system-connections", "var_t"},
+		{"/ostree/deploy/default/var/lib/dbus", "system_dbusd_var_lib_t"},
+		{"/ostree/deploy/default/var/etc", "etc_t"},
+		{"/ostree/deploy/default/var/etc/NetworkManager", "NetworkManager_etc_t"},
+		{"/ostree/deploy/default/var/etc/NetworkManager/system-connections", "NetworkManager_etc_rw_t"},
 	}
 	for _, tc := range dirCases {
 		n, ok := tree.Node(tc.path)
