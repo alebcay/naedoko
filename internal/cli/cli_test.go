@@ -2,6 +2,8 @@ package cli
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -72,6 +74,77 @@ func TestParseArgs(t *testing.T) {
 			}
 			if strings.Join(o.positional, ",") != strings.Join(tt.positional, ",") {
 				t.Errorf("positional = %v, want %v", o.positional, tt.positional)
+			}
+		})
+	}
+}
+
+func TestParseArgsSeed(t *testing.T) {
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr bool
+		seed    string
+		node    string
+	}{
+		{
+			name: "seed and node",
+			args: []string{"--seed=nodes.toml", "--node=hci-01", "img", "out"},
+			seed: "nodes.toml", node: "hci-01",
+		},
+		{
+			name: "seed and node in any order",
+			args: []string{"img", "out", "--node=hci-01", "--seed=nodes.toml"},
+			seed: "nodes.toml", node: "hci-01",
+		},
+		{name: "seed without node", args: []string{"--seed=nodes.toml", "img", "out"}, wantErr: true},
+		{name: "node without seed", args: []string{"--node=hci-01", "img", "out"}, wantErr: true},
+		{name: "empty seed", args: []string{"--seed=", "--node=hci-01", "img", "out"}, wantErr: true},
+		{name: "empty node", args: []string{"--seed=nodes.toml", "--node=", "img", "out"}, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			o, err := parseArgs(tc.args)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("parseArgs() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+			if o.seedPath != tc.seed || o.seedNode != tc.node {
+				t.Errorf("seed/node = %q/%q, want %q/%q", o.seedPath, o.seedNode, tc.seed, tc.node)
+			}
+			if strings.Join(o.positional, ",") != "img,out" {
+				t.Errorf("positional = %v", o.positional)
+			}
+		})
+	}
+}
+
+func TestRunSeedUsageErrors(t *testing.T) {
+	dir := t.TempDir()
+	table := filepath.Join(dir, "nodes.toml")
+	content := "[cluster]\nname = \"hci\"\ntoken = \"t\"\ndns = false\n\n[nodes.hci-01]\nrole = \"init\"\nip = \"192.168.1.1/24\"\ninterface = \"ens3\"\n"
+	if err := os.WriteFile(table, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name    string
+		args    []string
+		wantOut string
+	}{
+		{"unknown node", []string{"--seed=" + table, "--node=zzz", "img", "out"}, "zzz"},
+		{"missing table", []string{"--seed=" + filepath.Join(dir, "absent.toml"), "--node=hci-01", "img", "out"}, "absent.toml"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := Run("prog", tc.args, &stdout, &stderr)
+			if code != 2 {
+				t.Fatalf("Run() exit = %d, want 2 (usage error)", code)
+			}
+			if !strings.Contains(stderr.String(), tc.wantOut) {
+				t.Errorf("stderr = %q, want it to mention %q", stderr.String(), tc.wantOut)
 			}
 		})
 	}

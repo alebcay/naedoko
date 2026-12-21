@@ -16,6 +16,7 @@ import (
 
 	"github.com/bootc-qcow2-builder/internal/cleanup"
 	"github.com/bootc-qcow2-builder/internal/pipeline"
+	"github.com/bootc-qcow2-builder/internal/seed"
 )
 
 // Version is the semantic version of the tool.
@@ -29,6 +30,8 @@ type cliOptions struct {
 	version     bool
 	diskSizeGiB int64
 	filesystem  string
+	seedPath    string
+	seedNode    string
 	positional  []string
 }
 
@@ -67,11 +70,26 @@ func parseArgs(args []string) (cliOptions, error) {
 			default:
 				return o, fmt.Errorf("unknown filesystem %q (want ext4, xfs or btrfs)", fs)
 			}
+		case strings.HasPrefix(arg, "--seed="):
+			v := strings.TrimPrefix(arg, "--seed=")
+			if v == "" {
+				return o, fmt.Errorf("--seed needs a path to a node table")
+			}
+			o.seedPath = v
+		case strings.HasPrefix(arg, "--node="):
+			v := strings.TrimPrefix(arg, "--node=")
+			if v == "" {
+				return o, fmt.Errorf("--node needs a node name from the table")
+			}
+			o.seedNode = v
 		case strings.HasPrefix(arg, "-") && arg != "-":
 			return o, fmt.Errorf("unknown option: %s", arg)
 		default:
 			o.positional = append(o.positional, arg)
 		}
+	}
+	if (o.seedPath == "") != (o.seedNode == "") {
+		return o, fmt.Errorf("use --seed and --node together")
 	}
 	return o, nil
 }
@@ -131,9 +149,28 @@ func Run(prog string, args []string, stdout, stderr io.Writer) int {
 	imageRef := opts.positional[0]
 	outputPath := opts.positional[1]
 
+	// Seeding: load the node table and check the node before any build
+	// work starts, so a bad table is a usage error.
+	var seedSpec *pipeline.SeedSpec
+	if opts.seedPath != "" {
+		cfg, err := seed.Load(opts.seedPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n\n", err)
+			printUsage(stderr, prog)
+			return 2
+		}
+		if _, ok := cfg.Nodes[opts.seedNode]; !ok {
+			fmt.Fprintf(stderr, "Error: node table %s has no node %q\n\n", opts.seedPath, opts.seedNode)
+			printUsage(stderr, prog)
+			return 2
+		}
+		seedSpec = &pipeline.SeedSpec{Config: cfg, Node: opts.seedNode}
+		fmt.Fprintf(stderr, "seeding node %s from %s\n", opts.seedNode, opts.seedPath)
+	}
+
 	// The tool has a single mode: offline bootable image construction.
 	// There are no mode flags; the command line is just image + output.
-	if err := pipeline.RunOfflineBootableFS(imageRef, outputPath, opts.diskSizeGiB, opts.filesystem, nil, opts.verbose, stderr); err != nil {
+	if err := pipeline.RunOfflineBootableFS(imageRef, outputPath, opts.diskSizeGiB, opts.filesystem, seedSpec, opts.verbose, stderr); err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
 	}

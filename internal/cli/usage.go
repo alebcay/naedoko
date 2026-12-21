@@ -35,12 +35,18 @@ Options:
   --filesystem=FS    Root filesystem: ext4 (default), xfs (pure Go,
                      boots on Fedora) or btrfs (not yet implemented;
                      fails with a clear error)
+  --seed=PATH        Seed the machine identity of one node from a node
+                     table (TOML). Use together with --node. The
+                     identity files land in the stateroot /var of the
+                     image.
+  --node=NAME        The node from the table to seed
 
 Examples:
   %s dir/extracted-image image.qcow2
   %s docker-archive:fedora-bootc.tar image.qcow2
   %s docker://ghcr.io/fedora/fedora-bootc:45 image.qcow2
   %s oci://./oci-layout image.qcow2
+  %s --seed=nodes.toml --node=hci-01 docker://localhost/ucore:stable hci-01.qcow2
 
 Requirements:
   - Fully unprivileged and offline; no external tools are required at
@@ -53,5 +59,5 @@ Output:
   (SELinux contexts and capabilities restored verbatim), a BLS boot
   entry, and the repository trimmed to the commit's closure. Boots with
   EDK2/OVMF firmware.
-`, prog, prog, prog, prog, prog)
+`, prog, prog, prog, prog, prog, prog)
 }
