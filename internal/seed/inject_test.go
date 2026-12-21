@@ -1,6 +1,7 @@
 package seed
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/bootc-qcow2-builder/internal/stage"
@@ -71,6 +72,35 @@ func TestInjectCreatesLabeledFilesAndDirs(t *testing.T) {
 		if got := string(n.Xattrs["security.selinux"]); got != want {
 			t.Errorf("%s: selinux = %q, want %q", tc.path, got, want)
 		}
+	}
+}
+
+func TestInjectMachineIDKarg(t *testing.T) {
+	tree := stage.New()
+	content := []byte("title ucore\nlinux /boot/vmlinuz\noptions root=UUID=x rw ostree=/ostree/boot.0/default/c/0\n")
+	xa := map[string][]byte{"security.selinux": []byte("system_u:object_r:boot_t:s0\x00")}
+	if err := tree.AddFile("/boot/loader.0/entries/ostree-0.conf", content, 0o644, 0, 0, xa, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := InjectMachineIDKarg(tree, "0123456789abcdef0123456789abcdef", "/boot/loader.0/entries/ostree-0.conf"); err != nil {
+		t.Fatalf("InjectMachineIDKarg: %v", err)
+	}
+	n, _ := tree.Node("/boot/loader.0/entries/ostree-0.conf")
+	if !strings.Contains(string(n.Content), "options root=UUID=x rw ostree=/ostree/boot.0/default/c/0 systemd.machine_id=0123456789abcdef0123456789abcdef\n") {
+		t.Errorf("BLS content = %q", n.Content)
+	}
+	if string(n.Xattrs["security.selinux"]) != "system_u:object_r:boot_t:s0\x00" {
+		t.Errorf("xattr lost: %q", n.Xattrs["security.selinux"])
+	}
+}
+
+func TestInjectMachineIDKargNoOptionsLine(t *testing.T) {
+	tree := stage.New()
+	if err := tree.AddFile("/boot/loader.0/entries/ostree-0.conf", []byte("title ucore\n"), 0o644, 0, 0, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := InjectMachineIDKarg(tree, "x", "/boot/loader.0/entries/ostree-0.conf"); err == nil {
+		t.Error("InjectMachineIDKarg must fail when the entry has no options line")
 	}
 }
 

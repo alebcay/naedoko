@@ -12,7 +12,10 @@ credentials named by the table. One generic image now serves a fleet of
 bare-metal machines. Files carry modes and SELinux labels computed at seed
 time (the build host policy is never consulted). The image's
 `/etc/rancher/k3s/config.yaml` is read from the image and merged into the
-per-node config, so image defaults like `selinux: true` stay in force. A
+per-node config, so image defaults like `selinux: true` stay in force. The
+machine ID also lands on the `systemd.machine_id=` kernel argument of the
+BLS entry (with composefs, `/var` is not mounted when PID 1 establishes
+the machine ID, so the boot partition must carry the value). A
 bad table (two init nodes, a non-CIDR address, an init node on DHCP without
 DNS) fails the build before any disk is written.
 

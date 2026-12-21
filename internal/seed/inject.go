@@ -32,6 +32,35 @@ func ancestorsOf(p string) []string {
 	return out
 }
 
+// InjectMachineIDKarg appends the machine ID to the options line of the
+// BLS entry. The /var fallback does not work on this layout: /var is not
+// visible when PID 1 establishes the machine ID, so the boot partition of
+// the machine carries the value as a kernel argument. /var keeps the
+// seeded file as the readable record. systemd gives the kernel argument
+// the highest priority, so both sources agree.
+func InjectMachineIDKarg(tree *stage.Tree, machineID, blsPath string) error {
+	bls, ok := tree.Node(blsPath)
+	if !ok || bls.Type != stage.TypeFile {
+		return fmt.Errorf("seed: %s is missing, cannot add the machine-id kernel argument", blsPath)
+	}
+	lines := strings.Split(string(bls.Content), "\n")
+	found := false
+	for i, line := range lines {
+		if strings.HasPrefix(line, "options ") {
+			lines[i] = line + " systemd.machine_id=" + machineID
+			found = true
+		}
+	}
+	if !found {
+		return fmt.Errorf("seed: %s has no options line", blsPath)
+	}
+	content := []byte(strings.Join(lines, "\n"))
+	if err := tree.UpsertFile(blsPath, content, bls.Mode, bls.UID, bls.GID, bls.Xattrs, bls.ObjectHash); err != nil {
+		return fmt.Errorf("seed: write %s: %w", blsPath, err)
+	}
+	return nil
+}
+
 // Inject writes the seed files into the stateroot var of the tree. Every
 // parent directory that the image does not carry is created with a label,
 // because an unlabeled directory blocks the readers of the files below it.

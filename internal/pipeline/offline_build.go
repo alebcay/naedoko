@@ -140,6 +140,16 @@ func RunOfflineBootableFS(imageRef, outputPath string, diskGiB int64, filesystem
 		if err := seed.Inject(tree, files); err != nil {
 			return err
 		}
+		// The machine ID also rides the BLS entry as a kernel argument;
+		// see InjectMachineIDKarg. /var keeps the seeded file.
+		midNode, ok := tree.Node(seed.StaterootVar + "/lib/dbus/machine-id")
+		if !ok {
+			return fmt.Errorf("seed: machine-id missing after injection")
+		}
+		machineID := strings.TrimSpace(string(midNode.Content))
+		if err := seed.InjectMachineIDKarg(tree, machineID, "/boot/loader.0/entries/ostree-0.conf"); err != nil {
+			return err
+		}
 		logf("seeded node %s (%d identity files)", seedSpec.Node, len(files))
 	}
 

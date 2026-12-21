@@ -138,6 +138,14 @@ func TestRunOfflineBootableSeeded(t *testing.T) {
 		t.Errorf("hosts = %s", hosts)
 	}
 
+	// The machine ID also rides the BLS entry as a kernel argument:
+	// /var is not visible when PID 1 establishes the machine ID on this
+	// layout, so the boot partition carries the value too.
+	bls := string(readFile("/boot/loader.0/entries/ostree-0.conf"))
+	if !strings.Contains(bls, "systemd.machine_id="+strings.TrimSpace(string(mid))) {
+		t.Errorf("BLS entry lacks the machine-id kernel argument:\n%s", bls)
+	}
+
 	// The deployment /etc is untouched by the seeder: the image k3s config
 	// still has its original content and label.
 	deployPrefix := "/ostree/deploy/default/deploy/" + img.CommitHash + ".0"
