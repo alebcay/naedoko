@@ -10,10 +10,15 @@ refuses content-object writes into a `bare-split-xattrs` repository
 without an experimental environment variable, so `bootc switch` and
 `bootc upgrade` failed on every built disk with `Writing content object:
 Not allowed due to repo mode`. Both input paths (repo-backed and
-repoless) now write `[core]\nrepo_version=1\nmode=bare\n`. The `.file`
-objects are the same bytes in both modes; only the config differs.
-Verified end to end: `bootc switch` stages and boots a new deployment
-from a registry, and the machine identity survives.
+repoless) now write `[core]\nrepo_version=1\nmode=bare\n`, and the
+committed xattrs are attached to the `.file` objects themselves, as
+real filesystem attributes — which is exactly what `bare` semantics
+read. The `.file-xattrs-link` objects of the container-embedded format
+are never written to the built repository: a booted system never reads
+them, and dropping them saves roughly one inode per file (48k objects
+on the reference image). Verified end to end: `bootc switch` stages and
+boots a new deployment from a registry, and the machine identity
+survives.
 
 ### Fixed — XFS single allocation-group geometry (2026-12-21)
 
@@ -34,19 +39,6 @@ wart: the first allocation after a `xfs_growfs` logs
 `WARNING: Reset corrupted AGFL on AG 0 … blocks leaked` — the kernel
 resets the free list itself (a few KiB); a follow-up will write a
 conformant AGFL.
-
-### Added — the repository ships `.file-xattrs-link` objects (2026-12-21)
-
-When `bootc switch` imports the container layers, ostree opens the
-matching `.file-xattrs-link` object for every reused `.file` object.
-The build wrote the `.file` objects but dropped their links, so the
-import failed with `Opening content object …file-xattrs-link: No such
-file or directory`. The build now writes the link objects for both input
-paths (repo-backed and repoless). A link shares its `.file` object's
-hash, so the commit closure keeps the links of kept `.file` objects and
-prunes the links of dropped ones. The links carry the static repository
-label (`system_conf_t`), never the file payload, and are never
-hardlinked to the deployment checkout.
 
 ### Added — `--seed`/`--node`: per-machine identity seeding (2026-12-21)
 
