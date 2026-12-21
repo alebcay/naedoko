@@ -131,6 +131,12 @@ func (w *xfsWalker) loadMeta() error {
 		if uint64(agf.Seqno) != ag || uint64(agf.Length) != agLen {
 			return fmt.Errorf("ag %d: agf seqno/length = %d/%d", ag, agf.Seqno, agf.Length)
 		}
+		// agf_btreeblks counts the rmapbt and refcountbt blocks.
+		// Both features are off, so it must be zero. mkfs.xfs writes
+		// zero; a nonzero value fails xfs_repair accounting.
+		if w.sb.FeaturesROCompat&(xfsFeatRORmapbt|xfsFeatROReflink) == 0 && agf.Btreeblks != 0 {
+			return fmt.Errorf("ag %d: agf_btreeblks = %d, want 0 (rmapbt and refcountbt are off)", ag, agf.Btreeblks)
+		}
 		agi, err := decodeXFSAGI(w.image[base+1024 : base+1536])
 		if err != nil {
 			return fmt.Errorf("ag %d: %w", ag, err)

@@ -58,7 +58,10 @@ func buildSuperBlock(uuid [16]byte, dblocks, agblocks uint64, icount, ifree, fdb
 		FeaturesCompat: 0, FeaturesROCompat: 0, FeaturesIncompat: 0x1, FeaturesLogIncompat: 0,
 		SpinoAlign: 0, // only valid with XFS_SB_FEAT_INCOMPAT_SPINODES
 		LSN:        0,
-		MetaUUID:   uuid,
+		// sb_meta_uuid stays zero: the META_UUID feature bit is off,
+		// so the kernel and repair take the metadata UUID from
+		// sb_uuid. mkfs.xfs writes zero here; xfs_repair zeroes any
+		// nonzero value as unused bytes.
 	}
 	return sb.encode(), nil
 }
@@ -352,7 +355,9 @@ func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks 
 		Magicnum: xfsAGFmagic, Versionnum: 1, Seqno: 0, Length: uint32(dblocks),
 		BnoRoot: 1, CntRoot: 2, RmapRoot: xfsNullAgBlock,
 		BnoLevel: 1, CntLevel: 1, RmapLevel: 0,
-		Freeblks: uint32(fdblocks), Longest: uint32(longest), Btreeblks: 2,
+		// agf_btreeblks counts the rmapbt and refcountbt blocks.
+		// Both features are off, so it stays zero (mkfs.xfs writes 0).
+		Freeblks: uint32(fdblocks), Longest: uint32(longest), Btreeblks: 0,
 		UUID:         uuid,
 		RefCountRoot: xfsNullAgBlock,
 	}

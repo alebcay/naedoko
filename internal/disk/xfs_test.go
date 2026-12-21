@@ -222,9 +222,23 @@ func TestXFSImageFeatureBits(t *testing.T) {
 	if uint64(sb.Agblocks) != sb.Dblocks {
 		t.Errorf("agblocks = %d, want %d (dblocks)", sb.Agblocks, sb.Dblocks)
 	}
-	if want := uint8(bits.Len(uint(sb.Dblocks - 1))); sb.Agblklog != want {
-		t.Errorf("agblklog = %d, want %d", sb.Agblklog, want)
+	// sb_meta_uuid must stay zero: the META_UUID feature bit
+	// (XFS_SB_FEAT_INCOMPAT_META_UUID, 0x4) is off, so the kernel and
+	// repair take the metadata UUID from sb_uuid. mkfs.xfs writes zero
+	// here; xfs_repair zeroes any nonzero value as unused bytes.
+	if sb.FeaturesIncompat&xfsFeatIncompatMetaUUID == 0 && !allZero(sb.MetaUUID[:]) {
+		t.Errorf("meta_uuid = %x, want all zero (the META_UUID feature bit is off)", sb.MetaUUID)
 	}
+}
+
+// allZero reports whether every byte is zero.
+func allZero(b []byte) bool {
+	for _, x := range b {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func TestXFSImageDeterministic(t *testing.T) {

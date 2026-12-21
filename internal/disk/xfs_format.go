@@ -77,6 +77,14 @@ const (
 	xfsFtDir     = 2
 	xfsFtSymlink = 7
 
+	// Superblock feature bits. META_UUID moves the metadata UUID into
+	// sb_meta_uuid; without it, sb_meta_uuid is unused and must stay
+	// zero. Rmapbt and reflink live in features_ro_compat and decide
+	// whether agf_btreeblks counts any blocks.
+	xfsFeatIncompatMetaUUID = 0x4
+	xfsFeatRORmapbt         = 0x2
+	xfsFeatROReflink        = 0x4
+
 	xfsNullAgBlock = 0xffffffff
 	xfsNullIno     = 0xffffffffffffffff
 
