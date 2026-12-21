@@ -238,6 +238,21 @@ func (w *xfsWalker) loadInodes() error {
 			if agbno+8 > agLen {
 				return fmt.Errorf("ag %d: inode chunk block %d out of range", ag, agbno)
 			}
+			// The internal log must not overlap the inode chunk: the
+			// kernel formats the log at the first mount, and an overlap
+			// destroys the inodes. XFS numbers the log as a filesystem
+			// block; decode it against the superblock's own numbers,
+			// like the kernel.
+			if w.sb.Logstart != 0 {
+				agblkLog := uint64(w.sb.Agblklog)
+				chunkStart := ag<<agblkLog | agbno
+				chunkEnd := chunkStart + 8
+				logStart := w.sb.Logstart
+				logEnd := logStart + uint64(w.sb.Logblocks)
+				if chunkStart < logEnd && logStart < chunkEnd {
+					return fmt.Errorf("ag %d: inode chunk block %d overlaps the internal log (fsb %d..%d)", ag, agbno, logStart, logEnd)
+				}
+			}
 			// inobt record check happens in the btree leaf after this loop
 			for slot := uint64(0); slot < xfsInodesPerChunk; slot++ {
 				off := base + int64(agbno)*xfsBlockSize + int64(slot)*xfsInodeSize

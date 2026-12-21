@@ -644,6 +644,48 @@ func TestXFSImageTooSmallForInternalLog(t *testing.T) {
 	}
 }
 
+// TestXFSImageRejectsChunkLogOverlap: the inode chunks must end before
+// the internal log starts. At 1044 blocks the log starts at block 20
+// and one inode chunk ends at block 24. An empty root directory is
+// shortform, so the old layout needed no data allocation, wrote the
+// chunk inside the log region, and the kernel formatted the log over
+// the inodes. The build must reject that geometry.
+func TestXFSImageRejectsChunkLogOverlap(t *testing.T) {
+	files := map[string]*FileEntry{
+		"/": {IsDir: true, Mode: 0o755, UID: 0, GID: 0},
+	}
+	_, err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), files, 1044*4096, xfsTestUUID, nil)
+	if err == nil {
+		t.Fatal("1044-block geometry accepted; want a clear geometry error")
+	}
+	if !strings.Contains(err.Error(), "inode") || !strings.Contains(err.Error(), "log") {
+		t.Errorf("error = %q; want it to name the inode chunks and the log", err)
+	}
+}
+
+// TestXFSImageRejectsLogOverInodeChunks: the verifier must reject an
+// image whose internal log overlaps an inode chunk, so a writer
+// regression cannot ship silently.
+func TestXFSImageRejectsLogOverInodeChunks(t *testing.T) {
+	img := buildXFS(t, xfsBasicFiles(), 5*1024*1024, nil)
+	if err := VerifyXFSImage(img); err != nil {
+		t.Fatalf("baseline image failed verification: %v", err)
+	}
+	sb, err := decodeXFSSuperBlock(img[:512])
+	if err != nil {
+		t.Fatalf("decode SB: %v", err)
+	}
+	sb.Logstart = 16 // the first inode chunk
+	copy(img[:512], sb.encode())
+	err = VerifyXFSImage(img)
+	if err == nil {
+		t.Fatal("verifier accepted an image whose log overlaps the inode chunks")
+	}
+	if !strings.Contains(err.Error(), "overlaps the internal log") {
+		t.Errorf("error = %q; want it to name the log overlap", err)
+	}
+}
+
 // TestPackDirDataBlocksRejectsOversizeEntry unit-tests the block-fit guard
 // that keeps a single directory entry from being silently truncated by
 // copy() when it cannot fit one 4096-byte data block.

@@ -53,6 +53,9 @@ func newXFSAllocator(dblocks uint64, chunkEnd uint64) (*xfsAllocator, error) {
 	}
 	// The signed check above guarantees logRel >= 16.
 	logRel := uint64(xfsLogStartRel(dblocks))
+	if chunkEnd > logRel {
+		return nil, fmt.Errorf("xfs image too small: %d blocks (%d bytes); the inode chunks end at block %d, past the %d-block internal log at block %d", dblocks, dblocks*xfsBlockSize, chunkEnd, xfsLogBlocks, logRel)
+	}
 	a := &xfsAllocator{dblocks: dblocks, next: chunkEnd, limit: logRel}
 	// The AG metadata, the inode chunks and the log are not free space.
 	a.used = [][2]uint64{{0, chunkEnd}, {logRel, dblocks}}
