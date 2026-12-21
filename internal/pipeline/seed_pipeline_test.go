@@ -24,10 +24,10 @@ func TestRunOfflineBootableSeeded(t *testing.T) {
 		return [][2][]byte{{[]byte("security.selinux"), []byte(s + "\x00")}}
 	}
 	img.Files = append(img.Files, imagefixtures.SyntheticFile{
-		Path:     "/usr/etc/rancher/k3s/config.yaml",
-		Content:  []byte("write-kubeconfig-mode: \"0600\"\nselinux: true\n"),
-		Mode:     0o644,
-		Xattrs:   asselinux("system_u:object_r:etc_t:s0"),
+		Path:    "/usr/etc/rancher/k3s/config.yaml",
+		Content: []byte("write-kubeconfig-mode: \"0600\"\nselinux: true\n"),
+		Mode:    0o644,
+		Xattrs:  asselinux("system_u:object_r:etc_t:s0"),
 	})
 	layer := imagefixtures.BuildLayer(t, img)
 

@@ -91,7 +91,7 @@ func BuildTree(image []byte, resolve ObjectResolver, prefix string) (*stage.Tree
 			}
 		}
 	}
-	if err := walkDir(image, sb, fsys, ".", uint64(sb.rootNID), tree, resolve, prefix, map[uint64]bool{}, 0); err != nil {
+	if err := walkDir(image, sb, fsys, ".", uint64(sb.rootNID), tree, resolve, prefix, map[uint64]bool{}, 0, &walkBudget{limit: maxWalkEntries}); err != nil {
 		return nil, err
 	}
 
@@ -169,13 +169,41 @@ func modeFromFileMode(fm fs.FileMode) uint32 {
 // the cycle guard in walkDir.
 const maxWalkDepth = 512
 
+// maxWalkEntries bounds the total work of a deployment walk: every
+// visited directory and every read dirent counts as one entry. A
+// hostile artifact can chain diamond-shaped DAGs — two dirents per
+// level, both pointing at the next level — so the number of walked
+// paths doubles with every level and grows past every bound on time
+// and memory, while the artifact stays a few kilobytes. A real
+// deployment carries a few hundred thousand entries; the cap sits far
+// above that. A variable so tests can exercise the capped path without
+// walking a huge tree.
+var maxWalkEntries int64 = 1 << 20
+
+// walkBudget counts the entries that a walk consumed. charge fails the
+// walk when the count passes the limit.
+type walkBudget struct {
+	limit int64
+	used  int64
+}
+
+func (b *walkBudget) charge(n int64) error {
+	b.used += n
+	if b.used > b.limit {
+		return fmt.Errorf("walk budget of %d entries exceeded", b.limit)
+	}
+	return nil
+}
+
 // walkDir recursively adds the EROFS directory at dirPath (a
 // filesystem-relative path, "." for the root) to the tree. dirNID is
 // the directory's inode; ancestors holds the inode numbers on the path
 // from the root, so a dirent that leads back to an ancestor fails fast
 // instead of recursing forever (a hostile artifact can contain such
-// cycles — nothing else in the EROFS reader rejects them).
-func walkDir(image []byte, sb *superblockInfo, fsys *erofs.FileSystem, dirPath string, dirNID uint64, tree *stage.Tree, resolve ObjectResolver, prefix string, ancestors map[uint64]bool, depth int) error {
+// cycles — nothing else in the EROFS reader rejects them). budget
+// bounds the total walked entries, so a hostile artifact cannot chain
+// diamond-shaped DAGs into exponential work.
+func walkDir(image []byte, sb *superblockInfo, fsys *erofs.FileSystem, dirPath string, dirNID uint64, tree *stage.Tree, resolve ObjectResolver, prefix string, ancestors map[uint64]bool, depth int, budget *walkBudget) error {
 	if depth > maxWalkDepth {
 		return fmt.Errorf("composefs: directory nesting deeper than %d levels at %q", maxWalkDepth, dirPath)
 	}
@@ -185,6 +213,9 @@ func walkDir(image []byte, sb *superblockInfo, fsys *erofs.FileSystem, dirPath s
 	entries, err := fsys.ReadDir(dirPath)
 	if err != nil {
 		return fmt.Errorf("read dir %s: %w", dirPath, err)
+	}
+	if err := budget.charge(int64(len(entries)) + 1); err != nil {
+		return fmt.Errorf("composefs: %w (directory %q)", err, dirPath)
 	}
 	ancestors[dirNID] = true
 	defer delete(ancestors, dirNID)
@@ -216,7 +247,7 @@ func walkDir(image []byte, sb *superblockInfo, fsys *erofs.FileSystem, dirPath s
 			if err := tree.AddDirectory(sp, mode, int(sys.UID), int(sys.GID), withoutComposefsXattrs(xattrs)); err != nil {
 				return fmt.Errorf("mkdir %s: %w", sp, err)
 			}
-			if err := walkDir(image, sb, fsys, p, sys.Inode, tree, resolve, prefix, ancestors, depth+1); err != nil {
+			if err := walkDir(image, sb, fsys, p, sys.Inode, tree, resolve, prefix, ancestors, depth+1, budget); err != nil {
 				return err
 			}
 

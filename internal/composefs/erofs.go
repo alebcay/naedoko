@@ -82,8 +82,9 @@ func Parse(img []byte) (map[string]*Node, error) {
 		return nil, fmt.Errorf("erofs blocks_lo %d does not match image size %d", sb.blocksLo, len(img))
 	}
 	nodes := map[string]*Node{}
-	// The root directory's ".." is the root itself.
-	if err := parseWalk(img, sb, "/", uint64(sb.rootNID), uint64(sb.rootNID), nodes); err != nil {
+	// The root directory's ".." is the root itself. The budget bounds
+	// the walk: see walkDir.
+	if err := parseWalk(img, sb, "/", uint64(sb.rootNID), uint64(sb.rootNID), nodes, 0, &walkBudget{limit: maxWalkEntries}); err != nil {
 		return nil, err
 	}
 	if uint64(len(nodes)) != sb.inos {
@@ -160,7 +161,25 @@ func modeToFT(mode uint16) uint8 {
 	return 0
 }
 
-func parseWalk(img []byte, sb *superblockInfo, path string, nid uint64, parentNID uint64, nodes map[string]*Node) error {
+// parseWalk walks one inode and all of its children, recording every
+// node under its absolute path. parentNID backs the ".." validation.
+//
+// depth caps the recursion: the bytewise dirent order guarantees that
+// "." and ".." are read before any child, and the ".." check therefore
+// rejects a non-root cycle at its first step — but a hostile artifact
+// can still build simple paths that span every inode of a 1 GiB image
+// (tens of millions of levels), which would exhaust the goroutine
+// stack. A root dirent that loops to the root passes every ".." check
+// (the root's ".." is the root), so the cap must stop that too. budget
+// bounds the total walked entries, so diamond-shaped DAGs cannot turn
+// a small artifact into exponential work.
+func parseWalk(img []byte, sb *superblockInfo, path string, nid uint64, parentNID uint64, nodes map[string]*Node, depth int, budget *walkBudget) error {
+	if depth > maxWalkDepth {
+		return fmt.Errorf("erofs: directory nesting deeper than %d levels at %q", maxWalkDepth, path)
+	}
+	if err := budget.charge(1); err != nil {
+		return fmt.Errorf("erofs: %w (inode %d at %q)", err, nid, path)
+	}
 	u16 := func(off uint64) uint16 { return uint16(img[off]) | uint16(img[off+1])<<8 }
 	u32 := func(off uint64) uint32 {
 		return uint32(img[off]) | uint32(img[off+1])<<8 | uint32(img[off+2])<<16 | uint32(img[off+3])<<24
@@ -253,6 +272,9 @@ func parseWalk(img []byte, sb *superblockInfo, path string, nid uint64, parentNI
 			if err != nil {
 				return err
 			}
+			if err := budget.charge(int64(len(entries))); err != nil {
+				return fmt.Errorf("erofs: %w (directory %q)", err, path)
+			}
 			for _, e := range entries {
 				switch e.name {
 				case ".":
@@ -267,7 +289,7 @@ func parseWalk(img []byte, sb *superblockInfo, path string, nid uint64, parentNI
 					}
 				default:
 					child := joinEROFSPath(path, e.name)
-					if err := parseWalk(img, sb, child, e.nid, nid, nodes); err != nil {
+					if err := parseWalk(img, sb, child, e.nid, nid, nodes, depth+1, budget); err != nil {
 						return err
 					}
 					if got, want := modeToFT(nodes[child].Mode), e.ftype; got != want {

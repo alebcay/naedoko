@@ -70,6 +70,24 @@ func hasControlChar(s string) bool {
 	return false
 }
 
+// validInterfaceName applies the kernel's own rules for a network device
+// name (dev_valid_name): one to fifteen bytes, with no '/', ':', space or
+// control character, and not "." or "..". The value lands in the
+// NetworkManager keyfile and in flannel-iface, and both need a real
+// device name. A longer value cannot name a device that Linux creates.
+func validInterfaceName(s string) bool {
+	if s == "" || s == "." || s == ".." || len(s) >= 16 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '/' || c == ':' || c <= 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // Load reads and validates a node table.
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
@@ -115,6 +133,22 @@ func (c *Config) validate() error {
 		}
 		if strings.TrimSpace(n.Interface) == "" {
 			return fmt.Errorf("node %s: interface is required", name)
+		}
+		if !validInterfaceName(n.Interface) {
+			return fmt.Errorf("node %s: interface %q is not a valid device name (one to fifteen bytes, without '/', ':', space or control characters)", name, n.Interface)
+		}
+		if n.Gateway != "" && net.ParseIP(n.Gateway) == nil {
+			return fmt.Errorf("node %s: gateway %q is not an IP address", name, n.Gateway)
+		}
+		for _, d := range n.DNSServers {
+			if net.ParseIP(d) == nil {
+				return fmt.Errorf("node %s: dns_servers entry %q is not an IP address", name, d)
+			}
+		}
+		for _, s := range n.TLSSan {
+			if hasControlChar(s) {
+				return fmt.Errorf("node %s: tls_san %q holds a control character", name, s)
+			}
 		}
 		if n.IP != "" {
 			if _, _, err := net.ParseCIDR(n.IP); err != nil {

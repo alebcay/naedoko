@@ -127,6 +127,47 @@ machine_id = "NotHex"`, 1),
 extra_env = ["K3S_TOKEN=evil\nK3S_URL=x"]`, 1),
 			"extra_env",
 		},
+		{
+			"interface with a newline",
+			strings.Replace(validTable, `interface = "enp1s0"`, `interface = "enp1s0\n[ipv4]\nmethod=disabled"`, 1),
+			"interface",
+		},
+		{
+			"interface with a colon",
+			strings.Replace(validTable, `interface = "enp1s0"`, `interface = "en:p1s0"`, 1),
+			"interface",
+		},
+		{
+			"interface too long",
+			strings.Replace(validTable, `interface = "enp1s0"`, `interface = "0123456789abcdef"`, 1),
+			"interface",
+		},
+		{
+			"gateway not an address",
+			strings.Replace(validTable, `gateway = "192.168.1.1"`, `gateway = "gateway.example"`, 1),
+			"gateway",
+		},
+		{
+			"gateway with a newline",
+			strings.Replace(validTable, `gateway = "192.168.1.1"`, `gateway = "192.168.1.1\n[ipv4]\nmethod=disabled"`, 1),
+			"gateway",
+		},
+		{
+			"bad dns server",
+			strings.Replace(validTable, `dns_servers = ["192.168.1.1"]`, `dns_servers = ["192.168.1.1", "not-a-server"]`, 1),
+			"dns_servers",
+		},
+		{
+			"dns server with a newline",
+			strings.Replace(validTable, `dns_servers = ["192.168.1.1"]`, `dns_servers = ["192.168.1.1\n[ipv4]\nmethod=disabled"]`, 1),
+			"dns_servers",
+		},
+		{
+			"tls_san with a control character",
+			strings.Replace(validTable, `dns_servers = ["192.168.1.1"]`, `dns_servers = ["192.168.1.1"]
+tls_san = ["hci-01\nmethod=disabled"]`, 1),
+			"tls_san",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
