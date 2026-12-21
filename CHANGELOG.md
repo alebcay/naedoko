@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+### Fixed — second review pass: node-table validation, composefs walk budgets, boot-time scripts (2026-12-21)
+
+A follow-up review of the same branch found six smaller defects. Every
+Go fix ships with a regression test that fails on the previous code.
+
+- The node table checked the token and `extra_env` for control
+  characters, but wrote `interface`, `gateway` and `dns_servers`
+  verbatim into the NetworkManager keyfile. A newline in any of them
+  injected a second keyfile line into a root-owned profile that
+  `provision-machine-identity` applies at each boot. `validate()` now
+  applies the kernel's own device-name rules to `interface` (one to
+  fifteen bytes, without '/', ':' or whitespace) and requires a plain
+  IP address for `gateway` and every `dns_servers` entry. `tls_san`
+  entries reject control characters, like the token does.
+- The composefs walk rejected dirent cycles and capped the depth, but a
+  hostile `.cfs` artifact could still chain diamond-shaped DAGs: two
+  dirents per level, both pointing at the next level, so the number of
+  walked paths doubles with every level. A few kilobytes of artifact
+  then cost unbounded time and memory. `walkDir` and `parseWalk` now
+  share a walk budget (`maxWalkEntries`, 2^20 entries). Legal sharing
+  stays untouched: a three-level diamond chain walks and parses inside
+  a 64-entry test budget.
+- `parseWalk` (the `Validate`/`Parse` path) had no depth cap and no
+  budget. A root dirent that loops back at the root passes the "."
+  and ".." checks at every level and recursed until the goroutine
+  stack was exhausted. It now shares `maxWalkDepth` and the walk
+  budget with `walkDir`. This closes the `parseWalk` item of the
+  "Known deferred" list in the review section below.
+- `provision-machine-identity` created the NM connections directory
+  with mode 0755, and re-chmod an existing one. The distribution
+  ships the directory 0700: profiles hold credentials, and a wider
+  mode lets every local user read the profile names. The mode is now
+  0700.
+- `ucore-grow-rootfs` left the growpart output file in `/tmp` at each
+  boot. An EXIT trap now removes it on every exit path.
+- The Containerfile now states the trust decision behind the etcd
+  ports: the default firewalld zone holds every interface, so 2379/tcp
+  and 2380/tcp stay open on all of them. Run the servers on a network
+  where that is acceptable, or tighten the rules per site.
+
 ### Fixed — the built system repository is `mode=bare` (2026-12-21)
 
 The container-embedded repositories use `mode=bare-split-xattrs`. The
