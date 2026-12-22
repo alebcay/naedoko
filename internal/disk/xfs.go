@@ -81,7 +81,6 @@ type xfsPlanEntry struct {
 	xattrs     map[string][]byte
 	data       []byte
 	linkTarget string
-	size       uint64
 
 	ino      uint64
 	hlGroup  int // -1 when not hardlinked
@@ -92,10 +91,6 @@ type xfsPlanEntry struct {
 	format    uint8
 	localData []byte // format=LOCAL payload (symlink target, SF dir)
 	extents   []xfsExtent
-	dataStart uint64   // absolute block of the entry's first data block (dirs)
-	ndata     int      // dir data blocks
-	nodeFmt   bool     // dir in NODE format
-	leaf1     bool     // dir in LEAF1 format
 	dirBlocks [][]byte // realized 4 KiB blocks (dirs), in extent order
 	nblocks   uint64   // di_nblocks
 	fileSize  uint64   // di_size
@@ -110,8 +105,6 @@ type xfsPlan struct {
 	root         *xfsPlanEntry
 	alloc        *xfsAllocator
 	chunksNeeded uint64
-	dblocks      uint64
-	agblocks     uint64
 }
 
 func planXFSTree(files map[string]*FileEntry, hardlinks [][]string) (*xfsPlan, error) {
@@ -142,11 +135,9 @@ func planXFSTree(files map[string]*FileEntry, hardlinks [][]string) (*xfsPlan, e
 		case pe.isDir:
 		case pe.isSy:
 			pe.linkTarget = e.SymlinkTarget
-			pe.size = uint64(len(e.SymlinkTarget))
 		default:
 			pe.isFile = true
 			pe.data = e.Data
-			pe.size = uint64(len(e.Data))
 		}
 		p.entries = append(p.entries, pe)
 	}

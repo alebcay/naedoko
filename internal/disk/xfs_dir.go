@@ -224,18 +224,6 @@ func encodeDirDataUnused(offset, length int) []byte {
 	return b
 }
 
-func hashSortedEntries(entries []xfsDirEntry) []xfsDirEntry {
-	out := append([]xfsDirEntry(nil), entries...)
-	sort.SliceStable(out, func(i, j int) bool {
-		hi, hj := xfsDirHash(out[i].Name), xfsDirHash(out[j].Name)
-		if hi == hj {
-			return out[i].Name < out[j].Name
-		}
-		return hi < hj
-	})
-	return out
-}
-
 // dirDataBlock is a packed XDD3 data block.
 type dirDataBlock struct {
 	data     []byte // 4 KiB, CRC finalized

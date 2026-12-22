@@ -89,13 +89,7 @@ func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks 
 	nlinkOf := func(e *xfsPlanEntry) uint32 {
 		switch {
 		case e.isDir:
-			n := uint32(2)
-			for _, c := range plan.children[e.rel] {
-				if c.isDir {
-					n++
-				}
-			}
-			return n
+			return plan.dirNlink(e)
 		case e.hlGroup >= 0:
 			return uint32(len(plan.hlGroups[e.hlGroup]))
 		default:
@@ -139,9 +133,6 @@ func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks 
 			}
 		}
 	}
-	// rbmino/rsumino have no blocks (size 0).
-	_, _ = rbmino, rsumino
-
 	// --- write directory blocks ---
 	for _, e := range plan.entries {
 		if !e.isDir || len(e.dirBlocks) == 0 {

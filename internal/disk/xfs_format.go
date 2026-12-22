@@ -71,7 +71,6 @@ const (
 
 	xfsFmtLocal   = 1
 	xfsFmtExtents = 2
-	xfsFmtBTree   = 3
 
 	xfsFtRegFile = 1
 	xfsFtDir     = 2
@@ -86,7 +85,6 @@ const (
 	xfsFeatROReflink        = 0x4
 
 	xfsNullAgBlock = 0xffffffff
-	xfsNullIno     = 0xffffffffffffffff
 
 	// xfsDirNodeDBlock is the dblock (in filesystem blocks) at which a
 	// node-format directory's btree root lives, and xfsDirFreeDBlock is

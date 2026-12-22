@@ -35,7 +35,6 @@ const (
 	xfsInodeSize      = 512
 	xfsDataForkOffset = xfsInodeCoreSize
 
-	xfsAttrLocal  = 1 << 0
 	xfsAttrRoot   = 1 << 1
 	xfsAttrSecure = 1 << 2
 	xfsAttrParent = 1 << 3
@@ -385,4 +384,3 @@ func attrFullName(a xfsAttr) (string, error) {
 
 // extent data fork capacity, in extents, for a 512-byte inode with no
 // attr fork.
-const xfsDataForkExtentCapacity = (xfsInodeSize - xfsDataForkOffset) / 16

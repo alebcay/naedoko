@@ -109,15 +109,6 @@ func (a *xfsAllocator) freeExtents() [][2]uint64 {
 	return merged
 }
 
-// freeBlocksTotal sums all free extents.
-func (a *xfsAllocator) freeBlocksTotal() uint64 {
-	var n uint64
-	for _, r := range a.freeExtents() {
-		n += r[1] - r[0]
-	}
-	return n
-}
-
 func (p *xfsPlan) assignParentLinks() {
 	for _, e := range p.entries {
 		if e.rel == "" {
@@ -282,8 +273,6 @@ func (p *xfsPlan) layout(dblocks, agblocks uint64, uuid [16]byte, cnt *xfsCounte
 	}
 	p.alloc = a
 	p.chunksNeeded = chunksNeeded
-	p.dblocks = dblocks
-	p.agblocks = agblocks
 	return nil
 }
 
@@ -316,12 +305,12 @@ func (p *xfsPlan) layoutDir(e *xfsPlanEntry, a *xfsAllocator, uuid [16]byte, cnt
 	}
 
 	// BLOCK format.
-	if blockBytes, err := encodeDirBlockFormat(fullEntries, e.ino, uuid, 0); err == nil {
+	if _, err := encodeDirBlockFormat(fullEntries, e.ino, uuid, 0); err == nil {
 		abs, err := a.alloc(1)
 		if err != nil {
 			return err
 		}
-		blockBytes, err = encodeDirBlockFormat(fullEntries, e.ino, uuid, abs)
+		blockBytes, err := encodeDirBlockFormat(fullEntries, e.ino, uuid, abs)
 		if err != nil {
 			return err
 		}
