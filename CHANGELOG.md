@@ -6,22 +6,46 @@
 
 - The tool pre-stages the ostree-rs-ext object-set commit for every
   chunk layer it stages, with the layer's `ostree/container/blob/`
-  ref. A bootc upgrade or switch now skips the chunks it already
-  holds instead of re-downloading them: a live switch from
-  fedora-bootc:45 to :46 fetched 58 of 65 layers (769.5 MB) where it
-  previously fetched all 65 (1.0 GB); a same-tag daily update shares
-  far more. The commit shape matches `Importer::finish_import_object_set`
-  exactly — a flat tree of files named by their own checksum, the
-  default dirmeta, a bare commit at timestamp zero — and the merge
-  only resolves the ref.
-- Seed label resolution consults the image's `file_contexts` policy
-  (matchpathcon) between the exact-node inheritance and the parent
-  chain: anchored regexes, longest-stem priority, mode-matching
-  constraints first, last match wins. A label-less stanza on
-  fedora-bootc now boots with the policy type (`/etc/hostname` →
-  `hostname_etc_t`) instead of the blanket `etc_t`. The fallback
-  warning now fires only when neither the image tree nor the policy
-  answers.
+  ref. A bootc upgrade or switch skips the chunks it already holds
+  instead of re-downloading them: a live switch from fedora-bootc:45
+  to :46 fetched 58 of 65 layers (769.5 MB) where it previously
+  fetched all 65 (1.0 GB). A same-tag update should share more (only
+  the changed chunks differ), but that was not measured. The commit
+  shape matches `Importer::finish_import_object_set` exactly — a flat
+  tree of files named by their own checksum, the default dirmeta, a
+  bare commit at timestamp zero — and the merge only resolves the
+  ref. For docker-save inputs the layer digests this tool writes are
+  the uncompressed diff-ids; the cache hits come through bootc's
+  diff-id fallback, so an older bootc or ostree-rs-ext without that
+  fallback gets no hits and downloads everything as before.
+- Seed label resolution consults the image's SELinux policy the way
+  restorecon does: the main `file_contexts` plus `file_contexts.local`
+  and the `/var` alias substitutions (`file_contexts.subs_dist`), with
+  anchored regexes, longest-stem priority, mode-matching constraints
+  first and last-match wins. A specific rule answers between the
+  exact-node inheritance and the parent chain; the policy's genuine
+  blanket rules (pattern == stem or stem+".*" at a subtree root)
+  answer only past the chain and still count as a fallback, so the
+  warning keeps firing where the image and the policy have no specific
+  answer. Verified live: `/etc/hostname` boots with `hostname_etc_t`
+  (Fedora's `/etc/.*hostname.*` rule) and
+  `/var/roothome/.ssh/authorized_keys` boots with `ssh_home_t`
+  (through the `/var/roothome → /root` alias).
+
+### Fixed — synthesized commits and the deployment /etc (2026-12-22)
+
+- `SynthCommit` wrote the body string's start into tuple slot 4 where
+  libostree writes its end, so every synthesized commit (the repoless
+  commit, the repo-backed merge commit, and now the chunk commits) was
+  not in GVariant normal form; `ostree fsck` rejected the repository.
+  The slot now writes the end; a golden test pins the empty-commit
+  bytes against GLib's serialization. `ostree fsck` passes on built
+  disks, before and after a bootc switch, on both backends.
+- The deployment `/etc` clone no longer shares inodes with the
+  repository objects. PID 1 writes `/etc/machine-id` at boot; through
+  the shared inode the write landed in the repo object and corrupted
+  it. The build clears the ObjectHash of the `/etc` clone, matching
+  libostree's copy-on-checkout for `/etc`.
 
 ### Fixed — bootc upgrade/switch works on repo-backed disks (2026-12-22)
 
