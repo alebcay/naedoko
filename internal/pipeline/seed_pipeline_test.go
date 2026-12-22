@@ -35,12 +35,16 @@ func TestRunOfflineBootableSeeded(t *testing.T) {
 	// The policy file drives matchpathcon: it carries a realistic
 	// subtree-root catch-all plus a specific rule for the motd stanza.
 	// The specific rule resolves motd; the stanza with no rule falls
-	// back past the catch-all with a warning.
+	// back past the catch-all with a warning; the <<none>> rule
+	// excludes its subtree, so the shorter-stem rule must not label it.
 	img.Files = append(img.Files, imagefixtures.SyntheticFile{
-		Path:    "/usr/etc/selinux/targeted/contexts/files/file_contexts",
-		Content: []byte("/.*  system_u:object_r:default_t:s0\n/var/lib/ucore/motd  system_u:object_r:usr_t:s0\n"),
-		Mode:    0o644,
-		Xattrs:  asselinux("system_u:object_r:etc_t:s0"),
+		Path: "/usr/etc/selinux/targeted/contexts/files/file_contexts",
+		Content: []byte("/.*  system_u:object_r:default_t:s0\n" +
+			"/var/lib/ucore/motd  system_u:object_r:usr_t:s0\n" +
+			"/var/lib/ucore/n.*  system_u:object_r:ucore_t:s0\n" +
+			"/var/lib/ucore/none(/.*)?  <<none>>\n"),
+		Mode:   0o644,
+		Xattrs: asselinux("system_u:object_r:etc_t:s0"),
 	})
 	layer := imagefixtures.BuildLayer(t, img)
 
@@ -77,6 +81,13 @@ machine_id = "` + machineID + `"
   path = "/var/lib/ucore/other"
   mode = 0o644
   content = "other\n"
+
+  # No label under a <<none>> rule: the policy excludes the path, so
+  # the shorter-stem rule must not label it and the build warns.
+  [[machines.files]]
+  path = "/var/lib/ucore/none/x"
+  mode = 0o644
+  content = "none\n"
 `
 	manifestPath := filepath.Join(t.TempDir(), "seed.toml")
 	if err := os.WriteFile(manifestPath, []byte(manifest), 0o600); err != nil {
@@ -97,8 +108,10 @@ machine_id = "` + machineID + `"
 	if err := RunOfflineBootableFS(imgDir, out, 2, "ext4", spec, false, &warnings); err != nil {
 		t.Fatalf("RunOfflineBootableFS: %v", err)
 	}
-	if out := warnings.String(); !strings.Contains(out, "/var/lib/ucore/other") || !strings.Contains(out, "label=") {
-		t.Errorf("label warning missing from the build output (got %q): the warning must print without --verbose", out)
+	for _, warned := range []string{"/var/lib/ucore/other", "/var/lib/ucore/none/x"} {
+		if out := warnings.String(); !strings.Contains(out, warned) || !strings.Contains(out, "label=") {
+			t.Errorf("label warning for %s missing from the build output (got %q): the warning must print without --verbose", warned, out)
+		}
 	}
 	if strings.Contains(warnings.String(), "/var/lib/ucore/motd") {
 		t.Errorf("the policy-answered stanza must not warn: %q", warnings.String())
@@ -198,4 +211,11 @@ machine_id = "` + machineID + `"
 		t.Errorf("other = %q", got)
 	}
 	wantLabel(varRoot+"/lib/ucore/other", "var_t")
+
+	// The <<none>> path: the shorter-stem ucore_t rule must not label
+	// it; the parent chain's subtree-root label answers with a warning.
+	if got := readFile(varRoot + "/lib/ucore/none/x"); string(got) != "none\n" {
+		t.Errorf("none/x = %q", got)
+	}
+	wantLabel(varRoot+"/lib/ucore/none/x", "var_t")
 }

@@ -209,3 +209,40 @@ func TestResolveLabelPolicyOrder(t *testing.T) {
 		t.Errorf("default missing: got %q, fallback=%v", got, fellBack)
 	}
 }
+
+// TestResolveLabelNone: a <<none>> rule is the policy's deliberate
+// exclusion of the path. No lower-priority policy answer may label it —
+// neither a shorter-stem specific rule nor a subtree-root catch-all —
+// so the parent chain and the defaults decide, and the fallback
+// warning keeps firing.
+func TestResolveLabelNone(t *testing.T) {
+	pol := newPolicy([]byte(
+		"/var/lib/excluded(/.*)?  <<none>>\n"+
+			"/var/lib(/.*)?          system_u:object_r:var_lib_t:s0\n"), nil, nil, nil)
+
+	// A shorter-stem specific rule must not answer a <<none>> path.
+	tree := stage.New()
+	got, fellBack := resolveLabel(tree, "/var/lib/excluded/x", labelTestDeployUsrEtc, pol, false)
+	if got != "var_t" || !fellBack {
+		t.Errorf("specific rule answered a <<none>> path: got %q, fallback=%v; want var_t, true", got, fellBack)
+	}
+
+	// The image's parent chain still answers: the tree, not the
+	// policy, owns that step.
+	tree = stage.New()
+	addLabeledDir(t, tree, StaterootVar+"/lib/excluded", "excl_t")
+	got, fellBack = resolveLabel(tree, "/var/lib/excluded/x", labelTestDeployUsrEtc, pol, false)
+	if got != "excl_t" || fellBack {
+		t.Errorf("parent chain lost to <<none>>: got %q, fallback=%v; want excl_t, false", got, fellBack)
+	}
+
+	// The catch-alls are the policy's own lower-priority answers; a
+	// <<none>> path must not take a blanket label from them either.
+	polCatch := newPolicy([]byte(
+		"/var/lib/excluded(/.*)?  <<none>>\n"+
+			"/var/.*                 system_u:object_r:blank_t:s0\n"), nil, nil, nil)
+	got, fellBack = resolveLabel(stage.New(), "/var/lib/excluded/x", labelTestDeployUsrEtc, polCatch, false)
+	if got != "var_t" || !fellBack {
+		t.Errorf("catch-all answered a <<none>> path: got %q, fallback=%v; want var_t, true", got, fellBack)
+	}
+}

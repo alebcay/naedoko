@@ -18,7 +18,10 @@ const fcRealistic = `# comment
 /var/lib/ucore(/.*)?    system_u:object_r:ucore_var_lib_t:s0
 /var/lib/data           -d system_u:object_r:data_dir_t:s0
 /var/lib/data           system_u:object_r:data_file_t:s0
+/var/lib/excluded(/.*)? <<none>>
 /var/log/pipe           -p system_u:object_r:pipe_t:s0
+/etc/tie                system_u:object_r:literal_t:s0
+/etc/tie.*              system_u:object_r:regex_t:s0
 `
 
 func loadRealistic(t *testing.T, local, subs string) *policy {
@@ -28,8 +31,8 @@ func loadRealistic(t *testing.T, local, subs string) *policy {
 
 func TestParseFileContexts(t *testing.T) {
 	p := loadRealistic(t, "", "")
-	if len(p.entries) != 11 {
-		t.Fatalf("entries = %d, want 11 (comment and blank skipped)", len(p.entries))
+	if len(p.entries) != 14 {
+		t.Fatalf("entries = %d, want 14 (comment and blank skipped)", len(p.entries))
 	}
 	byType := map[string]bool{}
 	for _, e := range p.entries {
@@ -68,6 +71,13 @@ func TestMatchRealistic(t *testing.T) {
 		{"/etc/hosts2", false, "etc_t", false},
 		// The .* tails match any suffix: hostname2 keys hostname_etc_t.
 		{"/etc/hostname2", false, "hostname_etc_t", true},
+		// A literal spec beats a later regex at the same stem.
+		{"/etc/tie", false, "literal_t", true},
+		{"/etc/tie2", false, "regex_t", true},
+		// <<none>> wins the contest with an empty type: the policy
+		// deliberately excludes the path.
+		{"/var/lib/excluded", true, "", true},
+		{"/var/lib/excluded/x", false, "", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.path, func(t *testing.T) {
@@ -111,6 +121,25 @@ func TestMatchMLSLevels(t *testing.T) {
 	p := newPolicy([]byte("/etc/mls system_u:object_r:mls_t:s0:c0.c255\n"), nil, nil, nil)
 	if got, _ := p.match("/etc/mls", false); got != "mls_t" {
 		t.Errorf("MLS lookup = %q, want mls_t", got)
+	}
+}
+
+// TestMatchLiteralBeatsRegexAtEqualStem: libsemanage sorts literal
+// specs after regexes at equal stems, and the last match wins, so the
+// literal answers the exact path whatever the file order says.
+func TestMatchLiteralBeatsRegexAtEqualStem(t *testing.T) {
+	orders := []string{
+		"/etc/tie    system_u:object_r:literal_t:s0\n/etc/tie.*  system_u:object_r:regex_t:s0\n",
+		"/etc/tie.*  system_u:object_r:regex_t:s0\n/etc/tie    system_u:object_r:literal_t:s0\n",
+	}
+	for _, fc := range orders {
+		p := newPolicy([]byte(fc), nil, nil, nil)
+		if got, _ := p.match("/etc/tie", false); got != "literal_t" {
+			t.Errorf("file order %q: match(/etc/tie) = %q, want literal_t", fc, got)
+		}
+		if got, _ := p.match("/etc/tie2", false); got != "regex_t" {
+			t.Errorf("file order %q: match(/etc/tie2) = %q, want regex_t", fc, got)
+		}
 	}
 }
 

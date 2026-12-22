@@ -21,11 +21,12 @@ import (
 type fcEntry struct {
 	re       *regexp.Regexp // the anchored pattern
 	stem     string         // the literal prefix before the first metacharacter
-	typ      string         // the SELinux type
+	typ      string         // the SELinux type; "" marks a <<none>> rule
 	dirOnly  bool           // -d: directories only
 	fileOnly bool           // --: regular files only
 	never    bool           // -b -c -p -l -s: this tool looks up files and directories only
 	catchAll bool           // the stem is only a subtree root: /, /etc, /var
+	literal  bool           // the pattern carries no metacharacter at all
 	order    int            // the line order; the last match wins ties
 }
 
@@ -121,9 +122,16 @@ func parseFileContextsLines(data []byte, entries *[]fcEntry, startOrder int) int
 		if len(contextFields) == 0 {
 			continue
 		}
-		ctxFields := strings.Split(contextFields[len(contextFields)-1], ":")
-		if len(ctxFields) < 3 || ctxFields[2] == "" {
-			continue
+		// A <<none>> context is the rule's deliberate exclusion of the
+		// path: the entry stays (a shorter-stem rule must not answer
+		// what it covers) with an empty type.
+		typ := ""
+		if last := contextFields[len(contextFields)-1]; last != "<<none>>" {
+			ctxFields := strings.Split(last, ":")
+			if len(ctxFields) < 3 || ctxFields[2] == "" {
+				continue
+			}
+			typ = ctxFields[2]
 		}
 		re, err := regexp.Compile("^(?:" + pattern + ")$")
 		if err != nil {
@@ -133,11 +141,12 @@ func parseFileContextsLines(data []byte, entries *[]fcEntry, startOrder int) int
 		*entries = append(*entries, fcEntry{
 			re:       re,
 			stem:     stem,
-			typ:      ctxFields[2],
+			typ:      typ,
 			dirOnly:  dirOnly,
 			fileOnly: fileOnly,
 			never:    never,
 			catchAll: ruleIsCatchAll(pattern, stem) && stemIsSubtreeRoot(stem),
+			literal:  pattern == stem,
 			order:    order,
 		})
 		order++
@@ -197,12 +206,17 @@ func (p *policy) substitute(path string) string {
 	return path
 }
 
-// match returns the SELinux type for path, or "" when no rule
-// matches. The second value reports whether a rule other than a
-// subtree-root catch-all answered (a specific answer). The selabel_file
-// rules: among matching entries the longest stem wins; a filetype
-// constraint that matches the known mode beats an unconstrained rule
-// at the same stem; ties go to the last entry in file order.
+// match returns the SELinux type for path, or "" when no rule matches
+// — or when the winning rule is <<none>>, the policy's deliberate
+// exclusion of the path; the second value is still true then, and no
+// lower-priority rule has answered. The selabel_file rules: among
+// matching entries the longest stem wins; a filetype constraint that
+// matches the known mode beats an unconstrained rule at the same
+// stem; a literal spec beats a regex spec at the same stem (libsemanage
+// sorts literals to the end and the last match wins); other ties go to
+// the last entry in file order. The second value reports whether a
+// rule other than a subtree-root catch-all answered (a specific
+// answer).
 func (p *policy) match(path string, isDir bool) (string, bool) {
 	if p == nil {
 		return "", false
@@ -241,6 +255,9 @@ func (p *policy) match(path string, isDir bool) (string, bool) {
 		}
 		if rank(matches[i]) != rank(matches[j]) {
 			return rank(matches[i]) > rank(matches[j])
+		}
+		if matches[i].literal != matches[j].literal {
+			return matches[i].literal
 		}
 		return matches[i].order > matches[j].order
 	})

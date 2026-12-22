@@ -47,9 +47,11 @@ func selinuxTypeFromXattr(v []byte) (string, bool) {
 // lookup order is: the file itself in the image tree, then a specific
 // rule of the image's SELinux policy (matchpathcon), then the parent
 // chain mapped into the image, then the policy's subtree-root
-// catch-all rules, then the defaults. The second return value reports
-// whether the type is a fallback: nothing specific answered, or only
-// the blanket label of the subtree root.
+// catch-all rules, then the defaults. A <<none>> rule that wins the
+// policy contest skips the catch-alls (the policy's own lower-priority
+// answers) and the lookup continues at the parent chain. The second
+// return value reports whether the type is a fallback: nothing
+// specific answered, or only the blanket label of the subtree root.
 //
 // The machine-id primitive owns the /var/lib/dbus subtree: the parent
 // walk stops at the subtree root, so a label on a directory outside
@@ -78,9 +80,15 @@ func resolveLabel(tree *stage.Tree, target string, deployUsrEtc string, pol *pol
 		}
 	}
 	// 2. A specific policy rule answers the way restorecon would.
-	if typ, specific := pol.match(target, isDir); specific {
+	// <<none>> is the policy's deliberate exclusion of the path: no
+	// lower-priority policy answer may label it, so the catch-alls in
+	// step 4 are skipped; the image's parent chain below still can
+	// answer, because the tree, not the policy, owns that step.
+	typ, specific := pol.match(target, isDir)
+	if specific && typ != "" {
 		return typ, false
 	}
+	policyNone := specific
 	// 3. The parent chain: the nearest labeled ancestor in the image.
 	// The exact node was step 1, so the walk starts at the parent.
 	for s := suffix; s != "" && s != floor; {
@@ -104,9 +112,12 @@ func resolveLabel(tree *stage.Tree, target string, deployUsrEtc string, pol *pol
 		return machineIDLabel, true
 	}
 	// 4. The policy's catch-all rules: a blanket label beats only the
-	// defaults, and still counts as a fallback.
-	if typ, _ := pol.match(target, isDir); typ != "" {
-		return typ, true
+	// defaults, and still counts as a fallback. A <<none>> path skips
+	// them: they are the policy's own lower-priority answers.
+	if !policyNone {
+		if typ, _ := pol.match(target, isDir); typ != "" {
+			return typ, true
+		}
 	}
 	// Nothing answered.
 	if target == "/etc" || strings.HasPrefix(target, "/etc/") {
