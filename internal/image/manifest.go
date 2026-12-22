@@ -51,7 +51,10 @@ func ParseManifest(manifestPath string) (*Manifest, error) {
 	// an absolute path or one that escapes after Join must be rejected
 	// here — belt and braces, like extractTar's containment check.
 	resolveInDir := func(p, what string) (string, error) {
-		if filepath.IsAbs(p) {
+		// filepath.IsAbs alone is not enough on Windows: "/etc/passwd"
+		// is rooted but not absolute there. Docker-save paths must be
+		// relative everywhere, so reject the slash form explicitly.
+		if filepath.IsAbs(p) || strings.HasPrefix(p, "/") {
 			return "", fmt.Errorf("unsafe %s path in manifest: %q is absolute", what, p)
 		}
 		joined := filepath.Join(dir, p)

@@ -3,6 +3,7 @@ package disk
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,6 +11,17 @@ import (
 	"github.com/alebcay/naedoko/internal/ext4"
 	"github.com/diskfs/go-diskfs/backend/file"
 )
+
+// closeBackend closes the test's backend handle so the image file is not
+// left locked on Windows (t.TempDir cleanup would otherwise fail).
+func closeBackend(t *testing.T, b interface{}) {
+	t.Helper()
+	t.Cleanup(func() {
+		if c, ok := b.(io.Closer); ok {
+			_ = c.Close()
+		}
+	})
+}
 
 // buildImage writes a bare ext4 image with the given files and returns its
 // path.
@@ -30,6 +42,7 @@ func openEXT4(t *testing.T, path string) *ext4.FileSystem {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeBackend(t, b)
 	fi, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -124,6 +137,7 @@ func TestSetXattrsPreservedAcrossChmodAndChown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeBackend(t, b)
 	fi, err := os.Stat(out)
 	if err != nil {
 		t.Fatal(err)

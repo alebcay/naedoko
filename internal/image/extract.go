@@ -474,7 +474,10 @@ func extractTar(dst string, r io.Reader) error {
 		}
 
 		name := filepath.Clean(filepath.FromSlash(hdr.Name))
-		if filepath.IsAbs(name) || name == "." || strings.HasPrefix(name, "..") {
+		// Reject the raw slash-absolute form too: on Windows,
+		// filepath.IsAbs("/x") is false and the entry would slip past
+		// the check (still confined by the join below, but malformed).
+		if name == "." || filepath.IsAbs(name) || strings.HasPrefix(name, "..") || strings.HasPrefix(hdr.Name, "/") {
 			return fmt.Errorf("unsafe path in archive: %q", hdr.Name)
 		}
 		target := filepath.Join(dst, name)

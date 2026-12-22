@@ -2,8 +2,9 @@ package disk
 
 import (
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
+	"path"
 	"sort"
 	"strings"
 
@@ -35,6 +36,13 @@ func FileEXT4Image(path string, files map[string]*FileEntry, size int64, uuidStr
 	if err != nil {
 		return 0, fmt.Errorf("create sparse image %s: %w", path, err)
 	}
+	// fs.Close flushes but does not close the backend; the handle must
+	// go too, or the image file stays locked on Windows.
+	defer func() {
+		if c, ok := b.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}()
 
 	fs, err := ext4.Create(b, size, 0, 512, &ext4.Params{UUID: &fsuuid, VolumeName: "root"})
 	if err != nil {
@@ -188,9 +196,12 @@ func FileEXT4Image(path string, files map[string]*FileEntry, size int64, uuidStr
 
 // normalizeDiskFSPath converts a filesystem path to a valid diskfs path.
 // diskfs requires paths without leading slashes (io/fs.ValidPath).
-func normalizeDiskFSPath(path string) string {
-	p := strings.TrimPrefix(path, "/")
-	p = filepath.Clean(p)
+// It uses path, not filepath: image-internal paths are always
+// slash-separated, and filepath.Clean would turn them into backslashes
+// on Windows.
+func normalizeDiskFSPath(p string) string {
+	p = strings.TrimPrefix(p, "/")
+	p = path.Clean(p)
 	if p == "." {
 		return ""
 	}
