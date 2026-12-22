@@ -7,8 +7,6 @@ package ostree
 import (
 	"bytes"
 	"compress/zlib"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 
@@ -54,16 +52,7 @@ func decompressLZMA(data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("failed to create LZMA reader: %w", err)
 	}
 
-	var buf bytes.Buffer
-	n, err := io.Copy(&buf, io.LimitReader(lzmaReader, maxMetadataBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("failed to decompress LZMA: %w", err)
-	}
-	if n > maxMetadataBytes {
-		return nil, fmt.Errorf("LZMA object expands past %d byte limit", maxMetadataBytes)
-	}
-
-	return buf.Bytes(), nil
+	return readCapped(lzmaReader, "LZMA")
 }
 
 func decompressZlib(data []byte) ([]byte, error) {
@@ -73,21 +62,18 @@ func decompressZlib(data []byte) ([]byte, error) {
 	}
 	defer r.Close()
 
+	return readCapped(r, "zlib")
+}
+
+// readCapped decompresses r fully, failing past the metadata cap.
+func readCapped(r io.Reader, what string) ([]byte, error) {
 	var buf bytes.Buffer
 	n, err := io.Copy(&buf, io.LimitReader(r, maxMetadataBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("failed to decompress zlib: %w", err)
+		return nil, fmt.Errorf("failed to decompress %s: %w", what, err)
 	}
 	if n > maxMetadataBytes {
-		return nil, fmt.Errorf("zlib object expands past %d byte limit", maxMetadataBytes)
+		return nil, fmt.Errorf("%s object expands past %d byte limit", what, maxMetadataBytes)
 	}
-
 	return buf.Bytes(), nil
-}
-
-// HashBytes returns the lowercase hex SHA-256 of data. In bare-split-xattrs
-// mode, .file object IDs are the SHA-256 of the file content.
-func HashBytes(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
 }

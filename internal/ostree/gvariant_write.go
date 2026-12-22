@@ -51,6 +51,17 @@ func gvOffsetSize(bodyLen, nOffsets int) int {
 	return 4
 }
 
+// gvAppendTable appends the offset table for elemEnds to data: one
+// offset per element, sized for the element count, ascending.
+func gvAppendTable(data []byte, elemEnds []int, n int) []byte {
+	offSize := gvOffsetSize(len(data), n)
+	var table []byte
+	for _, end := range elemEnds {
+		table = gvAppendOffset(table, end, offSize)
+	}
+	return append(data, table...)
+}
+
 // gvAppendOffset appends a little-endian framing offset of the given
 // byte width.
 func gvAppendOffset(buf []byte, v int, size int) []byte {
@@ -121,39 +132,39 @@ func gvAppendXattrsArray(buf []byte, xattrs map[string][]byte) []byte {
 		elemEnds = append(elemEnds, len(data)+len(elem))
 		data = append(data, elem...)
 	}
-	offSize := gvOffsetSize(len(data), len(elements))
-	var table []byte
-	for _, end := range elemEnds {
-		table = gvAppendOffset(table, end, offSize)
-	}
-	return append(append(buf, data...), table...)
+	return append(buf, gvAppendTable(data, elemEnds, len(elements))...)
 }
 
-// gvFileEntries builds the a(say) member of a dirtree: elements are
-// (name string, 32-byte checksum) tuples with one slot (the name end,
-// relative to the element start); the array table is ascending. The
-// entries are written in the order given.
-func gvFileEntries(files []SynthFileEntry) []byte {
-	if len(files) == 0 {
+// gvSayEntries builds an a(say) member: elements are (name string,
+// 32-byte checksum) tuples with one slot (the name end, relative to
+// the element start); the array table is ascending. The entries are
+// written in the order given.
+func gvSayEntries(names, checksums []string) []byte {
+	if len(names) == 0 {
 		return nil
 	}
-	elemEnds := make([]int, 0, len(files))
+	elemEnds := make([]int, 0, len(names))
 	var data []byte
-	for _, f := range files {
-		name := gvString(f.Name)
-		hash := checksumBytes(f.Checksum)
-		elem := append(append([]byte{}, name...), hash...)
+	for i, name := range names {
+		nb := gvString(name)
+		hash := checksumBytes(checksums[i])
+		elem := append(append([]byte{}, nb...), hash...)
 		offSize := gvOffsetSize(len(elem), 1)
-		elem = gvAppendOffset(elem, len(name), offSize)
+		elem = gvAppendOffset(elem, len(nb), offSize)
 		elemEnds = append(elemEnds, len(data)+len(elem))
 		data = append(data, elem...)
 	}
-	offSize := gvOffsetSize(len(data), len(files))
-	var table []byte
-	for _, end := range elemEnds {
-		table = gvAppendOffset(table, end, offSize)
+	return gvAppendTable(data, elemEnds, len(names))
+}
+
+// gvFileEntries builds the a(say) file member of a dirtree.
+func gvFileEntries(files []SynthFileEntry) []byte {
+	names := make([]string, len(files))
+	checksums := make([]string, len(files))
+	for i, f := range files {
+		names[i], checksums[i] = f.Name, f.Checksum
 	}
-	return append(data, table...)
+	return gvSayEntries(names, checksums)
 }
 
 // gvDirEntries builds the a(sayay) member of a dirtree. Each element
@@ -182,36 +193,18 @@ func gvDirEntries(dirs []SynthDirEntry) []byte {
 		elemEnds = append(elemEnds, len(data)+len(elem))
 		data = append(data, elem...)
 	}
-	offSize := gvOffsetSize(len(data), len(dirs))
-	var table []byte
-	for _, end := range elemEnds {
-		table = gvAppendOffset(table, end, offSize)
-	}
-	return append(data, table...)
+	return gvAppendTable(data, elemEnds, len(dirs))
 }
 
-// gvRelatedEntries builds the a(say) member of a commit.
+// gvRelatedEntries builds the a(say) related-commits member of a
+// commit.
 func gvRelatedEntries(related []SynthRelatedEntry) []byte {
-	if len(related) == 0 {
-		return nil
+	names := make([]string, len(related))
+	checksums := make([]string, len(related))
+	for i, r := range related {
+		names[i], checksums[i] = r.Key, r.Checksum
 	}
-	elemEnds := make([]int, 0, len(related))
-	var data []byte
-	for _, r := range related {
-		name := gvString(r.Key)
-		hash := checksumBytes(r.Checksum)
-		elem := append(append([]byte{}, name...), hash...)
-		offSize := gvOffsetSize(len(elem), 1)
-		elem = gvAppendOffset(elem, len(name), offSize)
-		elemEnds = append(elemEnds, len(data)+len(elem))
-		data = append(data, elem...)
-	}
-	offSize := gvOffsetSize(len(data), len(related))
-	var table []byte
-	for _, end := range elemEnds {
-		table = gvAppendOffset(table, end, offSize)
-	}
-	return append(data, table...)
+	return gvSayEntries(names, checksums)
 }
 
 // gvMetaValue serializes one a{sv} value variant: the child value
@@ -273,10 +266,5 @@ func gvMetadata(entries []SynthMetaEntry) ([]byte, error) {
 		}
 	}
 	// The table entries are the UNPADDED element ends.
-	offSize := gvOffsetSize(len(data), len(entries))
-	var table []byte
-	for _, end := range elemEnds {
-		table = gvAppendOffset(table, end, offSize)
-	}
-	return append(data, table...), nil
+	return gvAppendTable(data, elemEnds, len(entries)), nil
 }

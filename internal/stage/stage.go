@@ -112,6 +112,22 @@ func parentOf(path string) (string, bool) {
 	return path[:idx], true
 }
 
+// cloneNode copies a node's shape for re-insertion under another
+// path: the content slice is shared (the writer deduplicates by
+// ObjectHash anyway), the xattrs deep-copied.
+func cloneNode(n *Node) *Node {
+	return &Node{
+		Type:       n.Type,
+		Mode:       n.Mode,
+		UID:        n.UID,
+		GID:        n.GID,
+		Xattrs:     cloneXattrs(n.Xattrs),
+		Content:    n.Content,
+		Target:     n.Target,
+		ObjectHash: n.ObjectHash,
+	}
+}
+
 func cloneXattrs(xa map[string][]byte) map[string][]byte {
 	if len(xa) == 0 {
 		return nil
@@ -183,11 +199,9 @@ func (t *Tree) AddDirectory(path string, mode uint32, uid, gid int, xattrs map[s
 	if err := t.ensureParents(p); err != nil {
 		return err
 	}
-	parent, ok := parentOf(p)
-	if ok {
-		if n, ok := t.nodes[parent]; ok && n.Type != TypeDirectory {
-			return fmt.Errorf("parent of %s is not a directory", p)
-		}
+	parent, _ := parentOf(p)
+	if n, ok := t.nodes[parent]; ok && n.Type != TypeDirectory {
+		return fmt.Errorf("parent of %s is not a directory", p)
 	}
 	t.nodes[p] = &Node{Type: TypeDirectory, Mode: mode & 0o7777, UID: uid, GID: gid, Xattrs: cloneXattrs(xattrs)}
 	return nil
@@ -570,20 +584,8 @@ func (t *Tree) CloneSubtree(srcPrefix, dstPrefix string) error {
 			if node.Type == TypeDirectory && existing.Type == TypeDirectory {
 				continue // merge into existing directory; keep its metadata
 			}
-			if existing.Type != TypeDirectory || node.Type != TypeDirectory {
-				// Files and symlinks overwrite by replacement (copyTree parity).
-				t.nodes[dst] = &Node{
-					Type:       node.Type,
-					Mode:       node.Mode,
-					UID:        node.UID,
-					GID:        node.GID,
-					Xattrs:     cloneXattrs(node.Xattrs),
-					Content:    node.Content,
-					Target:     node.Target,
-					ObjectHash: node.ObjectHash,
-				}
-				continue
-			}
+			// Files and symlinks overwrite by replacement (copyTree parity).
+			t.nodes[dst] = cloneNode(node)
 			continue
 		}
 		dstNorm, err := Normalize(dst)
@@ -594,16 +596,7 @@ func (t *Tree) CloneSubtree(srcPrefix, dstPrefix string) error {
 		if err := t.ensureParents(dst); err != nil {
 			return err
 		}
-		t.nodes[dst] = &Node{
-			Type:       node.Type,
-			Mode:       node.Mode,
-			UID:        node.UID,
-			GID:        node.GID,
-			Xattrs:     cloneXattrs(node.Xattrs),
-			Content:    node.Content,
-			Target:     node.Target,
-			ObjectHash: node.ObjectHash,
-		}
+		t.nodes[dst] = cloneNode(node)
 	}
 	return nil
 }
@@ -678,16 +671,7 @@ func (t *Tree) Merge(other *Tree) error {
 		if err := t.ensureParents(p); err != nil {
 			return err
 		}
-		t.nodes[p] = &Node{
-			Type:       on.Type,
-			Mode:       on.Mode,
-			UID:        on.UID,
-			GID:        on.GID,
-			Xattrs:     cloneXattrs(on.Xattrs),
-			Content:    on.Content,
-			Target:     on.Target,
-			ObjectHash: on.ObjectHash,
-		}
+		t.nodes[p] = cloneNode(on)
 	}
 	return nil
 }
@@ -704,9 +688,7 @@ func (t *Tree) StripObjectHash(prefix string) error {
 	}
 	for _, p := range t.Paths() {
 		if p == prefix || strings.HasPrefix(p, prefix+"/") {
-			if n, ok := t.nodes[p]; ok {
-				n.ObjectHash = ""
-			}
+			t.nodes[p].ObjectHash = ""
 		}
 	}
 	return nil

@@ -45,16 +45,6 @@ func newObjectStore() *ObjectStore {
 	}
 }
 
-func (s *ObjectStore) File(hash string) *FileEntry { return s.Files[hash] }
-
-func (s *ObjectStore) Xattrs(hash string) *FileEntry { return s.XattrsMap[hash] }
-
-func (s *ObjectStore) DirTree(hash string) *FileEntry { return s.DirTrees[hash] }
-
-func (s *ObjectStore) DirMeta(hash string) *FileEntry { return s.DirMetas[hash] }
-
-func (s *ObjectStore) Commit(hash string) *FileEntry { return s.Commits[hash] }
-
 // objectExts are the object extensions this tool reads.
 var objectExts = map[string]bool{
 	".file":             true,
@@ -105,29 +95,23 @@ func isHex(s string) bool {
 	return true
 }
 
-// LoadObjectStore loads every layer tar in the manifest and fills the store.
-// File contents (.file objects) are loaded too — callers that only need
-// metadata should use LoadObjectStoreSkipFiles to save time and memory.
+// LoadObjectStore loads every layer tar in the manifest and fills the
+// store. File contents (.file objects) are loaded too.
 func LoadObjectStore(layerPaths []string) (*ObjectStore, error) {
-	return loadObjectStore(layerPaths, false)
+	return loadObjectStore(layerPaths)
 }
 
-// LoadObjectStoreSkipFiles loads everything except .file object contents.
-func LoadObjectStoreSkipFiles(layerPaths []string) (*ObjectStore, error) {
-	return loadObjectStore(layerPaths, true)
-}
-
-func loadObjectStore(layerPaths []string, skipFiles bool) (*ObjectStore, error) {
+func loadObjectStore(layerPaths []string) (*ObjectStore, error) {
 	store := newObjectStore()
 	for i, layerPath := range layerPaths {
-		if err := loadLayerInto(layerPath, store, skipFiles); err != nil {
+		if err := loadLayerInto(layerPath, store); err != nil {
 			return nil, fmt.Errorf("layer %d (%s): %w", i, layerPath, err)
 		}
 	}
 	return store, nil
 }
 
-func loadLayerInto(path string, obj *ObjectStore, skipFiles bool) error {
+func loadLayerInto(path string, obj *ObjectStore) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -139,21 +123,17 @@ func loadLayerInto(path string, obj *ObjectStore, skipFiles bool) error {
 	r := io.Reader(f)
 	var gz *gzip.Reader
 	var magic [2]byte
-	if n, err := io.ReadFull(f, magic[:]); err == nil && magic[0] == 0x1f && magic[1] == 0x8b {
-		_ = n
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return fmt.Errorf("seek %s: %w", path, err)
-		}
+	_, _ = io.ReadFull(f, magic[:])
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("seek %s: %w", path, err)
+	}
+	if magic[0] == 0x1f && magic[1] == 0x8b {
 		gzr, err := gzip.NewReader(f)
 		if err != nil {
 			return fmt.Errorf("open gzip layer %s: %w", path, err)
 		}
 		gz = gzr
 		r = gzr
-	} else {
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return fmt.Errorf("seek %s: %w", path, err)
-		}
 	}
 	if gz != nil {
 		defer gz.Close()
@@ -167,9 +147,6 @@ func loadLayerInto(path string, obj *ObjectStore, skipFiles bool) error {
 		}
 		if err != nil {
 			return err
-		}
-		if hdr == nil {
-			continue
 		}
 		// The repo config tells us whether objects are compressed.
 		if base := filepath.Base(hdr.Name); base == "config" {
@@ -185,12 +162,6 @@ func loadLayerInto(path string, obj *ObjectStore, skipFiles bool) error {
 		}
 		hash, ext, ok := parseObjectPath(hdr.Name)
 		if !ok {
-			continue
-		}
-		if skipFiles && ext == ".file" {
-			// Skip the file content: the caller only needs metadata.
-			// Record the name so existence checks keep working.
-			obj.Files[hash] = &FileEntry{}
 			continue
 		}
 		content, err := io.ReadAll(tr)

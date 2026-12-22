@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"strconv"
 )
 
 // GVariant type representation.
@@ -35,12 +34,6 @@ type Variant struct {
 }
 
 // Kind discriminators.
-func kindBasic(name string) string { return "basic" }
-func kindArray() string            { return "array" }
-func kindTuple() string            { return "tuple" }
-func kindVariant() string          { return "variant" }
-func kindMaybe() string            { return "maybe" }
-
 type gvKind int
 
 const (
@@ -61,35 +54,28 @@ type GVariantType struct {
 	Alignment uint64
 	// FixedSize is non-zero when the type has a fixed size.
 	FixedSize uint64
-	// elementFixedSize is the fixed size of each array element (0 if unknown).
-	elementFixedSize uint64
 }
-
-func (t *GVariantType) IsFixedSize() bool { return t.FixedSize != 0 }
-
-func (t *GVariantType) isVariableMember() bool { return t.FixedSize == 0 }
 
 // basicScalar sizes and alignments per GVariant
 type basicScalar struct {
 	size      uint64
 	alignment uint64
-	isFloat   bool
 }
 
 var basicTypeSizes = map[uint8]basicScalar{
-	'b': {1, 1, false},
-	'y': {1, 1, false},
-	'n': {2, 2, false},
-	'q': {2, 2, false},
-	'i': {4, 4, false},
-	'u': {4, 4, false},
-	'h': {4, 4, false},
-	'x': {8, 8, false},
-	't': {8, 8, false},
-	'd': {8, 8, true},
-	's': {0, 1, false},
-	'o': {0, 1, false},
-	'g': {0, 1, false},
+	'b': {1, 1},
+	'y': {1, 1},
+	'n': {2, 2},
+	'q': {2, 2},
+	'i': {4, 4},
+	'u': {4, 4},
+	'h': {4, 4},
+	'x': {8, 8},
+	't': {8, 8},
+	'd': {8, 8},
+	's': {0, 1},
+	'o': {0, 1},
+	'g': {0, 1},
 }
 
 // maxGVDepth caps GVariant structural recursion (type-string parsing
@@ -210,15 +196,7 @@ func finalizeType(t *GVariantType) {
 	case GvKindArray, GvKindMaybe:
 		finalizeType(t.Element)
 		t.Alignment = t.Element.Alignment
-		if t.Kind == GvKindArray {
-			// arrays of fixed-size elements are "fixed-sized" for dispatch purposes
-			t.elementFixedSize = t.Element.FixedSize
-			t.FixedSize = 0 // array itself is variable size in bytes
-		} else {
-			// maybe with fixed-size element is fixed-size 0 or elementSize
-			t.elementFixedSize = t.Element.FixedSize
-			t.FixedSize = 0
-		}
+		t.FixedSize = 0 // variable size in bytes
 	case GvKindTuple:
 		t.Alignment = 1
 		t.FixedSize = 0
@@ -282,19 +260,6 @@ func getOffsetSize(size int) int {
 	return 0
 }
 
-// calculateTotalSize mirrors gvs_calculate_total_size.
-func calculateTotalSize(body uint64, nOffsets uint64) uint64 {
-	switch {
-	case body+1*nOffsets <= math.MaxUint8:
-		return body + 1*nOffsets
-	case body+2*nOffsets <= math.MaxUint16:
-		return body + 2*nOffsets
-	case body+4*nOffsets <= math.MaxUint32:
-		return body + 4*nOffsets
-	}
-	return body + 8*nOffsets
-}
-
 // readLE reads a little-endian integer of the given size from the slice.
 func readLE(b []byte, size int) uint64 {
 	var v uint64
@@ -343,29 +308,14 @@ func decodeBasic(typ *GVariantType, data []byte) (*Variant, error) {
 			return nil, fmt.Errorf("y expects 1 byte")
 		}
 		v.U = uint64(data[0])
-	case 'n':
+	case 'n', 'q':
 		if len(data) != 2 {
-			return nil, fmt.Errorf("n expects 2 bytes")
+			return nil, fmt.Errorf("%c expects 2 bytes", c)
 		}
 		v.U = uint64(binary.LittleEndian.Uint16(data))
-	case 'q':
-		if len(data) != 2 {
-			return nil, fmt.Errorf("q expects 2 bytes")
-		}
-		v.U = uint64(binary.LittleEndian.Uint16(data))
-	case 'i':
+	case 'i', 'h', 'u':
 		if len(data) != 4 {
-			return nil, fmt.Errorf("i expects 4 bytes")
-		}
-		v.U = uint64(binary.LittleEndian.Uint32(data))
-	case 'h':
-		if len(data) != 4 {
-			return nil, fmt.Errorf("h expects 4 bytes")
-		}
-		v.U = uint64(binary.LittleEndian.Uint32(data))
-	case 'u':
-		if len(data) != 4 {
-			return nil, fmt.Errorf("u expects 4 bytes")
+			return nil, fmt.Errorf("%c expects 4 bytes", c)
 		}
 		v.U = uint64(binary.LittleEndian.Uint32(data))
 	case 'x', 't':
@@ -379,11 +329,10 @@ func decodeBasic(typ *GVariantType, data []byte) (*Variant, error) {
 		}
 		v.F = math.Float64frombits(binary.LittleEndian.Uint64(data))
 	case 's', 'o', 'g':
-		// NUL-terminated string
+		// NUL-terminated string; a missing NUL is tolerated (the
+		// literal above already holds the raw bytes)
 		if i := lastByte(data); i >= 0 && data[i] == 0 {
 			v.Str = string(data[:i])
-		} else if len(data) > 0 {
-			v.Str = string(data) // tolerate missing NUL
 		}
 	default:
 		return nil, fmt.Errorf("unsupported scalar type %q", c)
@@ -479,7 +428,7 @@ func decodeArray(typ *GVariantType, data []byte, depth int) (*Variant, error) {
 	align := elem.Alignment
 	start := uint64(0)
 	for i, endPos := range offsets {
-		if endPos <= start || endPos > uint64(size) || endPos > uint64(lastEndInt) {
+		if endPos <= start || endPos > uint64(lastEndInt) {
 			// invalid bounds; treat as empty
 			children = append(children, &Variant{Kind: "array"})
 			if i+1 < nOffsets {
@@ -534,11 +483,7 @@ func decodeTuple(typ *GVariantType, data []byte, depth int) (*Variant, error) {
 		// Compute start (offsets are stored from the tail backwards)
 		var start uint64
 		if mi.i+1 > 0 {
-			pos := size - offsetSize*(mi.i+1)
-			if pos < 0 {
-				return nil, fmt.Errorf("invalid tuple member %d offset position %d", idx, pos)
-			}
-			start = readLE(data[pos:], offsetSize)
+			start = readLE(data[size-offsetSize*(mi.i+1):], offsetSize)
 		} else {
 			start = 0
 		}
@@ -561,7 +506,7 @@ func decodeTuple(typ *GVariantType, data []byte, depth int) (*Variant, error) {
 			end = readLE(data[pos:], offsetSize)
 		}
 		// Empty child case: end == start is valid (e.g. empty ay for a missing parent)
-		if end < start || end > headEnd || end > uint64(size) || start > uint64(size) {
+		if end < start || end > headEnd {
 			return nil, fmt.Errorf("invalid tuple member %d bounds (pos=%d end=%d headEnd=%d nSlots=%d offsetSize=%d)", idx, start, end, headEnd, nSlots, offsetSize)
 		}
 		childData := data[start:end]
@@ -599,7 +544,6 @@ func computeTupleInfo(typ *GVariantType) ([]tupleMemberInfo, error) {
 
 	i := -1
 	var a, b, c uint64
-	const mask uint64 = 0xFFFFFFFFFFFFFFFF
 	for _, mt := range typ.Members {
 		d := uint64(0)
 		if mt.Alignment > 1 {
@@ -619,7 +563,7 @@ func computeTupleInfo(typ *GVariantType) ([]tupleMemberInfo, error) {
 		// tuple_table_append
 		a += (^b) & c
 		c &= b
-		infos = append(infos, tupleMemberInfo{i, a + b, ^b & mask, c, endingTypes[len(infos)]})
+		infos = append(infos, tupleMemberInfo{i, a + b, ^b, c, endingTypes[len(infos)]})
 
 		// move past
 		if e == 0 {
@@ -673,58 +617,8 @@ func (v *Variant) Uint64BE() (uint64, error) {
 	return binary.BigEndian.Uint64(v.Raw), nil
 }
 
-// Int32BE reads a 32-bit big-endian value from the raw payload of a scalar.
-func (v *Variant) Int32BE() (int32, error) {
-	if len(v.Raw) != 4 {
-		return 0, fmt.Errorf("variant %q has %d bytes, not 4", v.Kind, len(v.Raw))
-	}
-	return int32(binary.BigEndian.Uint32(v.Raw)), nil
-}
-
-// Int64BE reads a 64-bit big-endian value from the raw payload of a scalar.
-func (v *Variant) Int64BE() (int64, error) {
-	if len(v.Raw) != 8 {
-		return 0, fmt.Errorf("variant %q has %d bytes, not 8", v.Kind, len(v.Raw))
-	}
-	return int64(binary.BigEndian.Uint64(v.Raw)), nil
-}
-
 // String returns the string content of a string-like basic variant.
 func (v *Variant) String() string { return v.Str }
-
-// Bytes returns the raw bytes content of the variant.
-func (v *Variant) BytesContent() []byte {
-	if v.Bytes != nil {
-		return v.Bytes
-	}
-	if v.Str != "" {
-		return []byte(v.Str)
-	}
-	return nil
-}
-
-// Child returns the i-th child of a tuple/array/dict.
-func (v *Variant) Child(i int) (*Variant, error) {
-	if i < 0 || i >= len(v.Children) {
-		return nil, fmt.Errorf("child index %d out of range (len %d)", i, len(v.Children))
-	}
-	return v.Children[i], nil
-}
-
-// Children returns the children array.
-func (v *Variant) ChildrenSlice() []*Variant { return v.Children }
-
-// IsEmpty returns true for an empty variant (empty array/maybe/tuple).
-func (v *Variant) IsEmpty() bool {
-	if v == nil {
-		return true
-	}
-	switch v.Kind {
-	case "tuple", "array", "maybe":
-		return len(v.Children) == 0
-	}
-	return false
-}
 
 // MapEntry represents a dictionary key-value entry pair.
 type MapEntry struct {
@@ -744,37 +638,9 @@ func MapEntries(v *Variant) ([]MapEntry, error) {
 			return nil, fmt.Errorf("dictionary entry has %d members, expected 2", len(child.Children))
 		}
 		key := child.Children[0].Str
-		if child.Children[0].Kind == "basic" && child.Children[0].String() != "" {
-			key = child.Children[0].String()
-		}
 		entries = append(entries, MapEntry{Key: key, Value: child.Children[1]})
 	}
 	return entries, nil
-}
-
-// MapLookup resolves a specific key in a{sv} dictionary variant.
-func MapLookup(v *Variant, key string) (*Variant, error) {
-	entries, err := MapEntries(v)
-	if err != nil {
-		return nil, err
-	}
-	for _, e := range entries {
-		if e.Key == key {
-			return e.Value, nil
-		}
-	}
-	return nil, nil
-}
-
-// parseStringList deserializes a string array as a []string (best effort).
-func parseStringList(v *Variant) ([]string, error) {
-	var out []string
-	for _, child := range v.Children {
-		if child.Kind == "basic" {
-			out = append(out, child.Str)
-		}
-	}
-	return out, nil
 }
 
 // ParseGVariant parses a GVariant value with the given type string.
@@ -784,23 +650,4 @@ func ParseGVariant(typeString string, data []byte) (*Variant, error) {
 		return nil, err
 	}
 	return decodeGVariant(typ, data)
-}
-
-// MarshalString converts basic variant into a string-like value
-// for convenience.
-func (v *Variant) MarshalString() string {
-	switch v.Kind {
-	case "basic":
-		if v.Bool {
-			return "true"
-		}
-		if v.F != 0 {
-			return strconv.FormatFloat(v.F, 'g', -1, 64)
-		}
-		if v.Str != "" {
-			return v.Str
-		}
-		return ""
-	}
-	return ""
 }

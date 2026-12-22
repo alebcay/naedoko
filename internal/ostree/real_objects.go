@@ -162,29 +162,16 @@ func ParseDirMeta(data []byte) (*DirMetaInfo, error) {
 	// carries a trailing NUL in the on-disk form; the value bytes are
 	// verbatim xattr contents (SELinux values include their NUL, capability
 	// values are exactly 20 or 24 bytes) and must not be trimmed.
-	if len(v.Children[3].Children) > 0 {
-		for _, child := range v.Children[3].Children {
-			if len(child.Children) < 2 {
-				continue
-			}
-			name := flattenChildren(child.Children[0])
-			val := flattenChildren(child.Children[1])
-			if len(name) > 0 && name[len(name)-1] == 0 {
-				name = name[:len(name)-1]
-			}
-			if len(name) > 0 {
-				out.Xattrs[string(name)] = val
-			}
+	for _, child := range v.Children[3].Children {
+		if len(child.Children) < 2 {
+			continue
+		}
+		name, val, ok := xattrNameVal(child)
+		if ok {
+			out.Xattrs[name] = val
 		}
 	}
 	return out, nil
-}
-
-func trimFinalNul(b []byte) []byte {
-	for len(b) > 0 && b[len(b)-1] == 0 {
-		b = b[:len(b)-1]
-	}
-	return b
 }
 
 // TreeEntry is one entry of a .dirtree object.
@@ -251,17 +238,29 @@ func ParseXattrsLink(data []byte) (map[string][]byte, error) {
 		if len(child.Children) != 2 {
 			continue
 		}
-		name := flattenChildren(child.Children[0])
-		val := flattenChildren(child.Children[1])
-		if len(name) > 0 && name[len(name)-1] == 0 {
-			name = name[:len(name)-1]
-		}
-		if len(name) == 0 {
+		name, val, ok := xattrNameVal(child)
+		if !ok {
 			continue
 		}
-		xattrs[string(name)] = val
+		xattrs[name] = val
 	}
 	return xattrs, nil
+}
+
+// xattrNameVal decodes one a{say} child: the flattened name (one
+// trailing NUL trimmed) and the verbatim value bytes. ok is false for
+// an empty name; the child length check stays with the callers, which
+// accept different shapes.
+func xattrNameVal(child *Variant) (string, []byte, bool) {
+	name := flattenChildren(child.Children[0])
+	val := flattenChildren(child.Children[1])
+	if len(name) > 0 && name[len(name)-1] == 0 {
+		name = name[:len(name)-1]
+	}
+	if len(name) == 0 {
+		return "", nil, false
+	}
+	return string(name), val, true
 }
 
 // MetadataString is a convenience reader for string/numeric metadata values.

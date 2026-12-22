@@ -33,18 +33,12 @@ type WalkerEntry struct {
 	Name string
 	// For files: content and metadata
 	// For symlinks: LinkTarget
-	Data        []byte
-	Mode        uint32
-	UID         int
-	GID         int
-	LinkTarget  string
-	IsSymlink   bool
-	IsDir       bool
-	DirMetaHash string
-	TreeHash    string
-	DirMode     uint32
-	DirUID      uint32
-	DirGID      uint32
+	Data       []byte
+	Mode       uint32
+	UID        int
+	GID        int
+	LinkTarget string
+	IsSymlink  bool
 	// ObjectHash is the .file object name referenced by the parent dirtree.
 	// For regular files and symlinks it equals the hash of the xattrs-link
 	// object carrying this entry's extended attributes.
@@ -150,20 +144,14 @@ func walkDirTree(walker *TreeWalker, treeHash, dirMetaHash, dirPath string, ance
 		}
 
 		entry_ := WalkerEntry{
-			Path:        fullPath,
-			Name:        entry.Name,
-			Data:        content,
-			Mode:        mode,
-			UID:         uid,
-			GID:         gid,
-			IsSymlink:   isSymlink,
-			LinkTarget:  symlinkTarget,
-			DirMode:     dmeta.Mode,
-			DirUID:      dmeta.UID,
-			DirGID:      dmeta.GID,
-			TreeHash:    entry.TreeHash,
-			ObjectHash:  entry.Hash,
-			DirMetaHash: entry.MetaHash,
+			Path:       fullPath,
+			Data:       content,
+			Mode:       mode,
+			UID:        uid,
+			GID:        gid,
+			IsSymlink:  isSymlink,
+			LinkTarget: symlinkTarget,
+			ObjectHash: entry.Hash,
 		}
 		if isSymlink {
 			// Symlink target comes from the tar entry's linkname
