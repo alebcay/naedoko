@@ -186,7 +186,7 @@ seeds the manifest into the disk:
 
 ```bash
 bootc-qcow2-builder \
-  --seed seeds/hci-01.toml \
+  --seed=seeds/hci-01.toml \
   docker://localhost/ucore-hci-k3s:stable hci-01.qcow2
 ```
 
@@ -201,6 +201,14 @@ each stanza path names the booted machine and picks the destination:
 deployment `/etc` and replaces the image copy. Images with a transient
 `/etc` never read that copy, and the build refuses `/etc` stanzas there.
 The tool carries no k3s or ucore knowledge; the generator owns it.
+
+Known limitation: on repo-backed images (fedora-bootc, centos-bootc)
+the built disks do not accept `bootc upgrade` or `bootc switch` yet
+(the deployment commit lacks `ostree.manifest-digest`, and entries
+staged at run time use a kernel path the boot configuration does not
+resolve). Composefs-backed images with a synthesized repository
+(ucore) are unaffected. Tracked as a release blocker for general
+bootc support.
 
 The seed files carry modes and SELinux labels, because the build host
 policy is never consulted: an explicit `label` wins, then the build

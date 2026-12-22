@@ -43,6 +43,17 @@ design: `docs/superpowers/specs/2026-12-21-files-only-seed-design.md`.
   needs no `--node` at all.
 - Removed about 1,300 lines of workload code and tests from the tool;
   they relocated to `seedgen` and still pass there.
+- Known limitation, tracked as a release blocker for general bootc
+  support: on repo-backed images (fedora-bootc, centos-bootc) the
+  built disks do not accept `bootc upgrade` or `bootc switch` yet. The
+  deployed commit carries no `ostree.manifest-digest` metadata, and
+  boot entries staged at run time use a kernel path the boot
+  configuration does not resolve. Composefs-backed images with a
+  synthesized repository (ucore) are unaffected; `bootc switch` was
+  verified live there. The `/etc` channel itself is verified: a
+  deployment change carries the seeded files, their labels and the
+  machine-id kernel argument (see
+  `docs/superpowers/plans/2026-12-21-files-only-seed-verification.md`).
 
 ### Fixed — second review pass: node-table validation, composefs walk budgets, boot-time scripts (2026-12-21)
 
