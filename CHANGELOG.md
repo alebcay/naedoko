@@ -22,15 +22,22 @@
   restorecon does: the main `file_contexts` plus `file_contexts.local`
   and the `/var` alias substitutions (`file_contexts.subs_dist`), with
   anchored regexes, longest-stem priority, mode-matching constraints
-  first and last-match wins. A specific rule answers between the
-  exact-node inheritance and the parent chain; the policy's genuine
-  blanket rules (pattern == stem or stem+".*" at a subtree root)
-  answer only past the chain and still count as a fallback, so the
-  warning keeps firing where the image and the policy have no specific
-  answer. Verified live: `/etc/hostname` boots with `hostname_etc_t`
-  (Fedora's `/etc/.*hostname.*` rule) and
-  `/var/roothome/.ssh/authorized_keys` boots with `ssh_home_t`
-  (through the `/var/roothome → /root` alias).
+  first, literal specs beating regex specs at equal stems
+  (libsemanage's sort) and last-match wins. A specific rule answers
+  between the exact-node inheritance and the parent chain; the policy's
+  genuine blanket rules (pattern == stem or stem+".*" at a subtree
+  root) answer only past the chain and still count as a fallback, so
+  the warning keeps firing where the image and the policy have no
+  specific answer. A `<<none>>` rule that wins the contest is the
+  policy's deliberate exclusion of the path: no lower-priority rule —
+  specific or blanket — labels it, the parent chain and the defaults
+  decide, and the fallback warning keeps firing. Verified live:
+  `/etc/hostname` boots with `hostname_etc_t` (Fedora's
+  `/etc/.*hostname.*` rule), `/var/roothome/.ssh/authorized_keys` boots
+  with `ssh_home_t` (through the `/var/roothome → /root` alias), and a
+  file under Fedora's `/var/tmp/.* <<none>>` rule boots with the
+  image's own `/var/tmp` type (`tmp_t`) while `matchpathcon` prints
+  `<<none>>` for the path.
 
 ### Fixed — synthesized commits and the deployment /etc (2026-12-22)
 
