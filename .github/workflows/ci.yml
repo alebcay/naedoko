@@ -23,7 +23,7 @@ jobs:
         go-version: '1.25'
 
     - name: Build
-      run: go build -o bootc-qcow2-builder ./cmd/bootc-qcow2-builder
+      run: go build -o naedoko ./cmd/naedoko
 
     - name: Test
       run: go test ./...
@@ -42,8 +42,8 @@ jobs:
     - name: Verify binary reports help/version
       shell: bash
       run: |
-        ./bootc-qcow2-builder --help 2>&1 | grep -q "Usage"
-        ./bootc-qcow2-builder --version 2>&1 | grep -q "bootc-qcow2-builder"
+        ./naedoko --help 2>&1 | grep -q "Usage"
+        ./naedoko --version 2>&1 | grep -q "naedoko"
 
   windows:
     runs-on: windows-latest
