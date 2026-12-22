@@ -74,28 +74,16 @@ func parseArgs(args []string) (cliOptions, error) {
 		// --seed and --node accept both forms: --seed=path and
 		// --seed path. The value of the space form must exist and must
 		// not look like an option.
-		case arg == "--seed":
-			v, err := valueOf(args, &i, "--seed")
+		case arg == "--seed" || strings.HasPrefix(arg, "--seed="):
+			v, err := flagValue(args, &i, arg, "--seed", "a path to a seed manifest")
 			if err != nil {
 				return o, err
 			}
 			o.seedPath = v
-		case arg == "--node":
-			v, err := valueOf(args, &i, "--node")
+		case arg == "--node" || strings.HasPrefix(arg, "--node="):
+			v, err := flagValue(args, &i, arg, "--node", "a machine name from the manifest")
 			if err != nil {
 				return o, err
-			}
-			o.seedNode = v
-		case strings.HasPrefix(arg, "--seed="):
-			v := strings.TrimPrefix(arg, "--seed=")
-			if v == "" {
-				return o, fmt.Errorf("--seed needs a path to a seed manifest")
-			}
-			o.seedPath = v
-		case strings.HasPrefix(arg, "--node="):
-			v := strings.TrimPrefix(arg, "--node=")
-			if v == "" {
-				return o, fmt.Errorf("--node needs a machine name from the manifest")
 			}
 			o.seedNode = v
 		case strings.HasPrefix(arg, "-") && arg != "-":
@@ -119,6 +107,19 @@ func valueOf(args []string, i *int, name string) (string, error) {
 	}
 	*i++
 	return args[*i], nil
+}
+
+// flagValue reads the value of --name and --name=value. The empty-value
+// error names what the option needs.
+func flagValue(args []string, i *int, arg, name, what string) (string, error) {
+	if arg == name {
+		return valueOf(args, i, name)
+	}
+	v := strings.TrimPrefix(arg, name+"=")
+	if v == "" {
+		return "", fmt.Errorf("%s needs %s", name, what)
+	}
+	return v, nil
 }
 
 // parseDiskSize parses a size argument like "10" or "10GiB" into GiB. The

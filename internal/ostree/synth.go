@@ -166,10 +166,9 @@ type SynthCommitInput struct {
 
 // SynthCommit serializes a .commit object: "(a{sv}aya(say)sstayay)".
 // Members pack back to back except the timestamp (8-aligned); the six
-// tuple slots are written in reverse member order: meta start, tree
-// start, body start, subject start, related start, parent start (the
-// parent slot is the last byte). The object name is the SHA-256 of
-// the bytes.
+// tuple slots hold the END of each variable member (before alignment
+// padding), written in reverse member order so the parent slot is the
+// last byte. The object name is the SHA-256 of the bytes.
 func SynthCommit(in SynthCommitInput) ([]byte, error) {
 	if len(in.TreeChecksum) != 64 || (in.MetaChecksum != "" && len(in.MetaChecksum) != 64) {
 		return nil, fmt.Errorf("commit tree/meta checksums must be 64 hex chars")

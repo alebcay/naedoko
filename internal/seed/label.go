@@ -98,19 +98,17 @@ func resolveLabel(tree *stage.Tree, target string, deployUsrEtc string, pol *pol
 			}
 		}
 	}
-	// 4. The policy's catch-all rules: a blanket label beats only the
-	// defaults, and still counts as a fallback. The machine-id
-	// primitive never consults them: the tool owns that one file, so
-	// it owns its type.
-	if floor == "" {
-		if typ, _ := pol.match(target, isDir); typ != "" {
-			return typ, true
-		}
-	}
-	// Nothing answered.
-	if target == "/var/lib/dbus" || strings.HasPrefix(target, "/var/lib/dbus/") {
+	// The machine-id primitive never consults the catch-alls: the tool
+	// owns that one file, so it owns its type.
+	if floor != "" {
 		return machineIDLabel, true
 	}
+	// 4. The policy's catch-all rules: a blanket label beats only the
+	// defaults, and still counts as a fallback.
+	if typ, _ := pol.match(target, isDir); typ != "" {
+		return typ, true
+	}
+	// Nothing answered.
 	if target == "/etc" || strings.HasPrefix(target, "/etc/") {
 		return "etc_t", true
 	}

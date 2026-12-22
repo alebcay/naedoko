@@ -302,8 +302,7 @@ func repolessCommitInfo(configJSON, manifestJSON []byte, labels map[string]strin
 	}
 	meta.Version = labels["org.opencontainers.image.version"]
 	if len(manifestJSON) > 0 {
-		sum := sha256.Sum256(manifestJSON)
-		meta.ManifestDigest = "sha256:" + hex.EncodeToString(sum[:])
+		meta.ManifestDigest = "sha256:" + sha256Hex(manifestJSON)
 	}
 	return meta
 }
@@ -425,10 +424,9 @@ func repoBackedMergeCommit(store *ostree.ObjectStore, containerCommit string, cm
 	if err != nil {
 		return "", nil, err
 	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), data, nil
+	// The object name is the SHA-256 of the object bytes.
+	return sha256Hex(data), data, nil
 }
-
 func buildOfflineTreeFromLayers(layers []string, configJSON, manifestJSON []byte, manifestSHA256, canonicalRef, rootfsUUID string, verbose bool, w io.Writer) (*stage.Tree, *offlineImageMeta, error) {
 	logf := func(format string, args ...interface{}) {
 		if verbose {

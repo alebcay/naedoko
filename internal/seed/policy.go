@@ -88,10 +88,9 @@ func parseFcFlags(flag string) (dirOnly, fileOnly, never bool) {
 		return true, false, false
 	case "--":
 		return false, true, false
-	case "-b", "-c", "-p", "-l", "-s":
+	default: // -b -c -p -l -s and anything unknown
 		return false, false, true
 	}
-	return false, false, true
 }
 
 // parseFileContextsLines parses file_contexts lines into entries.
@@ -208,9 +207,7 @@ func (p *policy) match(path string, isDir bool) (string, bool) {
 	if p == nil {
 		return "", false
 	}
-	if len(p.subs) > 0 {
-		path = p.substitute(path)
-	}
+	path = p.substitute(path)
 	var matches []fcEntry
 	for _, e := range p.entries {
 		if e.never {

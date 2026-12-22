@@ -158,10 +158,9 @@ func Seed(tree *stage.Tree, m *Machine, deployPrefix string, logf func(string, .
 	// would silently do nothing. Fail the build instead.
 	for _, f := range m.Files {
 		if strings.HasPrefix(f.Path, "/etc/") {
-			if n, ok := tree.Node(deployPrefix + "/usr/lib/ostree/prepare-root.conf"); ok && n.Type == stage.TypeFile {
-				if etcIsTransient(n.Content) {
-					return "", fmt.Errorf("seed: the image declares a transient /etc (prepare-root.conf), and the booted system never reads the deployment /etc; put the files under /var/ instead: %s", f.Path)
-				}
+			n, ok := tree.Node(deployPrefix + "/usr/lib/ostree/prepare-root.conf")
+			if ok && n.Type == stage.TypeFile && etcIsTransient(n.Content) {
+				return "", fmt.Errorf("seed: the image declares a transient /etc (prepare-root.conf), and the booted system never reads the deployment /etc; put the files under /var/ instead: %s", f.Path)
 			}
 			break
 		}
