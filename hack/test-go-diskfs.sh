@@ -14,8 +14,8 @@ if ! command -v e2fsck >/dev/null 2>&1 || ! command -v debugfs >/dev/null 2>&1; 
   SKIP=$(grep -hoE 'func Test[A-Za-z0-9_]+' $(grep -rln 'exec.Command("e2fsck"\|exec.Command("debugfs"' --include='*_test.go' "$EXT4DIR") | awk '{print $2}' | sort -u | paste -sd'|' -)
   echo "note: e2fsck/debugfs not on PATH; skipping host-tool-dependent tests:"
   echo "$SKIP" | tr '|' '\n' | sed 's/^/  /'
-  go test github.com/diskfs/go-diskfs/filesystem/ext4 -skip "$SKIP"
+  go test github.com/alebcay/go-diskfs/filesystem/ext4 -skip "$SKIP"
 else
-  go test github.com/diskfs/go-diskfs/filesystem/ext4
+  go test github.com/alebcay/go-diskfs/filesystem/ext4
 fi
-go test github.com/diskfs/go-diskfs/filesystem/erofs
+go test github.com/alebcay/go-diskfs/filesystem/erofs

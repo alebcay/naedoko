@@ -6,8 +6,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/backend/file"
-	"github.com/diskfs/go-diskfs/filesystem/internal/testutil"
+	"github.com/alebcay/go-diskfs/backend/file"
+	"github.com/alebcay/go-diskfs/filesystem/internal/testutil"
 )
 
 func TestFSCompatibility(t *testing.T) {

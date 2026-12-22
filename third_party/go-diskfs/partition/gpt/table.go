@@ -9,8 +9,8 @@ import (
 	"io"
 	"strings"
 
-	"github.com/diskfs/go-diskfs/backend"
-	"github.com/diskfs/go-diskfs/partition/part"
+	"github.com/alebcay/go-diskfs/backend"
+	"github.com/alebcay/go-diskfs/partition/part"
 	uuid "github.com/google/uuid"
 )
 

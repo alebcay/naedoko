@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/partition/gpt"
+	"github.com/alebcay/go-diskfs/partition/gpt"
 
 	"github.com/alebcay/naedoko/internal/disk"
 	"github.com/alebcay/naedoko/internal/testutil/imagefixtures"

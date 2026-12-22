@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/testhelper"
+	"github.com/alebcay/go-diskfs/testhelper"
 	"github.com/go-test/deep"
 )
 

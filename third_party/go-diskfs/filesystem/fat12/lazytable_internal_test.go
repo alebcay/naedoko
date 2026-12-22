@@ -8,7 +8,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/backend/file"
+	"github.com/alebcay/go-diskfs/backend/file"
 )
 
 // testFormats holds a format of each width. 16 and 32 bits are described as

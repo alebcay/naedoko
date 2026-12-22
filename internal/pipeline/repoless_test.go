@@ -30,8 +30,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/diskfs/go-diskfs/backend"
-	"github.com/diskfs/go-diskfs/filesystem/ext4"
+	"github.com/alebcay/go-diskfs/backend"
+	"github.com/alebcay/go-diskfs/filesystem/ext4"
 
 	"github.com/alebcay/naedoko/internal/disk"
 	"github.com/alebcay/naedoko/internal/ostree"

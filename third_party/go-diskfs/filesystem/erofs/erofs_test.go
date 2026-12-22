@@ -12,9 +12,9 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/diskfs/go-diskfs/backend"
-	backendfile "github.com/diskfs/go-diskfs/backend/file"
-	fsapi "github.com/diskfs/go-diskfs/filesystem"
+	"github.com/alebcay/go-diskfs/backend"
+	backendfile "github.com/alebcay/go-diskfs/backend/file"
+	fsapi "github.com/alebcay/go-diskfs/filesystem"
 )
 
 func testBackend(t *testing.T, image []byte) backend.Storage {

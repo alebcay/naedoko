@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/backend/file"
-	"github.com/diskfs/go-diskfs/filesystem/squashfs"
-	"github.com/diskfs/go-diskfs/testhelper"
+	"github.com/alebcay/go-diskfs/backend/file"
+	"github.com/alebcay/go-diskfs/filesystem/squashfs"
+	"github.com/alebcay/go-diskfs/testhelper"
 )
 
 // Compressor options follow the superblock as an uncompressed metadata block,

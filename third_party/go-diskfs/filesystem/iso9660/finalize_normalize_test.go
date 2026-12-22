@@ -6,8 +6,8 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/backend/file"
-	"github.com/diskfs/go-diskfs/filesystem/iso9660"
+	"github.com/alebcay/go-diskfs/backend/file"
+	"github.com/alebcay/go-diskfs/filesystem/iso9660"
 )
 
 // Normalize writes Rock Ridge owner and modes as xorrisofs -r does.

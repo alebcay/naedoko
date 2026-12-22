@@ -26,9 +26,12 @@ for p in "$PATCH_DIR"/*.patch; do
   git apply --whitespace=nowarn "$p"
 done
 
-# Compare, ignoring generated fixture data (gitignored upstream) and
-# FORK.md (fork-level documentation, not part of the patchset).
-if diff -r --exclude=dist --exclude=.git --exclude=FORK.md "$TMP/tree" "$VENDORED" > "$TMP/diff.out" 2>&1; then
+# Compare, ignoring generated fixture data (gitignored upstream),
+# FORK.md (fork-level documentation, not part of the patchset), and
+# filesystem/squashfs/testdata/tools/ (upstream's nested .gitignore
+# excludes it, but the proxy zip ships it anyway, so a checkout of the
+# vendored tree can never match the zip there).
+if diff -r --exclude=dist --exclude=.git --exclude=FORK.md --exclude=tools "$TMP/tree" "$VENDORED" > "$TMP/diff.out" 2>&1; then
   echo "OK: third_party/go-diskfs == upstream $TAG + patchset"
   exit 0
 fi

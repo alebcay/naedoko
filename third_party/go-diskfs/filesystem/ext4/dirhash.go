@@ -6,7 +6,7 @@ import (
 	"math/bits"
 	"syscall"
 
-	"github.com/diskfs/go-diskfs/filesystem/ext4/md"
+	"github.com/alebcay/go-diskfs/filesystem/ext4/md"
 )
 
 type hashVersion uint8

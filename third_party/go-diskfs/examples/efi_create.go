@@ -7,10 +7,10 @@ import (
 	"log"
 	"os"
 
-	diskfs "github.com/diskfs/go-diskfs"
-	diskpkg "github.com/diskfs/go-diskfs/disk"
-	"github.com/diskfs/go-diskfs/filesystem"
-	"github.com/diskfs/go-diskfs/partition/gpt"
+	diskfs "github.com/alebcay/go-diskfs"
+	diskpkg "github.com/alebcay/go-diskfs/disk"
+	"github.com/alebcay/go-diskfs/filesystem"
+	"github.com/alebcay/go-diskfs/partition/gpt"
 )
 
 func CreateEfi(diskImg string) {

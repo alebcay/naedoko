@@ -8,10 +8,10 @@ import (
 	"os"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/backend/file"
-	"github.com/diskfs/go-diskfs/filesystem"
-	"github.com/diskfs/go-diskfs/filesystem/squashfs"
-	"github.com/diskfs/go-diskfs/testhelper"
+	"github.com/alebcay/go-diskfs/backend/file"
+	"github.com/alebcay/go-diskfs/filesystem"
+	"github.com/alebcay/go-diskfs/filesystem/squashfs"
+	"github.com/alebcay/go-diskfs/testhelper"
 )
 
 var (

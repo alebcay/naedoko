@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/filesystem/squashfs"
-	"github.com/diskfs/go-diskfs/testhelper"
+	"github.com/alebcay/go-diskfs/filesystem/squashfs"
+	"github.com/alebcay/go-diskfs/testhelper"
 )
 
 func testRandomString(slen int) string {

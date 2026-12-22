@@ -5,10 +5,10 @@ import (
 	"log"
 	"os"
 
-	diskfs "github.com/diskfs/go-diskfs"
-	"github.com/diskfs/go-diskfs/disk"
-	"github.com/diskfs/go-diskfs/filesystem"
-	"github.com/diskfs/go-diskfs/filesystem/squashfs"
+	diskfs "github.com/alebcay/go-diskfs"
+	"github.com/alebcay/go-diskfs/disk"
+	"github.com/alebcay/go-diskfs/filesystem"
+	"github.com/alebcay/go-diskfs/filesystem/squashfs"
 )
 
 func CreateSquashfs(diskImg string) {

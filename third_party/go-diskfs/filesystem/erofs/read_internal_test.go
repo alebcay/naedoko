@@ -6,7 +6,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/backend"
+	"github.com/alebcay/go-diskfs/backend"
 )
 
 // The backing file deliberately extends past the filesystem. Recording reads

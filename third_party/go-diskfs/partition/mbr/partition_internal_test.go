@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/partition/part"
-	"github.com/diskfs/go-diskfs/testhelper"
+	"github.com/alebcay/go-diskfs/partition/part"
+	"github.com/alebcay/go-diskfs/testhelper"
 )
 
 const (

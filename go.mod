@@ -3,7 +3,7 @@ module github.com/alebcay/naedoko
 go 1.25.0
 
 require (
-	github.com/diskfs/go-diskfs v1.9.6
+	github.com/alebcay/go-diskfs v1.9.6-patched.1
 	github.com/google/uuid v1.6.0
 	github.com/ulikunitz/xz v0.5.18
 )
@@ -21,5 +21,3 @@ require (
 	golang.org/x/sys v0.43.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
-
-replace github.com/diskfs/go-diskfs => ./third_party/go-diskfs

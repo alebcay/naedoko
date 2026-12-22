@@ -7,7 +7,7 @@ import (
 	"io/fs"
 	"math"
 
-	"github.com/diskfs/go-diskfs/filesystem"
+	"github.com/alebcay/go-diskfs/filesystem"
 )
 
 var _ filesystem.File = (*File)(nil)

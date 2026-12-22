@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/diskfs/go-diskfs/backend/file"
+	"github.com/alebcay/go-diskfs/backend/file"
 	"github.com/go-test/deep"
 )
 

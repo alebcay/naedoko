@@ -11,8 +11,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/diskfs/go-diskfs/backend"
-	"github.com/diskfs/go-diskfs/util/timestamp"
+	"github.com/alebcay/go-diskfs/backend"
+	"github.com/alebcay/go-diskfs/util/timestamp"
 	"github.com/pkg/xattr"
 )
 

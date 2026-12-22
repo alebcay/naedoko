@@ -6,7 +6,7 @@ import (
 	"os/exec"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/backend/file"
+	"github.com/alebcay/go-diskfs/backend/file"
 	"github.com/google/uuid"
 )
 

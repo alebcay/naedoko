@@ -5,7 +5,7 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/diskfs/go-diskfs/backend"
+	"github.com/alebcay/go-diskfs/backend"
 )
 
 // lazyChunkEntries is how many FAT entries FreeClusters reads at a time.

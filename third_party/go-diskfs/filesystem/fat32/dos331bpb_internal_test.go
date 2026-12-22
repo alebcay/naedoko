@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/filesystem/fat12"
+	"github.com/alebcay/go-diskfs/filesystem/fat12"
 )
 
 func getValidDos331BPB() *fat12.Dos331BPB {

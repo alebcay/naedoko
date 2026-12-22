@@ -5,12 +5,12 @@ import (
 	"log"
 	"os"
 
-	diskfs "github.com/diskfs/go-diskfs"
-	"github.com/diskfs/go-diskfs/backend/file"
-	"github.com/diskfs/go-diskfs/disk"
-	"github.com/diskfs/go-diskfs/filesystem"
-	"github.com/diskfs/go-diskfs/partition/gpt"
-	"github.com/diskfs/go-diskfs/partition/mbr"
+	diskfs "github.com/alebcay/go-diskfs"
+	"github.com/alebcay/go-diskfs/backend/file"
+	"github.com/alebcay/go-diskfs/disk"
+	"github.com/alebcay/go-diskfs/filesystem"
+	"github.com/alebcay/go-diskfs/partition/gpt"
+	"github.com/alebcay/go-diskfs/partition/mbr"
 )
 
 func check(err error) {

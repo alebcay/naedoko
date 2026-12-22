@@ -22,9 +22,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	diskfs "github.com/diskfs/go-diskfs"
-	"github.com/diskfs/go-diskfs/backend/file"
-	"github.com/diskfs/go-diskfs/partition/gpt"
+	diskfs "github.com/alebcay/go-diskfs"
+	"github.com/alebcay/go-diskfs/backend/file"
+	"github.com/alebcay/go-diskfs/partition/gpt"
 )
 
 func TestOpenExclusiveBlocksChildPartitionFsck(t *testing.T) {

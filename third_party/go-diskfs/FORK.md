@@ -9,17 +9,28 @@ procedure.
 ## Check out the fork
 
 ```
-go test ./...                    # our module's tests (replace directive)
-hack/verify-go-diskfs.sh         # gate: vendored tree == upstream + patchset
-hack/test-go-diskfs.sh           # vendored fork's own test suites
-hack/refresh-go-diskfs.sh        # reset vendored tree to upstream + patchset
+go work init . ./third_party/go-diskfs   # local workspace (go.work, gitignored)
+go work edit -replace=github.com/alebcay/go-diskfs@v1.9.6-patched.1=./third_party/go-diskfs
+go build ./cmd/... ./internal/...        # our module's tests (workspace mode;
+go test ./cmd/... ./internal/...         # scoped so the fork's suite is not run)
+hack/verify-go-diskfs.sh                 # gate: vendored tree == upstream + patchset
+hack/test-go-diskfs.sh                   # vendored fork's own test suites
+hack/refresh-go-diskfs.sh                # reset vendored tree to upstream + patchset
 ```
+
+The `use` directives make both modules workspace modules, and the pinned
+`replace` points the required version `v1.9.6-patched.1` — which does not
+exist on any proxy until the fork is published — at the local tree, so the
+module graph loads without network. After publication, module mode works
+with the pinned `go.sum`.
 
 `hack/verify-go-diskfs.sh` needs curl/unzip/git and network access
 (module proxy). Run it in CI and after any intentional edit of the fork.
 If it is impossible to run it against the network, do a manual check:
 fresh untar of v1.9.6 + `git apply` of the patchset + `diff -r` against
-the vendored tree (excluding `testdata/dist`, which is generated).
+the vendored tree (excluding `testdata/dist`, which is generated, and
+`filesystem/squashfs/testdata/tools`, which the proxy zip ships but the
+nested upstream `.gitignore` keeps out of checkouts).
 
 ## The delta (patches, in order)
 
@@ -32,9 +43,11 @@ the vendored tree (excluding `testdata/dist`, which is generated).
 | `04-link.patch` | Implement `(*FileSystem) Link()` (was `ErrNotImplemented`) | Yes (upstream PR) |
 | `05-zero-mtimes.patch` | Reproducible-build mtimes: inode creation paths use `time.Unix(0, 0)` at 4 sites | No (local policy) |
 | `06-verity-ro-compat.patch` | ext4 format sets the read-only-compatible VERITY feature (0x8000) by default; required by ostree to enable fs-verity on the composefs image at boot | No (local policy) |
+| `07-module-path.patch` | Renames the module to `github.com/alebcay/go-diskfs`, published there as tag `v1.9.6-patched.1`, so naedoko can require it instead of carrying a `replace` directive (`go install` refuses replace-carrying modules) | No (fork identity) |
 
-Local-only vs upstream: only patch 05 is deliberately not for upstream.
-Patches 01–04 are drafted to be upstream PRs (see below). When an upstream
+Local-only vs upstream: patches 05 and 06 are local policy and 07 is the
+fork's identity — none of the three are for upstream. Patches 01–04 are
+drafted to be upstream PRs (see below). When an upstream
 PR lands, refresh and delete the corresponding patch.
 
 ## ibody xattrs — on-disk notes

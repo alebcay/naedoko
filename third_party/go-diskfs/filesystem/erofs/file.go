@@ -8,7 +8,7 @@ import (
 	"os"
 	"sync"
 
-	"github.com/diskfs/go-diskfs/filesystem"
+	"github.com/alebcay/go-diskfs/filesystem"
 )
 
 const (

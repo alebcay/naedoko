@@ -6,8 +6,8 @@ import (
 	"io"
 	"os"
 
-	"github.com/diskfs/go-diskfs/partition/mbr"
-	"github.com/diskfs/go-diskfs/version"
+	"github.com/alebcay/go-diskfs/partition/mbr"
+	"github.com/alebcay/go-diskfs/version"
 )
 
 //nolint:unused // we need these references in the future

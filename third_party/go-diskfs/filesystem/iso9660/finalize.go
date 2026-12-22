@@ -16,9 +16,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/diskfs/go-diskfs/backend"
-	"github.com/diskfs/go-diskfs/util/timestamp"
-	"github.com/diskfs/go-diskfs/version"
+	"github.com/alebcay/go-diskfs/backend"
+	"github.com/alebcay/go-diskfs/util/timestamp"
+	"github.com/alebcay/go-diskfs/version"
 	"github.com/djherbis/times"
 )
 

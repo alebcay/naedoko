@@ -9,7 +9,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/backend"
+	"github.com/alebcay/go-diskfs/backend"
 )
 
 type extentReadBackend struct {

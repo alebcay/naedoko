@@ -6,8 +6,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/backend"
-	fsapi "github.com/diskfs/go-diskfs/filesystem"
+	"github.com/alebcay/go-diskfs/backend"
+	fsapi "github.com/alebcay/go-diskfs/filesystem"
 )
 
 func checkPathError(t *testing.T, err error, op, path string, cause error) {

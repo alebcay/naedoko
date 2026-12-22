@@ -5,7 +5,7 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/diskfs/go-diskfs/filesystem/fat12"
+	"github.com/alebcay/go-diskfs/filesystem/fat12"
 )
 
 // table is fat32's in-memory FAT table. It implements fat12.FATTable so that

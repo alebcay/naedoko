@@ -7,7 +7,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/diskfs/go-diskfs/backend"
+	"github.com/alebcay/go-diskfs/backend"
 )
 
 // memoryBackend implements backend.Storage using an in-memory bytes.Buffer

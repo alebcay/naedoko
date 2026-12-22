@@ -9,9 +9,9 @@ import (
 	"os"
 	"path"
 
-	"github.com/diskfs/go-diskfs/disk"
-	"github.com/diskfs/go-diskfs/filesystem"
-	"github.com/diskfs/go-diskfs/partition/part"
+	"github.com/alebcay/go-diskfs/disk"
+	"github.com/alebcay/go-diskfs/filesystem"
+	"github.com/alebcay/go-diskfs/partition/part"
 )
 
 // excludedPaths these are excluded from any copy

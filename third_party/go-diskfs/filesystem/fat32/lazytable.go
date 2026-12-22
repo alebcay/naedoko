@@ -3,7 +3,7 @@ package fat32
 import (
 	"encoding/binary"
 
-	"github.com/diskfs/go-diskfs/filesystem/fat12"
+	"github.com/alebcay/go-diskfs/filesystem/fat12"
 )
 
 // format32 is how FAT32 stores its entries: what fat12's lazy table reads and

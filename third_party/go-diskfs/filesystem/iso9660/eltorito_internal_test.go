@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/partition/mbr"
-	"github.com/diskfs/go-diskfs/version"
+	"github.com/alebcay/go-diskfs/partition/mbr"
+	"github.com/alebcay/go-diskfs/version"
 )
 
 func TestElToritoGenerateCatalog(t *testing.T) {

@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/diskfs/go-diskfs/backend/file"
-	"github.com/diskfs/go-diskfs/filesystem/iso9660"
+	"github.com/alebcay/go-diskfs/backend/file"
+	"github.com/alebcay/go-diskfs/filesystem/iso9660"
 )
 
 // With SOURCE_DATE_EPOCH set, the image does not depend on the build time

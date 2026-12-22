@@ -13,13 +13,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/backend"
-	"github.com/diskfs/go-diskfs/backend/file"
-	"github.com/diskfs/go-diskfs/filesystem"
-	"github.com/diskfs/go-diskfs/filesystem/fat12"
-	"github.com/diskfs/go-diskfs/filesystem/fat16"
-	"github.com/diskfs/go-diskfs/filesystem/fat32"
-	"github.com/diskfs/go-diskfs/testhelper"
+	"github.com/alebcay/go-diskfs/backend"
+	"github.com/alebcay/go-diskfs/backend/file"
+	"github.com/alebcay/go-diskfs/filesystem"
+	"github.com/alebcay/go-diskfs/filesystem/fat12"
+	"github.com/alebcay/go-diskfs/filesystem/fat16"
+	"github.com/alebcay/go-diskfs/filesystem/fat32"
+	"github.com/alebcay/go-diskfs/testhelper"
 )
 
 // lazyKind is a type of FAT the lazy table is tested against. FAT32 has its

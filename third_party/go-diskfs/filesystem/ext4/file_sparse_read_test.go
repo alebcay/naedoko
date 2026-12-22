@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/backend"
-	backendfile "github.com/diskfs/go-diskfs/backend/file"
+	"github.com/alebcay/go-diskfs/backend"
+	backendfile "github.com/alebcay/go-diskfs/backend/file"
 )
 
 const sparseTestBlock = 4096

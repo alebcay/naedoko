@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/filesystem/ext4"
+	"github.com/alebcay/go-diskfs/filesystem/ext4"
 )
 
 // statT returns the ext4 stat info for a path inside the image.

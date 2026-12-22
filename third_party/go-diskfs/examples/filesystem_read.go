@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"log"
 
-	diskfs "github.com/diskfs/go-diskfs"
+	diskfs "github.com/alebcay/go-diskfs"
 )
 
 func ReadFilesystem(p string) {

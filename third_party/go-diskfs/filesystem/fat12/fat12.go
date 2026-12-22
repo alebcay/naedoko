@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/diskfs/go-diskfs/backend"
-	"github.com/diskfs/go-diskfs/filesystem"
+	"github.com/alebcay/go-diskfs/backend"
+	"github.com/alebcay/go-diskfs/filesystem"
 )
 
 const (

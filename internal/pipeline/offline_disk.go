@@ -10,8 +10,8 @@ import (
 	"github.com/alebcay/naedoko/internal/cleanup"
 	"github.com/alebcay/naedoko/internal/disk"
 
-	"github.com/diskfs/go-diskfs"
-	"github.com/diskfs/go-diskfs/partition/gpt"
+	"github.com/alebcay/go-diskfs"
+	"github.com/alebcay/go-diskfs/partition/gpt"
 )
 
 // rootPartitionType returns the GPT type GUID for the root partition of

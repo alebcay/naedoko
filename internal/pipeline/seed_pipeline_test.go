@@ -10,8 +10,8 @@ import (
 	"github.com/alebcay/naedoko/internal/disk"
 	"github.com/alebcay/naedoko/internal/seed"
 	"github.com/alebcay/naedoko/internal/testutil/imagefixtures"
-	"github.com/diskfs/go-diskfs/backend"
-	"github.com/diskfs/go-diskfs/filesystem/ext4"
+	"github.com/alebcay/go-diskfs/backend"
+	"github.com/alebcay/go-diskfs/filesystem/ext4"
 )
 
 // TestRunOfflineBootableSeeded builds a synthetic image that carries no

@@ -4,7 +4,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/diskfs/go-diskfs/backend/file"
+	"github.com/alebcay/go-diskfs/backend/file"
 )
 
 // newTestFloppy creates a FAT12 filesystem on a 1.44 MB image.

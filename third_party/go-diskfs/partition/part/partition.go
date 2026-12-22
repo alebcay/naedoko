@@ -3,7 +3,7 @@ package part
 import (
 	"io"
 
-	"github.com/diskfs/go-diskfs/backend"
+	"github.com/alebcay/go-diskfs/backend"
 )
 
 // Partition reference to an individual partition on disk
