@@ -1,4 +1,4 @@
-# Contributing to bootc-qcow2-builder
+# Contributing to naedoko
 
 Thank you for your interest in contributing! This guide describes how to work
 on the project.
@@ -39,10 +39,32 @@ Use the GitHub issue tracker. Include:
 - `qemu-img` (optional — used by round-trip integration tests; tests skip if absent)
 - `podman` or `docker` (optional — used for pulling images from registries)
 
+### Fork development (go-diskfs)
+
+The go-diskfs fork that provides the ext4 backend lives in
+`third_party/go-diskfs/` (upstream v1.9.6 plus the patchset in
+`third_party/patches/go-diskfs/`).
+[`third_party/go-diskfs/FORK.md`](third_party/go-diskfs/FORK.md)
+documents the delta and the maintenance procedure. The fork's version
+is not published yet, so local builds run in workspace mode through a
+gitignored `go.work` — the recipe from FORK.md:
+
+```bash
+go work init . ./third_party/go-diskfs
+go work edit -replace=github.com/alebcay/go-diskfs@v1.9.6-patched.1=./third_party/go-diskfs
+```
+
+The `replace` carries the version on purpose: `use` alone cannot
+resolve the unpublished versioned require. Build and test naedoko with
+the scoped patterns (`go build ./cmd/... ./internal/...`,
+`go test ./cmd/... ./internal/...`) so the fork's own suite is not run
+with ours. Run `hack/verify-go-diskfs.sh` after any fork edit; it fails
+when the vendored tree drifts from upstream plus patchset.
+
 ### Build
 
 ```bash
-go build -o bootc-qcow2-builder ./cmd/bootc-qcow2-builder
+go build -o naedoko ./cmd/naedoko
 ```
 
 ### Test
@@ -86,8 +108,8 @@ sh hack/check-exec-command.sh   # no unexpected subprocess call sites
 ### Project structure
 
 ```
-bootc-qcow2-builder/
-├── cmd/bootc-qcow2-builder/   # thin main; CLI wiring lives in internal/cli
+naedoko/
+├── cmd/naedoko/   # thin main; CLI wiring lives in internal/cli
 ├── internal/
 │   ├── cli/         # flags, dispatch, usage
 │   ├── image/       # image resolution (docker-save, OCI layout, podman/docker)
@@ -96,10 +118,12 @@ bootc-qcow2-builder/
 │   ├── esp/         # FAT32 writer + ESP assembly
 │   ├── disk/        # ext4/qcow2/GPT/XFS writers (+ Btrfs placeholder)
 │   └── testutil/    # golden fixtures, test helpers
-├── docs/                # architecture, format ref, troubleshooting, composefs
+├── docs/                # architecture, format reference, seed manifest, troubleshooting
 ├── bin/                 # deprecated shell-era (do not re-add scripts)
 ├── tests/               # deprecated shell-era scripts
 ├── hack/                # development tooling (fork verify/test, gates)
+├── third_party/         # vendored go-diskfs fork + its patchset (see FORK.md)
+├── examples/            # the seed-manifest example
 ├── .github/workflows/   # CI: Linux + macOS + Windows build/test, lint
 ├── Makefile             # convenience targets — use `go build`/`go test` at the repo root
 ├── README.md

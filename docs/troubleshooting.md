@@ -1,6 +1,6 @@
 # Troubleshooting Guide
 
-This guide covers common problems when using bootc-qcow2-builder.
+This guide covers common problems when using naedoko.
 
 ## Error: "the image is a bootc container image but ships no OSTree repository"
 

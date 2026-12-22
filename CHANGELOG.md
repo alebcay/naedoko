@@ -1,6 +1,16 @@
-# Changelog
+# Devlog
 
-## Unreleased
+### Changed — bootc-qcow2-builder becomes naedoko (2026-12-22)
+
+- The tool moves to its own repository; the module path is
+  `github.com/alebcay/naedoko`.
+- The seed manifest gains `schema_version`: a manifest without the key
+  reads as schema version 1, and any other value fails the load.
+- The go-diskfs fork is the required module
+  `github.com/alebcay/go-diskfs`; the published `go.mod` carries no
+  replace directive.
+- Versioning restarts at the first tagged release, which follows the
+  verification CI.
 
 ### Added — chunk-layer refs and matchpathcon labels (2026-12-22)
 
@@ -145,7 +155,7 @@ design: `docs/superpowers/specs/2026-12-21-files-only-seed-design.md`.
   `/var/lib/dbus/machine-id` file plus the `systemd.machine_id=`
   kernel argument.
 - The k3s and ucore knowledge moved to `ucore-seedgen` (`seedgen/` in
-  the main repository): token rules, roles, the k3s env file, the k3s
+  the ucore repository): token rules, roles, the k3s env file, the k3s
   config merge, the hosts file, the NM keyfile, the credential files
   (copied next to the manifests and referenced with `source`), the ucore
   paths and the ucore label map. It reads `examples/nodes.toml` and
@@ -612,8 +622,6 @@ bootc images get an actionable error (2026-12-19)
   (repo-less, k3s Containerfile on ucore-hci) now reports the
   repository gap; `fedora-bootc:45` still detects `ostree` and builds.
 
-## 0.3.0 — 2026-12-18
-
 ### Added — Phase 7: Windows Tier 1 CI + hardening (2026-12-18)
 
 - New `windows-latest` CI job: `go build ./...` + `go test ./...`.
@@ -641,7 +649,6 @@ bootc images get an actionable error (2026-12-19)
   Tier 1 build/test); `CONTRIBUTING.md` documents the pre-push gates
   (`gofmt`, `go vet`, `go test ./...`, `hack/check-exec-command.sh`)
   and records the pure-Go / memory-backed rules.
-- The tool's version is now `0.3.0`.
 
 ### Changed — Vendored go-diskfs reorganized; code hygiene (2026-12-18)
 
