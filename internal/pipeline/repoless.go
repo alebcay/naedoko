@@ -70,35 +70,23 @@ func buildRepolessStore(layers []string, cm repolessCommitMeta, logf func(string
 	// stamps on merge commits; bootc status fails with
 	// "Missing ostree.manifest-digest metadata on merge commit"
 	// without the digest.
-	metadata := make([]ostree.SynthMetaEntry, 0, 4)
-	if cm.Version != "" {
-		metadata = append(metadata, ostree.SynthMetaEntry{
-			Key:   "version",
-			Value: ostree.SynthMetaValue{Type: "s", Str: cm.Version},
-		})
+	metadata := make([]ostree.SynthMetaEntry, 0, 5)
+	addStr := func(key, val string) {
+		if val != "" {
+			metadata = append(metadata, ostree.SynthMetaEntry{
+				Key:   key,
+				Value: ostree.SynthMetaValue{Type: "s", Str: val},
+			})
+		}
 	}
+	addStr("version", cm.Version)
 	metadata = append(metadata, ostree.SynthMetaEntry{
 		Key:   "ostree.bootable",
 		Value: ostree.SynthMetaValue{Type: "b", Bool: true},
 	})
-	if cm.ManifestDigest != "" {
-		metadata = append(metadata, ostree.SynthMetaEntry{
-			Key:   "ostree.manifest-digest",
-			Value: ostree.SynthMetaValue{Type: "s", Str: cm.ManifestDigest},
-		})
-	}
-	if cm.ManifestJSON != "" {
-		metadata = append(metadata, ostree.SynthMetaEntry{
-			Key:   "ostree.manifest",
-			Value: ostree.SynthMetaValue{Type: "s", Str: cm.ManifestJSON},
-		})
-	}
-	if cm.ImageConfig != "" {
-		metadata = append(metadata, ostree.SynthMetaEntry{
-			Key:   "ostree.container.image-config",
-			Value: ostree.SynthMetaValue{Type: "s", Str: cm.ImageConfig},
-		})
-	}
+	addStr("ostree.manifest-digest", cm.ManifestDigest)
+	addStr("ostree.manifest", cm.ManifestJSON)
+	addStr("ostree.container.image-config", cm.ImageConfig)
 	repo, err := ostree.SynthesizeRepo(flat, ostree.SynthOptions{
 		Subject:   "bootc-qcow2-builder synthesized deployment",
 		Timestamp: cm.Timestamp,
@@ -302,17 +290,15 @@ func repolessCommitTree(tree *stage.Tree, logf func(string, ...interface{})) err
 // objects to the host and re-reading them would fail on mode-0000
 // objects (/etc/shadow) under an unprivileged build user.
 func stageSynthRepo(tree *stage.Tree, repo *ostree.SynthRepo, keep map[string]bool) error {
-	if err := tree.AddDirectory("/ostree/repo/refs/heads", 0o755, 0, 0, nil); err != nil {
-		return err
-	}
-	if err := tree.AddDirectory("/ostree/repo/refs/remotes", 0o755, 0, 0, nil); err != nil {
-		return err
-	}
-	if err := tree.AddDirectory("/ostree/repo/tmp", 0o755, 0, 0, nil); err != nil {
-		return err
-	}
-	if err := tree.AddDirectory("/ostree/repo/extensions", 0o755, 0, 0, nil); err != nil {
-		return err
+	for _, d := range []string{
+		"/ostree/repo/refs/heads",
+		"/ostree/repo/refs/remotes",
+		"/ostree/repo/tmp",
+		"/ostree/repo/extensions",
+	} {
+		if err := tree.AddDirectory(d, 0o755, 0, 0, nil); err != nil {
+			return err
+		}
 	}
 	// The synthesized repository config is mode=bare; see bareRepoConfig.
 	if err := tree.AddFile("/ostree/repo/config", []byte(bareRepoConfig), 0o644, 0, 0, nil, ""); err != nil {
