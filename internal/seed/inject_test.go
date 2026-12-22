@@ -71,6 +71,32 @@ func nodeLabel(t *testing.T, tree *stage.Tree, path string) string {
 	return got
 }
 
+// TestSeedMapsRootAncestorsIntoSubtrees: the booted ancestors /var and
+// /etc map into the stateroot var and the deployment /etc. A seeded
+// build must not create /var or /etc directories at the disk root.
+func TestSeedMapsRootAncestorsIntoSubtrees(t *testing.T) {
+	tree := newDeployTree(t)
+	m := &Machine{
+		Name:      "hci-01",
+		MachineID: "0123456789abcdef0123456789abcdef",
+		Files: []FileStanza{
+			{Path: "/var/lib/ucore/hostname", Mode: 0o600, Content: []byte("hci-01\n"), Label: "var_lib_t"},
+			{Path: "/etc/hosts", Mode: 0o644, Content: []byte("127.0.0.1 localhost\n"), Label: "net_conf_t"},
+		},
+	}
+	if _, err := Seed(tree, m, seedTestDeployPrefix, nil); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	for _, stray := range []string{"/var", "/etc"} {
+		if tree.Has(stray) {
+			t.Errorf("seed created a stray %s directory at the disk root", stray)
+		}
+	}
+	if !tree.Has(StaterootVar) {
+		t.Error("the stateroot var root is missing")
+	}
+}
+
 func TestSeedVarStanza(t *testing.T) {
 	tree := newDeployTree(t)
 	m := &Machine{Name: "hci-01", Files: []FileStanza{{
@@ -176,13 +202,15 @@ func TestEtcIsTransient(t *testing.T) {
 		conf string
 		want bool
 	}{
-		{"bare key", "[ostree]\ntransient = true\n", true},
-		{"prefixed key", "[ostree]\netc.transient = true\n", true},
-		{"no spaces", "[ostree]\ntransient=true\n", true},
+		{"etc section", "[etc]\ntransient = true\n", true},
+		{"etc section no spaces", "[etc]\ntransient=true\n", true},
+		{"root section does not count", "[root]\ntransient = true\n", false},
+		{"bare key without a section", "transient = true\n", false},
 		{"comment only", "# transient = true\n", false},
-		{"persistent", "[ostree]\ntransient = false\n", false},
-		{"absent", "[ostree]\nother = true\n", false},
+		{"persistent", "[etc]\ntransient = false\n", false},
+		{"absent", "[sysroot]\nreadonly = true\n", false},
 		{"empty", "", false},
+		{"the ucore file", "[composefs]\nenabled = yes\n[sysroot]\nreadonly = true\n\n[etc]\ntransient = true\n", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -199,7 +227,7 @@ func TestEtcIsTransient(t *testing.T) {
 func TestSeedRejectsEtcStanzaOnTransientEtc(t *testing.T) {
 	tree := newDeployTree(t)
 	if err := tree.AddFile(seedTestDeployPrefix+"/usr/lib/ostree/prepare-root.conf",
-		[]byte("[ostree]\ntransient = true\n"), 0o644, 0, 0, nil, ""); err != nil {
+		[]byte("[composefs]\nenabled = yes\n\n[etc]\ntransient = true\n"), 0o644, 0, 0, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	m := &Machine{Name: "hci-01", Files: []FileStanza{{

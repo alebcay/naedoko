@@ -42,7 +42,8 @@ type cliOptions struct {
 func parseArgs(args []string) (cliOptions, error) {
 	var o cliOptions
 	afterDoubleDash := false
-	for _, arg := range args {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		if afterDoubleDash {
 			o.positional = append(o.positional, arg)
 			continue
@@ -70,16 +71,31 @@ func parseArgs(args []string) (cliOptions, error) {
 			default:
 				return o, fmt.Errorf("unknown filesystem %q (want ext4, xfs or btrfs)", fs)
 			}
+		// --seed and --node accept both forms: --seed=path and
+		// --seed path. The value of the space form must exist and must
+		// not look like an option.
+		case arg == "--seed":
+			v, err := valueOf(args, &i, "--seed")
+			if err != nil {
+				return o, err
+			}
+			o.seedPath = v
+		case arg == "--node":
+			v, err := valueOf(args, &i, "--node")
+			if err != nil {
+				return o, err
+			}
+			o.seedNode = v
 		case strings.HasPrefix(arg, "--seed="):
 			v := strings.TrimPrefix(arg, "--seed=")
 			if v == "" {
-				return o, fmt.Errorf("--seed needs a path to a node table")
+				return o, fmt.Errorf("--seed needs a path to a seed manifest")
 			}
 			o.seedPath = v
 		case strings.HasPrefix(arg, "--node="):
 			v := strings.TrimPrefix(arg, "--node=")
 			if v == "" {
-				return o, fmt.Errorf("--node needs a node name from the table")
+				return o, fmt.Errorf("--node needs a machine name from the manifest")
 			}
 			o.seedNode = v
 		case strings.HasPrefix(arg, "-") && arg != "-":
@@ -92,6 +108,17 @@ func parseArgs(args []string) (cliOptions, error) {
 		return o, fmt.Errorf("--node needs --seed; name the manifest file")
 	}
 	return o, nil
+}
+
+// valueOf reads the value of a space-form option: the argument after
+// index i. It fails when no value follows or the value looks like an
+// option.
+func valueOf(args []string, i *int, name string) (string, error) {
+	if *i+1 >= len(args) || strings.HasPrefix(args[*i+1], "-") {
+		return "", fmt.Errorf("%s needs a value, for example %s=<value>", name, name)
+	}
+	*i++
+	return args[*i], nil
 }
 
 // parseDiskSize parses a size argument like "10" or "10GiB" into GiB. The

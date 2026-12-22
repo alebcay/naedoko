@@ -122,10 +122,15 @@ func RunOfflineBootableFS(imageRef, outputPath string, diskGiB int64, filesystem
 
 	// 3a. Seed the machine identity. A stanza path under /var lands in
 	// the stateroot var; a path under /etc replaces the deployment copy
-	// that the tree build cloned from /usr/etc.
+	// that the tree build cloned from /usr/etc. Seed's logf is the
+	// warning channel; warnings print unconditionally, because a wrong
+	// label is a boot-time fault the operator must see.
 	deployPrefix := "/ostree/deploy/default/deploy/" + commit + ".0"
 	if seedSpec != nil {
-		machineID, err := seed.Seed(tree, seedSpec.Machine, deployPrefix, logf)
+		seedWarn := func(format string, args ...interface{}) {
+			fmt.Fprintf(w, "warning: "+format+"\n", args...)
+		}
+		machineID, err := seed.Seed(tree, seedSpec.Machine, deployPrefix, seedWarn)
 		if err != nil {
 			return err
 		}

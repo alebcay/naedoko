@@ -2,7 +2,6 @@ package pipeline
 
 import (
 	"bytes"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +32,14 @@ func TestRunOfflineBootableSeeded(t *testing.T) {
 		Mode:    0o644,
 		Xattrs:  asselinux("system_u:object_r:net_conf_t:s0"),
 	})
+	// The policy file makes the build SELinux-aware, so a label that
+	// falls back to the default logs a warning.
+	img.Files = append(img.Files, imagefixtures.SyntheticFile{
+		Path:    "/usr/etc/selinux/targeted/contexts/files/file_contexts",
+		Content: []byte("/.* system_u:object_r:default_t:s0\n"),
+		Mode:    0o644,
+		Xattrs:  asselinux("system_u:object_r:etc_t:s0"),
+	})
 	layer := imagefixtures.BuildLayer(t, img)
 
 	srcDir := t.TempDir()
@@ -56,6 +63,13 @@ machine_id = "` + machineID + `"
   path = "/etc/hosts"
   mode = 0o644
   content = "127.0.0.1 localhost\n"
+
+  # No label: the build resolves one from the image and, when the
+  # resolution falls back, warns about it.
+  [[machines.files]]
+  path = "/var/lib/ucore/motd"
+  mode = 0o644
+  content = "seeded\n"
 `
 	manifestPath := filepath.Join(t.TempDir(), "seed.toml")
 	if err := os.WriteFile(manifestPath, []byte(manifest), 0o600); err != nil {
@@ -71,9 +85,13 @@ machine_id = "` + machineID + `"
 	}
 	spec := &SeedSpec{Machine: machine}
 
+	var warnings bytes.Buffer
 	out := filepath.Join(t.TempDir(), "out.qcow2")
-	if err := RunOfflineBootableFS(imgDir, out, 2, "ext4", spec, false, io.Discard); err != nil {
+	if err := RunOfflineBootableFS(imgDir, out, 2, "ext4", spec, false, &warnings); err != nil {
 		t.Fatalf("RunOfflineBootableFS: %v", err)
+	}
+	if !strings.Contains(warnings.String(), "/var/lib/ucore/motd") || !strings.Contains(warnings.String(), "label=") {
+		t.Errorf("label warning missing from the build output (got %q): the warning must print without --verbose", warnings.String())
 	}
 
 	qcow2, err := os.ReadFile(out)
@@ -122,6 +140,12 @@ machine_id = "` + machineID + `"
 			t.Errorf("%s: selinux = %q, want type %s", path, got, label)
 		}
 	}
+	expectMissing := func(path string) {
+		t.Helper()
+		if _, err := fsys.ReadFile(strings.TrimPrefix(path, "/")); err == nil {
+			t.Errorf("%s exists at the disk root; a seeded build must not create it", path)
+		}
+	}
 
 	const varRoot = "/ostree/deploy/default/var"
 	deployEtc := "/ostree/deploy/default/deploy/" + img.CommitHash + ".0/etc"
@@ -147,5 +171,15 @@ machine_id = "` + machineID + `"
 	bls := string(readFile("/boot/loader.0/entries/ostree-0.conf"))
 	if !strings.Contains(bls, "systemd.machine_id="+machineID) {
 		t.Errorf("BLS entry lacks the machine-id kernel argument:\n%s", bls)
+	}
+
+	// The seed maps the booted /var into the stateroot var; the disk
+	// root holds neither /var nor /etc.
+	expectMissing("/var")
+	expectMissing("/etc")
+
+	// The label-less stanza fell back and the build warned about it.
+	if got := readFile(varRoot + "/lib/ucore/motd"); string(got) != "seeded\n" {
+		t.Errorf("motd = %q", got)
 	}
 }

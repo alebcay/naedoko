@@ -76,14 +76,24 @@ type rawFileStanza struct {
 
 // Load reads and validates a seed manifest. It resolves every
 // source= reference, so a missing file fails here, not at seed time.
+// A key the manifest schema does not know is an error: identity
+// configuration must not fail silently on a typo.
 func Load(path string) (*Manifest, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read seed manifest: %w", err)
 	}
 	var raw rawManifest
-	if err := toml.Unmarshal(data, &raw); err != nil {
+	md, err := toml.Decode(string(data), &raw)
+	if err != nil {
 		return nil, fmt.Errorf("parse seed manifest %s: %w", path, err)
+	}
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		names := make([]string, 0, len(undecoded))
+		for _, key := range undecoded {
+			names = append(names, strings.Join(key, "."))
+		}
+		return nil, fmt.Errorf("seed manifest %s holds unknown keys: %s", path, strings.Join(names, ", "))
 	}
 	if len(raw.Machines) == 0 {
 		return nil, fmt.Errorf("seed manifest %s holds no machines", path)

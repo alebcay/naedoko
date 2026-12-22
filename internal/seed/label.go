@@ -47,7 +47,8 @@ func selinuxTypeFromXattr(v []byte) (string, bool) {
 // lookup order is the file itself, then its parents, mapped into the
 // image: an /etc target maps to the /usr/etc subtree, a /var target
 // maps to the stateroot var. The second return value reports whether
-// no image node supplied a type and the default was used.
+// the type is a fallback: nothing in the image supplied one, or the
+// only supply was the blanket label on the subtree root itself.
 //
 // The machine-id primitive owns the /var/lib/dbus subtree: the walk
 // stops at the subtree root, so a label on a directory outside the
@@ -57,9 +58,9 @@ func resolveLabel(tree *stage.Tree, target string, deployUsrEtc string) (string,
 	var suffix string
 	floor := ""
 	switch {
-	case strings.HasPrefix(target, "/etc/"):
+	case target == "/etc" || strings.HasPrefix(target, "/etc/"):
 		root, suffix = deployUsrEtc, strings.TrimPrefix(target, "/etc")
-	case strings.HasPrefix(target, "/var/"):
+	case target == "/var" || strings.HasPrefix(target, "/var/"):
 		root, suffix = StaterootVar, strings.TrimPrefix(target, "/var")
 		if strings.HasPrefix(target, "/var/lib/dbus") {
 			floor = "/lib/dbus"
@@ -71,7 +72,7 @@ func resolveLabel(tree *stage.Tree, target string, deployUsrEtc string) (string,
 	for {
 		if n, ok := tree.Node(root + suffix); ok {
 			if typ, ok2 := selinuxTypeFromXattr(n.Xattrs["security.selinux"]); ok2 {
-				return typ, false
+				return typ, suffix == ""
 			}
 		}
 		if suffix == "" || suffix == floor {
@@ -88,7 +89,7 @@ func resolveLabel(tree *stage.Tree, target string, deployUsrEtc string) (string,
 	if strings.HasPrefix(target, "/var/lib/dbus") {
 		return machineIDLabel, true
 	}
-	if strings.HasPrefix(target, "/etc/") {
+	if target == "/etc" || strings.HasPrefix(target, "/etc/") {
 		return "etc_t", true
 	}
 	return "var_t", true

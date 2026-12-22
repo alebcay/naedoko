@@ -70,12 +70,21 @@ func InjectMachineIDKarg(tree *stage.Tree, machineID, blsPath string) error {
 // --- the files-only injector ---
 
 // etcIsTransient reports whether a prepare-root.conf content declares a
-// transient /etc. The bare key and the etc.-prefixed key both count;
-// sections and comment lines do not matter.
+// transient /etc. Only the transient key under the [etc] section
+// counts: ostree also knows a transient root ([root]), which leaves
+// /etc persistent.
 func etcIsTransient(conf []byte) bool {
+	inEtc := false
 	for _, line := range strings.Split(string(conf), "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "[") {
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			inEtc = strings.TrimSpace(line[1:len(line)-1]) == "etc"
+			continue
+		}
+		if !inEtc {
 			continue
 		}
 		key, val, ok := strings.Cut(line, "=")
@@ -84,7 +93,7 @@ func etcIsTransient(conf []byte) bool {
 		}
 		key = strings.TrimSpace(key)
 		val = strings.TrimSpace(val)
-		if key != "transient" && key != "etc.transient" {
+		if key != "transient" {
 			continue
 		}
 		if strings.EqualFold(val, "true") || val == "1" {
@@ -105,12 +114,14 @@ func treeHasFileContexts(tree *stage.Tree, deployPrefix string) bool {
 	return false
 }
 
-// bootedToTree maps a booted-machine path to its tree location.
+// bootedToTree maps a booted-machine path to its tree location. The
+// bare /var and /etc map to their subtree roots, so a seeded build
+// never creates /var or /etc directories at the disk root.
 func bootedToTree(target, deployEtc string) string {
 	switch {
-	case strings.HasPrefix(target, "/var/"):
+	case target == "/var" || strings.HasPrefix(target, "/var/"):
 		return StaterootVar + strings.TrimPrefix(target, "/var")
-	case strings.HasPrefix(target, "/etc/"):
+	case target == "/etc" || strings.HasPrefix(target, "/etc/"):
 		return deployEtc + strings.TrimPrefix(target, "/etc")
 	}
 	return target

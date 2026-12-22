@@ -124,6 +124,27 @@ func TestResolveLabel(t *testing.T) {
 			},
 			"/var/lib/dbus/machine-id", "system_dbusd_var_lib_t", true,
 		},
+		{
+			// A type that comes only from the subtree root (/usr/etc or
+			// the stateroot var) is a blanket label, not a per-file one;
+			// it counts as a fallback so Seed warns.
+			"etc subtree-root inheritance counts as fallback",
+			func(t *testing.T) *stage.Tree {
+				tree := stage.New()
+				addLabeledDir(t, tree, labelTestDeployUsrEtc, "etc_t")
+				return tree
+			},
+			"/etc/motd", "etc_t", true,
+		},
+		{
+			"var subtree-root inheritance counts as fallback",
+			func(t *testing.T) *stage.Tree {
+				tree := stage.New()
+				addLabeledDir(t, tree, StaterootVar, "var_t")
+				return tree
+			},
+			"/var/lib/ucore/hostname", "var_t", true,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -188,6 +188,18 @@ name = "hci-02"
   content = "again\n"`, 1),
 			"appears twice",
 		},
+		{
+			"unknown stanza key",
+			strings.Replace(validManifest, `mode = 0o600`, `mode = 0o600
+  lable = "var_lib_t"`, 1),
+			"lable",
+		},
+		{
+			"unknown machine key",
+			strings.Replace(validManifest, `machine_id = "0123456789abcdef0123456789abcdef"`, `machine_id = "0123456789abcdef0123456789abcdef"
+machine-id = "x"`, 1),
+			"machine-id",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -248,6 +260,28 @@ name = "hci-02"
 	}
 	if mc, err := m2.Select("hci-02"); err != nil || mc.Name != "hci-02" {
 		t.Errorf("Select(hci-02) = %v, %v", mc, err)
+	}
+}
+
+// TestLoadExampleSeedManifest locks the shipped example to the parser:
+// a manifest the docs tell people to copy must load as-is.
+func TestLoadExampleSeedManifest(t *testing.T) {
+	m, err := Load(filepath.Join("..", "..", "..", "examples", "seed", "hci-01.toml"))
+	if err != nil {
+		t.Fatalf("Load(examples/seed/hci-01.toml): %v", err)
+	}
+	if len(m.Machines) != 1 {
+		t.Fatalf("machines = %d, want 1", len(m.Machines))
+	}
+	mc, err := m.Select("")
+	if err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+	if mc.Name != "hci-01" || mc.MachineID != "" {
+		t.Errorf("machine = %+v, want hci-01 with an empty (generated) machine id", mc)
+	}
+	if len(mc.Files) == 0 {
+		t.Error("the example machine holds no file stanzas")
 	}
 }
 

@@ -103,6 +103,19 @@ func TestParseArgsSeed(t *testing.T) {
 			seed: "nodes.toml", node: "hci-01",
 		},
 		{name: "node without seed", args: []string{"--node=hci-01", "img", "out"}, wantErr: true},
+		{
+			name: "seed and node with spaces",
+			args: []string{"--seed", "nodes.toml", "--node", "hci-01", "img", "out"},
+			seed: "nodes.toml", node: "hci-01",
+		},
+		{
+			name: "seed with space, node with equals",
+			args: []string{"--seed", "nodes.toml", "--node=hci-01", "img", "out"},
+			seed: "nodes.toml", node: "hci-01",
+		},
+		{name: "seed space form without a value", args: []string{"--seed"}, wantErr: true},
+		{name: "seed space form with option-like value", args: []string{"--seed", "--node", "hci-01", "img", "out"}, wantErr: true},
+		{name: "node space form without a value", args: []string{"--seed=nodes.toml", "--node"}, wantErr: true},
 		{name: "empty seed", args: []string{"--seed=", "--node=hci-01", "img", "out"}, wantErr: true},
 		{name: "empty node", args: []string{"--seed=nodes.toml", "--node=", "img", "out"}, wantErr: true},
 	}
