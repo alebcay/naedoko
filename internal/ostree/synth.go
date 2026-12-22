@@ -137,12 +137,13 @@ type SynthMetaEntry struct {
 }
 
 // SynthMetaValue is a commit-metadata value. Type is "s" (string),
-// "b" (boolean) or "t" (big-endian uint64).
+// "b" (boolean), "t" (big-endian uint64) or "ay" (byte array).
 type SynthMetaValue struct {
-	Type string
-	Str  string
-	Bool bool
-	U64  uint64
+	Type  string
+	Str   string
+	Bool  bool
+	U64   uint64
+	Bytes []byte
 }
 
 // SynthRelatedEntry is one related-object ref in a commit.

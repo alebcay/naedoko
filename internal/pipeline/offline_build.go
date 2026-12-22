@@ -308,6 +308,90 @@ func repolessCommitInfo(configJSON, manifestJSON []byte, labels map[string]strin
 	return meta
 }
 
+// repoBackedMergeCommit synthesizes the deployment commit for a
+// repo-backed image: the container commit's tree and metadata, plus
+// the bootc management keys. A real installer stamps those keys when
+// it imports the container; the tool deploys the container commit
+// directly, so it stamps them itself. The container commit stays the
+// parent, and the timestamp stays nonzero for rpm-ostree status.
+func repoBackedMergeCommit(store *ostree.ObjectStore, containerCommit string, cm repolessCommitMeta) (string, []byte, error) {
+	entry := store.Commits[containerCommit]
+	if entry == nil {
+		return "", nil, fmt.Errorf("container commit %s is not in the store", containerCommit)
+	}
+	ci, err := ostree.ParseCommitReal(entry.Content)
+	if err != nil {
+		return "", nil, fmt.Errorf("parse container commit %s: %w", containerCommit, err)
+	}
+	str := func(key string) (string, bool) {
+		v := ci.Metadata[key]
+		if v == nil || v.Inner == nil || v.Inner.Kind != "basic" || v.Inner.Str == "" {
+			return "", false
+		}
+		return v.Inner.Str, true
+	}
+	meta := []ostree.SynthMetaEntry{}
+	if v, ok := str("version"); ok {
+		meta = append(meta, ostree.SynthMetaEntry{Key: "version", Value: ostree.SynthMetaValue{Type: "s", Str: v}})
+	} else if cm.Version != "" {
+		meta = append(meta, ostree.SynthMetaEntry{Key: "version", Value: ostree.SynthMetaValue{Type: "s", Str: cm.Version}})
+	}
+	bootable := true
+	if b := ci.Metadata["ostree.bootable"]; b != nil && b.Inner != nil && b.Inner.Kind == "basic" {
+		bootable = b.Inner.Bool
+	}
+	meta = append(meta, ostree.SynthMetaEntry{Key: "ostree.bootable", Value: ostree.SynthMetaValue{Type: "b", Bool: bootable}})
+	// The composefs digest lets ostree-prepare-root verify the
+	// composefs image at boot; carry it through when present.
+	if d := ci.Metadata["ostree.composefs.digest.v0"]; d != nil && d.Inner != nil && d.Inner.Kind == "array" {
+		digest := make([]byte, 0, len(d.Inner.Children))
+		for _, c := range d.Inner.Children {
+			digest = append(digest, byte(c.U))
+		}
+		if len(digest) > 0 {
+			meta = append(meta, ostree.SynthMetaEntry{Key: "ostree.composefs.digest.v0", Value: ostree.SynthMetaValue{Type: "ay", Bytes: digest}})
+		}
+	}
+	if v, ok := str("ostree.linux"); ok {
+		meta = append(meta, ostree.SynthMetaEntry{Key: "ostree.linux", Value: ostree.SynthMetaValue{Type: "s", Str: v}})
+	}
+	// The bootc management keys. bootc status fails with "Missing
+	// ostree.manifest-digest metadata on merge commit" without the
+	// digest.
+	if cm.ManifestDigest != "" {
+		meta = append(meta, ostree.SynthMetaEntry{Key: "ostree.manifest-digest", Value: ostree.SynthMetaValue{Type: "s", Str: cm.ManifestDigest}})
+	}
+	if cm.ManifestJSON != "" {
+		meta = append(meta, ostree.SynthMetaEntry{Key: "ostree.manifest", Value: ostree.SynthMetaValue{Type: "s", Str: cm.ManifestJSON}})
+	}
+	if cm.ImageConfig != "" {
+		meta = append(meta, ostree.SynthMetaEntry{Key: "ostree.container.image-config", Value: ostree.SynthMetaValue{Type: "s", Str: cm.ImageConfig}})
+	}
+	var related []ostree.SynthRelatedEntry
+	for _, r := range ci.Related {
+		related = append(related, ostree.SynthRelatedEntry{Key: r.Key, Checksum: r.Hash})
+	}
+	timestamp := uint64(ci.Timestamp.Unix())
+	if timestamp == 0 {
+		timestamp = cm.Timestamp
+	}
+	data, err := ostree.SynthCommit(ostree.SynthCommitInput{
+		Metadata:     meta,
+		Parent:       containerCommit,
+		Related:      related,
+		Subject:      ci.Subject,
+		Body:         ci.Body,
+		Timestamp:    timestamp,
+		TreeChecksum: ci.TreeHash,
+		MetaChecksum: ci.DirMetaHash,
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), data, nil
+}
+
 func buildOfflineTreeFromLayers(layers []string, configJSON, manifestJSON []byte, manifestSHA256, canonicalRef, rootfsUUID string, verbose bool, w io.Writer) (*stage.Tree, *offlineImageMeta, error) {
 	logf := func(format string, args ...interface{}) {
 		if verbose {
@@ -365,6 +449,8 @@ func buildOfflineTreeFromLayers(layers []string, configJSON, manifestJSON []byte
 	// commit — any ostree.commit label it carries would be a stale
 	// leftover from a base image whose repository it does not ship.
 	var commit string
+	var mergeCommitHash string
+	var mergeCommitData []byte
 	if synth != nil {
 		commit = synth.Commit
 		logf("using synthesized commit %s", commit)
@@ -382,6 +468,19 @@ func buildOfflineTreeFromLayers(layers []string, configJSON, manifestJSON []byte
 		} else {
 			logf("using commit %s (from image label)", commit)
 		}
+		// The deployment commit needs the bootc management keys; the
+		// container commit alone does not carry them (bootc upgrade
+		// fails with "Missing ostree.manifest-digest metadata on merge
+		// commit"). Wrap it in a merge commit with the keys stamped.
+		containerCommit := commit
+		mergeHash, mergeData, err := repoBackedMergeCommit(store, containerCommit, repolessCommitInfo(configJSON, manifestJSON, labels))
+		if err != nil {
+			return nil, nil, fmt.Errorf("synthesize the deployment merge commit: %w", err)
+		}
+		commit = mergeHash
+		mergeCommitHash, mergeCommitData = mergeHash, mergeData
+		store.Commits[mergeHash] = &ostree.FileEntry{Content: mergeData, Mode: 0o644}
+		logf("synthesized merge commit %s (container commit %s)", mergeHash, containerCommit)
 	}
 
 	commitPrefix := "/ostree/deploy/default/deploy/" + commit + ".0"
@@ -408,6 +507,14 @@ func buildOfflineTreeFromLayers(layers []string, configJSON, manifestJSON []byte
 		logf("staging OSTree repository")
 		if err := stageRepositoryFromLayers(tree, layers, closure); err != nil {
 			return nil, nil, fmt.Errorf("stage repository: %w", err)
+		}
+	}
+	// The merge commit is synthesized, not read from a layer; stage it
+	// after the repository so the pruning pass never sees it.
+	if mergeCommitHash != "" {
+		objPath := "/ostree/repo/objects/" + mergeCommitHash[:2] + "/" + mergeCommitHash[2:] + ".commit"
+		if err := tree.UpsertFile(objPath, mergeCommitData, 0o644, 0, 0, nil, mergeCommitHash); err != nil {
+			return nil, nil, fmt.Errorf("stage the merge commit: %w", err)
 		}
 	}
 	if err := attachRepoObjectXattrs(tree, store); err != nil {

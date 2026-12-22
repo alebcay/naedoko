@@ -176,6 +176,10 @@ func readDeploymentTree(t *testing.T, raw []byte, relPrefix string) map[string]s
 
 	out := map[string]string{}
 	for p, n := range nodes {
+		// The key is relative to the deployment prefix: the two
+		// backends name their deployment commits differently, and the
+		// comparison is about the content.
+		rel := strings.TrimPrefix(p, relPrefix)
 		xaStr := ""
 		if n.xattrs != nil {
 			names := make([]string, 0, len(n.xattrs))
@@ -189,7 +193,7 @@ func readDeploymentTree(t *testing.T, raw []byte, relPrefix string) map[string]s
 			}
 			xaStr = sb.String()
 		}
-		out[p] = fmt.Sprintf("mode=%o uid=%d gid=%d sha=%x symlink=%q xattrs={%s}", n.mode, n.uid, n.gid, n.sha, n.symlink, xaStr)
+		out[rel] = fmt.Sprintf("mode=%o uid=%d gid=%d sha=%x symlink=%q xattrs={%s}", n.mode, n.uid, n.gid, n.sha, n.symlink, xaStr)
 	}
 	return out
 }
@@ -219,6 +223,32 @@ func readDeploymentFromImage(t *testing.T, out, relPrefix string) map[string]str
 	return readDeploymentTree(t, raw, relPrefix)
 }
 
+// deploymentPrefixOf returns the deployment prefix of a built image:
+// the commit that refs/heads/default names. The repo-backed build
+// names a merge commit; the deployment content is the same.
+func deploymentPrefixOf(t *testing.T, out string) string {
+	t.Helper()
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := disk.ReadQCOW2ImageBytes(data)
+	if err != nil {
+		t.Fatalf("ReadQCOW2ImageBytes: %v", err)
+	}
+	_, _, rootStart, rootSize := gptPartitions(t, raw)
+	sub := backend.Sub(disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(raw)), int64(rootStart)*512, int64(rootSize)*512)
+	fsys, err := ext4.Read(sub, int64(rootSize)*512, 0, 512)
+	if err != nil {
+		t.Fatalf("ext4 read: %v", err)
+	}
+	refs, err := fsys.ReadFile("ostree/repo/refs/heads/default")
+	if err != nil {
+		t.Fatalf("read refs/heads/default: %v", err)
+	}
+	return "ostree/deploy/default/deploy/" + strings.TrimSpace(string(refs)) + ".0"
+}
+
 func TestOfflineBuildComposefsInput(t *testing.T) {
 	img := imagefixtures.DefaultSyntheticBootcImage()
 	layer := imagefixtures.BuildLayer(t, img)
@@ -233,7 +263,6 @@ func TestOfflineBuildComposefsInput(t *testing.T) {
 	}
 	renderComposefsDockerSaveImage(t, cfsDir, img, layer, config)
 
-	relPrefix := "ostree/deploy/default/deploy/" + img.CommitHash + ".0"
 	outDir := t.TempDir()
 	classicOut := filepath.Join(outDir, "classic.qcow2")
 	cfsOut := filepath.Join(outDir, "composefs.qcow2")
@@ -248,8 +277,8 @@ func TestOfflineBuildComposefsInput(t *testing.T) {
 		t.Errorf("composefs build did not take the composefs backend path; log:\n%s", cfsLog.String())
 	}
 
-	classicTree := readDeploymentFromImage(t, classicOut, relPrefix)
-	cfsTree := readDeploymentFromImage(t, cfsOut, relPrefix)
+	classicTree := readDeploymentFromImage(t, classicOut, deploymentPrefixOf(t, classicOut))
+	cfsTree := readDeploymentFromImage(t, cfsOut, deploymentPrefixOf(t, cfsOut))
 
 	if len(classicTree) == 0 {
 		t.Fatal("classic deployment tree is empty")

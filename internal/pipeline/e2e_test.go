@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/diskfs/go-diskfs/backend"
@@ -63,7 +64,9 @@ func checkOfflineDeploymentImage(t *testing.T, img *imagefixtures.SyntheticBootc
 	}
 
 	// The go-diskfs ext4 reader requires paths without a leading slash.
-	deploy := "ostree/deploy/default/deploy/" + img.CommitHash + ".0"
+	// The deployment is named by the merge commit that
+	// refs/heads/default names.
+	deploy := "ostree/deploy/default/deploy/" + deployedCommit(t, fsys) + ".0"
 	for _, c := range []struct {
 		path string
 		want []byte
@@ -176,4 +179,16 @@ func TestEndToEndDockerArchiveTar(t *testing.T) {
 		t.Fatalf("RunOfflineBootable() error = %v", err)
 	}
 	checkOfflineDeploymentImage(t, img, out)
+}
+
+// deployedCommit reads the commit that refs/heads/default names in a
+// built ext4 root: the merge commit for repo-backed images, the
+// synthesized commit for repo-less images.
+func deployedCommit(t *testing.T, fsys *ext4.FileSystem) string {
+	t.Helper()
+	data, err := fsys.ReadFile("ostree/repo/refs/heads/default")
+	if err != nil {
+		t.Fatalf("read refs/heads/default: %v", err)
+	}
+	return strings.TrimSpace(string(data))
 }

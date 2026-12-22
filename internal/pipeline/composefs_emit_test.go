@@ -52,7 +52,18 @@ func buildSyntheticQCOW2(t *testing.T) (raw []byte, commit string) {
 	if string(data[:4]) != "QFI\xfb" {
 		t.Fatal("missing qcow2 magic")
 	}
-	commit = img.CommitHash
+	// The deployment is named by the merge commit that refs/heads/default
+	// names, not by the container commit.
+	imgRaw, err := disk.ReadQCOW2ImageBytes(data)
+	if err != nil {
+		t.Fatalf("ReadQCOW2ImageBytes: %v", err)
+	}
+	fsys := readExt4(t, imgRaw)
+	refs, err := fsys.ReadFile("ostree/repo/refs/heads/default")
+	if err != nil {
+		t.Fatalf("read refs/heads/default: %v", err)
+	}
+	commit = strings.TrimSpace(string(refs))
 	return data, commit
 }
 

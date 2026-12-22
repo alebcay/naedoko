@@ -216,7 +216,8 @@ func gvRelatedEntries(related []SynthRelatedEntry) []byte {
 
 // gvMetaValue serializes one a{sv} value variant: the child value
 // followed by a NUL byte and the child's type string. Supported value
-// types: "s" (string), "b" (boolean), "t" (big-endian uint64).
+// types: "s" (string), "b" (boolean), "t" (big-endian uint64), "ay"
+// (byte array).
 func gvMetaValue(v SynthMetaValue) ([]byte, error) {
 	switch v.Type {
 	case "s":
@@ -228,6 +229,10 @@ func gvMetaValue(v SynthMetaValue) ([]byte, error) {
 		return []byte{0, 0, 'b'}, nil
 	case "t":
 		return append(gvAppendBE64(nil, v.U64), 0, 't'), nil
+	case "ay":
+		out := make([]byte, 0, len(v.Bytes)+3)
+		out = append(out, v.Bytes...)
+		return append(out, 0, 'a', 'y'), nil
 	default:
 		return nil, fmt.Errorf("unsupported commit metadata value type %q", v.Type)
 	}

@@ -17,6 +17,7 @@ import (
 
 	"github.com/bootc-qcow2-builder/internal/cleanup"
 	"github.com/bootc-qcow2-builder/internal/disk"
+	"github.com/bootc-qcow2-builder/internal/ostree"
 	"github.com/bootc-qcow2-builder/internal/stage"
 	"github.com/bootc-qcow2-builder/internal/testutil/imagefixtures"
 )
@@ -105,7 +106,6 @@ func TestOfflineBuildSyntheticImage(t *testing.T) {
 	if err := buildOfflineBootableImage(imgDir, out, 2, nil, false, &buildLog); err != nil {
 		t.Fatalf("buildOfflineBootableImage: %v\n%s", err, buildLog.String())
 	}
-
 	qcow2, err := os.ReadFile(out)
 	if err != nil {
 		t.Fatal(err)
@@ -168,6 +168,10 @@ func TestOfflineBuildSyntheticImage(t *testing.T) {
 		}
 		return v
 	}
+
+	// The deployment is named by the merge commit that refs/heads/default
+	// names, not by the container commit.
+	commit = strings.TrimSpace(string(readFile("/ostree/repo/refs/heads/default")))
 
 	// Kernel payload synced into /boot by the build.
 	vmlinuz := readFile("/boot/ostree/default-" + commit + "/vmlinuz-" + kver)
@@ -417,6 +421,12 @@ func TestOfflineBuildXattrsInTree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildOfflineTree: %v", err)
 	}
+	// The deployment is named by the synthesized merge commit.
+	refsNode, ok := tree.Node("/ostree/repo/refs/heads/default")
+	if !ok {
+		t.Fatal("refs/heads/default missing from the tree")
+	}
+	commit = strings.TrimSpace(string(refsNode.Content))
 	if meta.Commit != commit {
 		t.Errorf("commit = %q, want %q", meta.Commit, commit)
 	}
@@ -633,5 +643,88 @@ func TestWriteLoaderEntriesTreeRequiresKernel(t *testing.T) {
 	}
 	if err := writeLoaderEntriesTree(build(true), deploy, commit, kver, "abcd-1234", "amd64"); err != nil {
 		t.Fatalf("a complete boot set must pass: %v", err)
+	}
+}
+
+// TestRepoBackedMergeCommitMetadata: the deployment commit of a
+// repo-backed image carries the bootc management keys. bootc upgrade
+// and bootc switch fail with "Missing ostree.manifest-digest
+// metadata on merge commit" without them, because the tool deploys
+// the container commit directly and no installer ever stamped them.
+func TestRepoBackedMergeCommitMetadata(t *testing.T) {
+	img := imagefixtures.DefaultSyntheticBootcImage()
+	layer := imagefixtures.BuildLayer(t, img)
+	imgDir := filepath.Join(t.TempDir(), "image")
+	imagefixtures.RenderDockerSaveImage(t, imgDir, layer, imagefixtures.ConfigJSONForLabels(img.ConfigLabels))
+
+	out := filepath.Join(t.TempDir(), "out.qcow2")
+	var buildLog strings.Builder
+	if err := buildOfflineBootableImage(imgDir, out, 2, nil, false, &buildLog); err != nil {
+		t.Fatalf("buildOfflineBootableImage: %v\n%s", err, buildLog.String())
+	}
+	qcow2, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := disk.ReadQCOW2ImageBytes(qcow2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, rootStart, rootSize := gptPartitions(t, raw)
+	sub := backend.Sub(
+		disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(raw)),
+		int64(rootStart)*512, int64(rootSize)*512,
+	)
+	fsys, err := ext4.Read(sub, int64(rootSize)*512, 0, 512)
+	if err != nil {
+		t.Fatalf("open bare ext4 root: %v", err)
+	}
+	readFile := func(path string) []byte {
+		t.Helper()
+		data, err := fsys.ReadFile(strings.TrimPrefix(path, "/"))
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		return data
+	}
+	metaString := func(ci *ostree.CommitInfo, key string) (string, bool) {
+		v := ci.Metadata[key]
+		if v == nil || v.Inner == nil || v.Inner.Kind != "basic" || v.Inner.Str == "" {
+			return "", false
+		}
+		return v.Inner.Str, true
+	}
+
+	mergeHash := strings.TrimSpace(string(readFile("/ostree/repo/refs/heads/default")))
+	commitData := readFile("/ostree/repo/objects/" + mergeHash[:2] + "/" + mergeHash[2:] + ".commit")
+	ci, err := ostree.ParseCommitReal(commitData)
+	if err != nil {
+		t.Fatalf("parse the deployment commit %s: %v", mergeHash, err)
+	}
+
+	digest, ok := metaString(ci, "ostree.manifest-digest")
+	if !ok || !strings.HasPrefix(digest, "sha256:") {
+		t.Errorf("ostree.manifest-digest = %q (present: %v), want a sha256: digest", digest, ok)
+	}
+	for _, key := range []string{"ostree.manifest", "ostree.container.image-config"} {
+		if _, ok := metaString(ci, key); !ok {
+			t.Errorf("commit metadata is missing %s", key)
+		}
+	}
+	if _, ok := metaString(ci, "version"); !ok {
+		t.Error("commit metadata is missing version")
+	}
+	if b := ci.Metadata["ostree.bootable"]; b == nil || b.Inner == nil || !b.Inner.Bool {
+		t.Error("ostree.bootable must be true")
+	}
+	if ci.Parent != img.CommitHash {
+		t.Errorf("commit parent = %s, want the container commit %s", ci.Parent, img.CommitHash)
+	}
+	if ci.TreeHash == "" {
+		t.Error("commit carries no root tree hash")
+	}
+	// The deployment is named by the merge commit.
+	if _, err := fsys.ReadFile(strings.TrimPrefix("/ostree/deploy/default/deploy/"+mergeHash+".0/etc/hostname", "/")); err != nil {
+		t.Errorf("the deployment is not named by the merge commit %s: %v", mergeHash, err)
 	}
 }

@@ -148,7 +148,7 @@ machine_id = "` + machineID + `"
 	}
 
 	const varRoot = "/ostree/deploy/default/var"
-	deployEtc := "/ostree/deploy/default/deploy/" + img.CommitHash + ".0/etc"
+	deployEtc := "/ostree/deploy/default/deploy/" + strings.TrimSpace(string(readFile("/ostree/repo/refs/heads/default"))) + ".0/etc"
 
 	// The /var stanza lands in the stateroot var with its explicit label.
 	if got := readFile(varRoot + "/lib/ucore/hostname"); string(got) != "hci-01\n" {
