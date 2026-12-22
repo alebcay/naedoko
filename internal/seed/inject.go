@@ -105,7 +105,7 @@ func etcIsTransient(conf []byte) bool {
 
 // treeHasFileContexts reports whether the deployment ships an SELinux
 // policy: a file_contexts file under /usr/etc/selinux.
-func treeHasFileContexts(tree *stage.Tree, deployPrefix string) bool {
+func treeHasFileContexts(tree *stage.Tree) bool {
 	for _, p := range tree.Paths() {
 		if strings.Contains(p, "/selinux/") && strings.HasSuffix(p, "/contexts/files/file_contexts") {
 			return true
@@ -185,7 +185,7 @@ func Seed(tree *stage.Tree, m *Machine, deployPrefix string, logf func(string, .
 	// Resolve every label before the first write, so a directory the
 	// seed creates cannot supply a label to the next lookup: the image,
 	// not the seed, is the source of labels.
-	selinuxEnabled := treeHasFileContexts(tree, deployPrefix)
+	selinuxEnabled := treeHasFileContexts(tree)
 	dirLabel := map[string]string{}
 	for i := range entries {
 		e := &entries[i]

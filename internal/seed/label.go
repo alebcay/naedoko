@@ -62,7 +62,7 @@ func resolveLabel(tree *stage.Tree, target string, deployUsrEtc string) (string,
 		root, suffix = deployUsrEtc, strings.TrimPrefix(target, "/etc")
 	case target == "/var" || strings.HasPrefix(target, "/var/"):
 		root, suffix = StaterootVar, strings.TrimPrefix(target, "/var")
-		if strings.HasPrefix(target, "/var/lib/dbus") {
+		if target == "/var/lib/dbus" || strings.HasPrefix(target, "/var/lib/dbus/") {
 			floor = "/lib/dbus"
 		}
 	default:
@@ -86,7 +86,7 @@ func resolveLabel(tree *stage.Tree, target string, deployUsrEtc string) (string,
 		}
 	}
 	// Nothing in the image supplied a type.
-	if strings.HasPrefix(target, "/var/lib/dbus") {
+	if target == "/var/lib/dbus" || strings.HasPrefix(target, "/var/lib/dbus/") {
 		return machineIDLabel, true
 	}
 	if target == "/etc" || strings.HasPrefix(target, "/etc/") {

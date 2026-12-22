@@ -113,6 +113,13 @@ func TestResolveLabel(t *testing.T) {
 			"/var/lib/dbus", "system_dbusd_var_lib_t", true,
 		},
 		{
+			// The floor matches whole segments: dbus-broker is a
+			// different program with its own files.
+			"dbus-broker is not the machine-id subtree",
+			func(t *testing.T) *stage.Tree { return stage.New() },
+			"/var/lib/dbus-broker/machine-id", "var_t", true,
+		},
+		{
 			// The primitive owns the /var/lib/dbus subtree: a label on
 			// the var root, outside the subtree, never applies to it.
 			"machine id ignores labels outside the subtree",

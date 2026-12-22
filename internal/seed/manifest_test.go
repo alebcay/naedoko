@@ -178,17 +178,6 @@ name = "hci-02"
 			"label",
 		},
 		{
-			"duplicate stanza path",
-			strings.Replace(validManifest, `content = "hci-01\n"
-  label = "var_lib_t"`, `content = "hci-01\n"
-  label = "var_lib_t"
-
-  [[machines.files]]
-  path = "/var/lib/ucore/hostname"
-  content = "again\n"`, 1),
-			"appears twice",
-		},
-		{
 			"unknown stanza key",
 			strings.Replace(validManifest, `mode = 0o600`, `mode = 0o600
   lable = "var_lib_t"`, 1),
@@ -211,6 +200,25 @@ machine-id = "x"`, 1),
 				t.Errorf("error = %q, want it to mention %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// TestLoadRejectsDuplicateStanzaPath: two stanzas with one path in a
+// machine are an error, not a silent overwrite.
+func TestLoadRejectsDuplicateStanzaPath(t *testing.T) {
+	manifest := strings.Replace(validManifest, `content = "hci-01\n"
+  label = "var_lib_t"`, `content = "hci-01\n"
+  label = "var_lib_t"
+
+  [[machines.files]]
+  path = "/var/lib/ucore/hostname"
+  content = "again\n"`, 1)
+	_, err := Load(writeManifest(t, manifest))
+	if err == nil {
+		t.Fatal("Load accepted two stanzas with the same path")
+	}
+	if !strings.Contains(err.Error(), "appears twice") {
+		t.Errorf("error = %q, want it to name the duplicate path", err)
 	}
 }
 
