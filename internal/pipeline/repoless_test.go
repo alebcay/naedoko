@@ -33,10 +33,10 @@ import (
 	"github.com/diskfs/go-diskfs/backend"
 	"github.com/diskfs/go-diskfs/filesystem/ext4"
 
-	"github.com/bootc-qcow2-builder/internal/disk"
-	"github.com/bootc-qcow2-builder/internal/ostree"
-	"github.com/bootc-qcow2-builder/internal/stage"
-	"github.com/bootc-qcow2-builder/internal/testutil/imagefixtures"
+	"github.com/alebcay/naedoko/internal/disk"
+	"github.com/alebcay/naedoko/internal/ostree"
+	"github.com/alebcay/naedoko/internal/stage"
+	"github.com/alebcay/naedoko/internal/testutil/imagefixtures"
 )
 
 // renderRepolessImage builds the default repo-less fixture as a

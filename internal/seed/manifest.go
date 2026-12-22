@@ -14,7 +14,7 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
-	"github.com/bootc-qcow2-builder/internal/stage"
+	"github.com/alebcay/naedoko/internal/stage"
 )
 
 // FileStanza is one file of a machine.

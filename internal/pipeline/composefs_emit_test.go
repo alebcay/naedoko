@@ -14,9 +14,9 @@ import (
 	"github.com/diskfs/go-diskfs/backend"
 	"github.com/diskfs/go-diskfs/filesystem/ext4"
 
-	"github.com/bootc-qcow2-builder/internal/composefs"
-	"github.com/bootc-qcow2-builder/internal/disk"
-	"github.com/bootc-qcow2-builder/internal/testutil/imagefixtures"
+	"github.com/alebcay/naedoko/internal/composefs"
+	"github.com/alebcay/naedoko/internal/disk"
+	"github.com/alebcay/naedoko/internal/testutil/imagefixtures"
 )
 
 // deployNode is a structured record of one node in the built image's

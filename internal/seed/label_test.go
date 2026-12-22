@@ -3,7 +3,7 @@ package seed
 import (
 	"testing"
 
-	"github.com/bootc-qcow2-builder/internal/stage"
+	"github.com/alebcay/naedoko/internal/stage"
 )
 
 const labelTestDeployUsrEtc = "/ostree/deploy/default/deploy/abc.0/usr/etc"

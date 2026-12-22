@@ -12,9 +12,9 @@ import (
 	"github.com/diskfs/go-diskfs/backend"
 	"github.com/diskfs/go-diskfs/filesystem/ext4"
 
-	"github.com/bootc-qcow2-builder/internal/disk"
-	"github.com/bootc-qcow2-builder/internal/image"
-	"github.com/bootc-qcow2-builder/internal/ostree"
+	"github.com/alebcay/naedoko/internal/disk"
+	"github.com/alebcay/naedoko/internal/image"
+	"github.com/alebcay/naedoko/internal/ostree"
 )
 
 // Manual gate (not CI): compare every xattr between the old verified image

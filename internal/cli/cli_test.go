@@ -238,10 +238,10 @@ func TestParseDiskSize(t *testing.T) {
 // "2>&1" so both streams work for them).
 func TestRunVersionGoesToStdout(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	if code := Run("bootc-qcow2-builder", []string{"--version"}, &stdout, &stderr); code != 0 {
+	if code := Run("naedoko", []string{"--version"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("Run(--version) exit code = %d, want 0", code)
 	}
-	if !strings.Contains(stdout.String(), "bootc-qcow2-builder") {
+	if !strings.Contains(stdout.String(), "naedoko") {
 		t.Errorf("stdout = %q, want it to contain the version banner", stdout.String())
 	}
 	if stderr.Len() != 0 {

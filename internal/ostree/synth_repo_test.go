@@ -14,8 +14,8 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/bootc-qcow2-builder/internal/stage"
-	"github.com/bootc-qcow2-builder/internal/testutil/golden"
+	"github.com/alebcay/naedoko/internal/stage"
+	"github.com/alebcay/naedoko/internal/testutil/golden"
 )
 
 func buildSynthTree(t *testing.T) *stage.Tree {

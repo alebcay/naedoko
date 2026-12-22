@@ -51,7 +51,7 @@ Examples:
   %s docker-archive:fedora-bootc.tar image.qcow2
   %s docker://ghcr.io/fedora/fedora-bootc:45 image.qcow2
   %s oci://./oci-layout image.qcow2
-  %s --seed=seed.toml docker://localhost/ucore:stable node.qcow2
+  %s --seed=examples/seed/basic.toml docker://quay.io/fedora/fedora-bootc:45 node.qcow2
 
 Requirements:
   - Fully unprivileged and offline; no external tools are required at

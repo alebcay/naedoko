@@ -10,7 +10,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/bootc-qcow2-builder/internal/stage"
+	"github.com/alebcay/naedoko/internal/stage"
 )
 
 // entry describes one tar member for the test layer builder.

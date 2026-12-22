@@ -1,4 +1,4 @@
-// Command bootc-qcow2-builder converts bootc container images to bootable
+// Command naedoko converts bootc container images to bootable
 // QCOW2 disk images, fully unprivileged and offline.
 //
 // It is pure Go: it parses the OSTree object store (bare-split-xattrs mode)
@@ -10,7 +10,7 @@ package main
 import (
 	"os"
 
-	"github.com/bootc-qcow2-builder/internal/cli"
+	"github.com/alebcay/naedoko/internal/cli"
 )
 
 func main() {

@@ -12,8 +12,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bootc-qcow2-builder/internal/ostree"
-	"github.com/bootc-qcow2-builder/internal/stage"
+	"github.com/alebcay/naedoko/internal/ostree"
+	"github.com/alebcay/naedoko/internal/stage"
 )
 
 // normalizePrefix validates an absolute, segment-clean prefix path.

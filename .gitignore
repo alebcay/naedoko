@@ -1,5 +1,5 @@
 # Build artifacts
-/bootc-qcow2-builder
+/naedoko
 *.qcow2
 *.raw
 /output/

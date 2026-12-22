@@ -9,7 +9,7 @@ package seed
 import (
 	"strings"
 
-	"github.com/bootc-qcow2-builder/internal/stage"
+	"github.com/alebcay/naedoko/internal/stage"
 )
 
 // machineIDLabel is the SELinux type of /var/lib/dbus and everything

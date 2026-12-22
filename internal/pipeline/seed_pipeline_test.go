@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bootc-qcow2-builder/internal/disk"
-	"github.com/bootc-qcow2-builder/internal/seed"
-	"github.com/bootc-qcow2-builder/internal/testutil/imagefixtures"
+	"github.com/alebcay/naedoko/internal/disk"
+	"github.com/alebcay/naedoko/internal/seed"
+	"github.com/alebcay/naedoko/internal/testutil/imagefixtures"
 	"github.com/diskfs/go-diskfs/backend"
 	"github.com/diskfs/go-diskfs/filesystem/ext4"
 )

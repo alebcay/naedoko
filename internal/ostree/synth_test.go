@@ -19,7 +19,7 @@ import (
 	"encoding/hex"
 	"testing"
 
-	"github.com/bootc-qcow2-builder/internal/testutil/golden"
+	"github.com/alebcay/naedoko/internal/testutil/golden"
 )
 
 func sha256Hex(b []byte) string {

@@ -27,10 +27,10 @@ package pipeline
 import (
 	"fmt"
 
-	"github.com/bootc-qcow2-builder/internal/containerfs"
-	"github.com/bootc-qcow2-builder/internal/ostree"
-	"github.com/bootc-qcow2-builder/internal/selinux"
-	"github.com/bootc-qcow2-builder/internal/stage"
+	"github.com/alebcay/naedoko/internal/containerfs"
+	"github.com/alebcay/naedoko/internal/ostree"
+	"github.com/alebcay/naedoko/internal/selinux"
+	"github.com/alebcay/naedoko/internal/stage"
 )
 
 // repolessExcludedToplevels are the runtime toplevels whose children the
@@ -88,7 +88,7 @@ func buildRepolessStore(layers []string, cm repolessCommitMeta, logf func(string
 	addStr("ostree.manifest", cm.ManifestJSON)
 	addStr("ostree.container.image-config", cm.ImageConfig)
 	repo, err := ostree.SynthesizeRepo(flat, ostree.SynthOptions{
-		Subject:   "bootc-qcow2-builder synthesized deployment",
+		Subject:   "naedoko synthesized deployment",
 		Timestamp: cm.Timestamp,
 		Metadata:  metadata,
 	})
@@ -147,7 +147,7 @@ func injectRepolessFstab(tree *stage.Tree, logf func(string, ...interface{})) er
 		return fmt.Errorf("write /etc/fstab opt-out: %w", err)
 	}
 	unit := `##
-# Shipped by bootc-qcow2-builder (mirrors ostree-system-generator's own
+# Shipped by naedoko (mirrors ostree-system-generator's own
 # var.mount; see ostree-impl-system-generator.c). Images that carry
 # coreos-boot-mount-generator make the generator's boot.mount race
 # nondeterministic; this unit keeps /var mounted even when the

@@ -10,7 +10,7 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/bootc-qcow2-builder/internal/testutil/imagefixtures"
+	"github.com/alebcay/naedoko/internal/testutil/imagefixtures"
 )
 
 func sha256Sum(b []byte) []byte {

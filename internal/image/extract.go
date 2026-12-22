@@ -16,7 +16,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/bootc-qcow2-builder/internal/cleanup"
+	"github.com/alebcay/naedoko/internal/cleanup"
 )
 
 // Extraction holds the temporary state for an extracted image. Always call
@@ -199,7 +199,7 @@ func resolveDockerSaveDir(dir string) (*Extraction, error) {
 
 // resolveArchive extracts a docker-save archive to a temporary directory.
 func resolveArchive(archivePath string) (*Extraction, error) {
-	tmpDir, err := os.MkdirTemp("", "bootc-qcow2-builder-*")
+	tmpDir, err := os.MkdirTemp("", "naedoko-*")
 	if err != nil {
 		return nil, fmt.Errorf("create temp dir: %w", err)
 	}
@@ -265,7 +265,7 @@ func resolveViaContainerTool(imageRef string) (*Extraction, error) {
 		return nil, fmt.Errorf("image %q not found locally and neither podman nor docker is available to fetch it", imageRef)
 	}
 
-	tmpDir, err := os.MkdirTemp("", "bootc-qcow2-builder-*")
+	tmpDir, err := os.MkdirTemp("", "naedoko-*")
 	if err != nil {
 		return nil, fmt.Errorf("create temp dir: %w", err)
 	}
@@ -384,7 +384,7 @@ func resolveOCILayout(layoutDir string) (*Extraction, error) {
 		return nil, fmt.Errorf("manifest blob has no layers")
 	}
 
-	tmpDir, err := os.MkdirTemp("", "bootc-qcow2-builder-*")
+	tmpDir, err := os.MkdirTemp("", "naedoko-*")
 	if err != nil {
 		return nil, fmt.Errorf("create temp dir: %w", err)
 	}

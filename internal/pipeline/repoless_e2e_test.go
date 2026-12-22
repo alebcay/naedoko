@@ -27,11 +27,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bootc-qcow2-builder/internal/containerfs"
-	"github.com/bootc-qcow2-builder/internal/disk"
-	"github.com/bootc-qcow2-builder/internal/image"
-	"github.com/bootc-qcow2-builder/internal/ostree"
-	"github.com/bootc-qcow2-builder/internal/stage"
+	"github.com/alebcay/naedoko/internal/containerfs"
+	"github.com/alebcay/naedoko/internal/disk"
+	"github.com/alebcay/naedoko/internal/image"
+	"github.com/alebcay/naedoko/internal/ostree"
+	"github.com/alebcay/naedoko/internal/stage"
 )
 
 // ucoreImage skips the test when no image is configured.

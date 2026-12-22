@@ -7,10 +7,10 @@ import (
 	"os"
 	"testing"
 
-	"github.com/bootc-qcow2-builder/internal/ostree"
-	"github.com/bootc-qcow2-builder/internal/stage"
-	"github.com/bootc-qcow2-builder/internal/testutil/golden"
-	"github.com/bootc-qcow2-builder/internal/testutil/imagefixtures"
+	"github.com/alebcay/naedoko/internal/ostree"
+	"github.com/alebcay/naedoko/internal/stage"
+	"github.com/alebcay/naedoko/internal/testutil/golden"
+	"github.com/alebcay/naedoko/internal/testutil/imagefixtures"
 )
 
 func writeLayerTar(t *testing.T, layer []byte) string {

@@ -13,8 +13,8 @@ import (
 
 	"github.com/diskfs/go-diskfs/partition/gpt"
 
-	"github.com/bootc-qcow2-builder/internal/disk"
-	"github.com/bootc-qcow2-builder/internal/testutil/imagefixtures"
+	"github.com/alebcay/naedoko/internal/disk"
+	"github.com/alebcay/naedoko/internal/testutil/imagefixtures"
 )
 
 // TestConvertToQCOW2FailureLeavesOutputUntouched: a failed conversion

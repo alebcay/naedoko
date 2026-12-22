@@ -15,7 +15,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/bootc-qcow2-builder/internal/image"
+	"github.com/alebcay/naedoko/internal/image"
 )
 
 func TestSynthMatchesReferenceRepo(t *testing.T) {

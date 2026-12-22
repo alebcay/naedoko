@@ -1,27 +1,27 @@
-# Makefile for bootc-qcow2-builder
+# Makefile for naedoko
 
 PREFIX ?= /usr/local
-VERSION := 0.3.0-dev
+VERSION := 0.1.0-dev
 
 .PHONY: all build install test clean help
 
 all: build
 
 build:
-	go build -o bootc-qcow2-builder ./cmd/bootc-qcow2-builder
+	go build -o naedoko ./cmd/naedoko
 
 install: build
-	install -m 0755 bootc-qcow2-builder $(DESTDIR)$(PREFIX)/bin/bootc-qcow2-builder
+	install -m 0755 naedoko $(DESTDIR)$(PREFIX)/bin/naedoko
 
 test:
 	go test ./...
 
 clean:
-	rm -f bootc-qcow2-builder
+	rm -f naedoko
 	go clean
 
 help:
-	@echo "bootc-qcow2-builder Makefile targets:"
+	@echo "naedoko Makefile targets:"
 	@echo "  all      - Build the Go tool (default)"
 	@echo "  build    - Build the binary"
 	@echo "  install  - Build and install the binary"

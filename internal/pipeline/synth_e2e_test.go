@@ -18,8 +18,8 @@ import (
 	"os/exec"
 	"testing"
 
-	"github.com/bootc-qcow2-builder/internal/image"
-	"github.com/bootc-qcow2-builder/internal/ostree"
+	"github.com/alebcay/naedoko/internal/image"
+	"github.com/alebcay/naedoko/internal/ostree"
 )
 
 func TestSynthesizedRepoPassesInImageOstree(t *testing.T) {

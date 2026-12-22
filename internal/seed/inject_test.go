@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bootc-qcow2-builder/internal/stage"
+	"github.com/alebcay/naedoko/internal/stage"
 )
 
 func TestInjectMachineIDKarg(t *testing.T) {

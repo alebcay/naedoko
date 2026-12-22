@@ -34,7 +34,6 @@
  	largeFile:                      true,
  	hugeFile:                       true,
  	sparseSuperblock:               true,
-diff -ru --ex tree/filesystem/ext4/superblock.go /Users/caxu/ucore/bootc-qcow2-builder/third_party/go-diskfs/filesystem/ext4/superblock.go
 --- a/filesystem/ext4/superblock.go	1980-01-10 00:00:00
 +++ b/filesystem/ext4/superblock.go	2026-12-18 12:57:57
 @@ -96,6 +96,7 @@

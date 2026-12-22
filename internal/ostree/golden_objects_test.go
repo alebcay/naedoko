@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bootc-qcow2-builder/internal/testutil/golden"
+	"github.com/alebcay/naedoko/internal/testutil/golden"
 )
 
 func mustHex(t *testing.T, s string) []byte {

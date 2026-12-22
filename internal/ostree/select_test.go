@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bootc-qcow2-builder/internal/testutil/gvfixtures"
+	"github.com/alebcay/naedoko/internal/testutil/gvfixtures"
 )
 
 func makeCommitObject(t *testing.T, ts uint64) []byte {

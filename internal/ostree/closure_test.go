@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/bootc-qcow2-builder/internal/testutil/imagefixtures"
+	"github.com/alebcay/naedoko/internal/testutil/imagefixtures"
 )
 
 func loadFixtureStore(t *testing.T, layer []byte) *ObjectStore {

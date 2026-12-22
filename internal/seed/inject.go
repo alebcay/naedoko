@@ -10,7 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/bootc-qcow2-builder/internal/stage"
+	"github.com/alebcay/naedoko/internal/stage"
 )
 
 // StaterootVar is the stateroot var directory inside the image. ostree

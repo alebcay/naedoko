@@ -18,8 +18,8 @@ import (
 
 	"github.com/diskfs/go-diskfs/filesystem/erofs"
 
-	"github.com/bootc-qcow2-builder/internal/disk"
-	"github.com/bootc-qcow2-builder/internal/stage"
+	"github.com/alebcay/naedoko/internal/disk"
+	"github.com/alebcay/naedoko/internal/stage"
 )
 
 // ObjectResolver resolves a repository object path (e.g.

@@ -22,7 +22,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bootc-qcow2-builder/internal/testutil/gvfixtures"
+	"github.com/alebcay/naedoko/internal/testutil/gvfixtures"
 )
 
 // SyntheticFile is one entry in the synthetic image's / filesystem.

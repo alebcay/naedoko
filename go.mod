@@ -1,4 +1,4 @@
-module github.com/bootc-qcow2-builder
+module github.com/alebcay/naedoko
 
 go 1.25.0
 

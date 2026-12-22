@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/bootc-qcow2-builder/internal/cleanup"
-	"github.com/bootc-qcow2-builder/internal/disk"
+	"github.com/alebcay/naedoko/internal/cleanup"
+	"github.com/alebcay/naedoko/internal/disk"
 
 	"github.com/diskfs/go-diskfs"
 	"github.com/diskfs/go-diskfs/partition/gpt"

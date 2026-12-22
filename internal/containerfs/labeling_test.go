@@ -11,8 +11,8 @@ package containerfs
 import (
 	"testing"
 
-	"github.com/bootc-qcow2-builder/internal/selinux"
-	"github.com/bootc-qcow2-builder/internal/stage"
+	"github.com/alebcay/naedoko/internal/selinux"
+	"github.com/alebcay/naedoko/internal/stage"
 )
 
 const syntheticFileContexts = `/usr/bin/app	--	system_u:object_r:app_exec_t:s0

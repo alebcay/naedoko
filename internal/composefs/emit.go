@@ -8,7 +8,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/bootc-qcow2-builder/internal/stage"
+	"github.com/alebcay/naedoko/internal/stage"
 )
 
 // EmitImage builds an EROFS image of the deployment subtree rooted at

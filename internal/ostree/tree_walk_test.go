@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bootc-qcow2-builder/internal/testutil/golden"
-	"github.com/bootc-qcow2-builder/internal/testutil/gvfixtures"
+	"github.com/alebcay/naedoko/internal/testutil/golden"
+	"github.com/alebcay/naedoko/internal/testutil/gvfixtures"
 )
 
 // syntheticRepo holds an in-memory OSTree object store built from the

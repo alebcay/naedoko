@@ -1,4 +1,4 @@
-// Package cli implements the command-line interface of bootc-qcow2-builder.
+// Package cli implements the command-line interface of naedoko.
 //
 // The command converts bootc container images to bootable QCOW2 disk
 // images. It parses the OSTree object store (bare-split-xattrs mode)
@@ -14,13 +14,13 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/bootc-qcow2-builder/internal/cleanup"
-	"github.com/bootc-qcow2-builder/internal/pipeline"
-	"github.com/bootc-qcow2-builder/internal/seed"
+	"github.com/alebcay/naedoko/internal/cleanup"
+	"github.com/alebcay/naedoko/internal/pipeline"
+	"github.com/alebcay/naedoko/internal/seed"
 )
 
 // Version is the semantic version of the tool.
-const Version = "0.3.0"
+const Version = "0.1.0-dev"
 
 const defaultBootableDiskGiB = 10
 
@@ -159,7 +159,7 @@ func Run(prog string, args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if opts.version {
-		fmt.Fprintf(stdout, "bootc-qcow2-builder %s\n", Version)
+		fmt.Fprintf(stdout, "naedoko %s\n", Version)
 		return 0
 	}
 	if opts.diskSizeGiB == 0 {

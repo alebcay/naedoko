@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 #
-# CI-oriented smoke tests for bootc-qcow2-builder.
+# CI-oriented smoke tests for naedoko.
 # Mirrors test_basic.sh; kept separate to preserve the shell-era convention.
 #
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="$PROJECT_DIR/bootc-qcow2-builder"
+BIN="$PROJECT_DIR/naedoko"
 
 if [[ ! -x "$BIN" ]]; then
-    (cd "$PROJECT_DIR" && go build -o bootc-qcow2-builder ./cmd/bootc-qcow2-builder)
+    (cd "$PROJECT_DIR" && go build -o naedoko ./cmd/naedoko)
 fi
 
 if "$BIN" --help >/dev/null 2>&1; then

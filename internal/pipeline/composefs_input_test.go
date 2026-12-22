@@ -15,9 +15,9 @@ import (
 	"github.com/diskfs/go-diskfs/backend"
 	"github.com/diskfs/go-diskfs/filesystem/ext4"
 
-	"github.com/bootc-qcow2-builder/internal/disk"
-	"github.com/bootc-qcow2-builder/internal/testutil/composefsfx"
-	"github.com/bootc-qcow2-builder/internal/testutil/imagefixtures"
+	"github.com/alebcay/naedoko/internal/disk"
+	"github.com/alebcay/naedoko/internal/testutil/composefsfx"
+	"github.com/alebcay/naedoko/internal/testutil/imagefixtures"
 )
 
 // renderComposefsDockerSaveImage renders a docker-save image directory

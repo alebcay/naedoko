@@ -23,8 +23,8 @@ import (
 
 	"github.com/diskfs/go-diskfs/filesystem/ext4"
 
-	"github.com/bootc-qcow2-builder/internal/ostree"
-	"github.com/bootc-qcow2-builder/internal/testutil/imagefixtures"
+	"github.com/alebcay/naedoko/internal/ostree"
+	"github.com/alebcay/naedoko/internal/testutil/imagefixtures"
 )
 
 // repoObject is one entry under ostree/repo/objects in a built image.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Smoke tests for bootc-qcow2-builder.
+# Smoke tests for naedoko.
 #
 # The tool is pure Go; these tests verify the binary builds and reports
 # help/version. The full pipeline is covered by the Go end-to-end tests
@@ -9,7 +9,7 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="$PROJECT_DIR/bootc-qcow2-builder"
+BIN="$PROJECT_DIR/naedoko"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -20,7 +20,7 @@ fail() { printf "%b✗ FAIL%b %s\n" "$RED" "$NC" "$1"; }
 
 # Build the binary if missing
 if [[ ! -x "$BIN" ]]; then
-    (cd "$PROJECT_DIR" && go build -o bootc-qcow2-builder ./cmd/bootc-qcow2-builder)
+    (cd "$PROJECT_DIR" && go build -o naedoko ./cmd/naedoko)
 fi
 
 fail=0
@@ -34,7 +34,7 @@ else
 fi
 
 # Test: version
-if "$BIN" --version 2>&1 | grep -q "bootc-qcow2-builder"; then
+if "$BIN" --version 2>&1 | grep -q "naedoko"; then
     pass "version output"
 else
     fail "version output"

@@ -35,15 +35,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bootc-qcow2-builder/internal/backend"
-	"github.com/bootc-qcow2-builder/internal/cleanup"
-	"github.com/bootc-qcow2-builder/internal/composefs"
-	"github.com/bootc-qcow2-builder/internal/disk"
-	"github.com/bootc-qcow2-builder/internal/esp"
-	"github.com/bootc-qcow2-builder/internal/image"
-	"github.com/bootc-qcow2-builder/internal/ostree"
-	"github.com/bootc-qcow2-builder/internal/seed"
-	"github.com/bootc-qcow2-builder/internal/stage"
+	"github.com/alebcay/naedoko/internal/backend"
+	"github.com/alebcay/naedoko/internal/cleanup"
+	"github.com/alebcay/naedoko/internal/composefs"
+	"github.com/alebcay/naedoko/internal/disk"
+	"github.com/alebcay/naedoko/internal/esp"
+	"github.com/alebcay/naedoko/internal/image"
+	"github.com/alebcay/naedoko/internal/ostree"
+	"github.com/alebcay/naedoko/internal/seed"
+	"github.com/alebcay/naedoko/internal/stage"
 )
 
 // SeedSpec selects the machine to seed into the image. A nil SeedSpec

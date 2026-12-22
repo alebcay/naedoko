@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bootc-qcow2-builder/internal/image"
-	"github.com/bootc-qcow2-builder/internal/stage"
+	"github.com/alebcay/naedoko/internal/image"
+	"github.com/alebcay/naedoko/internal/stage"
 )
 
 // desc is the comparison unit for the podman-export oracle: everything

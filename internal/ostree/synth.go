@@ -21,7 +21,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/bootc-qcow2-builder/internal/stage"
+	"github.com/alebcay/naedoko/internal/stage"
 )
 
 // SynthFileChecksum computes the .file object name: the SHA-256 of the

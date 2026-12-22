@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bootc-qcow2-builder/internal/testutil/imagefixtures"
+	"github.com/alebcay/naedoko/internal/testutil/imagefixtures"
 )
 
 func tarOf(t *testing.T, entries map[string][]byte) *bytes.Buffer {
@@ -268,7 +268,7 @@ func TestResolveImageArchiveRejectsAbsoluteLayerPath(t *testing.T) {
 // TestFailingResolveLeavesNoTempDir: the lifecycle contract observable
 // without real signals — a resolve that fails after creating its temp dir
 // must remove it again. Snapshots os.TempDir() before and after and asserts
-// no new bootc-qcow2-builder-* directory survives.
+// no new naedoko-* directory survives.
 func TestFailingResolveLeavesNoTempDir(t *testing.T) {
 	before := workDirsInTempDir(t)
 
@@ -296,7 +296,7 @@ func workDirsInTempDir(t *testing.T) map[string]bool {
 	}
 	found := map[string]bool{}
 	for _, e := range entries {
-		if e.IsDir() && strings.HasPrefix(e.Name(), "bootc-qcow2-builder-") {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "naedoko-") {
 			found[e.Name()] = true
 		}
 	}
