@@ -9,6 +9,8 @@ import (
 )
 
 func TestSuperblockFromBytes(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	expected, _, b, _, err := testGetValidSuperblockAndGDTs()
 	if err != nil {
 		t.Fatalf("Failed to create valid superblock: %v", err)
@@ -25,6 +27,8 @@ func TestSuperblockFromBytes(t *testing.T) {
 }
 
 func TestSuperblockToBytes(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	sb, _, expected, _, err := testGetValidSuperblockAndGDTs()
 	if err != nil {
 		t.Fatalf("Failed to create valid superblock: %v", err)

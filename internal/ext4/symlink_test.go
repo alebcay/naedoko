@@ -13,6 +13,8 @@ import (
 
 // TestSymlinkCreation tests creating symlinks of various kinds.
 func TestSymlinkCreation(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	imageTests := []struct {
 		name      string
 		imageFile string
@@ -249,6 +251,8 @@ func TestSymlinkInSubdirectory(t *testing.T) {
 
 // TestReadLinkNonSymlink tests that ReadLink on a regular file returns an error.
 func TestReadLinkNonSymlink(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	f, err := os.Open(imgFile)
 	if err != nil {
 		t.Fatalf("Error opening: %v", err)
@@ -272,6 +276,8 @@ func TestReadLinkNonSymlink(t *testing.T) {
 
 // TestReadLinkNonexistent tests that ReadLink on a nonexistent path returns an error.
 func TestReadLinkNonexistent(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	f, err := os.Open(imgFile)
 	if err != nil {
 		t.Fatalf("Error opening: %v", err)
@@ -295,6 +301,8 @@ func TestReadLinkNonexistent(t *testing.T) {
 
 // TestSymlinkE2fsckValid verifies that a filesystem with created symlinks passes e2fsck.
 func TestSymlinkE2fsckValid(t *testing.T) {
+	testSkipIfToolsMissing(t, "e2fsck")
+
 	size := 100 * MB
 	outfile, f := testCreateEmptyFile(t, size)
 	defer f.Close()

@@ -56,6 +56,10 @@ $RUNNER run --rm -v "$PWD/dist:/dist" alpine:3.22 sh -euc '
   debugfs -R "ls -l /" /dist/ext4.img > /dist/root_dir.txt
   debugfs -R "ls -l /foo" /dist/ext4.img > /dist/foo_dir.txt
   debugfs -R "cat /" /dist/ext4.img > /dist/root_directory.bin
+  # Publish the staged random.dat next to the image: the tests compare it
+  # byte-for-byte against the /random.dat inside the image. The upstream
+  # buildimg.sh writes /data/random.dat for the same purpose.
+  cp /tmp/staging/random.dat /dist/random.dat
   dumpe2fs /dist/ext4.img > /dist/stats.txt
   dd if=/dist/ext4.img of=/dist/gdt.bin bs=1024 count=1 skip=2 status=none
   dd if=/dist/ext4.img of=/dist/superblock.bin bs=1024 count=1 skip=1 status=none

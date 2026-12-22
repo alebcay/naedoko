@@ -16,6 +16,8 @@ import (
 // TestWriteMultiBlock writes data larger than one filesystem block (4KB default)
 // and verifies it can be read back correctly.
 func TestWriteMultiBlock(t *testing.T) {
+	testSkipIfToolsMissing(t, "e2fsck")
+
 	sizes := []struct {
 		name string
 		size int
@@ -91,6 +93,8 @@ func TestWriteMultiBlock(t *testing.T) {
 // 32KB chunks can produce non-contiguous extents that exceed the root node's
 // 4-extent limit, forcing tree depth > 0.
 func TestWriteLargeFile(t *testing.T) {
+	testSkipIfToolsMissing(t, "e2fsck")
+
 	outfile, f := testCreateEmptyFile(t, 200*MB)
 	defer f.Close()
 
@@ -387,6 +391,8 @@ func TestWriteAppend(t *testing.T) {
 
 // TestWriteInSubdirectory writes a file in a subdirectory and verifies the round trip
 func TestWriteInSubdirectory(t *testing.T) {
+	testSkipIfToolsMissing(t, "e2fsck")
+
 	outfile, f := testCreateEmptyFile(t, 100*MB)
 	defer f.Close()
 
@@ -600,6 +606,9 @@ func TestReadAtEOF(t *testing.T) {
 // verifying that writes to an existing filesystem work correctly and that the
 // resulting image passes e2fsck validation.
 func TestWriteOnExistingImage(t *testing.T) {
+	testSkipIfNoFixtures(t)
+	testSkipIfToolsMissing(t, "e2fsck")
+
 	_ = testCreateImgCopyFrom(t, imgFile) // ensure test image is available
 	outfile := testCreateImgCopyFrom(t, imgFile)
 	f, err := os.OpenFile(outfile, os.O_RDWR, 0)

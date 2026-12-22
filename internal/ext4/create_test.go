@@ -12,6 +12,8 @@ import (
 
 // TestCreateWithBlockSizes tests Create with various valid block sizes.
 func TestCreateWithBlockSizes(t *testing.T) {
+	testSkipIfToolsMissing(t, "e2fsck")
+
 	tests := []struct {
 		name            string
 		sectorsPerBlock uint8
@@ -93,6 +95,8 @@ func TestCreateInvalidSectorSize(t *testing.T) {
 
 // TestCreateNilParams verifies that Create works with nil Params (defaults).
 func TestCreateNilParams(t *testing.T) {
+	testSkipIfToolsMissing(t, "e2fsck")
+
 	outfile, f := testCreateEmptyFile(t, 100*MB)
 	defer f.Close()
 	fs, err := Create(file.New(f, false), 100*MB, 0, 512, nil)
@@ -259,6 +263,8 @@ func TestCreateWithOffset(t *testing.T) {
 
 // TestCreateZeroSectorSize verifies that sectorsize=0 defaults to 512.
 func TestCreateZeroSectorSize(t *testing.T) {
+	testSkipIfToolsMissing(t, "e2fsck")
+
 	outfile, f := testCreateEmptyFile(t, 100*MB)
 	defer f.Close()
 	fs, err := Create(file.New(f, false), 100*MB, 0, 0, &Params{})
@@ -283,6 +289,8 @@ func TestCreateZeroSectorSize(t *testing.T) {
 // TestCreateWithFeatures tests Create with various feature flags.
 func TestCreateWithFeatures(t *testing.T) {
 	t.Run("without journal", func(t *testing.T) {
+		testSkipIfToolsMissing(t, "e2fsck")
+
 		outfile, f := testCreateEmptyFile(t, 100*MB)
 		defer f.Close()
 		params := &Params{
@@ -310,6 +318,8 @@ func TestCreateWithFeatures(t *testing.T) {
 	})
 
 	t.Run("with metadata checksums", func(t *testing.T) {
+		testSkipIfToolsMissing(t, "e2fsck")
+
 		outfile, f := testCreateEmptyFile(t, 100*MB)
 		defer f.Close()
 		params := &Params{
@@ -376,6 +386,8 @@ func TestCreateWithMountOptions(t *testing.T) {
 
 // TestCreateSmallFilesystem tests Create with a small filesystem size.
 func TestCreateSmallFilesystem(t *testing.T) {
+	testSkipIfToolsMissing(t, "e2fsck")
+
 	// 10MB is small but should still work
 	size := 10 * MB
 	outfile, f := testCreateEmptyFile(t, size)
@@ -402,6 +414,8 @@ func TestCreateSmallFilesystem(t *testing.T) {
 
 // TestCreateLargeFilesystem tests Create with a larger filesystem (500MB).
 func TestCreateLargeFilesystem(t *testing.T) {
+	testSkipIfToolsMissing(t, "e2fsck")
+
 	if testing.Short() {
 		t.Skip("skipping large filesystem test in short mode")
 	}
@@ -436,9 +450,7 @@ func TestCreateLargeFilesystemJournal(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping large filesystem test in short mode")
 	}
-	if _, err := exec.LookPath("e2fsck"); err != nil {
-		t.Skip("e2fsck not available")
-	}
+	testSkipIfToolsMissing(t, "e2fsck")
 
 	// 5 GB is the smallest size that triggers the bug: blockCount/32
 	// exceeds journalMaxSize (128 MB) worth of blocks.

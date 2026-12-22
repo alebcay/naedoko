@@ -33,6 +33,8 @@ func testGetValidRootDirectory() (dir *Directory, bytesPerBlock uint32, contents
 }
 
 func TestGroupDescriptorFromBytes(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	sb, gds, _, b, err := testGetValidSuperblockAndGDTs()
 	if err != nil {
 		t.Fatalf("Error getting valid superblock: %v", err)
@@ -53,6 +55,8 @@ func TestGroupDescriptorFromBytes(t *testing.T) {
 }
 
 func TestGroupDescriptorToBytes(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	sb, gds, _, expected, err := testGetValidSuperblockAndGDTs()
 	if err != nil {
 		t.Fatalf("Error getting valid superblock: %v", err)
@@ -70,6 +74,8 @@ func TestGroupDescriptorToBytes(t *testing.T) {
 }
 
 func TestGroupDescriptorsFromBytes(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	sb, expected, _, b, err := testGetValidSuperblockAndGDTs()
 	if err != nil {
 		t.Fatalf("Error getting valid superblock: %v", err)
@@ -88,6 +94,8 @@ func TestGroupDescriptorsFromBytes(t *testing.T) {
 }
 
 func TestGroupDescriptorsToBytes(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	sb, groupdescriptors, _, expected, err := testGetValidSuperblockAndGDTs()
 	if err != nil {
 		t.Fatalf("Error getting valid superblock: %v", err)

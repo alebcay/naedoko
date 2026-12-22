@@ -284,11 +284,7 @@ const (
 // the e2fsprogs tools are not installed.
 func mkfsSparseFixture(t *testing.T) (image string, want []byte) {
 	t.Helper()
-	for _, tool := range []string{"mkfs.ext4", "debugfs", "e2fsck"} {
-		if _, err := exec.LookPath(tool); err != nil {
-			t.Skipf("skipping real-image sparse test: %v", err)
-		}
-	}
+	testSkipIfToolsMissing(t, "mkfs.ext4", "debugfs", "e2fsck")
 	want = make([]byte, 9*mkfsSparseBlock-100)
 	for i := 0; i < 2*mkfsSparseBlock; i++ {
 		want[i] = byte(i*7 + 1) // no all-zero block, or mke2fs would turn it into a hole

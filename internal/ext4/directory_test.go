@@ -7,6 +7,8 @@ import (
 )
 
 func TestDirectoryToBytes(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	dir, bytesPerBlock, expected, err := testGetValidRootDirectory()
 	if err != nil {
 		t.Fatal(err)

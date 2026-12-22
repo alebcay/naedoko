@@ -15,6 +15,18 @@ import (
 const externalAttributeValue = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 func TestRemoveFileSystemIntegration(t *testing.T) {
+	if _, err := os.Stat(imgFile); err != nil {
+		t.Skip("ext4 test fixtures not generated; run testdata/buildimg-nodocker.sh")
+	}
+	if _, err := os.Stat("testdata/dist/random.dat"); err != nil {
+		t.Skip("ext4 test fixtures not generated; run testdata/buildimg-nodocker.sh")
+	}
+	for _, tool := range []string{"debugfs", "e2fsck"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not found in PATH; install e2fsprogs to run this test", tool)
+		}
+	}
+
 	source, err := os.Open(imgFile)
 	if err != nil {
 		t.Fatal(err)

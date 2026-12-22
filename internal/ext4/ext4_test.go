@@ -25,6 +25,8 @@ const (
 )
 
 func TestReadDirectory(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	// read the foo directory file, which was created from debugfs
 	fooDirEntries, err := testDirEntriesFromDebugFS(fooDirFile)
 	if err != nil {
@@ -110,6 +112,8 @@ func TestReadDirectory(t *testing.T) {
 }
 
 func TestReadFile(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	randomFileData, err := os.ReadFile(randomDataFile)
 	if err != nil {
 		t.Fatalf("Error opening random data file %s: %v", randomDataFile, err)
@@ -249,6 +253,8 @@ func testCreateEmptyFile(t *testing.T, size int64) (outfile string, f *os.File) 
 
 //nolint:gocyclo // yes, long and complex, we can live with it
 func TestWriteFile(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	var newFile = "newlygeneratedfile.dat"
 	tests := []struct {
 		name        string
@@ -349,6 +355,8 @@ func TestWriteFile(t *testing.T) {
 }
 
 func TestRm(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	tests := []struct {
 		name string
 		path string
@@ -408,6 +416,8 @@ func TestRm(t *testing.T) {
 }
 
 func TestTruncateFile(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	tests := []struct {
 		name   string
 		path   string
@@ -483,6 +493,8 @@ func TestTruncateFile(t *testing.T) {
 }
 
 func TestMkdir(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	tests := []struct {
 		name string
 		path string
@@ -551,6 +563,8 @@ func TestMkdir(t *testing.T) {
 }
 
 func TestCreate(t *testing.T) {
+	testSkipIfToolsMissing(t, "e2fsck")
+
 	outfile, f := testCreateEmptyFile(t, 100*MB)
 	fs, err := Create(file.New(f, false), 100*MB, 0, 512, &Params{})
 	if err != nil {
@@ -575,6 +589,8 @@ func TestCreate(t *testing.T) {
 }
 
 func TestChtimes(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	outfile := testCreateImgCopyFrom(t, imgFile)
 	f, err := os.OpenFile(outfile, os.O_RDWR, 0)
 	if err != nil {
@@ -657,6 +673,8 @@ func TestChtimes(t *testing.T) {
 }
 
 func TestChmod(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	outfile := testCreateImgCopyFrom(t, imgFile)
 	f, err := os.OpenFile(outfile, os.O_RDWR, 0)
 	if err != nil {
@@ -725,6 +743,8 @@ func TestChmod(t *testing.T) {
 }
 
 func TestChown(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	outfile := testCreateImgCopyFrom(t, imgFile)
 	f, err := os.OpenFile(outfile, os.O_RDWR, 0)
 	if err != nil {
@@ -822,6 +842,8 @@ func TestChown(t *testing.T) {
 }
 
 func TestStatSysInodeMetadata(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	f, err := os.Open(imgFile)
 	if err != nil {
 		t.Fatalf("Error opening test image: %v", err)

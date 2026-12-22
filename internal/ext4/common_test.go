@@ -28,28 +28,57 @@ const (
 	testKBWrittenFile   = "testdata/dist/lifetime_kb.txt"
 )
 
-// TestMain sets up the test environment and runs the tests
-func TestMain(m *testing.M) {
-	// Check and generate artifacts if necessary
-	needGen := false
-	if _, err := os.Stat(imgFile); os.IsNotExist(err) {
-		needGen = true
-	}
-	if _, err := os.Stat(imgFileOffset); os.IsNotExist(err) {
-		needGen = true
-	}
-	if needGen {
-		// Run the genartifacts.sh script
-		cmd := exec.Command("sh", "buildimg.sh")
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		cmd.Dir = "testdata"
+// The generated fixtures under testdata/dist/ and the e2fsprogs tools
+// (e2fsck, debugfs, mkfs.ext4) are prerequisites shared by some — not all —
+// of the tests. They are absent on a bare host (fresh clone, CI macOS and
+// Windows legs), so the suite must neither try to generate them nor fail:
+// every test that needs a prerequisite skips itself with a message naming
+// it, and the tests with no prerequisites always run.
 
-		// Execute the command
-		if err := cmd.Run(); err != nil {
-			println("error generating test artifacts for ext4", err)
-			os.Exit(1)
+// testFixturesPresent reports whether the complete generated fixture set
+// exists. A partial set counts as absent: regenerate with
+// testdata/buildimg-nodocker.sh.
+var testFixturesPresent = testFixtureSetPresent()
+
+func testFixtureSetPresent() bool {
+	for _, f := range []string{
+		imgFile, imgFileOffset, fooDirFile, testGDTFile, rootDirFile,
+		testRootDirFile, testSuperblockFile, testFilesystemStats,
+		testKBWrittenFile, randomDataFile,
+	} {
+		if _, err := os.Stat(f); err != nil {
+			return false
 		}
+	}
+	return true
+}
+
+// testSkipIfNoFixtures skips tests that read the generated fixture set.
+func testSkipIfNoFixtures(t *testing.T) {
+	t.Helper()
+	if !testFixturesPresent {
+		t.Skip("ext4 test fixtures not generated; run testdata/buildimg-nodocker.sh")
+	}
+}
+
+// testSkipIfToolsMissing skips tests that shell out to the given e2fsprogs
+// tools, naming the first one missing from PATH.
+func testSkipIfToolsMissing(t *testing.T, tools ...string) {
+	t.Helper()
+	for _, tool := range tools {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not found in PATH; install e2fsprogs to run this test", tool)
+		}
+	}
+}
+
+// TestMain runs the tests. It must not exit non-zero for a missing
+// prerequisite (fixtures absent, e2fsck/debugfs absent, container runtime
+// absent): the tests that need them skip themselves, so `go test ./...`
+// stays green on a bare host.
+func TestMain(m *testing.M) {
+	if !testFixturesPresent {
+		fmt.Fprintf(os.Stderr, "ext4: test fixtures not generated; fixture-dependent tests will skip. Run testdata/buildimg-nodocker.sh to generate them.\n")
 	}
 
 	// Run the tests

@@ -41,6 +41,13 @@ func testCreateEmptyFile(t *testing.T, size int64) (string, *os.File) {
 }
 
 func TestCopyFileSystemIntegration(t *testing.T) {
+	if _, err := os.Stat(imgFile); err != nil {
+		t.Skip("ext4 test fixtures not generated; run testdata/buildimg-nodocker.sh")
+	}
+	if _, err := exec.LookPath("e2fsck"); err != nil {
+		t.Skip("e2fsck not found in PATH; install e2fsprogs to run this test")
+	}
+
 	srcInfo, err := os.Stat(imgFile)
 	if err != nil {
 		t.Fatalf("Error stating test image: %v", err)

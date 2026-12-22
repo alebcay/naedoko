@@ -36,6 +36,8 @@ func TestReadTooSmall(t *testing.T) {
 
 // TestReadInvalidSectorSize verifies that Read rejects non-512 sector sizes.
 func TestReadInvalidSectorSize(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	f, err := os.Open(imgFile)
 	if err != nil {
 		t.Fatalf("Error opening test image: %v", err)
@@ -54,6 +56,8 @@ func TestReadInvalidSectorSize(t *testing.T) {
 
 // TestReadCorruptSuperblockMagic verifies that Read detects a corrupted superblock magic number.
 func TestReadCorruptSuperblockMagic(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	outfile := testCreateImgCopyFrom(t, imgFile)
 
 	// Corrupt the superblock magic number at offset 0x438 (1080 bytes from start)
@@ -90,6 +94,8 @@ func TestReadCorruptSuperblockMagic(t *testing.T) {
 
 // TestReadTruncatedImage verifies that Read fails on a truncated image.
 func TestReadTruncatedImage(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	// Create an image that has valid magic but is truncated before the GDT
 	dir := t.TempDir()
 	p := dir + "/truncated.img"
@@ -197,6 +203,8 @@ func TestReadRandomGarbage(t *testing.T) {
 
 // TestReadZeroSectorSize verifies that Read with sectorsize=0 defaults to 512.
 func TestReadZeroSectorSize(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	f, err := os.Open(imgFile)
 	if err != nil {
 		t.Fatalf("Error opening test image: %v", err)
@@ -215,6 +223,8 @@ func TestReadZeroSectorSize(t *testing.T) {
 
 // TestReadWrongOffset verifies that reading at a wrong offset fails.
 func TestReadWrongOffset(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	f, err := os.Open(imgFile)
 	if err != nil {
 		t.Fatalf("Error opening test image: %v", err)
@@ -231,6 +241,8 @@ func TestReadWrongOffset(t *testing.T) {
 
 // TestReadCorruptGDT verifies that Read fails when the GDT is corrupted.
 func TestReadCorruptGDT(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	outfile := testCreateImgCopyFrom(t, imgFile)
 
 	f, err := os.OpenFile(outfile, os.O_RDWR, 0)

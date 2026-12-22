@@ -9,6 +9,8 @@ import (
 )
 
 func TestOpenFileSpecialFileReturnsError(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	f, err := os.Open(imgFile)
 	if err != nil {
 		t.Fatalf("Error opening test image: %v", err)

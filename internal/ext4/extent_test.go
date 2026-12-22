@@ -1104,6 +1104,8 @@ func TestExtentInternalNodeFindBlocksAcrossChildren(t *testing.T) {
 // every split path. Pre-fix this returned
 // "could not convert extents into tree: block number not found for node".
 func TestExtendExtentTreeLargeFile(t *testing.T) {
+	testSkipIfToolsMissing(t, "e2fsck")
+
 	if testing.Short() {
 		t.Skip("skipping large file regression in short mode")
 	}

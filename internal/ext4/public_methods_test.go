@@ -12,6 +12,8 @@ import (
 
 // TestType verifies that FileSystem.Type() returns TypeExt4.
 func TestType(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	f, err := os.Open(imgFile)
 	if err != nil {
 		t.Fatalf("Error opening test image: %v", err)
@@ -31,6 +33,8 @@ func TestType(t *testing.T) {
 
 // TestClose verifies that Close() returns nil (no-op for ext4).
 func TestClose(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	f, err := os.Open(imgFile)
 	if err != nil {
 		t.Fatalf("Error opening test image: %v", err)
@@ -50,6 +54,8 @@ func TestClose(t *testing.T) {
 
 // TestEqual verifies the FileSystem.Equal() method.
 func TestEqual(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	f, err := os.Open(imgFile)
 	if err != nil {
 		t.Fatalf("Error opening test image: %v", err)
@@ -91,6 +97,8 @@ func TestEqual(t *testing.T) {
 
 // TestMknodNotImplemented verifies that Mknod returns ErrNotImplemented.
 func TestMknodNotImplemented(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	f, err := os.Open(imgFile)
 	if err != nil {
 		t.Fatalf("Error opening test image: %v", err)
@@ -112,6 +120,8 @@ func TestMknodNotImplemented(t *testing.T) {
 // TestLinkReadOnly verifies that Link on a read-only image fails with a
 // write error (link is implemented; a read-only filesystem cannot persist it).
 func TestLinkReadOnly(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	f, err := os.Open(imgFile)
 	if err != nil {
 		t.Fatalf("Error opening test image: %v", err)
@@ -135,6 +145,8 @@ func TestLinkReadOnly(t *testing.T) {
 
 // TestRenameNotImplemented verifies that Rename returns ErrNotImplemented.
 func TestRenameNotImplemented(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	f, err := os.Open(imgFile)
 	if err != nil {
 		t.Fatalf("Error opening test image: %v", err)
@@ -155,6 +167,8 @@ func TestRenameNotImplemented(t *testing.T) {
 
 // TestLabel verifies that Label() returns the volume label.
 func TestLabel(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	t.Run("read existing label", func(t *testing.T) {
 		f, err := os.Open(imgFile)
 		if err != nil {
@@ -182,6 +196,8 @@ func TestLabel(t *testing.T) {
 
 // TestSetLabel verifies that SetLabel() changes the volume label and persists it.
 func TestSetLabel(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	outfile := testCreateImgCopyFrom(t, imgFile)
 	f, err := os.OpenFile(outfile, os.O_RDWR, 0)
 	if err != nil {
@@ -220,6 +236,8 @@ func TestSetLabel(t *testing.T) {
 
 // TestReadFile verifies the convenience ReadFile method.
 func TestReadFileMethod(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	f, err := os.Open(imgFile)
 	if err != nil {
 		t.Fatalf("Error opening test image: %v", err)
@@ -263,6 +281,8 @@ func TestReadFileMethod(t *testing.T) {
 
 // TestStat verifies the Stat method directly.
 func TestStat(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	f, err := os.Open(imgFile)
 	if err != nil {
 		t.Fatalf("Error opening test image: %v", err)

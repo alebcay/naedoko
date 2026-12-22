@@ -9,6 +9,8 @@ import (
 )
 
 func TestFSCompatibility(t *testing.T) {
+	testSkipIfNoFixtures(t)
+
 	f, err := os.Open(imgFile)
 	if err != nil {
 		t.Fatalf("Failed to read iso9660 testfile: %v", err)

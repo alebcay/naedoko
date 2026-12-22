@@ -18,6 +18,8 @@ import (
 // io.CopyN's default 32 KiB writes create enough extents to split a full
 // non-root internal node while writing a 2 GiB file to a 10 GiB image.
 func TestWriteMultiGBWithCopyN(t *testing.T) {
+	testSkipIfToolsMissing(t, "e2fsck")
+
 	if testing.Short() {
 		t.Skip("skipping 2 GiB write regression in short mode")
 	}
@@ -99,6 +101,8 @@ func TestWriteMultiGBWithCopyN(t *testing.T) {
 // blocks, exceeding both the 32768-blocks-per-extent cap and the
 // inode-root extent tree's 4-extent limit).
 func TestCreateMultiGB(t *testing.T) {
+	testSkipIfToolsMissing(t, "e2fsck")
+
 	for _, sizeGiB := range []int64{1, 2} {
 		t.Run(fmt.Sprintf("%dGiB", sizeGiB), func(t *testing.T) {
 			tmp := t.TempDir()
