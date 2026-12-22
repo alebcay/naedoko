@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"archive/tar"
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
@@ -847,4 +848,197 @@ func TestWarnDerivedLayers(t *testing.T) {
 			}
 		})
 	}
+}
+
+// splitLayerTar splits a layer tar into two: entries whose object name
+// ends .file go to the second (chunk) layer, everything else to the
+// first (commit) layer. It returns the chunk layer's .file checksums.
+func splitLayerTar(t *testing.T, layer []byte) (commitLayer, chunkLayer []byte, chunkObjects []string) {
+	t.Helper()
+	in := tar.NewReader(bytes.NewReader(layer))
+	type entry struct {
+		hdr  *tar.Header
+		data []byte
+	}
+	var commit, chunk []entry
+	for {
+		hdr, err := in.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := entry{hdr: hdr}
+		if hdr.Typeflag == tar.TypeReg || hdr.Typeflag == tar.TypeRegA {
+			e.data, err = io.ReadAll(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		clean := filepath.ToSlash(filepath.Clean(hdr.Name))
+		if strings.HasSuffix(clean, ".file") {
+			chunk = append(chunk, e)
+			rest := strings.TrimPrefix(clean, "sysroot/ostree/repo/objects/")
+			parts := strings.Split(rest, "/")
+			if len(parts) == 2 {
+				chunkObjects = append(chunkObjects, parts[0]+strings.TrimSuffix(parts[1], ".file"))
+			}
+		} else {
+			commit = append(commit, e)
+		}
+	}
+	write := func(entries []entry) []byte {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		for _, e := range entries {
+			if err := tw.WriteHeader(e.hdr); err != nil {
+				t.Fatal(err)
+			}
+			if len(e.data) > 0 {
+				if _, err := tw.Write(e.data); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	return write(commit), write(chunk), chunkObjects
+}
+
+// TestChunkLayerRefs: the tool synthesizes an ostree-rs-ext
+// object-set commit for each chunk layer and writes its blob ref, so a
+// bootc upgrade skips downloading the cached chunks. The commit shape
+// matches Importer::finish_import_object_set: a flat tree of files
+// named by their own checksum, the default dirmeta, no parent, no
+// metadata, timestamp zero.
+func TestChunkLayerRefs(t *testing.T) {
+	img := imagefixtures.DefaultSyntheticBootcImage()
+	layer := imagefixtures.BuildLayer(t, img)
+	commitLayer, chunkLayer, chunkObjects := splitLayerTar(t, layer)
+	if len(chunkObjects) == 0 {
+		t.Fatal("the fixture layer holds no .file objects to split into a chunk layer")
+	}
+
+	imgDir := filepath.Join(t.TempDir(), "image")
+	imagefixtures.RenderDockerSaveImage(t, imgDir, commitLayer, imagefixtures.ConfigJSONForLabels(img.ConfigLabels))
+	if err := os.WriteFile(filepath.Join(imgDir, "layer2.tar"), chunkLayer, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `[{"Config":"config.json","RepoTags":["synthetic:latest"],"Layers":["layer1.tar","layer2.tar"]}]`
+	if err := os.WriteFile(filepath.Join(imgDir, "manifest.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out := filepath.Join(t.TempDir(), "out.qcow2")
+	var buildLog strings.Builder
+	if err := buildOfflineBootableImage(imgDir, out, 2, nil, false, &buildLog); err != nil {
+		t.Fatalf("buildOfflineBootableImage: %v\n%s", err, buildLog.String())
+	}
+	raw, err := disk.ReadQCOW2ImageBytes(mustFile(t, out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, rootStart, rootSize := gptPartitions(t, raw)
+	sub := backend.Sub(disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(raw)), int64(rootStart)*512, int64(rootSize)*512)
+	fsys, err := ext4.Read(sub, int64(rootSize)*512, 0, 512)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readFile := func(path string) []byte {
+		t.Helper()
+		data, err := fsys.ReadFile(strings.TrimPrefix(path, "/"))
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		return data
+	}
+
+	// The chunk blob ref exists and names the chunk layer's digest.
+	sum := sha256.Sum256(chunkLayer)
+	refName := "ostree/repo/refs/heads/ostree/container/blob/sha256_3A_" + hex.EncodeToString(sum[:])
+	chunkCommit := strings.TrimSpace(string(readFile("/" + refName)))
+
+	// The commit matches the object-set shape.
+	commitData := readFile("/ostree/repo/objects/" + chunkCommit[:2] + "/" + chunkCommit[2:] + ".commit")
+	ci, err := ostree.ParseCommitReal(commitData)
+	if err != nil {
+		t.Fatalf("parse the chunk commit: %v", err)
+	}
+	if ci.Parent != "" || ci.Timestamp.Unix() != 0 {
+		t.Errorf("chunk commit parent/time = %q/%v, want a bare commit at timestamp zero", ci.Parent, ci.Timestamp)
+	}
+	if len(ci.Metadata) != 0 {
+		t.Errorf("chunk commit carries %d metadata keys, want none", len(ci.Metadata))
+	}
+
+	// The tree is flat: one file per chunk object, named by its own
+	// checksum.
+	treeData := readFile("/ostree/repo/objects/" + ci.TreeHash[:2] + "/" + ci.TreeHash[2:] + ".dirtree")
+	tv, err := ostree.ParseGVariant("(a(say)a(say))", treeData)
+	if err != nil {
+		t.Fatalf("parse the chunk dirtree: %v", err)
+	}
+	got := map[string]bool{}
+	for _, f := range tv.Children[0].Children {
+		if len(f.Children) != 2 {
+			t.Fatalf("dirtree file entry has %d members", len(f.Children))
+		}
+		name := f.Children[0].Str
+		checksum := VariantBytesToString(t, f.Children[1])
+		if name != checksum {
+			t.Errorf("tree file %q does not name its own checksum %q", name, checksum)
+		}
+		got[name] = true
+	}
+	if len(got) != len(chunkObjects) {
+		t.Errorf("chunk tree holds %d files, want %d", len(got), len(chunkObjects))
+	}
+	for _, h := range chunkObjects {
+		if !got[h] {
+			t.Errorf("chunk tree is missing the object %s", h)
+		}
+		// The referenced object is staged in the repository. Some
+		// objects are symlinks (their read would follow the link), so
+		// assert presence through the shard directory listing.
+		entries, err := fsys.ReadDir("ostree/repo/objects/" + h[:2])
+		if err != nil {
+			t.Fatalf("read the shard of %s: %v", h, err)
+		}
+		found := false
+		for _, e := range entries {
+			if e.Name() == h[2:]+".file" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("the chunk object %s is not staged in the repository", h)
+		}
+	}
+}
+
+// mustFile reads a file that must exist.
+func mustFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// VariantBytesToString renders an "ay" GVariant value as a hex string.
+func VariantBytesToString(t *testing.T, v *ostree.Variant) string {
+	t.Helper()
+	if v.Kind != "array" {
+		t.Fatalf("variant kind = %s, want array", v.Kind)
+	}
+	var sb strings.Builder
+	for _, c := range v.Children {
+		fmt.Fprintf(&sb, "%02x", byte(c.U))
+	}
+	return sb.String()
 }

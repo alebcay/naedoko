@@ -548,8 +548,16 @@ func buildOfflineTreeFromLayers(layers []string, configJSON, manifestJSON []byte
 		}
 	} else {
 		logf("staging OSTree repository")
-		if err := stageRepositoryFromLayers(tree, layers, closure); err != nil {
+		layerObjects, layerHasCommit, err := stageRepositoryFromLayers(tree, layers, closure)
+		if err != nil {
 			return nil, nil, fmt.Errorf("stage repository: %w", err)
+		}
+		// Pre-stage the chunk-layer blob refs, so a bootc upgrade skips
+		// the cached chunks instead of re-downloading them. The refs land
+		// before the sysroot labeling pass, so the new objects carry the
+		// repository label.
+		if err := stageChunkLayerRefs(tree, manifestJSON, layerObjects, layerHasCommit); err != nil {
+			return nil, nil, fmt.Errorf("stage chunk refs: %w", err)
 		}
 	}
 	// The merge commit is synthesized, not read from a layer; stage it
@@ -766,17 +774,20 @@ const bareRepoConfig = "[core]\nrepo_version=1\nmode=bare\n\n[sysroot]\nbootload
 // sysroot/ostree/repo subtree into the tree, preserving modes and
 // ownership. Only the repository is staged; anything else under
 // sysroot/ostree (e.g. deployments in composefs-backed inputs) is
-// ignored.
-// Only objects in keep (the commit closure) are written. The
-// .file-xattrs-link objects are the container-embedded format; the
-// repository is mode=bare, so they never ship. Shard directories that
-// become empty after pruning are removed.
-func stageRepositoryFromLayers(tree *stage.Tree, layers []string, keep map[string]bool) error {
+// ignored. It also reports, per layer, the .file object checksums it
+// kept (the chunk-layer content, for the blob refs) and whether the
+// layer carried the commit object (the commit layer).
+func stageRepositoryFromLayers(tree *stage.Tree, layers []string, keep map[string]bool) ([][]string, []bool, error) {
 	shardDirs := map[string]bool{}
+	layerObjects := make([][]string, len(layers))
+	layerHasCommit := make([]bool, len(layers))
 	for i, layerPath := range layers {
-		if err := stageRepoFromLayer(tree, layerPath, keep, shardDirs); err != nil {
-			return fmt.Errorf("layer %d: %w", i, err)
+		objs, hasCommit, err := stageRepoFromLayer(tree, layerPath, keep, shardDirs)
+		if err != nil {
+			return nil, nil, fmt.Errorf("layer %d: %w", i, err)
 		}
+		layerObjects[i] = objs
+		layerHasCommit[i] = hasCommit
 	}
 	// Drop shard directories that ended up empty after pruning.
 	dirs := make([]string, 0, len(shardDirs))
@@ -790,9 +801,92 @@ func stageRepositoryFromLayers(tree *stage.Tree, layers []string, keep map[strin
 	// The layers carry the container-embedded config, which names
 	// bare-split-xattrs. Replace it with the booted-system config.
 	if err := tree.UpsertFile("/ostree/repo/config", []byte(bareRepoConfig), 0o644, 0, 0, nil, ""); err != nil {
-		return fmt.Errorf("write the repository config: %w", err)
+		return nil, nil, fmt.Errorf("write the repository config: %w", err)
+	}
+	return layerObjects, layerHasCommit, nil
+}
+
+// stageChunkLayerRefs pre-stages the ostree-rs-ext object-set commits
+// for the image's chunk layers, with the blob ref for each. A real
+// import writes these when it fetches a chunk layer; the tool reads
+// the chunks from the image layers directly, so it writes them itself.
+// With the refs in place, a bootc upgrade skips every chunk whose
+// digest it already knows: "layers already present".
+//
+// The commit shape mirrors Importer::finish_import_object_set exactly:
+// a flat tree with one file per content object, named by the object's
+// own checksum; the default dirmeta (root:root, 0755, no xattrs); no
+// parent, subject, body or metadata; timestamp zero. The merge never
+// reads the tree of a cached chunk — it only resolves the ref — but
+// the exact shape keeps any future consumer correct.
+//
+// The commit layer itself (the one carrying the .commit object) gets
+// no chunk ref: its blob ref already points at the container commit.
+func stageChunkLayerRefs(tree *stage.Tree, manifestJSON []byte, layerObjects [][]string, layerHasCommit []bool) error {
+	var mf struct {
+		Layers []struct {
+			Digest string `json:"digest"`
+		} `json:"layers"`
+	}
+	if err := json.Unmarshal(manifestJSON, &mf); err != nil {
+		return fmt.Errorf("parse the manifest for chunk refs: %w", err)
+	}
+	for i, objects := range layerObjects {
+		if layerHasCommit[i] || len(objects) == 0 || i >= len(mf.Layers) {
+			continue
+		}
+		sort.Strings(objects)
+		uniq := objects[:0]
+		for j, h := range objects {
+			if j == 0 || h != objects[j-1] {
+				uniq = append(uniq, h)
+			}
+		}
+		files := make([]ostree.SynthFileEntry, len(uniq))
+		for j, h := range uniq {
+			files[j] = ostree.SynthFileEntry{Name: h, Checksum: h}
+		}
+		dirmeta := ostree.SynthDirMeta(0, 0, 0o40755, nil)
+		dirtree := ostree.SynthDirTree(files, nil)
+		commit, err := ostree.SynthCommit(ostree.SynthCommitInput{
+			Timestamp:    0,
+			TreeChecksum: sha256Hex(dirtree),
+			MetaChecksum: sha256Hex(dirmeta),
+		})
+		if err != nil {
+			return fmt.Errorf("synthesize the chunk commit for layer %d: %w", i, err)
+		}
+		commitHash := sha256Hex(commit)
+		for _, o := range []struct {
+			ext  string
+			data []byte
+			hash string
+		}{
+			{".dirmeta", dirmeta, sha256Hex(dirmeta)},
+			{".dirtree", dirtree, sha256Hex(dirtree)},
+			{".commit", commit, commitHash},
+		} {
+			p := "/ostree/repo/objects/" + o.hash[:2] + "/" + o.hash[2:] + o.ext
+			if err := tree.UpsertFile(p, o.data, 0o644, 0, 0, nil, o.hash); err != nil {
+				return fmt.Errorf("stage the chunk %s object: %w", o.ext, err)
+			}
+		}
+		ref, err := escapeForRef(mf.Layers[i].Digest)
+		if err != nil {
+			return err
+		}
+		p := "/ostree/repo/refs/heads/ostree/container/blob/" + ref
+		if err := tree.UpsertFile(p, []byte(commitHash+"\n"), 0o644, 0, 0, nil, ""); err != nil {
+			return fmt.Errorf("write the chunk blob ref: %w", err)
+		}
 	}
 	return nil
+}
+
+// sha256Hex returns the hex SHA-256 of b.
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 func isRepoShardDir(p string) bool {
@@ -800,10 +894,10 @@ func isRepoShardDir(p string) bool {
 	return ok && rest != "" && !strings.Contains(rest, "/")
 }
 
-func stageRepoFromLayer(tree *stage.Tree, path string, keep map[string]bool, shardDirs map[string]bool) error {
+func stageRepoFromLayer(tree *stage.Tree, path string, keep map[string]bool, shardDirs map[string]bool) ([]string, bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 	defer f.Close()
 
@@ -811,28 +905,30 @@ func stageRepoFromLayer(tree *stage.Tree, path string, keep map[string]bool, sha
 	magic := make([]byte, 2)
 	if _, err := io.ReadFull(f, magic); err == nil && magic[0] == 0x1f && magic[1] == 0x8b {
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return err
+			return nil, false, err
 		}
 		gzr, err := gzip.NewReader(f)
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		defer gzr.Close()
 		r = gzr
 	} else {
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return err
+			return nil, false, err
 		}
 	}
 
+	var objects []string
+	hasCommit := false
 	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
-			return nil
+			return objects, hasCommit, nil
 		}
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		if hdr == nil {
 			continue
@@ -848,13 +944,13 @@ func stageRepoFromLayer(tree *stage.Tree, path string, keep map[string]bool, sha
 		}
 		rest = strings.TrimPrefix(rest, "/")
 		if rest == "" || strings.HasPrefix(rest, "..") || strings.Contains(rest, "/../") || strings.HasPrefix(rest, "/") {
-			return fmt.Errorf("unsafe path in archive: %q", hdr.Name)
+			return nil, false, fmt.Errorf("unsafe path in archive: %q", hdr.Name)
 		}
 		dst := "/ostree/repo/" + rest
 		switch hdr.Typeflag {
 		case tar.TypeDir:
 			if err := tree.UpsertDirectory(dst, uint32(hdr.Mode)&0o7777, int(hdr.Uid), int(hdr.Gid), nil); err != nil {
-				return err
+				return nil, false, err
 			}
 			if isRepoShardDir(dst) {
 				shardDirs[dst] = true
@@ -869,19 +965,29 @@ func stageRepoFromLayer(tree *stage.Tree, path string, keep map[string]bool, sha
 			if h != "" && !keep[h] {
 				continue // unreachable object; the closure keeps the payload
 			}
+			if strings.HasSuffix(dst, ".commit") {
+				hasCommit = true
+			}
+			if strings.HasSuffix(dst, ".file") && h != "" && keep[h] {
+				// The chunk content, for the blob refs.
+				objects = append(objects, h)
+			}
 			data, err := io.ReadAll(tr)
 			if err != nil {
-				return fmt.Errorf("read %s: %w", hdr.Name, err)
+				return nil, false, fmt.Errorf("read %s: %w", hdr.Name, err)
 			}
 			if err := tree.UpsertFile(dst, data, uint32(hdr.Mode)&0o7777, int(hdr.Uid), int(hdr.Gid), nil, h); err != nil {
-				return err
+				return nil, false, err
 			}
 		case tar.TypeSymlink:
 			if h := objectHashFromPath(dst); h != "" && !keep[h] {
 				continue // unreachable object
 			}
+			if strings.HasSuffix(dst, ".file") && objectHashFromPath(dst) != "" && keep[objectHashFromPath(dst)] {
+				objects = append(objects, objectHashFromPath(dst))
+			}
 			if err := tree.UpsertSymlink(dst, filepath.ToSlash(hdr.Linkname), int(hdr.Uid), int(hdr.Gid), nil, objectHashFromPath(dst)); err != nil {
-				return err
+				return nil, false, err
 			}
 		default:
 			// Device nodes etc. are not expected in the repository subtree.
