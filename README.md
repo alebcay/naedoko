@@ -216,9 +216,11 @@ table that feeds the generator is `examples/nodes.toml`.
 The tool carries no k3s or ucore knowledge; the generator owns it.
 
 `bootc upgrade` and `bootc switch` work on built disks, on both
-backends; the seeded identity survives them. Only the base layer's
-caching ref is pre-staged, so a first upgrade re-pulls the chunk
-layers (bandwidth only).
+backends; the seeded identity survives them. Every chunk layer's
+caching ref is pre-staged, so an update skips the chunks it already
+holds (the shared ones) and fetches only the changed layers. Label
+resolution follows the image's SELinux policy: a stanza without an
+explicit label gets the type restorecon would give it.
 
 The seed files carry modes and SELinux labels, because the build host
 policy is never consulted: an explicit `label` wins, then the build

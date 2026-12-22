@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Added — chunk-layer refs and matchpathcon labels (2026-12-22)
+
+- The tool pre-stages the ostree-rs-ext object-set commit for every
+  chunk layer it stages, with the layer's `ostree/container/blob/`
+  ref. A bootc upgrade or switch now skips the chunks it already
+  holds instead of re-downloading them: a live switch from
+  fedora-bootc:45 to :46 fetched 58 of 65 layers (769.5 MB) where it
+  previously fetched all 65 (1.0 GB); a same-tag daily update shares
+  far more. The commit shape matches `Importer::finish_import_object_set`
+  exactly — a flat tree of files named by their own checksum, the
+  default dirmeta, a bare commit at timestamp zero — and the merge
+  only resolves the ref.
+- Seed label resolution consults the image's `file_contexts` policy
+  (matchpathcon) between the exact-node inheritance and the parent
+  chain: anchored regexes, longest-stem priority, mode-matching
+  constraints first, last match wins. A label-less stanza on
+  fedora-bootc now boots with the policy type (`/etc/hostname` →
+  `hostname_etc_t`) instead of the blanket `etc_t`. The fallback
+  warning now fires only when neither the image tree nor the policy
+  answers.
+
 ### Fixed — bootc upgrade/switch works on repo-backed disks (2026-12-22)
 
 Two gaps kept fedora-bootc-style (repo-backed) disks out of the
