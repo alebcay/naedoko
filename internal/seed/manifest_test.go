@@ -274,9 +274,9 @@ name = "hci-02"
 // TestLoadExampleSeedManifest locks the shipped example to the parser:
 // a manifest the docs tell people to copy must load as-is.
 func TestLoadExampleSeedManifest(t *testing.T) {
-	m, err := Load(filepath.Join("..", "..", "..", "examples", "seed", "hci-01.toml"))
+	m, err := Load(filepath.Join("testdata", "example-hci-01.toml"))
 	if err != nil {
-		t.Fatalf("Load(examples/seed/hci-01.toml): %v", err)
+		t.Fatalf("Load(testdata/example-hci-01.toml): %v", err)
 	}
 	if len(m.Machines) != 1 {
 		t.Fatalf("machines = %d, want 1", len(m.Machines))
@@ -293,12 +293,12 @@ func TestLoadExampleSeedManifest(t *testing.T) {
 	}
 }
 
-// TestLoadGeneratorGoldenManifest: the generator's golden output is
-// the tool's input contract; this test loads both machines with the
+// TestLoadContractFixtures: the generator's golden output is the
+// tool's input contract; this test loads both machines with the
 // tool's own parser, so a schema change on either side fails a suite.
-func TestLoadGeneratorGoldenManifest(t *testing.T) {
+func TestLoadContractFixtures(t *testing.T) {
 	for _, name := range []string{"hci-01", "hci-02"} {
-		m, err := Load(filepath.Join("..", "..", "..", "seedgen", "testdata", "golden", name+".toml"))
+		m, err := Load(filepath.Join("testdata", "golden-"+name+".toml"))
 		if err != nil {
 			t.Fatalf("Load the generator golden manifest %s: %v", name, err)
 		}

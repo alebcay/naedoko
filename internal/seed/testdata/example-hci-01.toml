@@ -1,0 +1,69 @@
+# A seed manifest for bootc-qcow2-builder.
+#
+#   bootc-qcow2-builder --seed=examples/seed/hci-01.toml \
+#     docker://localhost/ucore-hci-k3s:stable hci-01.qcow2
+#
+# One manifest may hold several machines; --node selects one. This one
+# holds a single machine, so --node is optional.
+#
+# A stanza path names the booted machine and picks the destination:
+#   /var/...  lands in the stateroot var; the image-side units of ucore
+#             apply these files at each boot.
+#   /etc/...  lands in the deployment /etc and replaces the image copy.
+#             Images with a transient /etc (like this one) never read
+#             that copy; the build refuses /etc stanzas there.
+#
+# mode is the file mode, written as a TOML octal literal: 0o600, not
+# 600 (a plain number is decimal, so 600 means 0o1130). label is the
+# SELinux type without the system_u:object_r: prefix; without it the
+# build copies a type from the image tree. For a cluster of k3s
+# machines, write the cluster table and let ucore-seedgen write these
+# manifests.
+
+[[machines]]
+name = "hci-01"
+# Optional: 32 lowercase hex characters. The build generates a value
+# when the field is empty or absent. Give every machine its own value;
+# make one with: uuidgen | tr -d - | tr 'A-F' 'a-f'
+machine_id = ""
+
+  [[machines.files]]
+  path = "/var/lib/ucore/hostname"
+  mode = 0o600
+  content = "hci-01\n"
+  label = "var_lib_t"
+
+  [[machines.files]]
+  path = "/var/etc/NetworkManager/system-connections/enp1s0.nmconnection"
+  mode = 0o600
+  content = """
+[connection]
+id=hci-01
+type=ethernet
+interface-name=enp1s0
+[ipv4]
+method=manual
+address1=192.168.1.11/24
+gateway=192.168.1.1
+dns=192.168.1.1;
+"""
+  label = "NetworkManager_etc_rw_t"
+
+  [[machines.files]]
+  path = "/var/etc/hosts"
+  mode = 0o644
+  content = """
+127.0.0.1 localhost localhost.localdomain
+::1 localhost
+192.168.1.11 hci-01
+192.168.1.12 hci-02
+"""
+  label = "net_conf_t"
+
+  # The SSH keys of the core account. source names a file next to this
+  # manifest; replace the stub with the real keys before you build.
+  [[machines.files]]
+  path = "/var/lib/ucore/authorized_keys"
+  mode = 0o600
+  source = "authorized_keys"
+  label = "var_lib_t"

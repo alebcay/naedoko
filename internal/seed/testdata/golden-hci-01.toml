@@ -1,0 +1,38 @@
+[[machines]]
+  name = "hci-01"
+
+  [[machines.files]]
+    path = "/var/lib/ucore/hostname"
+    mode = 384
+    content = "hci-01\n"
+    label = "var_lib_t"
+
+  [[machines.files]]
+    path = "/var/lib/k3s/env"
+    mode = 384
+    content = "K3S_TOKEN=tok\nK3S_CLUSTER_INIT=true\nK3S_NODE_NAME=hci-01\nK3S_CONFIG_FILE=/var/lib/k3s/config.yaml\n"
+    label = "var_lib_t"
+
+  [[machines.files]]
+    path = "/var/lib/k3s/config.yaml"
+    mode = 384
+    content = "flannel-iface: enp1s0\nnode-ip: 192.168.1.11\nselinux: true\nwrite-kubeconfig-mode: \"0600\"\n"
+    label = "etc_t"
+
+  [[machines.files]]
+    path = "/var/etc/NetworkManager/system-connections/hci-01.nmconnection"
+    mode = 384
+    content = "[connection]\nid=hci-01\ntype=ethernet\ninterface-name=enp1s0\n[ipv4]\nmethod=manual\naddress1=192.168.1.11/24\ngateway=192.168.1.1\ndns=192.168.1.1;\n"
+    label = "NetworkManager_etc_rw_t"
+
+  [[machines.files]]
+    path = "/var/etc/hosts"
+    mode = 420
+    content = "127.0.0.1 localhost localhost.localdomain\n::1 localhost\n192.168.1.11 hci-01\n192.168.1.12 hci-02\n"
+    label = "net_conf_t"
+
+  [[machines.files]]
+    path = "/var/lib/ucore/authorized_keys"
+    mode = 384
+    source = "authorized_keys"
+    label = "var_lib_t"

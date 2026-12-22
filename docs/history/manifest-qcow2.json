@@ -1,0 +1,518 @@
+{
+  "version": "2",
+  "pipelines": [
+    {
+      "name": "build",
+      "runner": "org.osbuild.linux",
+      "stages": [
+        {
+          "type": "org.osbuild.container-deploy",
+          "inputs": {
+            "images": {
+              "type": "org.osbuild.containers-storage",
+              "origin": "org.osbuild.source",
+              "references": {
+                "sha256:cce079926f472d785cf6dbced676c5c7229f2a5cf27ab4a79c081017d2bcb877": {
+                  "name": "ghcr.io/alebcay/ucore-hci:stable"
+                }
+              }
+            }
+          },
+          "options": {
+            "remove-signatures": true
+          }
+        },
+        {
+          "type": "org.osbuild.selinux",
+          "options": {
+            "file_contexts": "etc/selinux/targeted/contexts/files/file_contexts",
+            "exclude_paths": [
+              "/sysroot"
+            ],
+            "labels": {
+              "/usr/bin/mount": "system_u:object_r:install_exec_t:s0",
+              "/usr/bin/ostree": "system_u:object_r:install_exec_t:s0",
+              "/usr/bin/umount": "system_u:object_r:install_exec_t:s0"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "image",
+      "build": "name:build",
+      "stages": [
+        {
+          "type": "org.osbuild.truncate",
+          "options": {
+            "filename": "disk.raw",
+            "size": "10737418240"
+          }
+        },
+        {
+          "type": "org.osbuild.sfdisk",
+          "options": {
+            "label": "gpt",
+            "uuid": "00000000-0000-4000-a000-000000000001",
+            "partitions": [
+              {
+                "bootable": true,
+                "name": "BIOS-BOOT",
+                "size": 2048,
+                "start": 2048,
+                "type": "21686148-6449-6E6F-744E-656564454649",
+                "uuid": "6d1e9ece-31fb-4cf0-a006-9b50eb4ffb9f"
+              },
+              {
+                "name": "EFI-SYSTEM",
+                "size": 260096,
+                "start": 4096,
+                "type": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+                "uuid": "82d0b737-1281-4827-b3ca-be256f2f1de4"
+              },
+              {
+                "name": "boot",
+                "size": 786432,
+                "start": 264192,
+                "type": "BC13C2FF-59E6-4262-A352-B275FD6F7172",
+                "uuid": "d97cc3c9-04c2-4cda-a2e9-2096cba9e678"
+              },
+              {
+                "name": "root",
+                "size": 16506880,
+                "start": 1050624,
+                "type": "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709",
+                "uuid": "5f765204-9926-4d41-afd0-931e25eb1578"
+              }
+            ]
+          },
+          "devices": {
+            "device": {
+              "type": "org.osbuild.loopback",
+              "options": {
+                "filename": "disk.raw",
+                "lock": true
+              }
+            }
+          }
+        },
+        {
+          "type": "org.osbuild.mkfs.fat",
+          "options": {
+            "volid": "5FF0285B",
+            "label": "EFI-SYSTEM"
+          },
+          "devices": {
+            "device": {
+              "type": "org.osbuild.loopback",
+              "options": {
+                "filename": "disk.raw",
+                "start": 4096,
+                "size": 260096,
+                "lock": true
+              }
+            }
+          }
+        },
+        {
+          "type": "org.osbuild.mkfs.ext4",
+          "options": {
+            "uuid": "96d15588-3596-4b3c-adca-a2ff7279ea63",
+            "label": "boot"
+          },
+          "devices": {
+            "device": {
+              "type": "org.osbuild.loopback",
+              "options": {
+                "filename": "disk.raw",
+                "start": 264192,
+                "size": 786432,
+                "lock": true
+              }
+            }
+          }
+        },
+        {
+          "type": "org.osbuild.mkfs.xfs",
+          "options": {
+            "uuid": "910678ff-f77e-4a7d-8d53-86f2ac47a823",
+            "label": "root",
+            "agcount": 2
+          },
+          "devices": {
+            "device": {
+              "type": "org.osbuild.loopback",
+              "options": {
+                "filename": "disk.raw",
+                "start": 1050624,
+                "size": 16506880,
+                "lock": true
+              }
+            }
+          }
+        },
+        {
+          "type": "org.osbuild.mkdir",
+          "options": {
+            "paths": [
+              {
+                "path": "mount://-/boot",
+                "mode": 493
+              }
+            ]
+          },
+          "devices": {
+            "disk": {
+              "type": "org.osbuild.loopback",
+              "options": {
+                "filename": "disk.raw",
+                "partscan": true
+              }
+            }
+          },
+          "mounts": [
+            {
+              "name": "-",
+              "type": "org.osbuild.xfs",
+              "source": "disk",
+              "target": "/",
+              "partition": 4
+            }
+          ]
+        },
+        {
+          "type": "org.osbuild.mkdir",
+          "options": {
+            "paths": [
+              {
+                "path": "mount://boot/efi",
+                "mode": 493
+              }
+            ]
+          },
+          "devices": {
+            "disk": {
+              "type": "org.osbuild.loopback",
+              "options": {
+                "filename": "disk.raw",
+                "partscan": true
+              }
+            }
+          },
+          "mounts": [
+            {
+              "name": "-",
+              "type": "org.osbuild.xfs",
+              "source": "disk",
+              "target": "/",
+              "partition": 4
+            },
+            {
+              "name": "boot",
+              "type": "org.osbuild.ext4",
+              "source": "disk",
+              "target": "/boot",
+              "partition": 3
+            }
+          ]
+        },
+        {
+          "type": "org.osbuild.selinux",
+          "inputs": {
+            "tree": {
+              "type": "org.osbuild.tree",
+              "origin": "org.osbuild.pipeline",
+              "references": [
+                "name:build"
+              ]
+            }
+          },
+          "options": {
+            "target": "mount://-/",
+            "file_contexts": "input://tree/etc/selinux/targeted/contexts/files/file_contexts"
+          },
+          "devices": {
+            "disk": {
+              "type": "org.osbuild.loopback",
+              "options": {
+                "filename": "disk.raw",
+                "partscan": true
+              }
+            }
+          },
+          "mounts": [
+            {
+              "name": "-",
+              "type": "org.osbuild.xfs",
+              "source": "disk",
+              "target": "/",
+              "partition": 4
+            }
+          ]
+        },
+        {
+          "type": "org.osbuild.selinux",
+          "inputs": {
+            "tree": {
+              "type": "org.osbuild.tree",
+              "origin": "org.osbuild.pipeline",
+              "references": [
+                "name:build"
+              ]
+            }
+          },
+          "options": {
+            "target": "mount://-/boot/",
+            "file_contexts": "input://tree/etc/selinux/targeted/contexts/files/file_contexts"
+          },
+          "devices": {
+            "disk": {
+              "type": "org.osbuild.loopback",
+              "options": {
+                "filename": "disk.raw",
+                "partscan": true
+              }
+            }
+          },
+          "mounts": [
+            {
+              "name": "-",
+              "type": "org.osbuild.xfs",
+              "source": "disk",
+              "target": "/",
+              "partition": 4
+            },
+            {
+              "name": "boot",
+              "type": "org.osbuild.ext4",
+              "source": "disk",
+              "target": "/boot",
+              "partition": 3
+            }
+          ]
+        },
+        {
+          "type": "org.osbuild.bootc.install-to-filesystem",
+          "inputs": {
+            "images": {
+              "type": "org.osbuild.containers-storage",
+              "origin": "org.osbuild.source",
+              "references": {
+                "sha256:cce079926f472d785cf6dbced676c5c7229f2a5cf27ab4a79c081017d2bcb877": {
+                  "name": "ghcr.io/alebcay/ucore-hci:stable"
+                }
+              }
+            }
+          },
+          "options": {
+            "kernel-args": [
+              "rw",
+              "console=tty0",
+              "console=ttyS0"
+            ],
+            "target-imgref": "ghcr.io/alebcay/ucore-hci:stable"
+          },
+          "devices": {
+            "disk": {
+              "type": "org.osbuild.loopback",
+              "options": {
+                "filename": "disk.raw",
+                "partscan": true
+              }
+            }
+          },
+          "mounts": [
+            {
+              "name": "-",
+              "type": "org.osbuild.xfs",
+              "source": "disk",
+              "target": "/",
+              "partition": 4
+            },
+            {
+              "name": "boot",
+              "type": "org.osbuild.ext4",
+              "source": "disk",
+              "target": "/boot",
+              "partition": 3
+            },
+            {
+              "name": "boot-efi",
+              "type": "org.osbuild.fat",
+              "source": "disk",
+              "target": "/boot/efi",
+              "partition": 2
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "qcow2",
+      "stages": [
+        {
+          "type": "org.osbuild.qemu",
+          "inputs": {
+            "image": {
+              "type": "org.osbuild.files",
+              "origin": "org.osbuild.pipeline",
+              "references": {
+                "name:image": {
+                  "file": "disk.raw"
+                }
+              }
+            }
+          },
+          "options": {
+            "filename": "disk.qcow2",
+            "format": {
+              "type": "qcow2",
+              "compat": "1.1"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "vmdk",
+      "stages": [
+        {
+          "type": "org.osbuild.qemu",
+          "inputs": {
+            "image": {
+              "type": "org.osbuild.files",
+              "origin": "org.osbuild.pipeline",
+              "references": {
+                "name:image": {
+                  "file": "disk.raw"
+                }
+              }
+            }
+          },
+          "options": {
+            "filename": "disk.vmdk",
+            "format": {
+              "type": "vmdk",
+              "subformat": "streamOptimized"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "vpc",
+      "stages": [
+        {
+          "type": "org.osbuild.qemu",
+          "inputs": {
+            "image": {
+              "type": "org.osbuild.files",
+              "origin": "org.osbuild.pipeline",
+              "references": {
+                "name:image": {
+                  "file": "disk.raw"
+                }
+              }
+            }
+          },
+          "options": {
+            "filename": "disk.vhd",
+            "format": {
+              "type": "vpc"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "ovf",
+      "stages": [
+        {
+          "type": "org.osbuild.copy",
+          "inputs": {
+            "vmdk-tree": {
+              "type": "org.osbuild.tree",
+              "origin": "org.osbuild.pipeline",
+              "references": [
+                "name:vmdk"
+              ]
+            }
+          },
+          "options": {
+            "paths": [
+              {
+                "from": "input://vmdk-tree/disk.vmdk",
+                "to": "tree:///"
+              }
+            ]
+          }
+        },
+        {
+          "type": "org.osbuild.ovf",
+          "options": {
+            "vmdk": "disk.vmdk"
+          }
+        }
+      ]
+    },
+    {
+      "name": "archive",
+      "stages": [
+        {
+          "type": "org.osbuild.tar",
+          "inputs": {
+            "tree": {
+              "type": "org.osbuild.tree",
+              "origin": "org.osbuild.pipeline",
+              "references": [
+                "name:ovf"
+              ]
+            }
+          },
+          "options": {
+            "filename": "disk.ova",
+            "format": "ustar",
+            "paths": [
+              "disk.ovf",
+              "disk.mf",
+              "disk.vmdk"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "gce",
+      "build": "name:build",
+      "stages": [
+        {
+          "type": "org.osbuild.tar",
+          "inputs": {
+            "tree": {
+              "type": "org.osbuild.tree",
+              "origin": "org.osbuild.pipeline",
+              "references": [
+                "name:image"
+              ]
+            }
+          },
+          "options": {
+            "filename": "image.tar.gz",
+            "format": "oldgnu",
+            "acls": false,
+            "selinux": false,
+            "xattrs": false,
+            "root-node": "omit"
+          }
+        }
+      ]
+    }
+  ],
+  "sources": {
+    "org.osbuild.containers-storage": {
+      "items": {
+        "sha256:cce079926f472d785cf6dbced676c5c7229f2a5cf27ab4a79c081017d2bcb877": {}
+      }
+    }
+  }
+}
