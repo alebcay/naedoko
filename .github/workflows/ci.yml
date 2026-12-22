@@ -26,7 +26,11 @@ jobs:
       run: go build -o naedoko ./cmd/naedoko
 
     - name: Test
-      run: go test ./...
+      # -short skips the multi-GB ext4 regression tests: they killed the
+      # hosted ubuntu runner (the only leg with e2fsprogs preinstalled),
+      # and macOS/Windows skip them anyway for lack of tools. Run them
+      # locally, or in the dedicated with-tools CI job to come.
+      run: go test -short ./...
 
     - name: Verify binary reports help/version
       shell: bash
@@ -49,7 +53,8 @@ jobs:
       run: go build ./...
 
     - name: Test
-      run: go test ./...
+      # -short: same rationale as the build-and-test job above.
+      run: go test -short ./...
 
   lint:
     runs-on: ubuntu-latest
