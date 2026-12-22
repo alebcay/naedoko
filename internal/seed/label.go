@@ -44,16 +44,16 @@ func selinuxTypeFromXattr(v []byte) (string, bool) {
 
 // resolveLabel returns the SELinux type for a booted-machine path.
 // deployUsrEtc is the tree path of the deployment's /usr/etc. The
-// lookup order is the file itself, then its parents, mapped into the
-// image: an /etc target maps to the /usr/etc subtree, a /var target
-// maps to the stateroot var. The second return value reports whether
-// the type is a fallback: nothing in the image supplied one, or the
-// only supply was the blanket label on the subtree root itself.
+// lookup order is: the file itself in the image tree, then the
+// image's SELinux policy (matchpathcon), then the parent chain
+// mapped into the image. The second return value reports whether the
+// type is a fallback: nothing answered, or only the blanket label on
+// the subtree root itself.
 //
-// The machine-id primitive owns the /var/lib/dbus subtree: the walk
-// stops at the subtree root, so a label on a directory outside the
-// subtree never decides the type of the files inside it.
-func resolveLabel(tree *stage.Tree, target string, deployUsrEtc string) (string, bool) {
+// The machine-id primitive owns the /var/lib/dbus subtree: the parent
+// walk stops at the subtree root, so a label on a directory outside
+// the subtree never decides the type of the files inside it.
+func resolveLabel(tree *stage.Tree, target string, deployUsrEtc string, policy []fcEntry, isDir bool) (string, bool) {
 	var root string
 	var suffix string
 	floor := ""
@@ -69,12 +69,21 @@ func resolveLabel(tree *stage.Tree, target string, deployUsrEtc string) (string,
 		// Load rejects every other prefix.
 		return "var_t", true
 	}
-	for {
-		if n, ok := tree.Node(root + suffix); ok {
-			if typ, ok2 := selinuxTypeFromXattr(n.Xattrs["security.selinux"]); ok2 {
-				return typ, suffix == ""
-			}
+	// 1. The exact node in the image tree carries the label the image
+	// build already chose for this path.
+	if n, ok := tree.Node(root + suffix); ok {
+		if typ, ok2 := selinuxTypeFromXattr(n.Xattrs["security.selinux"]); ok2 {
+			return typ, false
 		}
+	}
+	// 2. The image's SELinux policy answers the way restorecon would.
+	if len(policy) > 0 {
+		if typ := matchPathContext(policy, target, isDir); typ != "" {
+			return typ, false
+		}
+	}
+	// 3. The parent chain: the nearest labeled ancestor in the image.
+	for {
 		if suffix == "" || suffix == floor {
 			break
 		}
@@ -84,8 +93,15 @@ func resolveLabel(tree *stage.Tree, target string, deployUsrEtc string) (string,
 		} else {
 			suffix = suffix[:i]
 		}
+		if n, ok := tree.Node(root + suffix); ok {
+			if typ, ok2 := selinuxTypeFromXattr(n.Xattrs["security.selinux"]); ok2 {
+				// A type that comes only from the subtree root is the
+				// blanket label; it counts as a fallback.
+				return typ, suffix == ""
+			}
+		}
 	}
-	// Nothing in the image supplied a type.
+	// Nothing answered.
 	if target == "/var/lib/dbus" || strings.HasPrefix(target, "/var/lib/dbus/") {
 		return machineIDLabel, true
 	}

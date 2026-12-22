@@ -156,10 +156,51 @@ func TestResolveLabel(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tree := tc.build(t)
-			got, fellBack := resolveLabel(tree, tc.target, labelTestDeployUsrEtc)
+			got, fellBack := resolveLabel(tree, tc.target, labelTestDeployUsrEtc, nil, false)
 			if got != tc.want || fellBack != tc.fallback {
 				t.Errorf("resolveLabel(%q) = %q, fallback=%v; want %q, %v", tc.target, got, fellBack, tc.want, tc.fallback)
 			}
 		})
+	}
+}
+
+// TestResolveLabelPolicyOrder: the policy answers between the exact
+// image node and the parent chain; the exact node wins over the
+// policy, and the policy wins over the chain.
+func TestResolveLabelPolicyOrder(t *testing.T) {
+	policy, err := ParseFileContexts([]byte(
+		"/etc/motd      system_u:object_r:motd_t:s0\n" +
+			"/etc/hostname  system_u:object_r:hostname_policy_t:s0\n" +
+			"/var/lib/data(/.*)?  system_u:object_r:data_policy_t:s0\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Exact node beats the policy.
+	tree := stage.New()
+	addLabeled(t, tree, labelTestDeployUsrEtc+"/hostname", "hostname_image_t")
+	got, fellBack := resolveLabel(tree, "/etc/hostname", labelTestDeployUsrEtc, policy, false)
+	if got != "hostname_image_t" || fellBack {
+		t.Errorf("exact node lost: got %q, fallback=%v", got, fellBack)
+	}
+
+	// The policy beats the parent chain.
+	tree = stage.New()
+	addLabeledDir(t, tree, StaterootVar+"/lib", "var_lib_t")
+	got, fellBack = resolveLabel(tree, "/var/lib/data/x", labelTestDeployUsrEtc, policy, false)
+	if got != "data_policy_t" || fellBack {
+		t.Errorf("policy lost: got %q, fallback=%v", got, fellBack)
+	}
+
+	// No policy match: the parent chain answers, no fallback warning.
+	got, fellBack = resolveLabel(tree, "/var/lib/other", labelTestDeployUsrEtc, policy, false)
+	if got != "var_lib_t" || fellBack {
+		t.Errorf("parent chain lost: got %q, fallback=%v", got, fellBack)
+	}
+
+	// Nothing answers: the default, flagged as a fallback.
+	got, fellBack = resolveLabel(tree, "/etc/unknown", labelTestDeployUsrEtc, policy, false)
+	if got != "etc_t" || !fellBack {
+		t.Errorf("default missing: got %q, fallback=%v", got, fellBack)
 	}
 }

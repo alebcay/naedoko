@@ -184,7 +184,15 @@ func Seed(tree *stage.Tree, m *Machine, deployPrefix string, logf func(string, .
 
 	// Resolve every label before the first write, so a directory the
 	// seed creates cannot supply a label to the next lookup: the image,
-	// not the seed, is the source of labels.
+	// not the seed, is the source of labels. The image's SELinux policy
+	// answers between the exact node and the parent chain, the way
+	// restorecon would.
+	var policy []fcEntry
+	if content, ok := findFileContexts(tree); ok {
+		if parsed, err := ParseFileContexts(content); err == nil {
+			policy = parsed
+		}
+	}
 	selinuxEnabled := treeHasFileContexts(tree)
 	dirLabel := map[string]string{}
 	for i := range entries {
@@ -193,14 +201,14 @@ func Seed(tree *stage.Tree, m *Machine, deployPrefix string, logf func(string, .
 			e.label = e.stanza.Label
 		} else {
 			var fellBack bool
-			e.label, fellBack = resolveLabel(tree, e.stanza.Path, deployUsrEtc)
+			e.label, fellBack = resolveLabel(tree, e.stanza.Path, deployUsrEtc, policy, false)
 			if fellBack && e.warnOnFallback && selinuxEnabled {
 				logf("seed: label for %s fell back to %s; set label= in the manifest when the booted label is wrong", e.stanza.Path, e.label)
 			}
 		}
 		for _, dir := range ancestorsOf(e.stanza.Path) {
 			if _, ok := dirLabel[dir]; !ok {
-				dirLabel[dir], _ = resolveLabel(tree, dir, deployUsrEtc)
+				dirLabel[dir], _ = resolveLabel(tree, dir, deployUsrEtc, policy, true)
 			}
 		}
 	}

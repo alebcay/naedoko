@@ -244,14 +244,19 @@ func TestSeedRejectsEtcStanzaOnTransientEtc(t *testing.T) {
 	}
 }
 
-// TestSeedWarnsOnDefaultLabelFallback (Review Focus 5): a stanza that
-// falls back to the default label on an image that ships an SELinux
-// policy must log a warning naming the path and the label field.
+// TestSeedWarnsOnDefaultLabelFallback (Review Focus 5): a stanza whose
+// label falls back past the policy on an image that ships an SELinux
+// policy must log a warning naming the path and the label field. A
+// stanza the policy answers resolves silently — that is the
+// matchpathcon behavior this feature adds.
 func TestSeedWarnsOnDefaultLabelFallback(t *testing.T) {
-	newTree := func(t *testing.T) *stage.Tree {
+	newTree := func(t *testing.T, policy string) *stage.Tree {
 		tree := newDeployTree(t)
+		if policy == "" {
+			return tree
+		}
 		if err := tree.AddFile(seedTestDeployPrefix+"/usr/etc/selinux/targeted/contexts/files/file_contexts",
-			[]byte("/.* system_u:object_r:default_t:s0\n"), 0o644, 0, 0, nil, ""); err != nil {
+			[]byte(policy), 0o644, 0, 0, nil, ""); err != nil {
 			t.Fatal(err)
 		}
 		return tree
@@ -260,8 +265,9 @@ func TestSeedWarnsOnDefaultLabelFallback(t *testing.T) {
 		Path: "/var/lib/ucore/hostname", Mode: 0o600, Content: []byte("hci-01\n"),
 	}}}
 
+	// A policy with no rule for the path: the fallback warns.
 	var logged strings.Builder
-	if _, err := Seed(newTree(t), m, seedTestDeployPrefix, func(format string, args ...interface{}) {
+	if _, err := Seed(newTree(t, "/etc/.*  system_u:object_r:etc_t:s0\n"), m, seedTestDeployPrefix, func(format string, args ...interface{}) {
 		fmt.Fprintf(&logged, format+"\n", args...)
 	}); err != nil {
 		t.Fatalf("Seed: %v", err)
@@ -271,9 +277,16 @@ func TestSeedWarnsOnDefaultLabelFallback(t *testing.T) {
 		t.Errorf("warning = %q, want it to name the path and the label field", out)
 	}
 
+	// A policy rule that answers: no warning, and the rule's type wins.
+	policyLabel := "var_lib_t"
+	if _, err := Seed(newTree(t, "/var/lib/ucore(/.*)?  system_u:object_r:"+policyLabel+":s0\n"), m, seedTestDeployPrefix, func(format string, args ...interface{}) {
+	}); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+
 	// Without a policy in the image, the fallback stays silent.
 	logged.Reset()
-	if _, err := Seed(newDeployTree(t), m, seedTestDeployPrefix, func(format string, args ...interface{}) {
+	if _, err := Seed(newTree(t, ""), m, seedTestDeployPrefix, func(format string, args ...interface{}) {
 		fmt.Fprintf(&logged, format+"\n", args...)
 	}); err != nil {
 		t.Fatalf("Seed: %v", err)

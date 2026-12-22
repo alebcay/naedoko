@@ -32,11 +32,12 @@ func TestRunOfflineBootableSeeded(t *testing.T) {
 		Mode:    0o644,
 		Xattrs:  asselinux("system_u:object_r:net_conf_t:s0"),
 	})
-	// The policy file makes the build SELinux-aware, so a label that
-	// falls back to the default logs a warning.
+	// The policy file drives matchpathcon: a rule for the motd stanza
+	// resolves its label the way restorecon would, and a stanza with no
+	// rule falls back with a warning.
 	img.Files = append(img.Files, imagefixtures.SyntheticFile{
 		Path:    "/usr/etc/selinux/targeted/contexts/files/file_contexts",
-		Content: []byte("/.* system_u:object_r:default_t:s0\n"),
+		Content: []byte("/var/lib/ucore/motd  system_u:object_r:usr_t:s0\n"),
 		Mode:    0o644,
 		Xattrs:  asselinux("system_u:object_r:etc_t:s0"),
 	})
@@ -64,12 +65,17 @@ machine_id = "` + machineID + `"
   mode = 0o644
   content = "127.0.0.1 localhost\n"
 
-  # No label: the build resolves one from the image and, when the
-  # resolution falls back, warns about it.
+  # No label: the image policy carries a rule for this path.
   [[machines.files]]
   path = "/var/lib/ucore/motd"
   mode = 0o644
   content = "seeded\n"
+
+  # No label and no policy rule: the build warns about the fallback.
+  [[machines.files]]
+  path = "/var/lib/ucore/other"
+  mode = 0o644
+  content = "other\n"
 `
 	manifestPath := filepath.Join(t.TempDir(), "seed.toml")
 	if err := os.WriteFile(manifestPath, []byte(manifest), 0o600); err != nil {
@@ -90,8 +96,11 @@ machine_id = "` + machineID + `"
 	if err := RunOfflineBootableFS(imgDir, out, 2, "ext4", spec, false, &warnings); err != nil {
 		t.Fatalf("RunOfflineBootableFS: %v", err)
 	}
-	if !strings.Contains(warnings.String(), "/var/lib/ucore/motd") || !strings.Contains(warnings.String(), "label=") {
-		t.Errorf("label warning missing from the build output (got %q): the warning must print without --verbose", warnings.String())
+	if out := warnings.String(); !strings.Contains(out, "/var/lib/ucore/other") || !strings.Contains(out, "label=") {
+		t.Errorf("label warning missing from the build output (got %q): the warning must print without --verbose", out)
+	}
+	if strings.Contains(warnings.String(), "/var/lib/ucore/motd") {
+		t.Errorf("the policy-answered stanza must not warn: %q", warnings.String())
 	}
 
 	qcow2, err := os.ReadFile(out)
@@ -178,8 +187,14 @@ machine_id = "` + machineID + `"
 	expectMissing("/var")
 	expectMissing("/etc")
 
-	// The label-less stanza fell back and the build warned about it.
+	// The label-less stanzas: the policy answers motd, the other falls
+	// back to the default.
 	if got := readFile(varRoot + "/lib/ucore/motd"); string(got) != "seeded\n" {
 		t.Errorf("motd = %q", got)
 	}
+	wantLabel(varRoot+"/lib/ucore/motd", "usr_t")
+	if got := readFile(varRoot + "/lib/ucore/other"); string(got) != "other\n" {
+		t.Errorf("other = %q", got)
+	}
+	wantLabel(varRoot+"/lib/ucore/other", "var_t")
 }
