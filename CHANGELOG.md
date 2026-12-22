@@ -2,6 +2,59 @@
 
 ## Unreleased
 
+### Fixed — bootc upgrade/switch works on repo-backed disks (2026-12-22)
+
+Two gaps kept fedora-bootc-style (repo-backed) disks out of the
+management plane. Both are fixed and verified live: `bootc upgrade` on
+a seeded fedora-bootc disk pulls the image, stages the new deployment,
+reboots onto it, and the seeded identity — hostname, hosts with
+labels, the machine-id kernel argument — survives. See
+`docs/superpowers/plans/2026-12-21-files-only-seed-verification.md`.
+
+- The deployment commit is a synthesized merge commit: the container
+  commit's tree, metadata and timestamp plus the bootc keys
+  (`ostree.manifest-digest`, `ostree.manifest`,
+  `ostree.container.image-config`, `ostree.bootable`, `ostree.linux`
+  and the composefs digest). The container commit stays the parent.
+  Without the keys bootc failed with "Missing ostree.manifest-digest
+  metadata on merge commit".
+- The tool writes the container-store refs bootc resolves: the base
+  layer blob ref (`ostree/container/blob/sha256_3A_<digest>`) points
+  at the container commit, the image ref
+  (`ostree/container/image/registry_3A_<escaped ref>`) at the merge
+  commit. Without the blob ref bootc failed with "Missing base image
+  ref ostree/container/blob/…". The image ref now uses the registry
+  form the origin names, on both backends.
+- The system repository config gains `[sysroot] bootloader=none
+  bootprefix=true`. `bootloader=none` stops a raw
+  `ostree admin deploy` from running grub2-mkconfig on a composefs
+  root, which it cannot probe and which aborted the deploy mid-way.
+  `bootprefix=true` makes libostree stage BLS entries with the `/boot`
+  prefix — the form GRUB needs when it reads from the root
+  filesystem, which is this disk's layout (bootc installs use a
+  separate `/boot` partition; this tool does not). Without it, a
+  bootc upgrade staged unbootable entries for both deployments and
+  bricked the boot.
+- Deployment directories, kernel directories and refs are named by the
+  merge commit; the tests derive them from `refs/heads/default`.
+
+Also the deferred minors from the review:
+
+- The label resolution matches the `/var/lib/dbus` subtree on whole
+  segments; `/var/lib/dbus-broker` no longer gets the machine-id
+  label.
+- The composefs walk budget scales with the image inode count
+  (twice the inodes the image can hold, floor 2^20, ceiling 2^23), so
+  large legitimate images walk through while diamond-chain artifacts
+  stay rejected.
+- `ucore-seedgen` emits golden manifests under `testdata/golden`, and
+  the tool's own suite loads them: the two programs cannot drift apart
+  silently. `UPDATE_GOLDEN=1 go test ./...` regenerates.
+- Manifests reject unknown keys; docs say modes are octal (`0o600`);
+  `--seed` and `--node` accept the space form; the generator errors on
+  a comment-only image config and on colliding output names; the
+  example seeds no machine id of its own.
+
 ### Changed — the seed is files-only; the tool is workload-blind (2026-12-21)
 
 `--seed` now works on any bootc image, k3s or not, ucore or not. The
@@ -43,17 +96,6 @@ design: `docs/superpowers/specs/2026-12-21-files-only-seed-design.md`.
   needs no `--node` at all.
 - Removed about 1,300 lines of workload code and tests from the tool;
   they relocated to `seedgen` and still pass there.
-- Known limitation, tracked as a release blocker for general bootc
-  support: on repo-backed images (fedora-bootc, centos-bootc) the
-  built disks do not accept `bootc upgrade` or `bootc switch` yet. The
-  deployed commit carries no `ostree.manifest-digest` metadata, and
-  boot entries staged at run time use a kernel path the boot
-  configuration does not resolve. Composefs-backed images with a
-  synthesized repository (ucore) are unaffected; `bootc switch` was
-  verified live there. The `/etc` channel itself is verified: a
-  deployment change carries the seeded files, their labels and the
-  machine-id kernel argument (see
-  `docs/superpowers/plans/2026-12-21-files-only-seed-verification.md`).
 
 ### Fixed — second review pass: node-table validation, composefs walk budgets, boot-time scripts (2026-12-21)
 

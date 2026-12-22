@@ -215,13 +215,8 @@ table that feeds the generator is `examples/nodes.toml`.
 
 The tool carries no k3s or ucore knowledge; the generator owns it.
 
-Known limitation: on repo-backed images (fedora-bootc, centos-bootc)
-the built disks do not accept `bootc upgrade` or `bootc switch` yet
-(the deployment commit lacks `ostree.manifest-digest`, and entries
-staged at run time use a kernel path the boot configuration does not
-resolve). Composefs-backed images with a synthesized repository
-(ucore) are unaffected. Tracked as a release blocker for general
-bootc support.
+`bootc upgrade` and `bootc switch` work on built disks, on both
+backends; the seeded identity survives them.
 
 The seed files carry modes and SELinux labels, because the build host
 policy is never consulted: an explicit `label` wins, then the build
