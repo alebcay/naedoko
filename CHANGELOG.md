@@ -12,10 +12,10 @@ labels, the machine-id kernel argument — survives. See
 `docs/superpowers/plans/2026-12-21-files-only-seed-verification.md`.
 
 - The deployment commit is a synthesized merge commit: the container
-  commit's tree, metadata and timestamp plus the bootc keys
-  (`ostree.manifest-digest`, `ostree.manifest`,
-  `ostree.container.image-config`, `ostree.bootable`, `ostree.linux`
-  and the composefs digest). The container commit stays the parent.
+  commit's tree and timestamp, its selected metadata keys (`version`,
+  `ostree.bootable`, `ostree.linux` and the composefs digest) plus the
+  bootc keys (`ostree.manifest-digest`, `ostree.manifest`,
+  `ostree.container.image-config`). The container commit stays the parent.
   Without the keys bootc failed with "Missing ostree.manifest-digest
   metadata on merge commit".
 - The tool writes the container-store refs bootc resolves: the base
@@ -37,6 +37,11 @@ labels, the machine-id kernel argument — survives. See
   bricked the boot.
 - Deployment directories, kernel directories and refs are named by the
   merge commit; the tests derive them from `refs/heads/default`.
+
+- Derived images (a `FROM` base plus `RUN`/`COPY` layers) still deploy
+  the commit tree only on the OSTree backend; the build now prints a
+  warning when such layers exist, because the stamped manifest would
+  otherwise make bootc treat the base-only tree as the full image.
 
 Also the deferred minors from the review:
 

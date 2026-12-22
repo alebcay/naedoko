@@ -179,18 +179,21 @@ var maxWalkEntries int64 = 1 << 20
 const maxWalkEntriesCeiling int64 = 1 << 23
 
 // walkBudgetFor returns the entry budget for an image. A legitimate
-// walk charges about one entry per inode, so the budget is twice the
-// inodes the image can hold, with the maxWalkEntries floor and a hard
-// ceiling. The inode count is bounded by the image size (32 bytes per
-// inode slot), so a small hostile artifact cannot declare its way past
-// the budget: a diamond chain charges about three entries per declared
-// inode and stays rejected.
+// walk charges at most a few entries per inode (BuildTree charges one
+// per dirent plus one per directory; Parse also counts the "." and
+// ".." dirents), so the budget is four entries per inode the image can
+// hold, with the maxWalkEntries floor and a hard ceiling. The inode
+// count is bounded by the image size (32 bytes per inode slot), so a
+// small hostile artifact cannot declare its way past the budget: a
+// diamond chain charges about three entries per declared inode per
+// PATH, and its path count grows exponentially while its inode count
+// grows linearly, so it stays rejected at any linear factor.
 func walkBudgetFor(inos uint64, imageSize int) int64 {
 	effective := inos
 	if max := uint64(imageSize) / erofsCompactSize; effective > max {
 		effective = max
 	}
-	limit := int64(2 * effective)
+	limit := int64(4 * effective)
 	if limit < maxWalkEntries {
 		limit = maxWalkEntries
 	}

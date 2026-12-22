@@ -309,11 +309,48 @@ func repolessCommitInfo(configJSON, manifestJSON []byte, labels map[string]strin
 }
 
 // repoBackedMergeCommit synthesizes the deployment commit for a
-// repo-backed image: the container commit's tree and metadata, plus
-// the bootc management keys. A real installer stamps those keys when
-// it imports the container; the tool deploys the container commit
-// directly, so it stamps them itself. The container commit stays the
-// parent, and the timestamp stays nonzero for rpm-ostree status.
+// repo-backed image: the container commit's tree and timestamp, the
+// selected metadata keys (version, ostree.bootable, ostree.linux and
+// the composefs digest), plus the bootc management keys. A real
+// installer stamps those keys when it imports the container; the tool
+// deploys the container commit directly, so it stamps them itself. The
+// container commit stays the parent, and the timestamp stays nonzero
+// for rpm-ostree status.
+// warnDerivedLayers prints an unconditional warning when the image
+// carries container layers beyond the ostree commit layer. This tool
+// deploys the commit tree only, so derived content would silently
+// disappear, while the stamped manifest makes bootc treat the
+// base-only tree as the full image (an upgrade then sees no change).
+func warnDerivedLayers(configJSON []byte, w io.Writer) {
+	var cfg struct {
+		Config struct {
+			Labels map[string]string `json:"labels"`
+			Rootfs struct {
+				DiffIDs []string `json:"diff_ids"`
+			} `json:"rootfs"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(configJSON, &cfg); err != nil {
+		return
+	}
+	final := cfg.Config.Labels["ostree.final-diffid"]
+	ids := cfg.Config.Rootfs.DiffIDs
+	if final == "" || len(ids) == 0 {
+		return
+	}
+	idx := -1
+	for i, id := range ids {
+		if id == final {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 || idx == len(ids)-1 {
+		return
+	}
+	fmt.Fprintf(w, "warning: the image carries %d layer(s) after the ostree commit layer; this tool deploys the commit tree only, so that content will not reach the disk, and bootc will consider the image complete\n", len(ids)-1-idx)
+}
+
 func repoBackedMergeCommit(store *ostree.ObjectStore, containerCommit string, cm repolessCommitMeta) (string, []byte, error) {
 	entry := store.Commits[containerCommit]
 	if entry == nil {
@@ -407,6 +444,11 @@ func buildOfflineTreeFromLayers(layers []string, configJSON, manifestJSON []byte
 		return nil, nil, err
 	}
 	logf("image backend: %s", be)
+	if be != backend.Composefs {
+		// The OSTree backend deploys the commit tree only; layers
+		// after the commit layer would silently disappear.
+		warnDerivedLayers(configJSON, w)
+	}
 
 	// 1. Load the object store (with file contents — the tree needs
 	// them). Repo-backed images carry the repository in their layers;
@@ -709,8 +751,9 @@ func rootPartitionSectors(diskGiB int64) uint64 {
 // it from running grub2-mkconfig on a composefs root (it cannot probe
 // one and aborts the deploy mid-way), and bootprefix=true makes the
 // BLS entries it stages carry the /boot prefix — the form GRUB needs
-// when it reads from the root filesystem, which is this disk's layout
-// (bootc installs use a /boot partition; this tool does not).
+// when it reads from the root filesystem, which is this disk's
+// layout. bootc install itself sets this key for exactly this case:
+// installs to systems without a separate /boot partition.
 const bareRepoConfig = "[core]\nrepo_version=1\nmode=bare\n\n[sysroot]\nbootloader=none\nbootprefix=true\n"
 
 // stageRepositoryFromLayers streams every layer and emits the

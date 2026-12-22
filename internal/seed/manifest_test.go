@@ -294,29 +294,31 @@ func TestLoadExampleSeedManifest(t *testing.T) {
 }
 
 // TestLoadGeneratorGoldenManifest: the generator's golden output is
-// the tool's input contract; this test loads it with the tool's own
-// parser, so a schema change on either side fails a suite.
+// the tool's input contract; this test loads both machines with the
+// tool's own parser, so a schema change on either side fails a suite.
 func TestLoadGeneratorGoldenManifest(t *testing.T) {
-	m, err := Load(filepath.Join("..", "..", "..", "seedgen", "testdata", "golden", "hci-01.toml"))
-	if err != nil {
-		t.Fatalf("Load the generator golden manifest: %v", err)
-	}
-	mc, err := m.Select("")
-	if err != nil {
-		t.Fatalf("Select: %v", err)
-	}
-	if mc.Name != "hci-01" || mc.MachineID != "" {
-		t.Errorf("machine = %+v, want hci-01 with an empty (generated) machine id", mc)
-	}
-	for _, want := range []string{"/var/lib/ucore/hostname", "/var/lib/k3s/env", "/var/lib/k3s/config.yaml"} {
-		found := false
-		for _, f := range mc.Files {
-			if f.Path == want {
-				found = true
-			}
+	for _, name := range []string{"hci-01", "hci-02"} {
+		m, err := Load(filepath.Join("..", "..", "..", "seedgen", "testdata", "golden", name+".toml"))
+		if err != nil {
+			t.Fatalf("Load the generator golden manifest %s: %v", name, err)
 		}
-		if !found {
-			t.Errorf("the golden manifest is missing the stanza %s", want)
+		mc, err := m.Select("")
+		if err != nil {
+			t.Fatalf("Select(%s): %v", name, err)
+		}
+		if mc.Name != name || mc.MachineID != "" {
+			t.Errorf("machine = %+v, want %s with an empty (generated) machine id", mc, name)
+		}
+		for _, want := range []string{"/var/lib/ucore/hostname", "/var/lib/k3s/env", "/var/lib/k3s/config.yaml"} {
+			found := false
+			for _, f := range mc.Files {
+				if f.Path == want {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("the golden manifest %s is missing the stanza %s", name, want)
+			}
 		}
 	}
 }

@@ -198,7 +198,7 @@ all the k3s and ucore knowledge; this tool knows none of it:
 ```bash
 go build -C seedgen -o ucore-seedgen .
 podman run --rm --entrypoint /usr/bin/cat \
-  docker://localhost/ucore-hci-k3s:stable /etc/rancher/k3s/config.yaml \
+  localhost/ucore-hci-k3s:stable /etc/rancher/k3s/config.yaml \
   > config.yaml
 ucore-seedgen --table=nodes.toml --image-config=config.yaml --out=seeds/
 ```
@@ -216,7 +216,9 @@ table that feeds the generator is `examples/nodes.toml`.
 The tool carries no k3s or ucore knowledge; the generator owns it.
 
 `bootc upgrade` and `bootc switch` work on built disks, on both
-backends; the seeded identity survives them.
+backends; the seeded identity survives them. Only the base layer's
+caching ref is pre-staged, so a first upgrade re-pulls the chunk
+layers (bandwidth only).
 
 The seed files carry modes and SELinux labels, because the build host
 policy is never consulted: an explicit `label` wins, then the build

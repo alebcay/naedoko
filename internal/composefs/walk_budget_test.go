@@ -146,18 +146,23 @@ func lowerWalkBudget(t *testing.T) {
 // buildWideTree writes a raw EROFS image with one root directory that
 // holds n symlink entries. Every entry is visited exactly once, so the
 // walk charges about one entry per inode — the shape of a legitimate
-// large image, unlike the diamond chain.
-func buildWideTree(t *testing.T, n int) []byte {
+// large image, unlike the diamond chain. withDots adds the "." and ".."
+// dirents to the root, which Parse requires.
+func buildWideTree(t *testing.T, n int, withDots bool) []byte {
 	t.Helper()
 	const blockSize = 4096
 	const firstNID = 36
-	// Each symlink takes two inode slots: the 32-byte inode plus the
-	// inline target that follows it.
-	symlinkSlots := 2
+	// Each symlink takes four inode slots (128 bytes), so the 32-byte
+	// inode plus its inline target never crosses a block boundary.
+	symlinkSlots := 4
 	inodeEnd := (firstNID + 1 + n*symlinkSlots) * 32
 	dirBlock0 := (inodeEnd + blockSize - 1) / blockSize
 	entriesPerBlock := 227 // 227 * (12 + 6) fits one 4096-byte block
-	dirBlocks := (n + entriesPerBlock - 1) / entriesPerBlock
+	totalEntries := n
+	if withDots {
+		totalEntries += 2
+	}
+	dirBlocks := (totalEntries + entriesPerBlock - 1) / entriesPerBlock
 	totalBlocks := dirBlock0 + dirBlocks
 	img := make([]byte, totalBlocks*blockSize)
 
@@ -174,8 +179,7 @@ func buildWideTree(t *testing.T, n int) []byte {
 	binary.LittleEndian.PutUint32(sb[0x28:], 0)
 	binary.LittleEndian.PutUint32(sb[0x2c:], 0)
 
-	// Root inode: FLAT_PLAIN directory over dirBlocks blocks. The exact
-	// size is set below, once the packing is known.
+	// Root inode: FLAT_PLAIN directory over dirBlocks blocks.
 	ino := img[firstNID*32:]
 	binary.LittleEndian.PutUint16(ino[0x00:], 0)      // FLAT_PLAIN, compact
 	binary.LittleEndian.PutUint16(ino[0x02:], 0)      // no xattrs
@@ -185,25 +189,36 @@ func buildWideTree(t *testing.T, n int) []byte {
 
 	// Dirent blocks: 12-byte slots, names packed behind them. Names are
 	// bytewise sorted within and across blocks.
-	names := make([]string, n)
-	for i := range names {
-		names[i] = fmt.Sprintf("s-%04d", i)
+	type entry struct {
+		name string
+		nid  uint64
+	}
+	var entries []entry
+	if withDots {
+		entries = append(entries, entry{".", firstNID}, entry{"..", firstNID})
+	}
+	for i := 0; i < n; i++ {
+		entries = append(entries, entry{fmt.Sprintf("s-%04d", i), uint64(firstNID + 1 + i*symlinkSlots)})
 	}
 	written := 0
 	for b := 0; b < dirBlocks; b++ {
 		blk := img[(dirBlock0+b)*blockSize:]
 		count := entriesPerBlock
-		if remaining := n - written; remaining < count {
+		if remaining := len(entries) - written; remaining < count {
 			count = remaining
 		}
 		off := 12 * count
 		for j := 0; j < count; j++ {
-			nid := uint64(firstNID + 1 + (written+j)*symlinkSlots)
-			binary.LittleEndian.PutUint64(blk[j*12:], nid)
+			e := entries[written+j]
+			binary.LittleEndian.PutUint64(blk[j*12:], e.nid)
 			binary.LittleEndian.PutUint16(blk[j*12+8:], uint16(off))
-			blk[j*12+10] = 7 // ftype symlink
-			copy(blk[off:], names[written+j])
-			off += len(names[written+j])
+			if e.name == "." || e.name == ".." {
+				blk[j*12+10] = 2 // ftype dir
+			} else {
+				blk[j*12+10] = 7 // ftype symlink
+			}
+			copy(blk[off:], e.name)
+			off += len(e.name)
 		}
 		written += count
 	}
@@ -214,7 +229,7 @@ func buildWideTree(t *testing.T, n int) []byte {
 	// Symlink inodes: FLAT_INLINE, target "/x".
 	for i := 0; i < n; i++ {
 		sym := img[(firstNID+1+i*symlinkSlots)*32:]
-		binary.LittleEndian.PutUint16(sym[0x00:], 1<<1)   // FLAT_INLINE, compact
+		binary.LittleEndian.PutUint16(sym[0x00:], 2<<1)   // FLAT_INLINE, compact
 		binary.LittleEndian.PutUint16(sym[0x02:], 0)      // no xattrs
 		binary.LittleEndian.PutUint16(sym[0x04:], 0xA1FF) // symlink 0777
 		binary.LittleEndian.PutUint16(sym[0x06:], 1)
@@ -225,12 +240,55 @@ func buildWideTree(t *testing.T, n int) []byte {
 	return img
 }
 
+// TestWalkBudgetFor pins the budget arithmetic: the floor, the
+// per-inode scaling, the image-size clamp and the ceiling.
+func TestWalkBudgetFor(t *testing.T) {
+	old := maxWalkEntries
+	defer func() { maxWalkEntries = old }()
+	maxWalkEntries = 64
+
+	cases := []struct {
+		name string
+		inos uint64
+		size int
+		want int64
+	}{
+		{"floor when no inodes", 0, 1 << 20, 64},
+		{"four entries per inode", 1000, 1 << 20, 4000},
+		{"clamped by the image size", 1 << 40, 32 * 100, 400},
+		{"ceiling", 1 << 40, 1 << 30, 1 << 23},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := walkBudgetFor(tc.inos, tc.size); got != tc.want {
+				t.Errorf("walkBudgetFor(%d, %d) = %d, want %d", tc.inos, tc.size, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestParseBudgetScalesWithInodes: Parse charges one entry per node
+// plus every dirent (the "." and ".." included), so a wide tree must
+// fit the scaled budget too.
+func TestParseBudgetScalesWithInodes(t *testing.T) {
+	lowerWalkBudget(t)
+	img := buildWideTree(t, 300, true)
+
+	nodes, err := Parse(img)
+	if err != nil {
+		t.Fatalf("Parse rejected a legitimate wide tree: %v", err)
+	}
+	if nodes["/s-0000"] == nil || nodes["/s-0299"] == nil {
+		t.Error("the parsed nodes are missing symlinks from the wide root")
+	}
+}
+
 // TestBuildTreeBudgetScalesWithInodes: a legitimate wide tree walks
 // past the fixed floor, because the budget scales with the inodes the
 // superblock declares (and the image can hold).
 func TestBuildTreeBudgetScalesWithInodes(t *testing.T) {
 	lowerWalkBudget(t)
-	img := buildWideTree(t, 300)
+	img := buildWideTree(t, 300, false)
 
 	resolver := func(string) ([]byte, error) { return nil, errors.New("no backing") }
 	tree, err := BuildTree(img, resolver, "/")

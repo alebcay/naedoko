@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -706,6 +707,36 @@ func TestRepoBackedMergeCommitMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse the deployment commit %s: %v", mergeHash, err)
 	}
+	// The object name is the SHA-256 of the object bytes.
+	if sum := sha256.Sum256(commitData); hex.EncodeToString(sum[:]) != mergeHash {
+		t.Errorf("object name %s does not match the SHA-256 of its bytes", mergeHash)
+	}
+
+	// The merge commit mirrors the container commit: same tree, same
+	// dirmeta, same subject and timestamp.
+	containerData := readFile("/ostree/repo/objects/" + img.CommitHash[:2] + "/" + img.CommitHash[2:] + ".commit")
+	cc, err := ostree.ParseCommitReal(containerData)
+	if err != nil {
+		t.Fatalf("parse the container commit %s: %v", img.CommitHash, err)
+	}
+	if ci.TreeHash != cc.TreeHash || ci.DirMetaHash != cc.DirMetaHash {
+		t.Errorf("merge tree/dirmeta = %s/%s, want the container's %s/%s", ci.TreeHash, ci.DirMetaHash, cc.TreeHash, cc.DirMetaHash)
+	}
+	if !ci.Timestamp.Equal(cc.Timestamp) {
+		t.Errorf("merge timestamp = %v, want the container's %v", ci.Timestamp, cc.Timestamp)
+	}
+	if ci.Subject != cc.Subject {
+		t.Errorf("merge subject = %q, want the container's %q", ci.Subject, cc.Subject)
+	}
+	// The writer encodes an empty body as its NUL terminator, which the
+	// parser keeps; no consumer reads the body. Compare the trimmed
+	// forms.
+	if strings.TrimRight(ci.Body, "\x00") != strings.TrimRight(cc.Body, "\x00") {
+		t.Errorf("merge body = %q, want the container's %q", ci.Body, cc.Body)
+	}
+	if len(ci.Related) != len(cc.Related) {
+		t.Errorf("merge related = %d entries, want the container's %d", len(ci.Related), len(cc.Related))
+	}
 
 	digest, ok := metaString(ci, "ostree.manifest-digest")
 	if !ok || !strings.HasPrefix(digest, "sha256:") {
@@ -774,5 +805,46 @@ func TestRepoBackedMergeCommitMetadata(t *testing.T) {
 	imageTarget := strings.TrimSpace(string(readFile("/ostree/repo/refs/heads/ostree/container/image/" + imageRef)))
 	if imageTarget != mergeHash {
 		t.Errorf("image ref points at %s, want the merge commit %s", imageTarget, mergeHash)
+	}
+}
+
+// TestWarnDerivedLayers: an image with container layers beyond the
+// ostree commit layer deploys the commit tree only; the build must
+// warn, because the stamped manifest would otherwise make bootc treat
+// the base-only tree as the full image.
+func TestWarnDerivedLayers(t *testing.T) {
+	config := func(final string, diffIDs []string) []byte {
+		ids := ""
+		for _, d := range diffIDs {
+			ids += `"` + d + `",`
+		}
+		ids = strings.TrimSuffix(ids, ",")
+		return []byte(`{"config":{"labels":{"ostree.final-diffid":"` + final + `"},"rootfs":{"diff_ids":[` + ids + `]}}}`)
+	}
+	cases := []struct {
+		name   string
+		config []byte
+		want   string
+	}{
+		{"derived layers", config("sha256:aaa", []string{"sha256:aaa", "sha256:bbb", "sha256:ccc"}), "2 layer(s)"},
+		{"only the commit layer", config("sha256:aaa", []string{"sha256:aaa"}), ""},
+		{"no label", config("", []string{"sha256:aaa", "sha256:bbb"}), ""},
+		{"label not in diff ids", config("sha256:zzz", []string{"sha256:aaa"}), ""},
+		{"unparsable config", []byte("not json"), ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf strings.Builder
+			warnDerivedLayers(tc.config, &buf)
+			if tc.want == "" {
+				if buf.Len() != 0 {
+					t.Errorf("warning = %q, want silence", buf.String())
+				}
+				return
+			}
+			if !strings.Contains(buf.String(), tc.want) {
+				t.Errorf("warning = %q, want it to mention %q", buf.String(), tc.want)
+			}
+		})
 	}
 }
