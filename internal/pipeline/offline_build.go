@@ -30,6 +30,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -840,22 +841,19 @@ func stageChunkLayerRefs(tree *stage.Tree, manifestJSON []byte, layerObjects [][
 			continue
 		}
 		sort.Strings(objects)
-		uniq := objects[:0]
+		objects = slices.Compact(objects)
+		files := make([]ostree.SynthFileEntry, len(objects))
 		for j, h := range objects {
-			if j == 0 || h != objects[j-1] {
-				uniq = append(uniq, h)
-			}
-		}
-		files := make([]ostree.SynthFileEntry, len(uniq))
-		for j, h := range uniq {
 			files[j] = ostree.SynthFileEntry{Name: h, Checksum: h}
 		}
 		dirmeta := ostree.SynthDirMeta(0, 0, 0o40755, nil)
 		dirtree := ostree.SynthDirTree(files, nil)
+		dirmetaHash := sha256Hex(dirmeta)
+		dirtreeHash := sha256Hex(dirtree)
 		commit, err := ostree.SynthCommit(ostree.SynthCommitInput{
 			Timestamp:    0,
-			TreeChecksum: sha256Hex(dirtree),
-			MetaChecksum: sha256Hex(dirmeta),
+			TreeChecksum: dirtreeHash,
+			MetaChecksum: dirmetaHash,
 		})
 		if err != nil {
 			return fmt.Errorf("synthesize the chunk commit for layer %d: %w", i, err)
@@ -866,8 +864,8 @@ func stageChunkLayerRefs(tree *stage.Tree, manifestJSON []byte, layerObjects [][
 			data []byte
 			hash string
 		}{
-			{".dirmeta", dirmeta, sha256Hex(dirmeta)},
-			{".dirtree", dirtree, sha256Hex(dirtree)},
+			{".dirmeta", dirmeta, dirmetaHash},
+			{".dirtree", dirtree, dirtreeHash},
 			{".commit", commit, commitHash},
 		} {
 			p := "/ostree/repo/objects/" + o.hash[:2] + "/" + o.hash[2:] + o.ext
@@ -984,13 +982,14 @@ func stageRepoFromLayer(tree *stage.Tree, path string, keep map[string]bool, sha
 				return nil, false, err
 			}
 		case tar.TypeSymlink:
-			if h := objectHashFromPath(dst); h != "" && !keep[h] {
+			h := objectHashFromPath(dst)
+			if h != "" && !keep[h] {
 				continue // unreachable object
 			}
-			if strings.HasSuffix(dst, ".file") && objectHashFromPath(dst) != "" && keep[objectHashFromPath(dst)] {
-				objects = append(objects, objectHashFromPath(dst))
+			if strings.HasSuffix(dst, ".file") && h != "" && keep[h] {
+				objects = append(objects, h)
 			}
-			if err := tree.UpsertSymlink(dst, filepath.ToSlash(hdr.Linkname), int(hdr.Uid), int(hdr.Gid), nil, objectHashFromPath(dst)); err != nil {
+			if err := tree.UpsertSymlink(dst, filepath.ToSlash(hdr.Linkname), int(hdr.Uid), int(hdr.Gid), nil, h); err != nil {
 				return nil, false, err
 			}
 		default:
