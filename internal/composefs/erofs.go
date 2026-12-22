@@ -84,7 +84,7 @@ func Parse(img []byte) (map[string]*Node, error) {
 	nodes := map[string]*Node{}
 	// The root directory's ".." is the root itself. The budget bounds
 	// the walk: see walkDir.
-	if err := parseWalk(img, sb, "/", uint64(sb.rootNID), uint64(sb.rootNID), nodes, 0, &walkBudget{limit: maxWalkEntries}); err != nil {
+	if err := parseWalk(img, sb, "/", uint64(sb.rootNID), uint64(sb.rootNID), nodes, 0, &walkBudget{limit: walkBudgetFor(sb.inos, len(img))}); err != nil {
 		return nil, err
 	}
 	if uint64(len(nodes)) != sb.inos {

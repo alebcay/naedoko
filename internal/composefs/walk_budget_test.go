@@ -3,6 +3,7 @@ package composefs
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -140,6 +141,105 @@ func lowerWalkBudget(t *testing.T) {
 	old := maxWalkEntries
 	maxWalkEntries = 64
 	t.Cleanup(func() { maxWalkEntries = old })
+}
+
+// buildWideTree writes a raw EROFS image with one root directory that
+// holds n symlink entries. Every entry is visited exactly once, so the
+// walk charges about one entry per inode — the shape of a legitimate
+// large image, unlike the diamond chain.
+func buildWideTree(t *testing.T, n int) []byte {
+	t.Helper()
+	const blockSize = 4096
+	const firstNID = 36
+	// Each symlink takes two inode slots: the 32-byte inode plus the
+	// inline target that follows it.
+	symlinkSlots := 2
+	inodeEnd := (firstNID + 1 + n*symlinkSlots) * 32
+	dirBlock0 := (inodeEnd + blockSize - 1) / blockSize
+	entriesPerBlock := 227 // 227 * (12 + 6) fits one 4096-byte block
+	dirBlocks := (n + entriesPerBlock - 1) / entriesPerBlock
+	totalBlocks := dirBlock0 + dirBlocks
+	img := make([]byte, totalBlocks*blockSize)
+
+	binary.LittleEndian.PutUint32(img[0:], 0xd078629a)
+	binary.LittleEndian.PutUint32(img[4:], 1)
+	binary.LittleEndian.PutUint32(img[0xc:], 0)
+
+	sb := img[1024:]
+	binary.LittleEndian.PutUint32(sb[0x00:], 0xE0F5E1E2)
+	sb[0x0c] = 12
+	binary.LittleEndian.PutUint16(sb[0x0e:], firstNID)
+	binary.LittleEndian.PutUint64(sb[0x10:], uint64(n+1)) // inos: root plus symlinks
+	binary.LittleEndian.PutUint32(sb[0x24:], uint32(totalBlocks))
+	binary.LittleEndian.PutUint32(sb[0x28:], 0)
+	binary.LittleEndian.PutUint32(sb[0x2c:], 0)
+
+	// Root inode: FLAT_PLAIN directory over dirBlocks blocks. The exact
+	// size is set below, once the packing is known.
+	ino := img[firstNID*32:]
+	binary.LittleEndian.PutUint16(ino[0x00:], 0)      // FLAT_PLAIN, compact
+	binary.LittleEndian.PutUint16(ino[0x02:], 0)      // no xattrs
+	binary.LittleEndian.PutUint16(ino[0x04:], 0x41ED) // dir 0755
+	binary.LittleEndian.PutUint16(ino[0x06:], uint16(n+2))
+	binary.LittleEndian.PutUint32(ino[0x10:], uint32(dirBlock0))
+
+	// Dirent blocks: 12-byte slots, names packed behind them. Names are
+	// bytewise sorted within and across blocks.
+	names := make([]string, n)
+	for i := range names {
+		names[i] = fmt.Sprintf("s-%04d", i)
+	}
+	written := 0
+	for b := 0; b < dirBlocks; b++ {
+		blk := img[(dirBlock0+b)*blockSize:]
+		count := entriesPerBlock
+		if remaining := n - written; remaining < count {
+			count = remaining
+		}
+		off := 12 * count
+		for j := 0; j < count; j++ {
+			nid := uint64(firstNID + 1 + (written+j)*symlinkSlots)
+			binary.LittleEndian.PutUint64(blk[j*12:], nid)
+			binary.LittleEndian.PutUint16(blk[j*12+8:], uint16(off))
+			blk[j*12+10] = 7 // ftype symlink
+			copy(blk[off:], names[written+j])
+			off += len(names[written+j])
+		}
+		written += count
+	}
+	// The dir size covers every block fully, so each read brings the
+	// whole block including the trailing padding.
+	binary.LittleEndian.PutUint32(ino[0x08:], uint32(dirBlocks*blockSize))
+
+	// Symlink inodes: FLAT_INLINE, target "/x".
+	for i := 0; i < n; i++ {
+		sym := img[(firstNID+1+i*symlinkSlots)*32:]
+		binary.LittleEndian.PutUint16(sym[0x00:], 1<<1)   // FLAT_INLINE, compact
+		binary.LittleEndian.PutUint16(sym[0x02:], 0)      // no xattrs
+		binary.LittleEndian.PutUint16(sym[0x04:], 0xA1FF) // symlink 0777
+		binary.LittleEndian.PutUint16(sym[0x06:], 1)
+		binary.LittleEndian.PutUint32(sym[0x08:], 2) // size: "/x"
+		binary.LittleEndian.PutUint32(sym[0x14:], uint32(firstNID+1+i*symlinkSlots))
+		copy(sym[32:], "/x")
+	}
+	return img
+}
+
+// TestBuildTreeBudgetScalesWithInodes: a legitimate wide tree walks
+// past the fixed floor, because the budget scales with the inodes the
+// superblock declares (and the image can hold).
+func TestBuildTreeBudgetScalesWithInodes(t *testing.T) {
+	lowerWalkBudget(t)
+	img := buildWideTree(t, 300)
+
+	resolver := func(string) ([]byte, error) { return nil, errors.New("no backing") }
+	tree, err := BuildTree(img, resolver, "/")
+	if err != nil {
+		t.Fatalf("BuildTree rejected a legitimate wide tree: %v", err)
+	}
+	if !tree.Has("/s-0000") || !tree.Has("/s-0299") {
+		t.Error("the tree is missing symlinks from the wide root")
+	}
 }
 
 // TestBuildTreeBudgetStopsDiamondChain: a diamond chain turns a

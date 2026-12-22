@@ -91,7 +91,7 @@ func BuildTree(image []byte, resolve ObjectResolver, prefix string) (*stage.Tree
 			}
 		}
 	}
-	if err := walkDir(image, sb, fsys, ".", uint64(sb.rootNID), tree, resolve, prefix, map[uint64]bool{}, 0, &walkBudget{limit: maxWalkEntries}); err != nil {
+	if err := walkDir(image, sb, fsys, ".", uint64(sb.rootNID), tree, resolve, prefix, map[uint64]bool{}, 0, &walkBudget{limit: walkBudgetFor(sb.inos, len(image))}); err != nil {
 		return nil, err
 	}
 
@@ -169,16 +169,36 @@ func modeFromFileMode(fm fs.FileMode) uint32 {
 // the cycle guard in walkDir.
 const maxWalkDepth = 512
 
-// maxWalkEntries bounds the total work of a deployment walk: every
-// visited directory and every read dirent counts as one entry. A
-// hostile artifact can chain diamond-shaped DAGs — two dirents per
-// level, both pointing at the next level — so the number of walked
-// paths doubles with every level and grows past every bound on time
-// and memory, while the artifact stays a few kilobytes. A real
-// deployment carries a few hundred thousand entries; the cap sits far
-// above that. A variable so tests can exercise the capped path without
-// walking a huge tree.
+// maxWalkEntries is the FLOOR of the deployment-walk budget, not the
+// budget itself: see walkBudgetFor. A variable so tests can lower it.
 var maxWalkEntries int64 = 1 << 20
+
+// maxWalkEntriesCeiling caps the budget even when an image declares
+// huge inode counts: the walk must never allocate more than a bounded
+// number of tree nodes.
+const maxWalkEntriesCeiling int64 = 1 << 23
+
+// walkBudgetFor returns the entry budget for an image. A legitimate
+// walk charges about one entry per inode, so the budget is twice the
+// inodes the image can hold, with the maxWalkEntries floor and a hard
+// ceiling. The inode count is bounded by the image size (32 bytes per
+// inode slot), so a small hostile artifact cannot declare its way past
+// the budget: a diamond chain charges about three entries per declared
+// inode and stays rejected.
+func walkBudgetFor(inos uint64, imageSize int) int64 {
+	effective := inos
+	if max := uint64(imageSize) / erofsCompactSize; effective > max {
+		effective = max
+	}
+	limit := int64(2 * effective)
+	if limit < maxWalkEntries {
+		limit = maxWalkEntries
+	}
+	if limit > maxWalkEntriesCeiling {
+		limit = maxWalkEntriesCeiling
+	}
+	return limit
+}
 
 // walkBudget counts the entries that a walk consumed. charge fails the
 // walk when the count passes the limit.
