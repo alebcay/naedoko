@@ -1,3 +1,5 @@
+schema_version = 1
+
 # A seed manifest for bootc-qcow2-builder.
 #
 #   bootc-qcow2-builder --seed=examples/seed/hci-01.toml \

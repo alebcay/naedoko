@@ -41,7 +41,10 @@ type Machine struct {
 
 // Manifest is a parsed seed manifest.
 type Manifest struct {
-	Machines []*Machine
+	// SchemaVersion is the manifest's schema version. An absent
+	// schema_version key reads as 1.
+	SchemaVersion int
+	Machines      []*Machine
 }
 
 // reservedMachineIDPath is the file that the machine_id field owns. A
@@ -54,10 +57,12 @@ var (
 	labelRe     = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 )
 
-// rawManifest mirrors the TOML layout. Content and Source are pointers,
-// so an absent field differs from an empty one.
+// rawManifest mirrors the TOML layout. Content, Source and
+// SchemaVersion are pointers, so an absent field differs from a set
+// one.
 type rawManifest struct {
-	Machines []rawMachine `toml:"machines"`
+	SchemaVersion *int         `toml:"schema_version"`
+	Machines      []rawMachine `toml:"machines"`
 }
 
 type rawMachine struct {
@@ -77,7 +82,9 @@ type rawFileStanza struct {
 // Load reads and validates a seed manifest. It resolves every
 // source= reference, so a missing file fails here, not at seed time.
 // A key the manifest schema does not know is an error: identity
-// configuration must not fail silently on a typo.
+// configuration must not fail silently on a typo. A schema_version
+// other than 1 is an error too: the tool never guesses at a format
+// it does not know.
 func Load(path string) (*Manifest, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -95,12 +102,19 @@ func Load(path string) (*Manifest, error) {
 		}
 		return nil, fmt.Errorf("seed manifest %s holds unknown keys: %s", path, strings.Join(names, ", "))
 	}
+	schemaVersion := 1
+	if raw.SchemaVersion != nil {
+		if *raw.SchemaVersion != 1 {
+			return nil, fmt.Errorf("seed manifest %s: schema_version %d is not supported (supported: 1)", path, *raw.SchemaVersion)
+		}
+		schemaVersion = *raw.SchemaVersion
+	}
 	if len(raw.Machines) == 0 {
 		return nil, fmt.Errorf("seed manifest %s holds no machines", path)
 	}
 	manifestDir := filepath.Dir(path)
 	names := map[string]bool{}
-	m := &Manifest{Machines: make([]*Machine, 0, len(raw.Machines))}
+	m := &Manifest{SchemaVersion: schemaVersion, Machines: make([]*Machine, 0, len(raw.Machines))}
 	for _, rm := range raw.Machines {
 		if names[rm.Name] {
 			return nil, fmt.Errorf("machine name %q appears twice in the manifest", rm.Name)

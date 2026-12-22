@@ -237,6 +237,42 @@ func TestLoadRejectsBadPathPrefix(t *testing.T) {
 	}
 }
 
+func TestSchemaVersionDefault(t *testing.T) {
+	m := LoadOrFatal(t, validManifest)
+	if m.SchemaVersion != 1 {
+		t.Errorf("SchemaVersion = %d, want 1 when the key is absent", m.SchemaVersion)
+	}
+	m = LoadOrFatal(t, "schema_version = 1\n"+validManifest)
+	if m.SchemaVersion != 1 {
+		t.Errorf("SchemaVersion = %d, want 1", m.SchemaVersion)
+	}
+}
+
+func TestSchemaVersionUnknown(t *testing.T) {
+	for _, v := range []string{"0", "2", "-1"} {
+		_, err := Load(writeManifest(t, "schema_version = "+v+"\n"+validManifest))
+		if err == nil || !strings.Contains(err.Error(), "schema_version") {
+			t.Errorf("schema_version = %s: err = %v, want a loud schema_version error", v, err)
+		}
+	}
+}
+
+func TestSchemaVersionWrongType(t *testing.T) {
+	for _, v := range []string{`"1"`, "true", "1.5"} {
+		_, err := Load(writeManifest(t, "schema_version = "+v+"\n"+validManifest))
+		if err == nil {
+			t.Errorf("schema_version = %s: err = nil, want a decode error", v)
+		}
+	}
+}
+
+func TestSchemaVersionTypoRejected(t *testing.T) {
+	_, err := Load(writeManifest(t, "schema_versoin = 1\n"+validManifest))
+	if err == nil || !strings.Contains(err.Error(), "unknown keys") {
+		t.Errorf("err = %v, want the unknown-keys error", err)
+	}
+}
+
 func TestSelect(t *testing.T) {
 	one := LoadOrFatal(t, validManifest)
 	if mc, err := one.Select(""); err != nil || mc.Name != "hci-01" {
@@ -274,9 +310,9 @@ name = "hci-02"
 // TestLoadExampleSeedManifest locks the shipped example to the parser:
 // a manifest the docs tell people to copy must load as-is.
 func TestLoadExampleSeedManifest(t *testing.T) {
-	m, err := Load(filepath.Join("testdata", "example-hci-01.toml"))
+	m, err := Load(filepath.Join("..", "..", "examples", "seed", "basic.toml"))
 	if err != nil {
-		t.Fatalf("Load(testdata/example-hci-01.toml): %v", err)
+		t.Fatalf("Load(examples/seed/basic.toml): %v", err)
 	}
 	if len(m.Machines) != 1 {
 		t.Fatalf("machines = %d, want 1", len(m.Machines))
@@ -285,31 +321,62 @@ func TestLoadExampleSeedManifest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Select: %v", err)
 	}
-	if mc.Name != "hci-01" || mc.MachineID != "" {
-		t.Errorf("machine = %+v, want hci-01 with an empty (generated) machine id", mc)
+	if mc.Name != "node-01" || mc.MachineID != "" {
+		t.Errorf("machine = %+v, want node-01 with an empty (generated) machine id", mc)
 	}
 	if len(mc.Files) == 0 {
 		t.Error("the example machine holds no file stanzas")
 	}
+	if m.SchemaVersion != 1 {
+		t.Errorf("SchemaVersion = %d, want 1", m.SchemaVersion)
+	}
 }
 
-// TestLoadContractFixtures: the generator's golden output is the
-// tool's input contract; this test loads both machines with the
-// tool's own parser, so a schema change on either side fails a suite.
+// TestLoadContractFixtures: the generator's golden output and the
+// shipped example are the tool's input contract; this test loads all
+// three fixtures with the tool's own parser, so a schema change on
+// either side fails a suite.
 func TestLoadContractFixtures(t *testing.T) {
-	for _, name := range []string{"hci-01", "hci-02"} {
-		m, err := Load(filepath.Join("testdata", "golden-"+name+".toml"))
+	fixtures := []struct {
+		path string
+		name string
+		// wantPaths holds stanzas the fixture machine must own.
+		wantPaths []string
+	}{
+		{
+			filepath.Join("testdata", "golden-hci-01.toml"), "hci-01",
+			[]string{"/var/lib/ucore/hostname", "/var/lib/k3s/env", "/var/lib/k3s/config.yaml"},
+		},
+		{
+			filepath.Join("testdata", "golden-hci-02.toml"), "hci-02",
+			[]string{"/var/lib/ucore/hostname", "/var/lib/k3s/env", "/var/lib/k3s/config.yaml"},
+		},
+		{
+			filepath.Join("testdata", "example-hci-01.toml"), "hci-01", nil,
+		},
+	}
+	for _, fx := range fixtures {
+		m, err := Load(fx.path)
 		if err != nil {
-			t.Fatalf("Load the generator golden manifest %s: %v", name, err)
+			t.Fatalf("Load the contract fixture %s: %v", fx.path, err)
+		}
+		if m.SchemaVersion != 1 {
+			t.Errorf("%s: SchemaVersion = %d, want 1", fx.path, m.SchemaVersion)
+		}
+		if len(m.Machines) != 1 {
+			t.Fatalf("%s: machines = %d, want 1", fx.path, len(m.Machines))
 		}
 		mc, err := m.Select("")
 		if err != nil {
-			t.Fatalf("Select(%s): %v", name, err)
+			t.Fatalf("Select(%s): %v", fx.path, err)
 		}
-		if mc.Name != name || mc.MachineID != "" {
-			t.Errorf("machine = %+v, want %s with an empty (generated) machine id", mc, name)
+		if mc.Name != fx.name || mc.MachineID != "" {
+			t.Errorf("%s: machine = %+v, want %s with an empty (generated) machine id", fx.path, mc, fx.name)
 		}
-		for _, want := range []string{"/var/lib/ucore/hostname", "/var/lib/k3s/env", "/var/lib/k3s/config.yaml"} {
+		if len(mc.Files) == 0 {
+			t.Errorf("%s: the machine holds no file stanzas", fx.path)
+		}
+		for _, want := range fx.wantPaths {
 			found := false
 			for _, f := range mc.Files {
 				if f.Path == want {
@@ -317,7 +384,7 @@ func TestLoadContractFixtures(t *testing.T) {
 				}
 			}
 			if !found {
-				t.Errorf("the golden manifest %s is missing the stanza %s", name, want)
+				t.Errorf("%s is missing the stanza %s", fx.path, want)
 			}
 		}
 	}

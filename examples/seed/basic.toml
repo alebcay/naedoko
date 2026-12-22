@@ -1,0 +1,30 @@
+# A seed manifest for naedoko. This example holds one machine; --node
+# selects a machine when a manifest holds several.
+#
+#   naedoko --seed=examples/seed/basic.toml \
+#     docker://quay.io/fedora/fedora-bootc:45 node-01.qcow2
+#
+# A stanza path names the booted machine and picks the destination:
+#   /var/...  lands in the stateroot var.
+#   /etc/...  lands in the deployment /etc and replaces the image copy.
+#             Images with a transient /etc never read that copy; the
+#             build refuses /etc stanzas there.
+#
+# mode is the file mode, written as a TOML octal literal: 0o600, not
+# 600 (a plain number is decimal, so 600 means 0o1130). label is the
+# SELinux type without the system_u:object_r: prefix; without it the
+# build copies a type from the image tree.
+
+schema_version = 1
+
+[[machines]]
+name = "node-01"
+# Optional: 32 lowercase hex characters. The build generates a value
+# when the field is empty or absent. Make one with:
+#   uuidgen | tr -d - | tr 'A-F' 'a-f'
+machine_id = ""
+
+  [[machines.files]]
+  path = "/var/lib/example/hostname"
+  mode = 0o644
+  content = "node-01\n"
