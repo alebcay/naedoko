@@ -26,10 +26,13 @@ jobs:
       run: go build -o naedoko ./cmd/naedoko
 
     - name: Test
-      # -short skips the multi-GB ext4 regression tests: they killed the
-      # hosted ubuntu runner (the only leg with e2fsprogs preinstalled),
-      # and macOS/Windows skip them anyway for lack of tools. Run them
-      # locally, or in the dedicated with-tools CI job to come.
+      # -short skips the multi-GB ext4 regression tests (hosted-runner
+      # limits). GOMEMLIMIT bounds the heap: the e2e verification path
+      # holds ~4 GB per test, and without the limit the package ratchets
+      # to ~15 GB RSS and the ubuntu runner dies (no swap). A lazy
+      # qcow2 reader that removes the spike is a queued follow-up.
+      env:
+        GOMEMLIMIT: 6GiB
       run: go test -short ./...
 
     - name: Verify binary reports help/version
