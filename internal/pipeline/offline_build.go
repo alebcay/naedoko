@@ -451,6 +451,7 @@ func buildOfflineTreeFromLayers(layers []string, configJSON, manifestJSON []byte
 	var commit string
 	var mergeCommitHash string
 	var mergeCommitData []byte
+	var containerCommit string
 	if synth != nil {
 		commit = synth.Commit
 		logf("using synthesized commit %s", commit)
@@ -472,7 +473,7 @@ func buildOfflineTreeFromLayers(layers []string, configJSON, manifestJSON []byte
 		// container commit alone does not carry them (bootc upgrade
 		// fails with "Missing ostree.manifest-digest metadata on merge
 		// commit"). Wrap it in a merge commit with the keys stamped.
-		containerCommit := commit
+		containerCommit = commit
 		mergeHash, mergeData, err := repoBackedMergeCommit(store, containerCommit, repolessCommitInfo(configJSON, manifestJSON, labels))
 		if err != nil {
 			return nil, nil, fmt.Errorf("synthesize the deployment merge commit: %w", err)
@@ -601,16 +602,16 @@ func buildOfflineTreeFromLayers(layers []string, configJSON, manifestJSON []byte
 		return nil, nil, err
 	}
 
-	// 10b. Container-store refs (repo-less images only; repo-backed
-	// images ship their own). bootc status resolves the booted
-	// deployment's image state through ostree-rs-ext
-	// query_image_commit, which requires the manifest's first layer to
-	// resolve to a commit under ostree/container/blob/; query_image
-	// looks the image up under ostree/container/image/ (the
-	// ImageReference display form is docker://<ref>). Both refs point
-	// at the synthesized commit: it is the full merged tree, which is
-	// what a deployment needs.
-	if synth != nil {
+	// 10b. Container-store refs. bootc resolves the booted deployment's
+	// image state through ostree-rs-ext query_image_commit, which
+	// requires the manifest's first layer to resolve to a commit under
+	// ostree/container/blob/ ("Missing base image ref" without it);
+	// query_image looks the image up under ostree/container/image/ (the
+	// ImageReference display form). A real install writes both during
+	// the container import; the tool stages the repository directly, so
+	// it writes them itself. The blob ref points at the commit the
+	// layer import produced; the image ref at the deployment commit.
+	{
 		var mf struct {
 			Layers []struct {
 				Digest string `json:"digest"`
@@ -624,11 +625,18 @@ func buildOfflineTreeFromLayers(layers []string, configJSON, manifestJSON []byte
 			if err != nil {
 				return nil, nil, err
 			}
-			if err := tree.AddFile("/ostree/repo/refs/heads/ostree/container/blob/"+ref, []byte(commit+"\n"), 0o644, 0, 0, nil, ""); err != nil {
+			layerCommit := commit
+			if containerCommit != "" {
+				// Repo-backed: the base layer imports as the container
+				// commit. Repo-less: the synthesized commit is the full
+				// merged tree, which is what a deployment needs.
+				layerCommit = containerCommit
+			}
+			if err := tree.AddFile("/ostree/repo/refs/heads/ostree/container/blob/"+ref, []byte(layerCommit+"\n"), 0o644, 0, 0, nil, ""); err != nil {
 				return nil, nil, err
 			}
 		}
-		ref, err := escapeForRef("docker://" + canonicalRef)
+		ref, err := escapeForRef("registry:" + canonicalRef)
 		if err != nil {
 			return nil, nil, err
 		}

@@ -542,7 +542,7 @@ func TestRepolessTreeShapeAndSemantics(t *testing.T) {
 	if got := string(content(blobRef)); got != commit+"\n" {
 		t.Errorf("%s = %q, want the synthesized commit", blobRef, got)
 	}
-	imgEsc, err := escapeForRef("docker://synthetic:latest")
+	imgEsc, err := escapeForRef("registry:synthetic:latest")
 	if err != nil {
 		t.Fatal(err)
 	}

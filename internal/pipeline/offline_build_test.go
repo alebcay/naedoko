@@ -732,4 +732,47 @@ func TestRepoBackedMergeCommitMetadata(t *testing.T) {
 	if _, err := fsys.ReadFile(strings.TrimPrefix("/ostree/deploy/default/deploy/"+mergeHash+".0/etc/hostname", "/")); err != nil {
 		t.Errorf("the deployment is not named by the merge commit %s: %v", mergeHash, err)
 	}
+
+	// The container-store refs bootc resolves: the base layer blob ref
+	// points at the container commit, the image ref at the merge
+	// commit.
+	var mf struct {
+		Layers []struct {
+			Digest string `json:"digest"`
+		} `json:"layers"`
+	}
+	manifestStr, ok := metaString(ci, "ostree.manifest")
+	if !ok {
+		t.Fatal("commit carries no manifest to derive the layer digest from")
+	}
+	if err := json.Unmarshal([]byte(manifestStr), &mf); err != nil {
+		t.Fatalf("parse the embedded manifest: %v", err)
+	}
+	if len(mf.Layers) == 0 {
+		t.Fatal("the embedded manifest holds no layers")
+	}
+	blobRef, err := escapeForRef(mf.Layers[0].Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobTarget := strings.TrimSpace(string(readFile("/ostree/repo/refs/heads/ostree/container/blob/" + blobRef)))
+	if blobTarget != img.CommitHash {
+		t.Errorf("base layer blob ref points at %s, want the container commit %s", blobTarget, img.CommitHash)
+	}
+	// The image ref is the one the origin names; derive it from the
+	// stamped origin instead of assuming.
+	origin := string(readFile("/ostree/deploy/default/deploy/" + mergeHash + ".0.origin"))
+	rest, ok2 := strings.CutPrefix(origin, "[origin]\ncontainer-image-reference="+ostreeImageRefPrefix)
+	if !ok2 {
+		t.Fatalf("unexpected origin file: %q", origin)
+	}
+	imageName := strings.TrimSpace(rest)
+	imageRef, err2 := escapeForRef("registry:" + imageName)
+	if err2 != nil {
+		t.Fatal(err2)
+	}
+	imageTarget := strings.TrimSpace(string(readFile("/ostree/repo/refs/heads/ostree/container/image/" + imageRef)))
+	if imageTarget != mergeHash {
+		t.Errorf("image ref points at %s, want the merge commit %s", imageTarget, mergeHash)
+	}
 }
