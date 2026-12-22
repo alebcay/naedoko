@@ -1,13 +1,38 @@
 # Devlog
 
+### Changed — the ext4 writer becomes first-party (2026-12-22)
+
+- The ext4 writer is first-party (`internal/ext4`), ported from the
+  `filesystem/ext4` subtree of upstream go-diskfs with the former
+  patchset's six writer semantics inlined. The vendored fork, the
+  patchset, the verify/refresh/test scripts, the CI steps that served
+  them, and the workspace shim are all gone. The provenance record —
+  origin, the license notice for the copied subtree, the inlined
+  changes, the upstream-tracking policy, the give-back plan — is
+  `docs/ext4-writer.md`. The copied subtree is MIT-licensed (upstream
+  go-diskfs's own license); records that called it Apache-2.0 were
+  wrong, and the provenance doc corrects them.
+- The module requires plain upstream `github.com/diskfs/go-diskfs` —
+  the erofs reader, GPT, the backends — with no replace directive. A
+  fresh clone builds in plain module mode; `go test ./...` runs the
+  whole module, and the ported ext4 suite skips with reasons where the
+  host has no fixtures or e2fsprogs tools.
+- The writer is fully deterministic: inode times, the superblock's
+  wall-clock times, and the HTREE hash seed (derived from the
+  filesystem UUID) are all epoch- or UUID-derived, so identical inputs
+  produce identical bytes. A golden test pins the full image hash.
+- Publication shrinks to the naedoko repository alone: there is no
+  fork module to publish, so the module path works as soon as the
+  repository exists.
+
 ### Changed — bootc-qcow2-builder becomes naedoko (2026-12-22)
 
 - The tool moves to its own repository; the module path is
   `github.com/alebcay/naedoko`.
 - The seed manifest gains `schema_version`: a manifest without the key
   reads as schema version 1, and any other value fails the load.
-- The go-diskfs fork is the required module
-  `github.com/alebcay/go-diskfs`; the published `go.mod` carries no
+- The go-diskfs fork is the required module (its path is recorded in
+  the git history of this entry); the published `go.mod` carries no
   replace directive.
 - Versioning restarts at the first tagged release, which follows the
   verification CI.

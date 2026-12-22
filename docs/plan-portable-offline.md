@@ -3,6 +3,14 @@
 **Status:** approved for implementation (2026-12-17). This document is the
 authoritative plan; change it here, not in PR descriptions.
 
+> **Addendum (2026-12-22):** the phases below are delivered. The
+> vendored go-diskfs tree that this progress log describes is gone: the
+> ext4 writer is first-party (`internal/ext4`) and the module requires
+> plain upstream go-diskfs. Names of the vendored tree and its
+> machinery refer to git history. Apart from reworded references to
+> that tree, the log keeps its dated wording. See
+> `docs/ext4-writer.md` for the provenance record.
+
 ## Progress log
 
 ### Exit cleanup: staging directories removed on interrupt (2026-12-19)
@@ -483,7 +491,7 @@ Decision:
   the tool does not call out to BIB at build time.
 - Removal work is pending; it is executed after this review is
   addressed (see Phase 7 and the review document
-  `docs/review-2026-12.md`). Until removal lands, the other modes are
+  `docs/history/review-2026-12.md`). Until removal lands, the other modes are
   deprecated, not supported.
 - Consequences: `internal/bootable` (podman/BIB runner) and the default
   CI mode (`internal/pipeline/run.go`) are slated for deletion, along
@@ -586,7 +594,7 @@ Delivered:
   used by EmitImage as a build-time self-check and by the integration
   tests. Any violation fails the build, never ships a broken image.
 - ext4 superblock sets the read-only-compatible VERITY feature
-  (0x8000) at format time (vendored fork patch `06-verity-ro-compat.patch`)
+  (0x8000) at format time (a local change in the vendored tree's patchset)
   so ostree can fs-verity-enable `.ostree.cfs` at boot.
 - BLS command line no longer passes `ostree.prepare-root.composefs=0`;
   it matches the reference image (`root=UUID=… rw ostree=/ostree/boot.0/default/…`).
@@ -680,10 +688,10 @@ gate up; two of them were only diagnosable by booting:
    popcount vs freecount, tree-wide ascending startino) instead of
    the single-leaf special case.
 3. **no-attribute inodes written with `di_aformat = 0`**
-   (`xfs_inode.go`): mkfs.xfs always marks the attribute fork as
+   (`xfs_inode.go`): mkfs.xfs always records the attribute area as
    EXTENTS (`aformat = 2`) when there are no attributes; `aformat = 0`
    made `xfs_repair` flag every no-attribute inode ("bad attribute
-   format 0"). Fixed to `xfsFmtExtents` when the attr fork is absent;
+   format 0"). Fixed to `xfsFmtExtents` when the attribute area is absent;
    the real-image `xfs_repair -n` output is now free of these
    warnings.
 
@@ -713,12 +721,12 @@ Scope outcome: XFS delivered; Btrfs descoped (fails loudly with a
 pointer to the note); composefs/ext4 paths unchanged. Phase 7 (Windows
 Tier 1 CI, LF pinning, CONTRIBUTING, CHANGELOG) remains.
 
-### Fork restructure and code hygiene (2026-12-18)
+### Vendored-tree restructure and code hygiene (2026-12-18)
 
-The vendored go-diskfs fork now sits on a verifiable patch series, and
+The vendored go-diskfs tree now sits on a verifiable patch series, and
 the misplaced code identified by the review was fixed.
 
-Fork:
+Vendored tree:
 
 - third_party/go-diskfs is byte-identical to upstream v1.9.6 plus
   `third_party/patches/go-diskfs/` (6 ordered patches):
@@ -734,9 +742,10 @@ Fork:
   exactly those, CI installs e2fsprogs and runs everything.
 - `hack/verify-go-diskfs.sh` (byte-compare vs upstream+patchset; run in
   CI), `hack/refresh-go-diskfs.sh` (rebuild from a tag), `hack/test-go-diskfs.sh`.
-- `third_party/go-diskfs/FORK.md` documents the delta, the on-disk ibody
+- A document beside the vendored tree (preserved in git history) records
+  the delta, the on-disk ibody
   format, fixture regeneration, rebase procedure and the upstream PR plan.
-- Fork found stale vs upstream: upstream v1.9.6 ships a read-only EROFS
+- The vendored tree was stale vs upstream: upstream v1.9.6 ships a read-only EROFS
   implementation — recorded in Phase 6 spike notes; Phase 6a will use it.
 
 Internal packages:
@@ -779,7 +788,7 @@ Key findings:
   `.ostree.cfs` AND the file can be fs-verity enabled at boot. ext4
   needs the read-only-compatible feature bit
   `EXT4_FEATURE_RO_COMPAT_VERITY = 0x8000` in its superblock — the
-  vendored fork can set this bit at format time.
+  vendored tree can set this bit at format time.
 - ostree silently falls back to the classic hardlink deployment if any
   composefs step fails, so boot-to-login alone cannot distinguish
   "composefs engaged" from "fallback engaged". HOWEVER, the reference
@@ -959,7 +968,7 @@ enforcing.
 
 Delivered:
 
-- Vendored go-diskfs fork (`third_party/go-diskfs/`): upstream v1.9.6,
+- Vendored go-diskfs tree (`third_party/go-diskfs/`): upstream v1.9.6,
   `go mod edit -replace`, only needed packages (~1 MB, no testdata/tests).
   Delta: 512-byte inodes (`DefaultInodeSize`), `i_extra_isize=32`
   (frees the ibody region), ibody xattr serialization in `toBytes`
@@ -1001,12 +1010,12 @@ Delivered:
 
 ### Phase 3a — complete (2026-12-18)
 
-Follow-up from the phase 2 review: the vendored fork made the two
+Follow-up from the phase 2 review: the vendored tree made the two
 ext4-bound shortcomings tractable.
 
 Delivered:
 
-- `fs.Link` implemented in the fork (hard link to an existing inode;
+- `fs.Link` implemented in the vendored tree (hard link to an existing inode;
   rejects directories; increments nlink and updates the inode checksum).
   The bare ext4 writer emits grouped paths sharing a `.file` object hash
   as hard links into the repository instead of duplicated bytes.
@@ -1025,7 +1034,7 @@ Delivered:
   differences).
 - Effect: allocated content 44.43% → 20.82%; build ~80 s → ~40 s.
 
-Not addressed (pipeline decisions, not fork-bound): repo object pruning
+Not addressed (pipeline decisions, not bound to the vendored tree): repo object pruning
 to the commit closure (BIB ships ~44k files vs our ~76k, plus 76k
 xattrs-link objects), file mtimes from build time instead of the commit.
 
@@ -1077,7 +1086,7 @@ Zero mtimes.
 
 Delivered:
 
-- Inode creation paths in the vendored go-diskfs fork use `time.Unix(0, 0)`
+- Inode creation paths in the vendored go-diskfs tree use `time.Unix(0, 0)`
   (symlinks, extent-allocated files, journal inode, non-extent files) —
   zero is applied at creation, not by a later Chtimes pass, so nothing can
   forget it.
