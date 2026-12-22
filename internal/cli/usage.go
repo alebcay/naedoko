@@ -40,7 +40,9 @@ Options:
                      var; a path under /etc/ lands in the deployment
                      /etc and replaces the image copy. Images with a
                      transient /etc must use /var paths (the build
-                     refuses /etc stanzas there).
+                     refuses /etc stanzas there). Write mode as an
+                     octal literal (0o600): a plain number is decimal,
+                     so 640 means 0o1200, not 0o640.
   --node=NAME        The machine from the manifest to seed; optional
                      when the manifest holds exactly one machine
 

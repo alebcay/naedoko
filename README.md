@@ -180,9 +180,10 @@ xattrs; boots to a login prompt. Design, requirements and caveats:
 
 ## Seeding machine identity
 
-Two steps. First `ucore-seedgen` (in `seedgen/` of the main repository)
-writes one manifest per machine from a cluster table. Then this tool
-seeds the manifest into the disk:
+A manifest is the seed input: `machine_id` plus file stanzas whose
+paths pick the destination. Write one by hand
+(`examples/seed/hci-01.toml` in the main repository shows the format)
+or generate one per machine:
 
 ```bash
 bootc-qcow2-builder \
@@ -190,16 +191,28 @@ bootc-qcow2-builder \
   docker://localhost/ucore-hci-k3s:stable hci-01.qcow2
 ```
 
+For a k3s cluster, `ucore-seedgen` writes the manifests from one
+cluster table. It lives in `seedgen/` of the main repository and owns
+all the k3s and ucore knowledge; this tool knows none of it:
+
+```bash
+go build -C seedgen -o ucore-seedgen .
+podman run --rm --entrypoint /usr/bin/cat \
+  docker://localhost/ucore-hci-k3s:stable /etc/rancher/k3s/config.yaml \
+  > config.yaml
+ucore-seedgen --table=nodes.toml --image-config=config.yaml --out=seeds/
+```
+
 One generic image serves many machines. Build one disk per machine and
-seed it with the identity of that machine: machine ID, host name, network
-profile, hosts file, k3s role, and the SSH keys of the `core` account.
-The manifest format is `examples/seed/hci-01.toml` in the main
-repository; the cluster table that feeds the generator is
-`examples/nodes.toml`. A manifest holds `machine_id` and file stanzas;
-each stanza path names the booted machine and picks the destination:
-`/var/...` lands in the stateroot var, `/etc/...` lands in the
-deployment `/etc` and replaces the image copy. Images with a transient
-`/etc` never read that copy, and the build refuses `/etc` stanzas there.
+seed it with the identity of that machine: machine ID, host name,
+network profile, hosts file, k3s role, and the SSH keys of the `core`
+account. The manifest holds `machine_id` and file stanzas; each stanza
+path names the booted machine and picks the destination: `/var/...`
+lands in the stateroot var, `/etc/...` lands in the deployment `/etc`
+and replaces the image copy. Images with a transient `/etc` never read
+that copy, and the build refuses `/etc` stanzas there. The cluster
+table that feeds the generator is `examples/nodes.toml`.
+
 The tool carries no k3s or ucore knowledge; the generator owns it.
 
 Known limitation: on repo-backed images (fedora-bootc, centos-bootc)

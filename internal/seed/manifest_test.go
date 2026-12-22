@@ -293,6 +293,34 @@ func TestLoadExampleSeedManifest(t *testing.T) {
 	}
 }
 
+// TestLoadGeneratorGoldenManifest: the generator's golden output is
+// the tool's input contract; this test loads it with the tool's own
+// parser, so a schema change on either side fails a suite.
+func TestLoadGeneratorGoldenManifest(t *testing.T) {
+	m, err := Load(filepath.Join("..", "..", "..", "seedgen", "testdata", "golden", "hci-01.toml"))
+	if err != nil {
+		t.Fatalf("Load the generator golden manifest: %v", err)
+	}
+	mc, err := m.Select("")
+	if err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+	if mc.Name != "hci-01" || mc.MachineID != "" {
+		t.Errorf("machine = %+v, want hci-01 with an empty (generated) machine id", mc)
+	}
+	for _, want := range []string{"/var/lib/ucore/hostname", "/var/lib/k3s/env", "/var/lib/k3s/config.yaml"} {
+		found := false
+		for _, f := range mc.Files {
+			if f.Path == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("the golden manifest is missing the stanza %s", want)
+		}
+	}
+}
+
 // LoadOrFatal loads a manifest that must be valid.
 func LoadOrFatal(t *testing.T, content string) *Manifest {
 	t.Helper()
