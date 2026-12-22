@@ -44,9 +44,10 @@ In-memory sysroot tree (internal/stage):
         │
         ├──────────────────┐
         ▼                  ▼
-internal/esp (FAT32)   internal/disk (bare ext4, vendored go-diskfs fork)
-ESP (shim/GRUB2 from    - GPT partition table + sparse qcow2 wrapper
-in-image payloads)      - SELinux contexts written at file-creation time
+internal/esp (FAT32)   internal/disk (bare ext4 via the first-party
+ESP (shim/GRUB2 from    writer in internal/ext4 + upstream go-diskfs)
+in-image payloads)      - GPT partition table + sparse qcow2 wrapper
+                        - SELinux contexts written at file-creation time
                         - ibody xattrs, hardlinks, lost+found, zero mtimes
         │                  │
         └────────┬─────────┘
@@ -76,8 +77,8 @@ initrd's `prepare-root.conf` (see "Composefs" below).
 | Image resolution | `internal/image/extract.go` + `manifest.go` | ✅ Done, tested |
 | In-memory tree | `internal/stage/stage.go` — hardlinks, xattrs, zero mtimes | ✅ Done, tested |
 | Repo pruning | `internal/pipeline/offline_build.go` (writes only closure objects) | ✅ Done, verified on reference image |
-| ext4 creation | vendored `github.com/diskfs/go-diskfs` fork (`third_party/go-diskfs`) — 512-byte inodes, ibody xattrs, hardlinks, zero mtimes | ✅ Done — byte-diff-identical deployment vs BIB reference |
-| SELinux xattrs | ibody serialization in the fork's inode writer; verified byte-exact incl. symlinks and `security.capability` | ✅ Done — boots with SELinux enforcing |
+| ext4 creation | first-party writer in `internal/ext4` (ported from upstream go-diskfs; see `docs/ext4-writer.md`) — 512-byte inodes, ibody xattrs, hardlinks, zero mtimes | ✅ Done — byte-diff-identical deployment vs BIB reference |
+| SELinux xattrs | ibody serialization in the first-party inode writer; verified byte-exact incl. symlinks and `security.capability` | ✅ Done — boots with SELinux enforcing |
 | ESP (FAT32) | `internal/esp/` — minimal 8.3-name writer, shim/GRUB2 from the image | ✅ Done |
 | QCOW2 writer | `internal/disk/qcow2.go` — v2, big-endian, sparse | ✅ Done — `qemu-img check` clean |
 | GPT assembly | `internal/pipeline/offline_disk.go` + upstream `partition/gpt` | ✅ Done |
@@ -161,14 +162,16 @@ recorded in the BLS entry (`options root=UUID=...`).
 
 ## Filesystem
 
-The ext4 image is written by the vendored go-diskfs fork. All files are
+The ext4 image is written by the first-party ext4 writer
+(`internal/ext4`, ported from upstream go-diskfs; see
+`docs/ext4-writer.md`). All files are
 created with SELinux contexts at file-creation time (ibody xattrs; no
 post-pass), mtime/atime/ctime/btime are the Unix epoch (ostree's
 reproducible-build convention), directories are 0755 unless the commit
 says otherwise, and the deployment is hardlinked into the repository
 (shared inodes = exactly the BIB-reachable count). `lost+found` exists at
-inode 11. The boot fork carries a read-only EROFS implementation upstream —
-Phase 6 builds on it; our writer is separate.
+inode 11. Upstream go-diskfs ships the read-only EROFS implementation
+Phase 6 builds on; our writer is separate.
 
 ## Error handling
 
@@ -218,8 +221,8 @@ repository's `objects/` directory can serve as the overlayfs backing
 lower layer without its shard directories leaking into `/`
 (`trusted.overlay.metacopy` on every regular file enables metacopy
 redirection to the backing objects). The ext4 root filesystem sets the
-read-only-compatible VERITY feature bit (`0x8000`, see
-`third_party/patches/go-diskfs/06-verity-ro-compat.patch`) so ostree can
+read-only-compatible VERITY feature bit (`0x8000`, set at format time by
+the first-party ext4 writer) so ostree can
 enable fs-verity on `.ostree.cfs` at boot.
 
 The positive boot signal is the kernel line

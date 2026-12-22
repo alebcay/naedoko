@@ -21,7 +21,7 @@ Use the GitHub issue tracker. Include:
 
 ## Submitting changes
 
-1. Fork the repository
+1. Create your copy of the repository on GitHub
 2. Create a feature branch
 3. Make your changes
 4. Run tests:
@@ -29,7 +29,7 @@ Use the GitHub issue tracker. Include:
    go test ./...
    ```
 5. Commit with a clear message
-6. Push your fork and submit a pull request
+6. Push your branch and submit a pull request
 
 ## Development setup
 
@@ -39,27 +39,23 @@ Use the GitHub issue tracker. Include:
 - `qemu-img` (optional — used by round-trip integration tests; tests skip if absent)
 - `podman` or `docker` (optional — used for pulling images from registries)
 
-### Fork development (go-diskfs)
+### The ext4 writer (internal/ext4)
 
-The go-diskfs fork that provides the ext4 backend lives in
-`third_party/go-diskfs/` (upstream v1.9.6 plus the patchset in
-`third_party/patches/go-diskfs/`).
-[`third_party/go-diskfs/FORK.md`](third_party/go-diskfs/FORK.md)
-documents the delta and the maintenance procedure. The fork's version
-is not published yet, so local builds run in workspace mode through a
-gitignored `go.work` — the recipe from FORK.md:
+The ext4 writer is first-party: it lives in
+[`internal/ext4/`](internal/ext4), ported from the `filesystem/ext4`
+subtree of upstream go-diskfs with six local changes inlined.
+[`docs/ext4-writer.md`](docs/ext4-writer.md) records the origin, the
+license notice for the copied subtree, the inlined patch semantics,
+and the determinism guarantee. The module requires plain upstream
+`github.com/diskfs/go-diskfs` — a fresh clone builds in plain module
+mode, with no workspace setup.
 
-```bash
-go work init . ./third_party/go-diskfs
-go work edit -replace=github.com/alebcay/go-diskfs@v1.9.6-patched.1=./third_party/go-diskfs
-```
-
-The `replace` carries the version on purpose: `use` alone cannot
-resolve the unpublished versioned require. Build and test naedoko with
-the scoped patterns (`go build ./cmd/... ./internal/...`,
-`go test ./cmd/... ./internal/...`) so the fork's own suite is not run
-with ours. Run `hack/verify-go-diskfs.sh` after any fork edit; it fails
-when the vendored tree drifts from upstream plus patchset.
+Upstream tracking is by manual cherry-pick: when upstream go-diskfs
+lands an ext4 fix worth having, apply it to `internal/ext4` by hand
+and run `go test ./...`. The format target is stable, so this is
+expected to stay rare. The plan to offer the four upstreamable
+semantics to upstream as PRs (and drop the port if they land) is
+recorded in the provenance doc.
 
 ### Build
 
@@ -117,12 +113,12 @@ naedoko/
 │   ├── pipeline/    # offline bootable orchestration
 │   ├── esp/         # FAT32 writer + ESP assembly
 │   ├── disk/        # ext4/qcow2/GPT/XFS writers (+ Btrfs placeholder)
+│   ├── ext4/        # first-party ext4 writer (see docs/ext4-writer.md)
 │   └── testutil/    # golden fixtures, test helpers
 ├── docs/                # architecture, format reference, seed manifest, troubleshooting
 ├── bin/                 # deprecated shell-era (do not re-add scripts)
 ├── tests/               # deprecated shell-era scripts
-├── hack/                # development tooling (fork verify/test, gates)
-├── third_party/         # vendored go-diskfs fork + its patchset (see FORK.md)
+├── hack/                # development tooling (the exec-command purity gate)
 ├── examples/            # the seed-manifest example
 ├── .github/workflows/   # CI: Linux + macOS + Windows build/test, lint
 ├── Makefile             # convenience targets — use `go build`/`go test` at the repo root

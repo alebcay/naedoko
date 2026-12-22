@@ -2,7 +2,7 @@
 
 This directory contains test fixtures for ext4 filesystems. Specifically, it contains the following files:
 
-* [buildimg.sh](buildimg.sh): A script to generate the `ext4.img` file and any other files needed for tests
+* [buildimg-nodocker.sh](buildimg-nodocker.sh): A script to generate the `ext4.img` file and the other artifacts needed for tests (podman or docker; e2fsprogs in the container; no privileged mount)
 * [README.md](README.md): This file
 * [dist](dist): A directory containing the various created artifacts. These are under `.gitignore` and should not be committed to git.
 
@@ -15,7 +15,7 @@ installation on which you want to test. Of course, each generation can give slig
 inode information, and certainly will give different timestamps, so you need to update the tests
 appropriately; see below.
 
-To generate the artifacts, including creating the `dist/` directory, run `./buildimg.sh` from within this directory.
+To generate the artifacts, including creating the `dist/` directory, run `./buildimg-nodocker.sh` from within this directory.
 
 This makes:
 
@@ -28,4 +28,6 @@ This makes:
 * information about the `/foo` directory, extracting using `debugfs` from the `ext4.img`, in `foo_dir.txt`
 * information about the superblock and block group table, extracted using `debugfs` from the `ext4.img`, in `stats.txt`
 
-You **must** create artifacts before running the tests.
+You **must** create artifacts before the fixture-dependent tests will
+run; without them, those tests skip with a notice that points at the
+generator.

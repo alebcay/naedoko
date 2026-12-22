@@ -37,8 +37,9 @@ deployment tree (uid 0, modes, hardlinks into repo) — staged in memory
         │  + kernel/initramfs/hmac/dtb synced into /boot
         │  + BLS entry, /boot/loader symlink, GRUB2 + bootuuid.cfg
         │  + .origin, .bootc-aleph.json, boot.0 -> boot.0.1, refs
-        ▼  internal/disk — bare ext4 written directly with the vendored
-           go-diskfs fork; SELinux xattrs at file-creation time
+        ▼  internal/disk — bare ext4 written directly with the
+           first-party ext4 writer (internal/ext4); SELinux xattrs
+           at file-creation time
 disk.img (GPT: protective MBR, ESP 512 MiB at 1 MiB + Linux root)
         ▼
 sparse qcow2 (zero clusters unallocated)

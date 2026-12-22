@@ -1,7 +1,7 @@
 // Package ext4 reads and writes ext4 filesystems.
 //
 // Provenance: this subtree is ported from github.com/diskfs/go-diskfs
-// v1.9.6, package filesystem/ext4 (Apache-2.0). It carries six local
+// v1.9.6, package filesystem/ext4 (MIT). It carries six local
 // changes, inlined from the former fork patchset, that upstream does
 // not have:
 //
