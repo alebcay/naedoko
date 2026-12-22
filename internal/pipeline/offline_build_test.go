@@ -1042,3 +1042,34 @@ func VariantBytesToString(t *testing.T, v *ostree.Variant) string {
 	}
 	return sb.String()
 }
+
+// TestDeploymentEtcNotHardlinkedToRepoObjects: the deployment /etc
+// clone must not share content slices with the repository objects.
+// PID 1 writes /etc/machine-id at boot; a hardlink would carry the
+// write into the repo object and corrupt it (found by ostree fsck
+// live: "Corrupted file object" on the machine-id object).
+func TestDeploymentEtcNotHardlinkedToRepoObjects(t *testing.T) {
+	img := imagefixtures.DefaultSyntheticBootcImage()
+	// The fixture ships /usr/etc/machine-id with a backing object.
+	layer := imagefixtures.BuildLayer(t, img)
+	imgDir := filepath.Join(t.TempDir(), "image")
+	imagefixtures.RenderDockerSaveImage(t, imgDir, layer, imagefixtures.ConfigJSONForLabels(img.ConfigLabels))
+
+	tree, meta, err := buildOfflineTree(imgDir, false, io.Discard)
+	if err != nil {
+		t.Fatalf("buildOfflineTree: %v", err)
+	}
+	deployEtc := "/ostree/deploy/default/deploy/" + meta.Commit + ".0/etc"
+	found := false
+	for _, p := range tree.Paths() {
+		if n, ok := tree.Node(p); ok && n.Type == stage.TypeFile && strings.HasPrefix(p, deployEtc+"/") {
+			if n.ObjectHash != "" {
+				t.Errorf("%s still carries ObjectHash %s: the deployment /etc must not share inodes with the repo", p, n.ObjectHash)
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Log("no /etc files carried an ObjectHash (fixture may lack a usable one)")
+	}
+}

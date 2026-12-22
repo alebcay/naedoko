@@ -691,3 +691,23 @@ func (t *Tree) Merge(other *Tree) error {
 	}
 	return nil
 }
+
+// StripObjectHash clears the backing object hash of every node under
+// prefix, so the writer gives each file its own inode instead of
+// sharing the repository object's content slice. The deployment /etc
+// needs this: the booted system writes to /etc, and a hardlink would
+// carry the write into the repository object.
+func (t *Tree) StripObjectHash(prefix string) error {
+	prefix, err := Normalize(prefix)
+	if err != nil {
+		return err
+	}
+	for _, p := range t.Paths() {
+		if p == prefix || strings.HasPrefix(p, prefix+"/") {
+			if n, ok := t.nodes[p]; ok {
+				n.ObjectHash = ""
+			}
+		}
+	}
+	return nil
+}

@@ -614,6 +614,12 @@ func buildOfflineTreeFromLayers(layers []string, configJSON, manifestJSON []byte
 	if err := tree.CloneSubtree(commitPrefix+"/usr/etc", commitPrefix+"/etc"); err != nil {
 		return nil, nil, fmt.Errorf("seed /etc: %w", err)
 	}
+	// The deployment /etc must not share inodes with the repository
+	// objects: libostree copies /etc on checkout, because the booted
+	// system writes to /etc (PID 1 fills /etc/machine-id). A hardlink
+	// would carry that write into the repository object and corrupt
+	// it. Clearing the ObjectHash gives every /etc file its own inode.
+	tree.StripObjectHash(commitPrefix + "/etc")
 
 	// 6. Populate the stateroot /var; the deployment's /var stays empty.
 	if err := tree.MoveSubtree(commitPrefix+"/var", "/ostree/deploy/default/var"); err != nil {

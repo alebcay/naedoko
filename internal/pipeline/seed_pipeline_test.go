@@ -32,12 +32,13 @@ func TestRunOfflineBootableSeeded(t *testing.T) {
 		Mode:    0o644,
 		Xattrs:  asselinux("system_u:object_r:net_conf_t:s0"),
 	})
-	// The policy file drives matchpathcon: a rule for the motd stanza
-	// resolves its label the way restorecon would, and a stanza with no
-	// rule falls back with a warning.
+	// The policy file drives matchpathcon: it carries a realistic
+	// subtree-root catch-all plus a specific rule for the motd stanza.
+	// The specific rule resolves motd; the stanza with no rule falls
+	// back past the catch-all with a warning.
 	img.Files = append(img.Files, imagefixtures.SyntheticFile{
 		Path:    "/usr/etc/selinux/targeted/contexts/files/file_contexts",
-		Content: []byte("/var/lib/ucore/motd  system_u:object_r:usr_t:s0\n"),
+		Content: []byte("/.*  system_u:object_r:default_t:s0\n/var/lib/ucore/motd  system_u:object_r:usr_t:s0\n"),
 		Mode:    0o644,
 		Xattrs:  asselinux("system_u:object_r:etc_t:s0"),
 	})

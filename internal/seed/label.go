@@ -44,16 +44,17 @@ func selinuxTypeFromXattr(v []byte) (string, bool) {
 
 // resolveLabel returns the SELinux type for a booted-machine path.
 // deployUsrEtc is the tree path of the deployment's /usr/etc. The
-// lookup order is: the file itself in the image tree, then the
-// image's SELinux policy (matchpathcon), then the parent chain
-// mapped into the image. The second return value reports whether the
-// type is a fallback: nothing answered, or only the blanket label on
-// the subtree root itself.
+// lookup order is: the file itself in the image tree, then a specific
+// rule of the image's SELinux policy (matchpathcon), then the parent
+// chain mapped into the image, then the policy's subtree-root
+// catch-all rules, then the defaults. The second return value reports
+// whether the type is a fallback: nothing specific answered, or only
+// the blanket label of the subtree root.
 //
 // The machine-id primitive owns the /var/lib/dbus subtree: the parent
 // walk stops at the subtree root, so a label on a directory outside
 // the subtree never decides the type of the files inside it.
-func resolveLabel(tree *stage.Tree, target string, deployUsrEtc string, policy []fcEntry, isDir bool) (string, bool) {
+func resolveLabel(tree *stage.Tree, target string, deployUsrEtc string, pol *policy, isDir bool) (string, bool) {
 	var root string
 	var suffix string
 	floor := ""
@@ -76,29 +77,34 @@ func resolveLabel(tree *stage.Tree, target string, deployUsrEtc string, policy [
 			return typ, false
 		}
 	}
-	// 2. The image's SELinux policy answers the way restorecon would.
-	if len(policy) > 0 {
-		if typ := matchPathContext(policy, target, isDir); typ != "" {
-			return typ, false
-		}
+	// 2. A specific policy rule answers the way restorecon would.
+	if typ, specific := pol.match(target, isDir); specific {
+		return typ, false
 	}
 	// 3. The parent chain: the nearest labeled ancestor in the image.
-	for {
-		if suffix == "" || suffix == floor {
-			break
-		}
-		i := strings.LastIndexByte(suffix, '/')
+	// The exact node was step 1, so the walk starts at the parent.
+	for s := suffix; s != "" && s != floor; {
+		i := strings.LastIndexByte(s, '/')
 		if i <= 0 {
-			suffix = ""
+			s = ""
 		} else {
-			suffix = suffix[:i]
+			s = s[:i]
 		}
-		if n, ok := tree.Node(root + suffix); ok {
+		if n, ok := tree.Node(root + s); ok {
 			if typ, ok2 := selinuxTypeFromXattr(n.Xattrs["security.selinux"]); ok2 {
 				// A type that comes only from the subtree root is the
 				// blanket label; it counts as a fallback.
-				return typ, suffix == ""
+				return typ, s == ""
 			}
+		}
+	}
+	// 4. The policy's catch-all rules: a blanket label beats only the
+	// defaults, and still counts as a fallback. The machine-id
+	// primitive never consults them: the tool owns that one file, so
+	// it owns its type.
+	if floor == "" {
+		if typ, _ := pol.match(target, isDir); typ != "" {
+			return typ, true
 		}
 	}
 	// Nothing answered.

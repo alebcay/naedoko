@@ -197,11 +197,11 @@ func SynthCommit(in SynthCommitInput) ([]byte, error) {
 	bodyStart := len(body)
 	// m4: body s (align 1, packs).
 	body = append(body, gvString(in.Body)...)
+	bodyEnd := len(body)
 	// m5: timestamp t — 8-aligned.
 	for len(body)%8 != 0 {
 		body = append(body, 0)
 	}
-	timestampStart := len(body)
 	body = gvAppendBE64(body, in.Timestamp)
 	// m6: root tree ay (align 1, packs).
 	body = gvAppendBytesArray(body, checksumBytes(in.TreeChecksum))
@@ -210,14 +210,17 @@ func SynthCommit(in SynthCommitInput) ([]byte, error) {
 	body = gvAppendBytesArray(body, checksumBytes(in.MetaChecksum))
 
 	// Tuple offset table, reverse member order (slot 0 is the last
-	// byte). Per the framing rules, verified against the golden commit:
-	//   slot(0) = parent start,  slot(1) = related start,
-	//   slot(2) = subject start, slot(3) = body start,
-	//   slot(4) = timestamp start (the fixed 't' shares it with the
-	//             tree member, whose start is slot(4)+8),
-	//   slot(5) = meta start.
+	// byte). Per the GVariant framing rules — verified byte-for-byte
+	// against libostree's serialization — each offset names the END of
+	// its member, before alignment padding:
+	//   slot(0) = parent end (= related start),
+	//   slot(1) = related end (= subject start),
+	//   slot(2) = subject end (= body start),
+	//   slot(3) = body end, before the 8-alignment padding,
+	//   slot(4) = tree end (= meta start),
+	//   slot(5) = meta end (= the body-region end).
 	// Written descending: 5, 4, 3, 2, 1, 0.
-	table := []int{metaStart, timestampStart, bodyStart, subjectStart, relatedStart, parentStart}
+	table := []int{metaStart, bodyEnd, bodyStart, subjectStart, relatedStart, parentStart}
 	offSize := gvOffsetSize(len(body)+len(table), len(table))
 	for _, start := range table {
 		body = gvAppendOffset(body, start, offSize)

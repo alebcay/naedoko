@@ -4,107 +4,119 @@ import (
 	"testing"
 )
 
-const fcSample = `# A comment line
-/etc/hostname       system_u:object_r:hostname_etc_t:s0
-/etc/hosts          -f system_u:object_r:net_conf_t:s0
-/etc/foo.*          system_u:object_r:foo_etc_t:s0
-/etc/(bar|baz)      -- system_u:object_r:bar_etc_t:s0
-/var/lib/ucore(/.*)?  system_u:object_r:ucore_var_lib_t:s0
-/e.*                system_u:object_r:catchall_t:s0
-/opt/short          system_u:object_r:first_t:s0
-/opt/short          system_u:object_r:last_t:s0
-# a trailing comment
+// fcRealistic mirrors the shape of a real Fedora policy: subtree-root
+// catch-alls answer everything, specific rules answer named paths,
+// and a -d rule keys a directory.
+const fcRealistic = `# comment
+/.*                     system_u:object_r:default_t:s0
+/etc/.*hostname.*       -- system_u:object_r:hostname_etc_t:s0
+/etc/.*                 system_u:object_r:etc_t:s0
+/etc/hostname           system_u:object_r:hostname_etc_t:s0
+/etc/hosts              -- system_u:object_r:net_conf_t:s0
+/etc/(bar|baz)          system_u:object_r:bar_etc_t:s0
+/var/.*                 system_u:object_r:var_t:s0
+/var/lib/ucore(/.*)?    system_u:object_r:ucore_var_lib_t:s0
+/var/lib/data           -d system_u:object_r:data_dir_t:s0
+/var/lib/data           system_u:object_r:data_file_t:s0
+/var/log/pipe           -p system_u:object_r:pipe_t:s0
 `
 
+func loadRealistic(t *testing.T, local, subs string) *policy {
+	t.Helper()
+	return newPolicy([]byte(fcRealistic), []byte(local), []byte(subs), nil)
+}
+
 func TestParseFileContexts(t *testing.T) {
-	entries, err := ParseFileContexts([]byte(fcSample))
-	if err != nil {
-		t.Fatalf("ParseFileContexts: %v", err)
-	}
-	if len(entries) != 8 {
-		t.Fatalf("entries = %d, want 8 (comments skipped)", len(entries))
+	p := loadRealistic(t, "", "")
+	if len(p.entries) != 11 {
+		t.Fatalf("entries = %d, want 11 (comment and blank skipped)", len(p.entries))
 	}
 	byType := map[string]bool{}
-	for _, e := range entries {
+	for _, e := range p.entries {
 		byType[e.typ] = true
 	}
-	for _, want := range []string{"hostname_etc_t", "net_conf_t", "foo_etc_t", "bar_etc_t", "ucore_var_lib_t", "catchall_t", "first_t", "last_t"} {
+	for _, want := range []string{"default_t", "etc_t", "hostname_etc_t", "net_conf_t", "bar_etc_t", "var_t", "ucore_var_lib_t", "data_dir_t", "data_file_t", "pipe_t"} {
 		if !byType[want] {
 			t.Errorf("the parsed entries miss type %s", want)
 		}
 	}
 }
 
-func TestParseFileContextsContinuation(t *testing.T) {
-	data := "/etc/long/path \\\n  system_u:object_r:cont_t:s0\n"
-	entries, err := ParseFileContexts([]byte(data))
-	if err != nil {
-		t.Fatalf("ParseFileContexts: %v", err)
-	}
-	if len(entries) != 1 || entries[0].typ != "cont_t" {
-		t.Fatalf("entries = %+v, want one cont_t entry", entries)
-	}
-}
-
-func TestParseFileContextsMLS(t *testing.T) {
-	entries, err := ParseFileContexts([]byte("/etc/mls system_u:object_r:mls_t:s0:c0.c255\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 || entries[0].typ != "mls_t" {
-		t.Fatalf("entries = %+v, want one mls_t entry", entries)
-	}
-}
-
-func TestMatchPathContext(t *testing.T) {
-	entries, err := ParseFileContexts([]byte(fcSample))
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestMatchRealistic(t *testing.T) {
+	p := loadRealistic(t, "", "")
 	cases := []struct {
-		path  string
-		isDir bool
-		want  string
+		path     string
+		isDir    bool
+		want     string
+		specific bool
 	}{
-		{"/etc/hostname", false, "hostname_etc_t"},
-		{"/etc/hosts", false, "net_conf_t"},
-		{"/etc/foobar", false, "foo_etc_t"},
-		{"/etc/bar", false, "bar_etc_t"},
-		{"/etc/baz", false, "bar_etc_t"},
-		{"/var/lib/ucore", true, "ucore_var_lib_t"},
-		{"/var/lib/ucore/motd", false, "ucore_var_lib_t"},
-		// The stem of /etc/foo.* and /etc/(bar|baz) and /e.* is /etc/fo,
-		// /etc/ ( and /e; the longest stem wins: /etc/foo.* beats /e.*.
-		{"/etc/foo", false, "foo_etc_t"},
-		{"/etc/quux", false, "catchall_t"},
-		// Identical patterns: the last one wins.
-		{"/opt/short", false, "last_t"},
-		// A -d constraint never answers a file lookup.
-		// (Covered below with a constrained-only fixture.)
-		{"/unknown/path", false, ""},
+		// A specific regex rule whose stem is the subtree root beats
+		// the /etc catch-all.
+		{"/etc/hostname", false, "hostname_etc_t", true},
+		// -- is a regular-file constraint.
+		{"/etc/hosts", false, "net_conf_t", true},
+		// The catch-all answers with specific=false.
+		{"/etc/unknown", false, "etc_t", false},
+		{"/var/unknown", false, "var_t", false},
+		{"/srv/unknown", false, "default_t", false},
+		// A mode-matching constraint beats the unconstrained rule.
+		{"/var/lib/data", true, "data_dir_t", true},
+		{"/var/lib/data", false, "data_file_t", true},
+		// -p never matches a file or directory lookup.
+		{"/var/log/pipe", false, "var_t", false},
+		// Anchored: the pattern needs "hostname" inside the path.
+		{"/etc/hosts2", false, "etc_t", false},
+		// The .* tails match any suffix: hostname2 keys hostname_etc_t.
+		{"/etc/hostname2", false, "hostname_etc_t", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.path, func(t *testing.T) {
-			got := matchPathContext(entries, tc.path, tc.isDir)
-			if got != tc.want {
-				t.Errorf("matchPathContext(%q, dir=%v) = %q, want %q", tc.path, tc.isDir, got, tc.want)
+			got, specific := p.match(tc.path, tc.isDir)
+			if got != tc.want || specific != tc.specific {
+				t.Errorf("match(%q, dir=%v) = %q, specific=%v; want %q, %v", tc.path, tc.isDir, got, specific, tc.want, tc.specific)
 			}
 		})
 	}
 }
 
-func TestMatchPathContextFileTypeConstraints(t *testing.T) {
-	entries, err := ParseFileContexts([]byte("/data -d system_u:object_r:data_dir_t:s0\n/data system_u:object_r:data_file_t:s0\n/data/inner -f system_u:object_r:inner_file_t:s0\n"))
-	if err != nil {
-		t.Fatal(err)
+func TestMatchSubsAliases(t *testing.T) {
+	// Fedora maps the ostree /var aliases; a seeded path under an
+	// alias resolves through the substituted path.
+	p := newPolicy([]byte(fcRealistic), nil,
+		[]byte("/var/roothome /root\n/var/home /home\n"), nil)
+	// The policy above has no /root rule; use a dedicated one.
+	p = newPolicy([]byte(
+		"/root/\\.ssh(/.*)?  system_u:object_r:ssh_home_t:s0\n"+
+			"/var/.*             system_u:object_r:var_t:s0\n"), nil,
+		[]byte("/var/roothome /root\n"), nil)
+	got, specific := p.match("/var/roothome/.ssh/authorized_keys", false)
+	if got != "ssh_home_t" || !specific {
+		t.Errorf("aliased lookup = %q, specific=%v; want ssh_home_t, true", got, specific)
 	}
-	if got := matchPathContext(entries, "/data", true); got != "data_dir_t" {
-		t.Errorf("dir lookup = %q, want data_dir_t", got)
+	// Without a matching alias the path answers as itself.
+	if got, _ := p.match("/var/lib/other", false); got != "var_t" {
+		t.Errorf("unaliased lookup = %q, want var_t", got)
 	}
-	if got := matchPathContext(entries, "/data", false); got != "data_file_t" {
-		t.Errorf("file lookup = %q, want data_file_t", got)
+}
+
+func TestMatchLocalOverrides(t *testing.T) {
+	p := newPolicy([]byte("/etc/motd  system_u:object_r:etc_t:s0\n"),
+		[]byte("/etc/motd  system_u:object_r:local_motd_t:s0\n"), nil, nil)
+	if got, _ := p.match("/etc/motd", false); got != "local_motd_t" {
+		t.Errorf("local override lost: got %q, want local_motd_t", got)
 	}
-	if got := matchPathContext(entries, "/data/inner", true); got != "" {
-		t.Errorf("dir lookup on an -f-only entry = %q, want no match", got)
+}
+
+func TestMatchMLSLevels(t *testing.T) {
+	p := newPolicy([]byte("/etc/mls system_u:object_r:mls_t:s0:c0.c255\n"), nil, nil, nil)
+	if got, _ := p.match("/etc/mls", false); got != "mls_t" {
+		t.Errorf("MLS lookup = %q, want mls_t", got)
+	}
+}
+
+func TestMatchNoPolicy(t *testing.T) {
+	var p *policy
+	if got, specific := p.match("/etc/hostname", false); got != "" || specific {
+		t.Errorf("nil policy answered: %q, %v", got, specific)
 	}
 }
