@@ -452,7 +452,7 @@ unchanged.
 ### Scope reduction executed (2026-12-18)
 
 The tool now ships a single mode with no mode flags at all: the command
-line is just `bootc-qcow2-builder <image> <out.qcow2>`. The following
+line is just `naedoko <image> <out.qcow2>`. The following
 were removed:
 
 - `internal/bootable/` (podman/BIB runner — the only `exec.Command` path)
@@ -838,14 +838,14 @@ move + package renames + import rewrites).
 
 Done:
 
-- Root `go.mod` created: `module github.com/bootc-qcow2-builder` (same deps,
+- Root `go.mod` created: `module github.com/alebcay/naedoko` (same deps,
   `go 1.25.0`); stale `cmd/ostree/go.mod`/`go.sum` and the committed
-  `bootc-qcow2-builder` binary deleted; `go.mod`/`go.sum` regenerated.
+  `naedoko` binary deleted; `go.mod`/`go.sum` regenerated.
   Package renames: `filesystem` → `internal/disk`, `parser` → `internal/ostree`
   (singular, no stutter), `internal/{golden,gvfixtures}` merged under
   `internal/testutil/`, shared e2e image fixtures under
   `internal/testutil/imagefixtures/`.
-- `cmd/bootc-qcow2-builder/main.go` — thin (calls `cli.Run`);
+- `cmd/naedoko/main.go` — thin (calls `cli.Run`);
   `internal/cli/cli.go` — flags/dispatch/usage/`Version` (`0.3.0-dev`,
   `defaultBootable*` consts, `parseDiskSize` kept here);
   `internal/pipeline/run.go` — `RunDefault` (was `run`);
@@ -855,7 +855,7 @@ Done:
   `TestParseArgs` → `internal/cli/cli_test.go`; `TestParseDiskSize` →
   `internal/cli/cli_test.go`; image-fixture round-trip stays in
   `internal/ostree/select_test.go`.
-- Imports rewritten to `github.com/bootc-qcow2-builder/internal/...`;
+- Imports rewritten to `github.com/alebcay/naedoko/internal/...`;
   entry points exported (`cli.Run`, `pipeline.RunDefault`,
   `pipeline.RunOfflineBootable`, `pipeline.RunOfflineBootableWorker`,
   `bootable.RunBootable`, `image.ResolveImage` + `Extraction.Close` with
@@ -1106,7 +1106,7 @@ report"). All phases 1–7 complete; 0.3.0 cut.
   (scope reduction recorded 2026-12-18; code removal pending). The
   reference BIB image is only a verification oracle; BIB is never
   invoked by the tool.
-- **Module path:** `github.com/bootc-qcow2-builder` (tentative; may be renamed
+- **Module path:** `github.com/alebcay/naedoko` (tentative; may be renamed
   later).
 - **Integration tests stay in shell** (`tests/*.sh`); **unit tests stay in
   Go** (`*_test.go`). No shell wrappers around unit tests.
@@ -1135,9 +1135,9 @@ The Go codebase already has, in usable form:
 ## Target layout
 
 ```
-bootc-qcow2-builder/
-├── go.mod                          module github.com/bootc-qcow2-builder
-├── cmd/bootc-qcow2-builder/main.go — thin: flags → dispatch
+naedoko/
+├── go.mod                          module github.com/alebcay/naedoko
+├── cmd/naedoko/main.go — thin: flags → dispatch
 ├── internal/
 │   ├── cli/        — flags, dispatch, usage (was package main)
 │   ├── image/      — resolveImage, docker-archive/OCI handling
@@ -1160,7 +1160,7 @@ application, not a library.
 
 ### Phase 1 — Re-root module, normalize layout (1–2 days, low risk)
 
-1. Root `go.mod`: `module github.com/bootc-qcow2-builder`; delete `cmd/ostree/go.mod`.
+1. Root `go.mod`: `module github.com/alebcay/naedoko`; delete `cmd/ostree/go.mod`.
 2. Move files into target tree; split `package main` into `cmd/` + `internal/`.
 3. Delete stale committed binary from index; fix `Makefile`, `.gitignore`,
    `ci.yml`, `README.md`, ~40 doc path references, `CHANGELOG.md`.
@@ -1340,7 +1340,7 @@ Original scope (kept for history):
 
 ### Phase 8 — Repository-less bootc images: pure-Go "bootc install" (5–10 days, high risk, spike-gated)
 
-Scheduled 2026-12-19. Goal: `bootc-qcow2-builder --filesystem=xfs
+Scheduled 2026-12-19. Goal: `naedoko --filesystem=xfs
 localhost/ucore:latest disk.qcow2` produces a bootable disk from an
 image that ships no OSTree repository. Repo-backed images
 (fedora-bootc) keep today's path byte-for-byte — this is a new input
@@ -1543,7 +1543,7 @@ adds 5–10 days. Phase 9 (scheduled 2026-12-19): ~1 day.
 | Windows CI rot / host-dependent tests sneak in | CONTRIBUTING rule + Windows CI job fails the PR || Composefs generation (6b) turns out hard or requires disk staging | Spike at 6b kickoff; fallback = Linux-only staging for that path, or re-scope with user |
 | Reference image is composefs-backed; our classic-OSTree test oracle is stale once 6b lands | Keep a known-good classic-OSTree reference image around; add composefs reference in Phase 6 |
 | Scope creep into `--bootable` (podman) mode | Out of scope; it stays as-is |
-| Renaming `github.com/bootc-qcow2-builder` later | Mechanical: single `go.mod` + sed |
+| Renaming `github.com/alebcay/naedoko` later | Mechanical: single `go.mod` + sed |
 | Phase 8: matchpathcon fidelity (SELinux label matcher) | ≥ 10k-path oracle against the image's own libselinux; permissive + autorelabel fallback, never silent |
 | Phase 8: memory blow-up flattening a 282-layer image (~8–11 GiB tree) | 8a spike measures before design; lazy content handles if the budget is exceeded |
 | Phase 8: runtime rejects the synthesized commit | Validate with the in-image ostree before any boot; match metadata to the BIB reference disk |

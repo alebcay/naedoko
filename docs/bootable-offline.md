@@ -7,7 +7,7 @@ contexts — writes the attributes directly into the ext4 inode tables and
 never consults the kernel's policy on the build host.
 
 ```bash
-bootc-qcow2-builder quay.io/fedora/fedora-bootc:45 out.qcow2
+naedoko quay.io/fedora/fedora-bootc:45 out.qcow2
 ```
 
 There are no mode flags — the tool has a single mode, invoked with just

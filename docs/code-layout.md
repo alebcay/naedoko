@@ -2,7 +2,7 @@
 
 How the Go code in this repository is organized and what it does.
 
-`bootc-qcow2-builder` converts bootc container images to bootable QCOW2
+`naedoko` converts bootc container images to bootable QCOW2
 disk images. It is pure Go: it parses the OSTree object store
 (bare-split-xattrs mode) directly from the image layers and writes a GPT +
 ESP + ext4 image into a qcow2 container. It runs fully unprivileged and
@@ -13,7 +13,7 @@ This document reflects the actual state of the code (2026-12-18).
 ## Module layout
 
 ```
-cmd/bootc-qcow2-builder/   main.go — thin: flags → dispatch
+cmd/naedoko/   main.go — thin: flags → dispatch
 internal/cli/              command-line parsing, dispatch, usage (single mode)
 internal/image/            resolveImage: docker-save / OCI layout resolution
 internal/backend/          backend detection (OSTree vs composefs vs repo-less)

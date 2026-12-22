@@ -9,7 +9,7 @@
 
 ## Goal
 
-Make `bootc-qcow2-builder` fully self-contained: no external shell tools,
+Make `naedoko` fully self-contained: no external shell tools,
 no root, no loop devices, no `ostree` binary, no `mkfs.ext4`.
 
 ## What is implemented

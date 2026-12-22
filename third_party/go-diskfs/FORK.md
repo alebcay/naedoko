@@ -11,11 +11,12 @@ procedure.
 ```
 go work init . ./third_party/go-diskfs   # local workspace (go.work, gitignored)
 go work edit -replace=github.com/alebcay/go-diskfs@v1.9.6-patched.1=./third_party/go-diskfs
-go build ./cmd/... ./internal/...        # our module's tests (workspace mode;
+go build ./cmd/... ./internal/...        # our module (workspace mode;
 go test ./cmd/... ./internal/...         # scoped so the fork's suite is not run)
 hack/verify-go-diskfs.sh                 # gate: vendored tree == upstream + patchset
 hack/test-go-diskfs.sh                   # vendored fork's own test suites
 hack/refresh-go-diskfs.sh                # reset vendored tree to upstream + patchset
+# caveat: after refresh, restore FORK.md (the script deletes it) and buildimg-nodocker.sh's exec bit
 ```
 
 The `use` directives make both modules workspace modules, and the pinned
