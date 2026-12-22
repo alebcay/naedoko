@@ -678,7 +678,13 @@ func buildOfflineTreeFromLayers(layers []string, configJSON, manifestJSON []byte
 				return nil, nil, err
 			}
 		}
-		ref, err := escapeForRef("registry:" + canonicalRef)
+		// The image ref must match what bootc derives from the
+		// deployment origin: an ostree-unverified-registry origin with
+		// a bare name parses with the docker transport as the default,
+		// so the ImageReference display — and the ref bootc resolves —
+		// is docker://<ref>. Verified live: bootc switch resolves
+		// exactly this ref when it prunes the deposed image's layers.
+		ref, err := escapeForRef("docker://" + canonicalRef)
 		if err != nil {
 			return nil, nil, err
 		}

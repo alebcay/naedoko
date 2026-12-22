@@ -21,10 +21,13 @@ labels, the machine-id kernel argument — survives. See
 - The tool writes the container-store refs bootc resolves: the base
   layer blob ref (`ostree/container/blob/sha256_3A_<digest>`) points
   at the container commit, the image ref
-  (`ostree/container/image/registry_3A_<escaped ref>`) at the merge
-  commit. Without the blob ref bootc failed with "Missing base image
-  ref ostree/container/blob/…". The image ref now uses the registry
-  form the origin names, on both backends.
+  (`ostree/container/image/docker_3A__2F__2F_<escaped ref>`) at the
+  merge commit, on both backends. Without the blob ref bootc failed
+  with "Missing base image ref ostree/container/blob/…"; the image ref
+  is the form bootc derives from the origin (an
+  ostree-unverified-registry origin parses with the docker transport,
+  so the display — and the ref — is docker://<ref>), and
+  `bootc switch` resolves it when it prunes the deposed image.
 - The system repository config gains `[sysroot] bootloader=none
   bootprefix=true`. `bootloader=none` stops a raw
   `ostree admin deploy` from running grub2-mkconfig on a composefs

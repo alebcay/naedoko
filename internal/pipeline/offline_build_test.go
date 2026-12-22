@@ -798,7 +798,7 @@ func TestRepoBackedMergeCommitMetadata(t *testing.T) {
 		t.Fatalf("unexpected origin file: %q", origin)
 	}
 	imageName := strings.TrimSpace(rest)
-	imageRef, err2 := escapeForRef("registry:" + imageName)
+	imageRef, err2 := escapeForRef("docker://" + imageName)
 	if err2 != nil {
 		t.Fatal(err2)
 	}
