@@ -1,6 +1,7 @@
 package ext4
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -515,8 +516,12 @@ func Create(b backend.Storage, size, start, sectorsize int64, p *Params) (*FileS
 	}
 
 	// generate hash seed
-	hashSeed, _ := uuid.NewRandom()
-	hashSeedBytes := hashSeed[:]
+	// The seed is derived deterministically from the filesystem UUID:
+	// the first 16 bytes of SHA-256 over the UUID bytes. Identical
+	// inputs therefore produce identical images, while different
+	// UUIDs still produce different seeds.
+	seedSum := sha256.Sum256(fsuuid[:])
+	hashSeedBytes := seedSum[:16]
 	htreeSeed := make([]uint32, 0, 4)
 	htreeSeed = append(htreeSeed,
 		binary.LittleEndian.Uint32(hashSeedBytes[:4]),
@@ -624,7 +629,11 @@ func Create(b backend.Storage, size, start, sectorsize int64, p *Params) (*FileS
 	freeBlocks -= int64(len(backupSuperblocks))
 
 	// create the superblock - MUST ADD IN OPTIONS
-	now, epoch := time.Now(), time.Unix(0, 0)
+	// The superblock's wall-clock times (s_mtime, s_wtime,
+	// s_mkfs_time, s_lastcheck) are epoch zero, like the inode
+	// times: the writer must be deterministic, so identical inputs
+	// produce identical bytes.
+	epoch := time.Unix(0, 0)
 	sb := superblock{
 		inodeCount:                   inodeCount,
 		blockCount:                   uint64(numblocks),
@@ -637,14 +646,14 @@ func Create(b backend.Storage, size, start, sectorsize int64, p *Params) (*FileS
 		blocksPerGroup:               blocksPerGroup,
 		clustersPerGroup:             clustersPerGroup,
 		inodesPerGroup:               uint32(inodesPerGroup),
-		mountTime:                    now,
-		writeTime:                    now,
+		mountTime:                    epoch,
+		writeTime:                    epoch,
 		mountCount:                   0,
 		mountsToFsck:                 100, // seems like a reasonable starting point
 		filesystemState:              fsStateCleanlyUnmounted,
 		errorBehaviour:               errorsContinue,
 		minorRevision:                0,
-		lastCheck:                    now,
+		lastCheck:                    epoch,
 		checkInterval:                0,
 		creatorOS:                    osLinux,
 		revisionLevel:                1,
@@ -670,7 +679,7 @@ func Create(b backend.Storage, size, start, sectorsize int64, p *Params) (*FileS
 		groupDescriptorSize:          gdSize,
 		defaultMountOptions:          *mountOptions,
 		firstMetablockGroup:          firstMetaBG,
-		mkfsTime:                     now,
+		mkfsTime:                     epoch,
 		journalBackup:                nil,
 		// 64-bit mode features
 		inodeMinBytes:                minInodeExtraSize,
