@@ -3,3 +3,7 @@
 *.qcow2
 *.raw
 /output/
+
+# Local Go workspace (created by `go work init . ./third_party/go-diskfs`; see FORK.md)
+go.work
+go.work.sum
