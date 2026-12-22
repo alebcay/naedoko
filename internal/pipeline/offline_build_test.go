@@ -264,9 +264,14 @@ func TestOfflineBuildSyntheticImage(t *testing.T) {
 	// content-object writes for bare repos without an experimental
 	// environment variable, so bootc switch/upgrade fails on
 	// bare-split-xattrs system repositories (the container-embedded
-	// format).
+	// format). The sysroot section must set bootloader=none, so a raw
+	// ostree admin deploy does not run grub2-mkconfig on a composefs
+	// root, which it cannot probe and which aborts the deploy.
 	if !bytes.Contains(config, []byte("mode=bare")) || bytes.Contains(config, []byte("bare-split-xattrs")) {
 		t.Errorf("repo config = %q, want mode=bare", config)
+	}
+	if !bytes.Contains(config, []byte("[sysroot]\nbootloader=none")) {
+		t.Errorf("repo config = %q, want the [sysroot] bootloader=none section", config)
 	}
 
 	// The origin file records the source image reference, in the

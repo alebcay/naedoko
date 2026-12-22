@@ -696,8 +696,12 @@ func rootPartitionSectors(diskGiB int64) uint64 {
 // content-object writes for bare repositories without an experimental
 // environment variable. A system repository in bare-split-xattrs mode
 // therefore breaks bootc switch and bootc upgrade. The .file objects are
-// identical in both modes; only this config differs.
-const bareRepoConfig = "[core]\nrepo_version=1\nmode=bare\n"
+// identical in both modes; only this config differs. The bootloader key
+// stops libostree from running grub2-mkconfig on a composefs root (it
+// cannot probe one and aborts the deploy mid-way); bootc never runs it,
+// and the boot configuration is written by this tool and by the BLS
+// entries that libostree stages.
+const bareRepoConfig = "[core]\nrepo_version=1\nmode=bare\n\n[sysroot]\nbootloader=none\n"
 
 // stageRepositoryFromLayers streams every layer and emits the
 // sysroot/ostree/repo subtree into the tree, preserving modes and
