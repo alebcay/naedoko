@@ -19,7 +19,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 
 	"github.com/alebcay/naedoko/internal/stage"
 )
@@ -395,8 +394,8 @@ func SynthesizeRepo(tree *stage.Tree, opts SynthOptions) (*SynthRepo, error) {
 // this only matters on the development hosts. Regular files are
 // chmod'ed explicitly and are unaffected.
 func (r *SynthRepo) WriteRepo(dir string) error {
-	oldUmask := syscall.Umask(0)
-	defer syscall.Umask(oldUmask)
+	oldUmask := clearUmask()
+	defer restoreUmask(oldUmask)
 	for _, d := range []string{
 		filepath.Join(dir, "refs", "heads"),
 		filepath.Join(dir, "refs", "remotes"),
