@@ -101,9 +101,9 @@ or `/etc/`. The prefix picks the destination:
   the booted system never reads the deployment copy. The build then
   refuses an `/etc` stanza; put the file under `/var/` instead.
 
-The path must be safe and normalized: no `..`, no empty segments, no
-NUL byte, and each segment at most 255 bytes. Missing parent
-directories are created with mode 0755, owner 0:0.
+The path must be safe and normalized: no `..`, no empty segments, and
+each segment at most 255 bytes. Missing parent directories are created
+with mode 0755, owner 0:0.
 
 `/var/lib/dbus/machine-id` is reserved for the `machine_id` field. A
 stanza that names it fails the load.
@@ -138,6 +138,8 @@ The resolution order:
    directory.
 3. Else the defaults: `etc_t` under `/etc`, `var_t` under `/var`. The
    build warns when it must use a default on an SELinux-enabled image.
+   The warning also fires when a blanket answer supplied the type: the
+   label of `/etc` or `/var` itself, or a catch-all rule of the policy.
 
 One exception belongs to the machine-id primitive: `/var/lib/dbus` and
 everything below it take `system_dbusd_var_lib_t` when neither the
