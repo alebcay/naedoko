@@ -10,6 +10,7 @@ repository root:
 go build -o naedoko ./cmd/naedoko
 ```
 
-There is no longer a `bin/naedoko` script. This README exists
+A `bin/naedoko` script never existed. The shell script was
+`bin/bootc-qcow2-builder`. This README exists
 only to explain the deprecated layout; it will be removed once the
 shell-era tests are fully retired.
