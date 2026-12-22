@@ -159,7 +159,7 @@ func RunOfflineBootableFS(imageRef, outputPath string, diskGiB int64, filesystem
 	files := treeToFileEntries(tree)
 	switch filesystem {
 	case "xfs":
-		_, err = disk.WriteXFSImage(rootImage, files, int64(rootSectors)*512, rootfsUUID, tree.HardlinkGroups())
+		err = disk.WriteXFSImage(rootImage, files, int64(rootSectors)*512, rootfsUUID, tree.HardlinkGroups())
 	default:
 		_, err = disk.FileEXT4Image(rootImage, files, int64(rootSectors)*512, rootfsUUID, tree.HardlinkGroups())
 	}

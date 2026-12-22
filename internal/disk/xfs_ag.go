@@ -74,11 +74,8 @@ func decodeXFSAGF(b []byte) (*xfsAGF, error) {
 	if u32be(b, 0) != xfsAGFmagic {
 		return nil, fmt.Errorf("not an agf (magic %#08x)", u32be(b, 0))
 	}
-	stored := u32le(b, 0xd8)
-	zeroed := append([]byte(nil), b...)
-	zeroed[0xd8], zeroed[0xd9], zeroed[0xda], zeroed[0xdb] = 0, 0, 0, 0
-	if got := crc32c(zeroed); got != stored {
-		return nil, fmt.Errorf("agf crc mismatch: stored %#010x computed %#010x", stored, got)
+	if err := verifyCRC(b, 0xd8, "agf"); err != nil {
+		return nil, err
 	}
 	a := &xfsAGF{}
 	a.Magicnum = u32be(b, 0)
@@ -103,7 +100,7 @@ func decodeXFSAGF(b []byte) (*xfsAGF, error) {
 	a.RefCountRoot = u32be(b, 0x58)
 	a.RefCountLevel = u32be(b, 0x5c)
 	a.LSN = u64be(b, 0xd0)
-	a.CRC = stored
+	a.CRC = u32le(b, 0xd8)
 	return a, nil
 }
 
@@ -163,11 +160,8 @@ func decodeXFSAGI(b []byte) (*xfsAGI, error) {
 	if u32be(b, 0) != xfsAGImagic {
 		return nil, fmt.Errorf("not an agi (magic %#08x)", u32be(b, 0))
 	}
-	stored := u32le(b, 0x138)
-	zeroed := append([]byte(nil), b...)
-	zeroed[0x138], zeroed[0x139], zeroed[0x13a], zeroed[0x13b] = 0, 0, 0, 0
-	if got := crc32c(zeroed); got != stored {
-		return nil, fmt.Errorf("agi crc mismatch: stored %#010x computed %#010x", stored, got)
+	if err := verifyCRC(b, 0x138, "agi"); err != nil {
+		return nil, err
 	}
 	a := &xfsAGI{}
 	a.Magicnum = u32be(b, 0)
@@ -184,7 +178,7 @@ func decodeXFSAGI(b []byte) (*xfsAGI, error) {
 		a.Unlinked[i] = u32be(b, 0x28+i*4)
 	}
 	copy(a.UUID[:], b[0x128:0x138])
-	a.CRC = stored
+	a.CRC = u32le(b, 0x138)
 	a.Lsn = u64be(b, 0x140)
 	a.FreeRoot = u32be(b, 0x148)
 	a.FreeLevel = u32be(b, 0x14c)
@@ -225,18 +219,15 @@ func decodeXFSAGFL(b []byte) (*xfsAGFL, error) {
 	if u32be(b, 0) != xfsAGFLmagic {
 		return nil, fmt.Errorf("not an agfl (magic %#08x)", u32be(b, 0))
 	}
-	stored := u32le(b, 0x20)
-	zeroed := append([]byte(nil), b...)
-	zeroed[0x20], zeroed[0x21], zeroed[0x22], zeroed[0x23] = 0, 0, 0, 0
-	if got := crc32c(zeroed); got != stored {
-		return nil, fmt.Errorf("agfl crc mismatch: stored %#010x computed %#010x", stored, got)
+	if err := verifyCRC(b, 0x20, "agfl"); err != nil {
+		return nil, err
 	}
 	a := &xfsAGFL{}
 	a.Magicnum = u32be(b, 0)
 	a.Seqno = u32be(b, 4)
 	copy(a.UUID[:], b[0x08:0x18])
 	a.LSN = u64be(b, 0x18)
-	a.CRC = stored
+	a.CRC = u32le(b, 0x20)
 	for i := range a.Blocks {
 		a.Blocks[i] = u32be(b, 0x24+i*4)
 	}
@@ -287,26 +278,15 @@ func encodeBtreeBlockV5(h xfsBtreeBlockV5, nrecs int, recWrite func(dst []byte))
 // (4096-56)/(4+4) = 505.
 func encodeInodeBtreeRoot(h xfsBtreeBlockV5, keys, ptrs []uint32) []byte {
 	const maxrecs = (xfsBlockSize - xfsBtreeV5HeaderLen) / 8
-	b := make([]byte, xfsBlockSize)
-	putBE32(b, 0x00, h.Magic)
-	putBE16(b, 0x04, h.Level)
-	putBE16(b, 0x06, uint16(len(keys)))
-	putBE32(b, 0x08, h.Leftsib)
-	putBE32(b, 0x0c, h.Rightsib)
-	putBE64(b, 0x10, h.Block)
-	putBE64(b, 0x18, h.LSN)
-	copy(b[0x20:0x30], h.UUID[:])
-	putBE32(b, 0x30, h.Owner)
-	base := xfsBtreeV5HeaderLen
-	for i, k := range keys {
-		putBE32(b, base+i*4, k)
-	}
-	ptrBase := base + maxrecs*4
-	for i, p := range ptrs {
-		putBE32(b, ptrBase+i*4, p)
-	}
-	putLE32(b, 0x34, crc32c(b))
-	return b
+	return encodeBtreeBlockV5(h, len(keys), func(dst []byte) {
+		for i, k := range keys {
+			putBE32(dst, i*4, k)
+		}
+		ptrBase := maxrecs * 4
+		for i, p := range ptrs {
+			putBE32(dst, ptrBase+i*4, p)
+		}
+	})
 }
 
 func decodeBtreeBlockV5(b []byte) (xfsBtreeBlockV5, []byte, error) {
@@ -314,13 +294,8 @@ func decodeBtreeBlockV5(b []byte) (xfsBtreeBlockV5, []byte, error) {
 	if len(b) < xfsBlockSize {
 		return h, nil, fmt.Errorf("btree block truncated: %d bytes", len(b))
 	}
-	stored := u32le(b, 0x34)
-	zeroed := append([]byte(nil), b...)
-	for i := 0; i < 4; i++ {
-		zeroed[0x34+i] = 0
-	}
-	if got := crc32c(zeroed); got != stored {
-		return h, nil, fmt.Errorf("btree block crc mismatch: stored %#010x computed %#010x", stored, got)
+	if err := verifyCRC(b, 0x34, "btree block"); err != nil {
+		return h, nil, err
 	}
 	h.Magic = u32be(b, 0x00)
 	h.Level = u16be(b, 0x04)
@@ -331,6 +306,6 @@ func decodeBtreeBlockV5(b []byte) (xfsBtreeBlockV5, []byte, error) {
 	h.LSN = u64be(b, 0x18)
 	copy(h.UUID[:], b[0x20:0x30])
 	h.Owner = u32be(b, 0x30)
-	h.CRC = stored
+	h.CRC = u32le(b, 0x34)
 	return h, b[xfsBtreeV5HeaderLen:], nil
 }

@@ -315,9 +315,8 @@ func decodeXFSIno(buf []byte) (*xfsInode, error) {
 	if u16be(buf, 0) != xfsDinodeMagic {
 		return nil, fmt.Errorf("not an inode (magic %#06x)", u16be(buf, 0))
 	}
-	stored := u32le(buf, 0x64)
-	if got := crc32c(zeroInodeCRC(buf)); got != stored {
-		return nil, fmt.Errorf("inode crc mismatch: stored %#010x computed %#010x", stored, got)
+	if err := verifyCRC(buf, 0x64, "inode"); err != nil {
+		return nil, err
 	}
 	n := &xfsInode{}
 	n.mode = u16be(buf, 0x02)

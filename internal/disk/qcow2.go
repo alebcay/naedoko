@@ -142,15 +142,6 @@ func (w *QCOW2Writer) totalClusters() uint64 {
 	return w.totalSize / w.clusterSize
 }
 
-// WriteQCOW2 writes a qcow2 container to w with the given backing image.
-// The backing image is truncated/padded to exactly virtualSize bytes.
-func WriteQCOW2(w io.WriterAt, virtualSize int64, backing []byte, clusterBits uint32) error {
-	if backing == nil {
-		return fmt.Errorf("backing data must not be nil")
-	}
-	return ConvertRawToQCOW2(w, bytes.NewReader(backing), virtualSize, clusterBits)
-}
-
 // ConvertRawToQCOW2 writes a qcow2 container to dst by copying virtualSize
 // bytes from src (a random-access reader). Data clusters that contain only
 // zeros are not allocated, so the output file only carries non-zero content.
@@ -170,17 +161,26 @@ func ConvertRawToQCOW2(dst io.WriterAt, src io.ReaderAt, virtualSize int64, clus
 	allocated := make([]bool, wrapper.clusters)
 	buf := make([]byte, wrapper.clusterSize)
 	zero := make([]byte, wrapper.clusterSize)
-	for i := uint64(0); i < wrapper.clusters; i++ {
+	// readCluster reads backing cluster i into buf, clamped to the end
+	// of the virtual size, and returns how many bytes it holds.
+	readCluster := func(i uint64) (int64, error) {
 		remaining := virtualSize - int64(i*wrapper.clusterSize)
-		if remaining <= 0 {
-			break
-		}
 		want := int64(wrapper.clusterSize)
 		if remaining < want {
 			want = remaining
 		}
 		if _, err := src.ReadAt(buf[:want], int64(i)*int64(wrapper.clusterSize)); err != nil {
-			return fmt.Errorf("read backing cluster %d: %w", i, err)
+			return 0, fmt.Errorf("read backing cluster %d: %w", i, err)
+		}
+		return want, nil
+	}
+	for i := uint64(0); i < wrapper.clusters; i++ {
+		if virtualSize-int64(i*wrapper.clusterSize) <= 0 {
+			break
+		}
+		want, err := readCluster(i)
+		if err != nil {
+			return err
 		}
 		clear(buf[want:])
 		allocated[i] = !bytes.Equal(buf, zero)
@@ -275,13 +275,9 @@ func ConvertRawToQCOW2(dst io.WriterAt, src io.ReaderAt, virtualSize int64, clus
 		if !allocated[i] {
 			continue
 		}
-		remaining := virtualSize - int64(i*wrapper.clusterSize)
-		want := int64(wrapper.clusterSize)
-		if remaining < want {
-			want = remaining
-		}
-		if _, err := src.ReadAt(buf[:want], int64(i)*int64(wrapper.clusterSize)); err != nil {
-			return fmt.Errorf("read backing cluster %d: %w", i, err)
+		want, err := readCluster(i)
+		if err != nil {
+			return err
 		}
 		if _, err := dst.WriteAt(buf[:want], int64(wrapper.dataOffset+i*wrapper.clusterSize)); err != nil {
 			return fmt.Errorf("write data cluster %d: %w", i, err)

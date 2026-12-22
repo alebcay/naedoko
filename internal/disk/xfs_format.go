@@ -25,6 +25,19 @@ func init() {
 	}
 }
 
+// verifyCRC checks the v5 CRC of an xfs block: the stored crc32c at
+// off, computed over the block with those four bytes zeroed. what
+// names the block in the error.
+func verifyCRC(b []byte, off int, what string) error {
+	stored := u32le(b, off)
+	zeroed := append([]byte(nil), b...)
+	zeroed[off], zeroed[off+1], zeroed[off+2], zeroed[off+3] = 0, 0, 0, 0
+	if got := crc32c(zeroed); got != stored {
+		return fmt.Errorf("%s crc mismatch: stored %#010x computed %#010x", what, stored, got)
+	}
+	return nil
+}
+
 func crc32c(data []byte) uint32 {
 	crc := uint32(0xFFFFFFFF)
 	for _, b := range data {
@@ -240,11 +253,8 @@ func decodeXFSSuperBlock(b []byte) (*xfsSuperBlock, error) {
 	if u32be(b, 0x00) != xfsSBMagic {
 		return nil, fmt.Errorf("not an xfs superblock (magic %#010x)", u32be(b, 0x00))
 	}
-	stored := u32le(b, 0xe0)
-	zeroed := append([]byte(nil), b...)
-	zeroed[0xe0], zeroed[0xe1], zeroed[0xe2], zeroed[0xe3] = 0, 0, 0, 0
-	if got := crc32c(zeroed); got != stored {
-		return nil, fmt.Errorf("superblock crc mismatch: stored %#010x computed %#010x", stored, got)
+	if err := verifyCRC(b, 0xe0, "superblock"); err != nil {
+		return nil, err
 	}
 	sb := &xfsSuperBlock{}
 	sb.Magicnum = u32be(b, 0x00)
@@ -297,7 +307,7 @@ func decodeXFSSuperBlock(b []byte) (*xfsSuperBlock, error) {
 	sb.FeaturesROCompat = u32be(b, 0xd4)
 	sb.FeaturesIncompat = u32be(b, 0xd8)
 	sb.FeaturesLogIncompat = u32be(b, 0xdc)
-	sb.CRC = stored
+	sb.CRC = u32le(b, 0xe0)
 	sb.SpinoAlign = u32be(b, 0xe4)
 	sb.Pquotino = u64be(b, 0xe8)
 	sb.LSN = u64be(b, 0xf0)

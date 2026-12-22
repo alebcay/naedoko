@@ -41,7 +41,7 @@ func xfsBasicFiles() map[string]*FileEntry {
 func buildXFS(t *testing.T, files map[string]*FileEntry, size int64, hardlinks [][]string) []byte {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "root.img")
-	if _, err := WriteXFSImage(path, files, size, xfsTestUUID, hardlinks); err != nil {
+	if err := WriteXFSImage(path, files, size, xfsTestUUID, hardlinks); err != nil {
 		t.Fatalf("WriteXFSImage: %v", err)
 	}
 	data, err := os.ReadFile(path)
@@ -389,19 +389,19 @@ func TestXFSImageEmptyDir(t *testing.T) {
 func TestXFSImageHardlinkValidation(t *testing.T) {
 	files := xfsBasicFiles()
 	// A hardlink group mixing files and a directory is rejected.
-	if _, err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), files, 64*1024*1024,
+	if err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), files, 64*1024*1024,
 		xfsTestUUID, [][]string{{"/etc", "/hardlink-a"}}); err == nil {
 		t.Error("hardlink group mixing dir and file accepted; want error")
 	}
 	// A group with an unknown member is rejected.
-	if _, err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), files, 64*1024*1024,
+	if err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), files, 64*1024*1024,
 		xfsTestUUID, [][]string{{"/hardlink-a", "/no-such-file"}}); err == nil {
 		t.Error("hardlink group with unknown member accepted; want error")
 	}
 }
 
 func TestXFSImageSizeFloor(t *testing.T) {
-	if _, err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), xfsBasicFiles(), 1*1024*1024,
+	if err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), xfsBasicFiles(), 1*1024*1024,
 		xfsTestUUID, nil); err == nil {
 		t.Error("1 MiB image accepted; want a floor error")
 	}
@@ -520,7 +520,7 @@ func TestXFSImageXattrForkTooBigFailsCleanly(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), base(tc.xattrs), 64*1024*1024, xfsTestUUID, nil)
+			err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), base(tc.xattrs), 64*1024*1024, xfsTestUUID, nil)
 			if err == nil {
 				t.Fatal("build succeeded; want a clear error")
 			}
@@ -542,7 +542,7 @@ func TestXFSImageRejectsOverlongNames(t *testing.T) {
 			"/d":                                 {IsDir: true, Mode: 0o755, UID: 0, GID: 0},
 			"/d/" + strings.Repeat("x", nameLen): {Data: []byte("x"), Mode: 0o644, UID: 0, GID: 0},
 		}
-		_, err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), files, 64*1024*1024, xfsTestUUID, nil)
+		err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), files, 64*1024*1024, xfsTestUUID, nil)
 		if err == nil {
 			t.Errorf("name of %d bytes accepted; want rejection (NAME_MAX is 255)", nameLen)
 			continue
@@ -628,7 +628,7 @@ func TestXFSImageHugeDirectoryFallsBackToNode(t *testing.T) {
 // wrapped and emitted a garbage sb_logstart without failing.
 func TestXFSImageTooSmallForInternalLog(t *testing.T) {
 	for _, size := range []int64{1 * 1024 * 1024, 4 * 1024 * 1024} {
-		_, err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), xfsBasicFiles(), size, xfsTestUUID, nil)
+		err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), xfsBasicFiles(), size, xfsTestUUID, nil)
 		if err == nil {
 			t.Errorf("size %d accepted; want a clear geometry error", size)
 			continue
@@ -718,7 +718,7 @@ func TestXFSImageRejectsChunkLogOverlap(t *testing.T) {
 	files := map[string]*FileEntry{
 		"/": {IsDir: true, Mode: 0o755, UID: 0, GID: 0},
 	}
-	_, err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), files, 1044*4096, xfsTestUUID, nil)
+	err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), files, 1044*4096, xfsTestUUID, nil)
 	if err == nil {
 		t.Fatal("1044-block geometry accepted; want a clear geometry error")
 	}
@@ -774,7 +774,7 @@ func TestXFSImageRejectsSystemXattrs(t *testing.T) {
 		"/f": {Data: []byte("x"), Mode: 0o644, UID: 0, GID: 0,
 			Xattrs: map[string][]byte{"system.posix_acl_access": {1, 2, 3}}},
 	}
-	_, err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), files, 64*1024*1024, xfsTestUUID, nil)
+	err := WriteXFSImage(filepath.Join(t.TempDir(), "root.img"), files, 64*1024*1024, xfsTestUUID, nil)
 	if err == nil {
 		t.Fatal("system.* xattr accepted; want fail-loud rejection")
 	}

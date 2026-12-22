@@ -83,8 +83,7 @@ func FileEXT4Image(path string, files map[string]*FileEntry, size int64, uuidStr
 	// children); then everything else in the same order.
 	xattrCount := 0
 	writeDir := func(p string, e *FileEntry) error {
-		parent := strings.TrimPrefix(p, "/")
-		fsPath := normalizeDiskFSPath(parent)
+		fsPath := normalizeDiskFSPath(p)
 		if fsPath == "" {
 			return nil // root already exists
 		}

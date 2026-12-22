@@ -6,11 +6,6 @@ import (
 	"sort"
 )
 
-// xfsCounters carries small bookkeeping across the layout.
-type xfsCounters struct {
-	xattrs int
-}
-
 // xfsAllocator hands out filesystem blocks from the single allocation
 // group by a bump cursor. In one AG the agbno equals the fsb.
 // Reserved regions (AG metadata, inode chunks and the internal log)
@@ -137,9 +132,10 @@ func (p *xfsPlan) dirEntryLists(e *xfsPlanEntry) (sfEntries, fullEntries []xfsDi
 	}
 	for _, c := range p.children[e.rel] {
 		rel := c.rel
-		base := rel[len(parentOfRel(rel)):]
-		if len(parentOfRel(rel)) > 0 {
-			base = rel[len(parentOfRel(rel))+1:]
+		par := parentOfRel(rel)
+		base := rel[len(par):]
+		if par != "" {
+			base = base[1:]
 		}
 		sf := xfsDirEntry{Name: base, Ino: c.ino, Ftype: ft(c)}
 		sfEntries = append(sfEntries, sf)
@@ -150,6 +146,17 @@ func (p *xfsPlan) dirEntryLists(e *xfsPlanEntry) (sfEntries, fullEntries []xfsDi
 	)
 	fullEntries = append(fullEntries, sfEntries...)
 	return sfEntries, fullEntries
+}
+
+// distinctInodes returns the set of inode numbers the plan uses,
+// including the two reserved metadata inodes 129 and 130 (rbmino and
+// rsumino, which carry no blocks).
+func (p *xfsPlan) distinctInodes() map[uint64]bool {
+	distinct := map[uint64]bool{129: true, 130: true}
+	for _, e := range p.entries {
+		distinct[e.ino] = true
+	}
+	return distinct
 }
 
 // dirNlink computes 2 + number of child directories.
@@ -186,7 +193,7 @@ func dataForkBytes(xattrs map[string][]byte) (int, error) {
 
 // layout computes formats, allocates blocks and fills in per-entry
 // extent data.
-func (p *xfsPlan) layout(dblocks, agblocks uint64, uuid [16]byte, cnt *xfsCounters) error {
+func (p *xfsPlan) layout(dblocks, agblocks uint64, uuid [16]byte) error {
 	p.assignParentLinks()
 
 	// Capacity check: all inodes live in AG 0.
@@ -256,7 +263,7 @@ func (p *xfsPlan) layout(dblocks, agblocks uint64, uuid [16]byte, cnt *xfsCounte
 			e.fileSize = uint64(len(e.linkTarget))
 			e.nblocks = 0
 		case e.isDir:
-			if err := p.layoutDir(e, a, uuid, cnt); err != nil {
+			if err := p.layoutDir(e, a, uuid); err != nil {
 				return err
 			}
 		}
@@ -285,7 +292,7 @@ func (e *xfsPlanEntry) extentsBlocks() uint64 {
 }
 
 // layoutDir computes a directory's format and allocates its blocks.
-func (p *xfsPlan) layoutDir(e *xfsPlanEntry, a *xfsAllocator, uuid [16]byte, cnt *xfsCounters) error {
+func (p *xfsPlan) layoutDir(e *xfsPlanEntry, a *xfsAllocator, uuid [16]byte) error {
 	parentIno := e.ino
 	if e.parent != nil {
 		parentIno = e.parent.ino

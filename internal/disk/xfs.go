@@ -20,6 +20,7 @@ package disk
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -31,15 +32,13 @@ import (
 // symlinks are written parents-first. hardlinks lists groups of paths
 // sharing a single inode; every member after the first aliases the
 // representative's inode. The file at path must not exist.
-//
-// Returns the number of extended attributes written.
-func WriteXFSImage(path string, files map[string]*FileEntry, size int64, uuidStr string, hardlinks [][]string) (int, error) {
+func WriteXFSImage(path string, files map[string]*FileEntry, size int64, uuidStr string, hardlinks [][]string) error {
 	if size <= 0 {
-		return 0, fmt.Errorf("size must be positive")
+		return fmt.Errorf("size must be positive")
 	}
 	fsuuid, err := uuid.Parse(uuidStr)
 	if err != nil {
-		return 0, fmt.Errorf("parse uuid %q: %w", uuidStr, err)
+		return fmt.Errorf("parse uuid %q: %w", uuidStr, err)
 	}
 	dblocks := uint64(size) / xfsBlockSize
 	// Single allocation group: agblocks equals dblocks, so every
@@ -52,22 +51,17 @@ func WriteXFSImage(path string, files map[string]*FileEntry, size int64, uuidStr
 	// offset arithmetic past the filesystem end, which used to
 	// produce a silently unmountable image.
 	if err := xfsCheckLogGeometry(dblocks); err != nil {
-		return 0, err
+		return err
 	}
 
 	plan, err := planXFSTree(files, hardlinks)
 	if err != nil {
-		return 0, err
+		return err
 	}
-
-	cnt := &xfsCounters{}
-	if err := plan.layout(dblocks, agblocks, fsuuid, cnt); err != nil {
-		return 0, err
+	if err := plan.layout(dblocks, agblocks, fsuuid); err != nil {
+		return err
 	}
-	if err := writeXFSImage(path, plan, fsuuid, dblocks, agblocks, cnt); err != nil {
-		return 0, err
-	}
-	return cnt.xattrs, nil
+	return writeXFSImage(path, plan, fsuuid, dblocks, agblocks)
 }
 
 // xfsPlanEntry is the emission plan for one filesystem node.
@@ -158,7 +152,8 @@ func planXFSTree(files map[string]*FileEntry, hardlinks [][]string) (*xfsPlan, e
 		if e.rel == "" {
 			continue // the root is not a child of itself
 		}
-		p.children[parentOfRel(e.rel)] = append(p.children[parentOfRel(e.rel)], e)
+		par := parentOfRel(e.rel)
+		p.children[par] = append(p.children[par], e)
 	}
 	for k := range p.children {
 		kids := p.children[k]
@@ -271,15 +266,12 @@ func (p *xfsPlan) assignInodes() {
 	// Compact inode numbers: remove gaps so every allocated inode slot
 	// in every chunk is used; XFS requires allocated chunks to be fully
 	// populated by valid inodes.
-	used := map[uint64]bool{129: true, 130: true}
-	for _, e := range p.entries {
-		used[e.ino] = true
-	}
+	used := p.distinctInodes()
 	sorted := make([]uint64, 0, len(used))
 	for ino := range used {
 		sorted = append(sorted, ino)
 	}
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	slices.Sort(sorted)
 	mapping := make(map[uint64]uint64, len(used))
 	nextIno := uint64(128)
 	for _, ino := range sorted {

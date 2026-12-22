@@ -66,7 +66,7 @@ func buildSuperBlock(uuid [16]byte, dblocks, agblocks uint64, icount, ifree, fdb
 	return sb.encode(), nil
 }
 
-func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks uint64, cnt *xfsCounters) error {
+func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks uint64) error {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return fmt.Errorf("create image %s: %w", path, err)
@@ -98,10 +98,7 @@ func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks 
 	}
 
 	// Distinct inodes (hardlink aliases share) plus rbmino/rsumino.
-	distinct := map[uint64]bool{129: true, 130: true}
-	for _, e := range plan.entries {
-		distinct[e.ino] = true
-	}
+	distinct := plan.distinctInodes()
 	usedInodes := uint64(len(distinct))
 	chunksNeeded := plan.chunksNeeded
 	icount := chunksNeeded * xfsInodesPerChunk
@@ -156,6 +153,8 @@ func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks 
 		for slot := uint64(0); slot < xfsInodesPerChunk; slot++ {
 			ino := uint64(128) + c*xfsInodesPerChunk + slot
 			e := inos[ino]
+			absOff := int64(chunkAgbno+slot/xfsInodesPerBlock) * xfsBlockSize
+			inodeOff := absOff + int64(slot%xfsInodesPerBlock)*xfsInodeSize
 			if e == nil {
 				// Free slot in an allocated chunk: XFS requires every
 				// slot to be a valid inode (magic, version, next_unlinked).
@@ -164,9 +163,6 @@ func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks 
 				if err != nil {
 					return fmt.Errorf("encode free inode %d: %w", ino, err)
 				}
-				chunkAgbno := uint64(16) + c*8
-				absOff := int64(chunkAgbno+slot/xfsInodesPerBlock) * xfsBlockSize
-				inodeOff := absOff + int64(slot%xfsInodesPerBlock)*xfsInodeSize
 				if _, err := f.WriteAt(inodeBytes, inodeOff); err != nil {
 					return fmt.Errorf("write free inode %d: %w", ino, err)
 				}
@@ -175,7 +171,7 @@ func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks 
 			mode := stModeForEntry(e)
 			n := &xfsInode{
 				path: e.rel, ino: ino, mode: mode,
-				nlink: nlinkOf(e), uid: clampUid(e.uid), gid: clampGid(e.gid),
+				nlink: nlinkOf(e), uid: clampID(e.uid), gid: clampID(e.gid),
 				isDir: e.isDir, isSymlink: e.isSy, linkTarget: e.linkTarget,
 				extents: e.extents, format: e.format,
 				fileSize: e.fileSize, nblocks: e.nblocks,
@@ -186,8 +182,6 @@ func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks 
 				return fmt.Errorf("file %q: %w", "/"+e.rel, err)
 			}
 			n.attrs = attrs
-			absOff := int64(chunkAgbno+slot/xfsInodesPerBlock) * xfsBlockSize
-			inodeOff := absOff + int64(slot%xfsInodesPerBlock)*xfsInodeSize
 			inodeBytes, err := encodeXFSIno(n, uuid)
 			if err != nil {
 				return fmt.Errorf("encode inode %d: %w", ino, err)
@@ -249,16 +243,20 @@ func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks 
 	}
 
 	// BNOBT (agbno 1) and CNTBT (agbno 2), single leaf blocks.
+	// The on-disk record for both alloc btrees is
+	// {ar_startblock, ar_blockcount}; only the key order inside the
+	// cntbt leaf (by length) differs.
+	writeAllocRecs := func(dst []byte, recs [][2]uint64) {
+		for i, r := range recs {
+			putBE32(dst, i*8, uint32(r[0]))
+			putBE32(dst, i*8+4, uint32(r[1]-r[0]))
+		}
+	}
 	bno := encodeBtreeBlockV5(xfsBtreeBlockV5{
 		Magic: xfsABTBMagic, Level: 0, Numrecs: uint16(len(freeExtents)),
 		Leftsib: xfsNullAgBlock, Rightsib: xfsNullAgBlock,
 		Block: 1 * 8, Owner: 0, UUID: uuid,
-	}, len(freeExtents), func(dst []byte) {
-		for i, r := range freeExtents {
-			putBE32(dst, i*8, uint32(r[0]))
-			putBE32(dst, i*8+4, uint32(r[1]-r[0]))
-		}
-	})
+	}, len(freeExtents), func(dst []byte) { writeAllocRecs(dst, freeExtents) })
 	cntRecs := append([][2]uint64(nil), freeExtents...)
 	sort.Slice(cntRecs, func(i, j int) bool {
 		li, lj := cntRecs[i][1]-cntRecs[i][0], cntRecs[j][1]-cntRecs[j][0]
@@ -271,15 +269,7 @@ func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks 
 		Magic: xfsABTCMagic, Level: 0, Numrecs: uint16(len(cntRecs)),
 		Leftsib: xfsNullAgBlock, Rightsib: xfsNullAgBlock,
 		Block: 2 * 8, Owner: 0, UUID: uuid,
-	}, len(cntRecs), func(dst []byte) {
-		// The on-disk record for both alloc btrees is
-		// {ar_startblock, ar_blockcount}. Only the key order
-		// inside the cntbt leaf (by length) differs.
-		for i, r := range cntRecs {
-			putBE32(dst, i*8, uint32(r[0]))
-			putBE32(dst, i*8+4, uint32(r[1]-r[0]))
-		}
-	})
+	}, len(cntRecs), func(dst []byte) { writeAllocRecs(dst, cntRecs) })
 	if err := writeBlock(1, bno); err != nil {
 		return err
 	}
@@ -385,14 +375,9 @@ func writeXFSImage(path string, plan *xfsPlan, uuid [16]byte, dblocks, agblocks 
 	return nil
 }
 
-func clampUid(v int) uint32 {
-	if v < 0 {
-		return 0
-	}
-	return uint32(v)
-}
-
-func clampGid(v int) uint32 {
+// clampID clamps an id into the unsigned 32-bit range the on-disk
+// fields hold; a negative id (unmapped) becomes 0.
+func clampID(v int) uint32 {
 	if v < 0 {
 		return 0
 	}

@@ -295,12 +295,7 @@ func leafEntriesFor(entries []xfsDirEntry, placements []dirPlacement) []dirLeafE
 			addr: uint32((placements[i].db*4096 + placements[i].offset) >> 3),
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].hash == out[j].hash {
-			return false
-		}
-		return out[i].hash < out[j].hash
-	})
+	sort.SliceStable(out, func(i, j int) bool { return out[i].hash < out[j].hash })
 	return out
 }
 

@@ -17,7 +17,7 @@ func TestSynthImageForRepair(t *testing.T) {
 		"/b":   {IsDir: true, Mode: 0o755, UID: 0, GID: 0},
 		"/b/c": {Data: []byte("nested file content"), Mode: 0o644, UID: 0, GID: 0},
 	}
-	if _, err := WriteXFSImage(path, files, 64*1024*1024, "12345678-1234-4abc-8def-1234567890ab", nil); err != nil {
+	if err := WriteXFSImage(path, files, 64*1024*1024, "12345678-1234-4abc-8def-1234567890ab", nil); err != nil {
 		t.Fatal(err)
 	}
 	fmt.Println("wrote", path)

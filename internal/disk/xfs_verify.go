@@ -560,11 +560,8 @@ func (w *xfsWalker) dataBlockEntries(n *xfsInode, absBlock uint64, db uint64) ([
 		return nil, fmt.Errorf("data block magic %#010x, want XDD3", u32be(blk, 0))
 	}
 	// CRC check: the whole 4 KiB block with the crc field zeroed.
-	stored := u32le(blk, 4)
-	zeroed := append([]byte(nil), blk...)
-	zeroed[4], zeroed[5], zeroed[6], zeroed[7] = 0, 0, 0, 0
-	if got := crc32c(zeroed); got != stored {
-		return nil, fmt.Errorf("data block crc mismatch: stored %#010x computed %#010x", stored, got)
+	if err := verifyCRC(blk, 4, "data block"); err != nil {
+		return nil, err
 	}
 	d, err := decodeDataEntries(blk, -1)
 	if err != nil {
@@ -586,26 +583,8 @@ func (w *xfsWalker) leafBlockEntries(absBlock uint64, isLeaf1 bool) ([]dirLeafEn
 	if magic != want {
 		return nil, fmt.Errorf("leaf block magic %#06x, want %#06x", magic, want)
 	}
-	stored := u32le(blk, 12)
-	zeroed := append([]byte(nil), blk...)
-	for i := 12; i < 16; i++ {
-		zeroed[i] = 0
-	}
-	if got := crc32c(zeroed); got != stored {
-		return nil, fmt.Errorf("leaf block crc mismatch: stored %#010x computed %#010x", stored, got)
-	}
-	count := u16be(blk, 56)
-	entries := make([]dirLeafEntry, 0, count)
-	for i := 0; i < int(count); i++ {
-		entries = append(entries, dirLeafEntry{hash: u32be(blk, 64+i*8), addr: u32be(blk, 64+i*8+4)})
-	}
-	// hash-sorted, non-decreasing
-	for i := 1; i < len(entries); i++ {
-		if entries[i].hash < entries[i-1].hash {
-			return nil, fmt.Errorf("leaf entries not hash-sorted at %d", i)
-		}
-	}
-	return entries, nil
+	entries, _, err := decodeDirIndexBlock(blk, "leaf")
+	return entries, err
 }
 
 func (w *xfsWalker) nodeBlockEntries(absBlock uint64) ([]dirLeafEntry, uint16, error) {
@@ -613,26 +592,28 @@ func (w *xfsWalker) nodeBlockEntries(absBlock uint64) ([]dirLeafEntry, uint16, e
 	if u16be(blk, 8) != xfsDir3NodeMagic {
 		return nil, 0, fmt.Errorf("node block magic %#06x, want %#06x", u16be(blk, 8), xfsDir3NodeMagic)
 	}
-	stored := u32le(blk, 12)
-	zeroed := append([]byte(nil), blk...)
-	for i := 12; i < 16; i++ {
-		zeroed[i] = 0
-	}
-	if got := crc32c(zeroed); got != stored {
-		return nil, 0, fmt.Errorf("node block crc mismatch: stored %#010x computed %#010x", stored, got)
+	return decodeDirIndexBlock(blk, "node")
+}
+
+// decodeDirIndexBlock decodes the shared body of a LEAF1/LEAFN/DA3
+// node block: the CRC, the entry count at 56, the entries at 64, the
+// hash-sorted check. label names the block in errors; the value at 58
+// (stale for leaves, level for nodes) comes back with the entries.
+func decodeDirIndexBlock(blk []byte, label string) ([]dirLeafEntry, uint16, error) {
+	if err := verifyCRC(blk, 12, label+" block"); err != nil {
+		return nil, 0, err
 	}
 	count := u16be(blk, 56)
-	level := u16be(blk, 58)
 	entries := make([]dirLeafEntry, 0, count)
 	for i := 0; i < int(count); i++ {
 		entries = append(entries, dirLeafEntry{hash: u32be(blk, 64+i*8), addr: u32be(blk, 64+i*8+4)})
 	}
 	for i := 1; i < len(entries); i++ {
 		if entries[i].hash < entries[i-1].hash {
-			return nil, 0, fmt.Errorf("node entries not hash-sorted at %d", i)
+			return nil, 0, fmt.Errorf("%s entries not hash-sorted at %d", label, i)
 		}
 	}
-	return entries, level, nil
+	return entries, u16be(blk, 58), nil
 }
 
 func (w *xfsWalker) freeBlockBests(absBlock uint64) (firstdb uint32, bests []uint16, err error) {
@@ -640,11 +621,8 @@ func (w *xfsWalker) freeBlockBests(absBlock uint64) (firstdb uint32, bests []uin
 	if u32be(blk, 0) != xfsDir3FreeMagic {
 		return 0, nil, fmt.Errorf("free block magic %#010x, want XDF3", u32be(blk, 0))
 	}
-	stored := u32le(blk, 4)
-	zeroed := append([]byte(nil), blk...)
-	zeroed[4], zeroed[5], zeroed[6], zeroed[7] = 0, 0, 0, 0
-	if got := crc32c(zeroed); got != stored {
-		return 0, nil, fmt.Errorf("free block crc mismatch: stored %#010x computed %#010x", stored, got)
+	if err := verifyCRC(blk, 4, "free block"); err != nil {
+		return 0, nil, err
 	}
 	firstdb = u32be(blk, 48)
 	nvalid := u32be(blk, 52)

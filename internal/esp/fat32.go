@@ -134,12 +134,12 @@ func (img *fat32Image) addFile(path string, data []byte) error {
 		if err != nil {
 			return err
 		}
-		if i == len(parts)-1 {
-			for _, f := range dir.files {
-				if f.name == name {
-					return fmt.Errorf("FAT32 name %q collides with an existing file in the same directory (path %q)", name, path)
-				}
+		for _, f := range dir.files {
+			if f.name == name {
+				return fmt.Errorf("FAT32 name %q collides with an existing file in the same directory (path %q)", name, path)
 			}
+		}
+		if i == len(parts)-1 {
 			for _, c := range dir.children {
 				if c.name == name {
 					return fmt.Errorf("FAT32 name %q collides with a subdirectory in the same directory (path %q)", name, path)
@@ -147,11 +147,6 @@ func (img *fat32Image) addFile(path string, data []byte) error {
 			}
 			dir.files = append(dir.files, &fat32File{name: name, data: data})
 			return nil
-		}
-		for _, f := range dir.files {
-			if f.name == name {
-				return fmt.Errorf("FAT32 name %q collides with an existing file in the same directory (path %q)", name, path)
-			}
 		}
 		var child *fat32Dir
 		for _, c := range dir.children {
@@ -244,21 +239,19 @@ func (img *fat32Image) allocate() error {
 		f    *fat32File
 	}
 	var files []placed
+	join := func(prefix, name string) string {
+		if prefix == "" {
+			return "/" + name
+		}
+		return prefix + "/" + name
+	}
 	var collect func(d *fat32Dir, prefix string)
 	collect = func(d *fat32Dir, prefix string) {
 		for _, f := range d.files {
-			name := prefix + "/" + f.name
-			if prefix == "" {
-				name = "/" + f.name
-			}
-			files = append(files, placed{name, f})
+			files = append(files, placed{join(prefix, f.name), f})
 		}
 		for _, c := range d.children {
-			child := prefix + "/" + c.name
-			if prefix == "" {
-				child = "/" + c.name
-			}
-			collect(c, child)
+			collect(c, join(prefix, c.name))
 		}
 	}
 	collect(img.root, "")
