@@ -21,10 +21,15 @@ tree, the patchset and all the machinery around them (the verify,
 refresh and test scripts, the CI steps, the workspace shim) were
 deleted. The git history keeps the full record.
 
-The port is a pure copy. Apart from import paths, the `.go` files match
-the vendored tree byte for byte. A golden-image test pins the SHA-256
-of a full writer build (`internal/disk/ext4_equivalence_test.go`), so
-accidental drift from the recorded bytes fails the build.
+The copy was pure. Apart from import paths, the `.go` files matched
+the vendored tree byte for byte at port time. Exactly three `.go`
+deltas now separate the subtree from the vendored tree, all recorded
+in this document: the determinism changes in `ext4.go` (the four
+superblock times at epoch zero and the HTREE seed derived from the
+filesystem UUID), the skip guards added to the test files, and the
+new `doc.go`. A golden-image test pins the SHA-256 of a full writer
+build (`internal/disk/ext4_equivalence_test.go`), so accidental
+drift from the recorded bytes fails the build.
 
 What was copied:
 
