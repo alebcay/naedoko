@@ -3,7 +3,7 @@ package disk
 import (
 	"testing"
 
-	"github.com/alebcay/go-diskfs/filesystem/ext4"
+	"github.com/alebcay/naedoko/internal/ext4"
 )
 
 // TestEXT4ImageAllTimesZero asserts that every inode in the built image

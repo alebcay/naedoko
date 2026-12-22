@@ -7,8 +7,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/alebcay/go-diskfs/backend/file"
-	"github.com/alebcay/go-diskfs/filesystem/ext4"
+	"github.com/alebcay/naedoko/internal/ext4"
+	"github.com/diskfs/go-diskfs/backend/file"
 	"github.com/google/uuid"
 )
 

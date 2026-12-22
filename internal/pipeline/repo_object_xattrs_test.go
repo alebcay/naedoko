@@ -21,7 +21,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/alebcay/go-diskfs/filesystem/ext4"
+	"github.com/alebcay/naedoko/internal/ext4"
 
 	"github.com/alebcay/naedoko/internal/ostree"
 	"github.com/alebcay/naedoko/internal/testutil/imagefixtures"

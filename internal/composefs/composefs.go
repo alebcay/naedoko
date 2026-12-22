@@ -16,7 +16,7 @@ import (
 	"io/fs"
 	"strings"
 
-	"github.com/alebcay/go-diskfs/filesystem/erofs"
+	"github.com/diskfs/go-diskfs/filesystem/erofs"
 
 	"github.com/alebcay/naedoko/internal/disk"
 	"github.com/alebcay/naedoko/internal/stage"

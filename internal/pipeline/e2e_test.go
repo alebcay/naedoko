@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/alebcay/go-diskfs/backend"
-	"github.com/alebcay/go-diskfs/filesystem/ext4"
+	"github.com/alebcay/naedoko/internal/ext4"
+	"github.com/diskfs/go-diskfs/backend"
 
 	"github.com/alebcay/naedoko/internal/disk"
 	"github.com/alebcay/naedoko/internal/testutil/imagefixtures"

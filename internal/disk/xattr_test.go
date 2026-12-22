@@ -7,9 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/alebcay/go-diskfs"
-	"github.com/alebcay/go-diskfs/backend/file"
-	"github.com/alebcay/go-diskfs/filesystem/ext4"
+	"github.com/alebcay/naedoko/internal/ext4"
+	"github.com/diskfs/go-diskfs/backend/file"
 )
 
 // buildImage writes a bare ext4 image with the given files and returns its
@@ -118,17 +117,20 @@ func TestSetXattrsPreservedAcrossChmodAndChown(t *testing.T) {
 
 	// Chmod and Chown are called after file creation in our pipeline;
 	// xattrs must survive a full inode read-modify-write round trip.
-	d, err := diskfs.Open(out, diskfs.WithOpenMode(diskfs.ReadWrite))
+	// Open the image through the ported ext4 package, as production
+	// does: upstream diskfs.GetFilesystem would return upstream's
+	// unpatched ext4, a different type.
+	b, err := file.OpenFromPath(out, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fsi, err := d.GetFilesystem(0)
+	fi, err := os.Stat(out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	e4, ok := fsi.(*ext4.FileSystem)
-	if !ok {
-		t.Fatalf("filesystem is %T, want *ext4.FileSystem", fsi)
+	e4, err := ext4.Read(b, fi.Size(), 0, 512)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if err := e4.Chmod("test.txt", 0o600); err != nil {
 		t.Fatalf("Chmod: %v", err)
@@ -136,7 +138,7 @@ func TestSetXattrsPreservedAcrossChmodAndChown(t *testing.T) {
 	if err := e4.Chown("test.txt", 1000, 1000); err != nil {
 		t.Fatalf("Chown: %v", err)
 	}
-	if err := d.Close(); err != nil {
+	if err := b.Close(); err != nil {
 		t.Fatal(err)
 	}
 

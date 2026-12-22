@@ -28,17 +28,6 @@ jobs:
     - name: Test
       run: go test ./...
 
-    - name: Verify vendored go-diskfs matches upstream + patchset
-      run: hack/verify-go-diskfs.sh
-
-    - name: go-diskfs fork fixtures and tests (Linux only; macOS skips)
-      if: runner.os == 'Linux'
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y e2fsprogs unzip
-        sh third_party/go-diskfs/filesystem/ext4/testdata/buildimg-nodocker.sh
-        hack/test-go-diskfs.sh
-
     - name: Verify binary reports help/version
       shell: bash
       run: |
