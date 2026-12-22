@@ -41,14 +41,8 @@ type Stats struct {
 	ContentBytes int64 // sum of surviving file contents (per path)
 }
 
-// Flatten applies the layer tars in order (base layer first) and returns
-// the flattened tree.
-func Flatten(layerPaths []string) (*stage.Tree, error) {
-	tree, _, err := FlattenWithStats(layerPaths)
-	return tree, err
-}
-
-// FlattenWithStats is Flatten plus a Stats report.
+// FlattenWithStats applies the layer tars in order (base layer first)
+// and returns the flattened tree plus a Stats report.
 func FlattenWithStats(layerPaths []string) (*stage.Tree, Stats, error) {
 	var st Stats
 	st.Layers = len(layerPaths)

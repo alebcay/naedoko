@@ -189,18 +189,8 @@ const maxWalkEntriesCeiling int64 = 1 << 23
 // PATH, and its path count grows exponentially while its inode count
 // grows linearly, so it stays rejected at any linear factor.
 func walkBudgetFor(inos uint64, imageSize int) int64 {
-	effective := inos
-	if max := uint64(imageSize) / erofsCompactSize; effective > max {
-		effective = max
-	}
-	limit := int64(4 * effective)
-	if limit < maxWalkEntries {
-		limit = maxWalkEntries
-	}
-	if limit > maxWalkEntriesCeiling {
-		limit = maxWalkEntriesCeiling
-	}
-	return limit
+	effective := min(inos, uint64(imageSize)/erofsCompactSize)
+	return min(max(int64(4*effective), maxWalkEntries), maxWalkEntriesCeiling)
 }
 
 // walkBudget counts the entries that a walk consumed. charge fails the
@@ -248,7 +238,7 @@ func walkDir(image []byte, sb *superblockInfo, fsys *erofs.FileSystem, dirPath s
 			continue
 		}
 		p := joinPath(dirPath, name)
-		sp := joinStagePath(prefix, p)
+		sp := joinAbsPath(prefix, p)
 		st, err := fsys.Stat(p)
 		if err != nil {
 			return fmt.Errorf("stat %s: %w", p, err)
@@ -294,8 +284,6 @@ func walkDir(image []byte, sb *superblockInfo, fsys *erofs.FileSystem, dirPath s
 			if err != nil {
 				return fmt.Errorf("backing store for %s: %w", p, err)
 			}
-			_ = uid
-			_ = gid
 			hash := objectHashFromRedirect(string(redirect))
 			if err := tree.AddFile(sp, content, mode, int(sys.UID), int(sys.GID), withoutComposefsXattrs(xattrs), hash); err != nil {
 				return fmt.Errorf("add file %s: %w", sp, err)
@@ -312,38 +300,25 @@ func joinPath(parent, name string) string {
 	return parent + "/" + name
 }
 
-func joinStagePath(prefix, p string) string {
-	if prefix == "/" {
-		return "/" + p
+// joinAbsPath joins a child name onto an absolute parent path; the
+// root's children carry no separator.
+func joinAbsPath(parent, name string) string {
+	if parent == "/" {
+		return "/" + name
 	}
-	return prefix + "/" + p
+	return parent + "/" + name
 }
 
 // objectHashFromRedirect derives the repository object hash from a
 // redirect path of the form "/<shard>/<hash>.file".
 func objectHashFromRedirect(redirect string) string {
-	p := redirect
-	if len(p) > 0 && p[0] == '/' {
-		p = p[1:]
-	}
-	slash := -1
-	for i := range p {
-		if p[i] == '/' {
-			slash = i
-			break
-		}
-	}
+	p := strings.TrimPrefix(redirect, "/")
+	slash := strings.IndexByte(p, '/')
 	if slash <= 0 || slash >= len(p)-1 {
 		return ""
 	}
 	shard, rest := p[:slash], p[slash+1:]
-	dot := -1
-	for i := len(rest) - 1; i >= 0; i-- {
-		if rest[i] == '.' {
-			dot = i
-			break
-		}
-	}
+	dot := strings.LastIndexByte(rest, '.')
 	if dot < 0 {
 		return ""
 	}

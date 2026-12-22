@@ -182,17 +182,21 @@ type xattrRec struct {
 	value []byte
 }
 
-func isHex64(s string) bool {
-	if len(s) != 64 {
-		return false
+// buildDirents builds a directory's sorted dirent list: "." and ".."
+// first, then the children, all with the given self and parent nids.
+// The child nids come from c.nid: the sizing pass runs before nids are
+// assigned, so they read zero there, and the serialization pass reads
+// the assigned values.
+func buildDirents(n *emitNode, self, parent uint64) []dirent {
+	entries := make([]dirent, 0, len(n.children)+2)
+	entries = append(entries,
+		dirent{nid: self, ftype: ftDir, name: "."},
+		dirent{nid: parent, ftype: ftDir, name: ".."})
+	for _, c := range n.children {
+		entries = append(entries, dirent{nid: c.nid, ftype: ftOfNode(c), name: baseNameOf(c.rel)})
 	}
-	for i := 0; i < 64; i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
+	sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
+	return entries
 }
 
 // ibodyEntries renders a sorted inline xattr ibody: a 12-byte header
@@ -280,11 +284,11 @@ func collectEmitNodes(tree *stage.Tree, prefix string) ([]*emitNode, error) {
 
 func appendWhiteouts(nodes []*emitNode) ([]*emitNode, error) {
 	for _, n := range nodes {
-		if n.rel == "/" || n.rel == "" {
+		if n.rel == "/" {
 			continue
 		}
 		head, rest, _ := strings.Cut(strings.TrimPrefix(n.rel, "/"), "/")
-		if rest == "" && isHex2(head) {
+		if rest == "" && isHexN(head, 2) {
 			return nil, fmt.Errorf("deployment contains %q, which collides with the composefs whiteout set", n.rel)
 		}
 	}
@@ -323,7 +327,7 @@ func synthesizeXattrs(n *emitNode) ([]xattrRec, error) {
 			sum := sha256.Sum256(n.content)
 			hash = hex.EncodeToString(sum[:])
 		}
-		if !isHex64(hash) {
+		if !isHexN(hash, 64) {
 			return nil, fmt.Errorf("node %s: malformed object hash %q", n.rel, n.objectHash)
 		}
 		redirect := "/" + hash[:2] + "/" + hash[2:] + ".file"
@@ -452,14 +456,7 @@ func layoutNodes(nodes []*emitNode) (*layout, error) {
 		}
 
 		if n.typ == nodeDir {
-			entries := make([]dirent, 0, len(n.children)+2)
-			entries = append(entries,
-				dirent{nid: 0, ftype: ftDir, name: "."},
-				dirent{nid: 0, ftype: ftDir, name: ".."})
-			for _, c := range n.children {
-				entries = append(entries, dirent{nid: 0, ftype: ftOfNode(c), name: baseNameOf(c.rel)})
-			}
-			sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
+			entries := buildDirents(n, 0, 0)
 			blocks := planDirentBlocks(entries)
 			total := uint64(0)
 			for _, b := range blocks {
@@ -514,14 +511,7 @@ func layoutNodes(nodes []*emitNode) (*layout, error) {
 			}
 			parent = p.nid
 		}
-		entries := make([]dirent, 0, len(n.children)+2)
-		entries = append(entries,
-			dirent{nid: n.nid, ftype: ftDir, name: "."},
-			dirent{nid: parent, ftype: ftDir, name: ".."})
-		for _, c := range n.children {
-			entries = append(entries, dirent{nid: c.nid, ftype: ftOfNode(c), name: baseNameOf(c.rel)})
-		}
-		sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
+		entries := buildDirents(n, n.nid, parent)
 		if n.layout == 2 {
 			n.inlineData = joinBlocks(planDirentBlocks(entries))
 			continue

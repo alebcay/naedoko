@@ -83,9 +83,6 @@ func findInLayer(path string) ([]byte, bool, error) {
 		if err != nil {
 			return nil, false, fmt.Errorf("read layer %s: %w", path, err)
 		}
-		if hdr == nil {
-			continue
-		}
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
 			continue
 		}

@@ -168,6 +168,20 @@ func ResolveImage(imageRef string) (*Extraction, error) {
 	}
 }
 
+// buildDockerSaveExtraction assembles the Extraction of a parsed
+// docker-save manifest: the OCI manifest JSON stashed beside the
+// config, both under their standard paths inside e.
+func buildDockerSaveExtraction(dir, manifestPath, ref string, m *Manifest) (*Extraction, error) {
+	manifestBytes, err := dockerSaveManifestJSON(m.Config, m.Layers)
+	if err != nil {
+		return nil, err
+	}
+	e := &Extraction{dir: dir, LayerPaths: m.Layers, CanonicalRef: ref}
+	stashImageConfig(e, manifestPath, m.Config)
+	stashManifest(e, manifestBytes)
+	return e, nil
+}
+
 // resolveDockerSaveDir resolves an already-extracted docker-save directory.
 // No copying is needed; the directory is used in place.
 func resolveDockerSaveDir(dir string) (*Extraction, error) {
@@ -180,14 +194,7 @@ func resolveDockerSaveDir(dir string) (*Extraction, error) {
 	if err != nil {
 		return nil, err
 	}
-	manifestBytes, err := dockerSaveManifestJSON(m.Config, m.Layers)
-	if err != nil {
-		return nil, err
-	}
-	e := &Extraction{LayerPaths: m.Layers, CanonicalRef: ref}
-	stashImageConfig(e, manifestPath, m.Config)
-	stashManifest(e, manifestBytes)
-	return e, nil
+	return buildDockerSaveExtraction("", manifestPath, ref, m)
 }
 
 // resolveArchive extracts a docker-save archive to a temporary directory.
@@ -237,13 +244,10 @@ func resolveArchive(archivePath string) (*Extraction, error) {
 	if err != nil {
 		return nil, err
 	}
-	manifestBytes, err := dockerSaveManifestJSON(m.Config, m.Layers)
+	e, err := buildDockerSaveExtraction(tmpDir, manifestPath, ref, m)
 	if err != nil {
 		return nil, err
 	}
-	e := &Extraction{dir: tmpDir, LayerPaths: m.Layers, CanonicalRef: ref}
-	stashImageConfig(e, manifestPath, m.Config)
-	stashManifest(e, manifestBytes)
 	keep = true
 	return e, nil
 }
@@ -310,13 +314,10 @@ func resolveViaContainerTool(imageRef string) (*Extraction, error) {
 	if err != nil {
 		return nil, err
 	}
-	manifestBytes, err := dockerSaveManifestJSON(m.Config, m.Layers)
+	e, err := buildDockerSaveExtraction(tmpDir, manifestPath, imageRef, m)
 	if err != nil {
 		return nil, err
 	}
-	e := &Extraction{dir: tmpDir, LayerPaths: m.Layers, CanonicalRef: imageRef}
-	stashImageConfig(e, manifestPath, m.Config)
-	stashManifest(e, manifestBytes)
 	keep = true
 	return e, nil
 }
@@ -448,8 +449,7 @@ func linkOrCopy(src, dst string) error {
 // the file directly.
 func maybeGzip(f *os.File) (io.Reader, error) {
 	var magic [2]byte
-	if n, err := io.ReadFull(f, magic[:]); err == nil && magic[0] == 0x1f && magic[1] == 0x8b {
-		_ = n
+	if _, err := io.ReadFull(f, magic[:]); err == nil && magic[0] == 0x1f && magic[1] == 0x8b {
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return nil, err
 		}

@@ -1,6 +1,7 @@
 package composefs
 
 import (
+	"encoding/binary"
 	"fmt"
 	"strings"
 )
@@ -56,9 +57,7 @@ func Parse(img []byte) (map[string]*Node, error) {
 	if uint64(len(img)) < 1024 {
 		return nil, fmt.Errorf("erofs image too small for the composefs header (%d bytes)", len(img))
 	}
-	u32h := func(off uint64) uint32 {
-		return uint32(img[off]) | uint32(img[off+1])<<8 | uint32(img[off+2])<<16 | uint32(img[off+3])<<24
-	}
+	u32h := func(off uint64) uint32 { return binary.LittleEndian.Uint32(img[off:]) }
 	if magic := u32h(0); magic != 0xd078629a {
 		return nil, fmt.Errorf("composefs header magic = %#010x, want 0xd078629a (libcomposefs will refuse to mount the image)", magic)
 	}
@@ -90,15 +89,10 @@ func Parse(img []byte) (map[string]*Node, error) {
 	if uint64(len(nodes)) != sb.inos {
 		return nil, fmt.Errorf("superblock inos %d does not match walked inode count %d", sb.inos, len(nodes))
 	}
-	// Whiteouts are only allowed at the root.
+	// Whiteouts are only allowed at the root; the walk already enforced
+	// that per node (checkWhiteoutNode). The overlay.opaque marker is
+	// only allowed on the root directory.
 	for _, n := range nodes {
-		if n.IsWhiteout {
-			dir, base, ok := splitLast(n.Path)
-			if !ok || dir != "/" || !isHex2(base) {
-				return nil, fmt.Errorf("whiteout at unexpected path %q (only root-level 00..ff are allowed)", n.Path)
-			}
-		}
-		// The overlay.opaque marker is only allowed on the root directory.
 		if _, ok := n.Xattrs["trusted.overlay.opaque"]; ok {
 			if n.Mode&0xf000 != 0x4000 || n.Path != "/" {
 				return nil, fmt.Errorf("overlay.opaque on non-root node %q", n.Path)
@@ -108,11 +102,12 @@ func Parse(img []byte) (map[string]*Node, error) {
 	return nodes, nil
 }
 
-func isHex2(s string) bool {
-	if len(s) != 2 {
+// isHexN reports whether s is exactly n lowercase hex characters.
+func isHexN(s string, n int) bool {
+	if len(s) != n {
 		return false
 	}
-	for i := 0; i < 2; i++ {
+	for i := 0; i < n; i++ {
 		c := s[i]
 		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
 			return false
@@ -126,13 +121,6 @@ func isHex2(s string) bool {
 func Validate(img []byte) error {
 	_, err := Parse(img)
 	return err
-}
-
-func joinEROFSPath(parent, name string) string {
-	if parent == "/" {
-		return "/" + name
-	}
-	return parent + "/" + name
 }
 
 func splitLast(p string) (dir, base string, ok bool) {
@@ -180,10 +168,8 @@ func parseWalk(img []byte, sb *superblockInfo, path string, nid uint64, parentNI
 	if err := budget.charge(1); err != nil {
 		return fmt.Errorf("erofs: %w (inode %d at %q)", err, nid, path)
 	}
-	u16 := func(off uint64) uint16 { return uint16(img[off]) | uint16(img[off+1])<<8 }
-	u32 := func(off uint64) uint32 {
-		return uint32(img[off]) | uint32(img[off+1])<<8 | uint32(img[off+2])<<16 | uint32(img[off+3])<<24
-	}
+	u16 := func(off uint64) uint16 { return binary.LittleEndian.Uint16(img[off:]) }
+	u32 := func(off uint64) uint32 { return binary.LittleEndian.Uint32(img[off:]) }
 
 	pos := nid * erofsCompactSize
 	if pos+erofsCompactSize > uint64(len(img)) {
@@ -288,7 +274,7 @@ func parseWalk(img []byte, sb *superblockInfo, path string, nid uint64, parentNI
 						return fmt.Errorf("dir %s: '..' points at nid %d, want the parent nid %d", path, e.nid, parentNID)
 					}
 				default:
-					child := joinEROFSPath(path, e.name)
+					child := joinAbsPath(path, e.name)
 					if err := parseWalk(img, sb, child, e.nid, nid, nodes, depth+1, budget); err != nil {
 						return err
 					}
@@ -352,7 +338,7 @@ func checkWhiteoutNode(n *Node) error {
 		return nil
 	}
 	dir, base, ok := splitLast(n.Path)
-	if !ok || dir != "/" || !isHex2(base) {
+	if !ok || dir != "/" || !isHexN(base, 2) {
 		return fmt.Errorf("whiteout at unexpected path %q (only root-level 00..ff are allowed)", n.Path)
 	}
 	if n.Mode != 0o20644 {
@@ -373,11 +359,8 @@ func parseDirentBlock(block []byte, where string) ([]dirent, error) {
 	if uint64(len(block)) < erofsDirentSize {
 		return nil, fmt.Errorf("dir %s: block too small (%d bytes)", where, len(block))
 	}
-	u16 := func(off uint64) uint16 { return uint16(block[off]) | uint16(block[off+1])<<8 }
-	u64v := func(off uint64) uint64 {
-		return uint64(block[off]) | uint64(block[off+1])<<8 | uint64(block[off+2])<<16 | uint64(block[off+3])<<24 |
-			uint64(block[off+4])<<32 | uint64(block[off+5])<<40 | uint64(block[off+6])<<48 | uint64(block[off+7])<<56
-	}
+	u16 := func(off uint64) uint16 { return binary.LittleEndian.Uint16(block[off:]) }
+	u64v := func(off uint64) uint64 { return binary.LittleEndian.Uint64(block[off:]) }
 	firstNameoff := u16(8)
 	if firstNameoff == 0 || uint64(firstNameoff)%erofsDirentSize != 0 || uint64(firstNameoff) >= uint64(len(block)) {
 		return nil, fmt.Errorf("dir %s: bad first nameoff %d in block", where, firstNameoff)

@@ -134,9 +134,6 @@ func Detect(layerPaths []string) (Backend, error) {
 				}
 				return 0, fmt.Errorf("read layer %s: %w", path, err)
 			}
-			if hdr == nil {
-				continue
-			}
 			// docker-save layers sometimes carry a "./" prefix.
 			name := strings.TrimPrefix(hdr.Name, "./")
 			if isRepoConfig(name) {
