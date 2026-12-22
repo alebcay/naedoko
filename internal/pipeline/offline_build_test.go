@@ -270,8 +270,8 @@ func TestOfflineBuildSyntheticImage(t *testing.T) {
 	if !bytes.Contains(config, []byte("mode=bare")) || bytes.Contains(config, []byte("bare-split-xattrs")) {
 		t.Errorf("repo config = %q, want mode=bare", config)
 	}
-	if !bytes.Contains(config, []byte("[sysroot]\nbootloader=none")) {
-		t.Errorf("repo config = %q, want the [sysroot] bootloader=none section", config)
+	if !bytes.Contains(config, []byte("[sysroot]\nbootloader=none\nbootprefix=true")) {
+		t.Errorf("repo config = %q, want the [sysroot] bootloader=none bootprefix=true section", config)
 	}
 
 	// The origin file records the source image reference, in the
