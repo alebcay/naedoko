@@ -545,7 +545,10 @@ jobs:
   file-issue:
     name: Open an issue for the failure
     needs: [oracles, boot]
-    if: failure()
+    # A timeout cancels a job rather than failing it, and a cancelled
+    # run skips dependents unless their condition includes always();
+    # file an issue unless both needed jobs succeeded.
+    if: always() && (needs.oracles.result != 'success' || needs.boot.result != 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -564,7 +567,7 @@ jobs:
           # come from the REST API: needs guarantees those jobs are
           # complete before this one starts.
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
-            --jq '.jobs[] | select(.conclusion == "failure") | [.id, .name] | @tsv' > failed-jobs.tsv
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | [.id, .name] | @tsv' > failed-jobs.tsv
           test -s failed-jobs.tsv
           {
             echo "The monthly canary failed. The canary never gates a release; this issue is the follow-up signal. A green canary run against a digest newer than the oracle and boot pins permits bumping those pins; the bump is a manual follow-up."

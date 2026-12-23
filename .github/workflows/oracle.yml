@@ -9,7 +9,7 @@ name: Oracle
 # keep their own hours, so no two scheduled workflows share one.
 #
 # The digest pin makes every run verify the same bytes. The moving
-# :45 tag belongs to the monthly canary alone; a green canary run
+# `latest` tag belongs to the monthly canary alone; a green canary run
 # against a newer image is the signal to bump this pin.
 
 on:
