@@ -43,7 +43,7 @@ jobs:
 
   windows:
     runs-on: windows-latest
-    name: Build (windows-latest)
+    name: Build and test (windows-latest)
     steps:
     - uses: actions/checkout@v4
 
@@ -53,10 +53,15 @@ jobs:
         go-version: '1.25'
 
     - name: Build
-      # Build-only for now: the windows test-compat pass is pending (the
-      # pipeline e2e exceeds the hosted runner's time budget, and further
-      # coverage needs windows iteration). The build gate stands until then.
       run: go build ./...
+
+    - name: Test
+      # -short: same rationale as the build-and-test job above. The lazy
+      # qcow2 reader flattened the e2e memory profile, so the suite fits
+      # the hosted runner; GOMEMLIMIT is a harmless belt.
+      env:
+        GOMEMLIMIT: 6GiB
+      run: go test -short ./...
 
   lint:
     runs-on: ubuntu-latest
