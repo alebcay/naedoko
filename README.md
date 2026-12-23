@@ -282,9 +282,9 @@ comparison (labels from `matchpathcon` run inside the image's own
 container), the podman-export flatten oracle, the real-repo encoder
 gate, and the XFS reader over the carved root.
 
-The digest pin makes every run verify the same bytes. The moving `:45`
-tag belongs to the monthly canary; a green canary run against a newer
-image is the signal to bump the pin.
+The digest pin makes every run verify the same bytes. The moving
+`latest` tag belongs to the monthly canary; a green canary run against
+a newer image is the signal to bump the pin.
 
 The `boot` workflow (`.github/workflows/boot.yml`) runs on every push
 to `main`, nightly at 03:00 UTC, and on manual dispatch. It builds one
@@ -300,6 +300,18 @@ observation and never gates the cell. The Sunday 04:00 UTC run adds
 the variety cells: the same disks booted through the classic fallback
 path, with `ostree.prepare-root.composefs=0` appended by the loader.
 The variety cells never block a release.
+
+The `canary` workflow (`.github/workflows/canary.yml`) runs monthly at
+05:00 UTC on the 1st and on manual dispatch, never on a push. It runs
+the same oracle pipeline and one boot cell (x86_64, ext4) against the
+newest released subject: the registry's moving
+`quay.io/fedora/fedora-bootc:latest` tag, which each job resolves once
+to its linux/amd64 manifest digest before the first pull. The canary
+never gates a release; it has no push or tag trigger, and a failure
+opens an issue with the run link and the failing steps' log tail
+instead. A green canary run against a digest newer than the oracle and
+boot pins permits bumping those pins; the bump is a manual follow-up,
+and the run summary records the digest the run used.
 
 ## Architecture
 
