@@ -26,10 +26,11 @@ env:
   # The deployment origin records a registry tag, so the saved image
   # must carry one: pull by digest, restore the tag, save by tag.
   SUBJECT_TAG: quay.io/fedora/fedora-bootc:45
-  # The subject needs about 3.9 GiB on the root partition. 2 GiB is
-  # the CLI floor and the build fails there; 5 GiB leaves headroom
-  # for image growth until the next pin bump.
-  DISK_GIB: '5'
+  # The subject needs 2.4 GiB on the root partition; the deployment
+  # tree plus the pruned repository. 2 GiB is the CLI floor and the
+  # build fails there. 4 GiB holds the content at 68% and keeps the
+  # build transient small enough for a hosted runner.
+  DISK_GIB: '4'
 
 jobs:
   oracle:
@@ -56,6 +57,20 @@ jobs:
       - name: Build naedoko
         run: go build -o naedoko ./cmd/naedoko
 
+      - name: Choose the scratch directory
+        # A build holds root.img, disk.raw and the streaming qcow2 at
+        # once (about 10 GiB), and the runner root volume has little
+        # room left: /mnt is a separate volume on hosted runners and
+        # carries the scratch when it can.
+        run: |
+          if [ -d /mnt ] && avail=$(df --output=avail -B1M /mnt 2>/dev/null | tail -1) && [ "$avail" -gt 10000 ] && mkdir -p /mnt/oracle-scratch 2>/dev/null; then
+            echo "WORK=/mnt/oracle-scratch" >> "$GITHUB_ENV"
+          else
+            mkdir -p work
+            echo "WORK=$PWD/work" >> "$GITHUB_ENV"
+          fi
+          df -h
+
       - name: Pull the subject image
         run: |
           podman pull "$SUBJECT_IMAGE"
@@ -63,68 +78,111 @@ jobs:
 
       - name: Save the subject image to a docker-save directory
         run: |
-          podman save -o image.tar "$SUBJECT_TAG"
-          mkdir imgdir
-          tar -xf image.tar -C imgdir
-          rm image.tar
-          df -h /
+          podman save -o "$WORK/image.tar" "$SUBJECT_TAG"
+          mkdir "$WORK/imgdir"
+          tar -xf "$WORK/image.tar" -C "$WORK/imgdir"
+          rm "$WORK/image.tar"
+          # The store copy is 2 GiB the disk builds need more; the
+          # export and matchpathcon steps pull it again.
+          podman rmi "$SUBJECT_TAG"
+          df -h
 
       - name: Build the ext4 disk
         run: |
-          ./naedoko --verbose --filesystem=ext4 --disk-size="$DISK_GIB" imgdir ext4.qcow2 2>&1 | tee ext4-build.log
+          ./naedoko --verbose --filesystem=ext4 --disk-size="$DISK_GIB" "$WORK/imgdir" "$WORK/ext4.qcow2" 2>&1 | tee ext4-build.log
           commit=$(grep -oE 'staged deployment for commit [0-9a-f]{64}' ext4-build.log | head -1 | grep -oE '[0-9a-f]{64}')
           test -n "$commit"
           echo "COMMIT=$commit" >> "$GITHUB_ENV"
 
-      - name: Build the XFS disk
-        run: ./naedoko --filesystem=xfs --disk-size="$DISK_GIB" imgdir xfs.qcow2
-
-      - name: "Oracle: qemu-img check on both qcow2 outputs"
+      - name: "Oracle: qemu-img check on the ext4 qcow2"
         run: |
-          for fs in ext4 xfs; do
-            qemu-img check "$fs.qcow2" | tee "$fs.qemu-check"
-            grep -q 'No errors were found' "$fs.qemu-check"
-          done
+          qemu-img check "$WORK/ext4.qcow2" | tee ext4.qemu-check
+          grep -q 'No errors were found' ext4.qemu-check
 
-      - name: "Oracle: GPT verification, convert to raw, carve the partitions"
+      - name: "Oracle: GPT verification and partition carve (ext4)"
         run: |
           esp_type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
-          for fs in ext4 xfs; do
-            qemu-img convert -O raw "$fs.qcow2" "$fs.raw"
-            # sgdisk regenerates a destroyed table from the backup GPT
-            # and exits 0 even when it fabricated an empty table, so
-            # the gate reads the output, not the exit code.
-            sgdisk -v "$fs.raw" | tee "sgdisk-$fs.out"
-            grep -q 'No problems found' "sgdisk-$fs.out"
-            ! grep -q 'Creating new GPT entries' "sgdisk-$fs.out"
-            ! grep -q 'Identified' "sgdisk-$fs.out"
-            sfdisk -J "$fs.raw" > "$fs.sfdisk.json"
-            # sfdisk falls back to the protective MBR when the GPT is
-            # gone; the label and layout assertions catch that.
-            test "$(jq -r '.partitiontable.label' "$fs.sfdisk.json")" = gpt
-            test "$(jq '.partitiontable.partitions | length' "$fs.sfdisk.json")" = 2
-            esp_start=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .start' "$fs.sfdisk.json")
-            esp_size=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .size' "$fs.sfdisk.json")
-            root_start=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)!=$t) | .start' "$fs.sfdisk.json")
-            root_size=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)!=$t) | .size' "$fs.sfdisk.json")
-            for v in "$esp_start" "$esp_size" "$root_start" "$root_size"; do
-              test -n "$v"
-            done
-            test "$esp_start" = 2048 -a "$esp_size" = 1048576 -a "$root_start" = 1050624
-            dd if="$fs.raw" of="$fs-esp.img" bs=512 skip="$esp_start" count="$esp_size" status=none conv=sparse
-            dd if="$fs.raw" of="$fs-root.img" bs=512 skip="$root_start" count="$root_size" status=none conv=sparse
-            rm "$fs.raw" "$fs.qcow2"
-            df -h /
+          fs=ext4
+          qemu-img convert -O raw "$WORK/$fs.qcow2" "$WORK/$fs.raw"
+          cd "$WORK"
+          # sgdisk regenerates a destroyed table from the backup GPT
+          # and exits 0 even when it fabricated an empty table, so
+          # the gate reads the output, not the exit code.
+          sgdisk -v "$fs.raw" | tee "sgdisk-$fs.out"
+          grep -q 'No problems found' "sgdisk-$fs.out"
+          ! grep -q 'Creating new GPT entries' "sgdisk-$fs.out"
+          ! grep -q 'Identified' "sgdisk-$fs.out"
+          sfdisk -J "$fs.raw" > "$fs.sfdisk.json"
+          # sfdisk falls back to the protective MBR when the GPT is
+          # gone; the label and layout assertions catch that.
+          test "$(jq -r '.partitiontable.label' "$fs.sfdisk.json")" = gpt
+          test "$(jq '.partitiontable.partitions | length' "$fs.sfdisk.json")" = 2
+          esp_start=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .start' "$fs.sfdisk.json")
+          esp_size=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .size' "$fs.sfdisk.json")
+          root_start=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)!=$t) | .start' "$fs.sfdisk.json")
+          root_size=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)!=$t) | .size' "$fs.sfdisk.json")
+          for v in "$esp_start" "$esp_size" "$root_start" "$root_size"; do
+            test -n "$v"
           done
+          test "$esp_start" = 2048 -a "$esp_size" = 1048576 -a "$root_start" = 1050624
+          dd if="$fs.raw" of="$fs-esp.img" bs=512 skip="$esp_start" count="$esp_size" status=none conv=sparse
+          dd if="$fs.raw" of="$fs-root.img" bs=512 skip="$root_start" count="$root_size" status=none conv=sparse
+          rm "$fs.raw" "$fs.qcow2"
+          df -h .
 
       - name: "Oracle: e2fsck -fn on the ext4 root"
-        run: e2fsck -fn ext4-root.img
+        run: e2fsck -fn "$WORK/ext4-root.img"
+
+      - name: "Oracle: fsck.vfat -n on the ext4 ESP"
+        run: fsck.vfat -n "$WORK/ext4-esp.img"
+
+      - name: "Oracle: fsck.erofs on the composefs artifact"
+        run: |
+          debugfs -R "dump /ostree/deploy/default/deploy/$COMMIT.0/.ostree.cfs root.cfs" "$WORK/ext4-root.img" 2>debugfs.err
+          cat debugfs.err
+          test -s root.cfs
+          fsck.erofs root.cfs
+          rm "$WORK/ext4-root.img" "$WORK/ext4-esp.img"
+
+      - name: Build the XFS disk
+        run: ./naedoko --filesystem=xfs --disk-size="$DISK_GIB" "$WORK/imgdir" "$WORK/xfs.qcow2"
+
+      - name: "Oracle: qemu-img check on the XFS qcow2"
+        run: |
+          qemu-img check "$WORK/xfs.qcow2" | tee xfs.qemu-check
+          grep -q 'No errors were found' xfs.qemu-check
+
+      - name: "Oracle: GPT verification and partition carve (XFS)"
+        run: |
+          esp_type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+          fs=xfs
+          qemu-img convert -O raw "$WORK/$fs.qcow2" "$WORK/$fs.raw"
+          cd "$WORK"
+          sgdisk -v "$fs.raw" | tee "sgdisk-$fs.out"
+          grep -q 'No problems found' "sgdisk-$fs.out"
+          ! grep -q 'Creating new GPT entries' "sgdisk-$fs.out"
+          ! grep -q 'Identified' "sgdisk-$fs.out"
+          sfdisk -J "$fs.raw" > "$fs.sfdisk.json"
+          test "$(jq -r '.partitiontable.label' "$fs.sfdisk.json")" = gpt
+          test "$(jq '.partitiontable.partitions | length' "$fs.sfdisk.json")" = 2
+          esp_start=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .start' "$fs.sfdisk.json")
+          esp_size=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .size' "$fs.sfdisk.json")
+          root_start=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)!=$t) | .start' "$fs.sfdisk.json")
+          root_size=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)!=$t) | .size' "$fs.sfdisk.json")
+          for v in "$esp_start" "$esp_size" "$root_start" "$root_size"; do
+            test -n "$v"
+          done
+          test "$esp_start" = 2048 -a "$esp_size" = 1048576 -a "$root_start" = 1050624
+          dd if="$fs.raw" of="$fs-esp.img" bs=512 skip="$esp_start" count="$esp_size" status=none conv=sparse
+          dd if="$fs.raw" of="$fs-root.img" bs=512 skip="$root_start" count="$root_size" status=none conv=sparse
+          rm "$fs.raw" "$fs.qcow2"
+          df -h .
 
       - name: "Oracle: xfs_repair -n and xfs_db on the XFS root"
         run: |
           # The writer emits a single allocation group (agcount=1), so
           # xfs_repair needs force_geometry before it enters its checks.
-          if xfs_repair -n -o force_geometry xfs-root.img > xfs-repair.out 2>&1; then
+          if xfs_repair -n -o force_geometry "$WORK/xfs-root.img" > xfs-repair.out 2>&1; then
             cat xfs-repair.out
           else
             cat xfs-repair.out
@@ -138,38 +196,36 @@ jobs:
               exit 1
             fi
           fi
-          xfs_db -c 'sb 0' -c 'print magicnum' xfs-root.img | tee xfsdb.out
+          xfs_db -c 'sb 0' -c 'print magicnum' "$WORK/xfs-root.img" | tee xfsdb.out
           grep -q 'magicnum = 0x58465342' xfsdb.out
 
-      - name: "Oracle: fsck.vfat -n on the ESPs"
+      - name: "Oracle: fsck.vfat -n on the XFS ESP"
         run: |
-          fsck.vfat -n ext4-esp.img
-          fsck.vfat -n xfs-esp.img
-
-      - name: "Oracle: fsck.erofs on the composefs artifact"
-        run: |
-          debugfs -R "dump /ostree/deploy/default/deploy/$COMMIT.0/.ostree.cfs root.cfs" ext4-root.img 2>debugfs.err
-          cat debugfs.err
-          test -s root.cfs
-          fsck.erofs root.cfs
+          fsck.vfat -n "$WORK/xfs-esp.img"
+          rm "$WORK/xfs-esp.img"
 
       - name: "Gate: the in-process XFS reader over the carved root"
         run: |
-          XFS_REAL_IMAGE="$PWD/xfs-root.img" go test ./internal/disk/ -run TestXFSRealImage -v -count=1 -timeout 1h | tee xfs-realimage.out
+          XFS_REAL_IMAGE="$WORK/xfs-root.img" go test ./internal/disk/ -run TestXFSRealImage -v -count=1 -timeout 1h | tee xfs-realimage.out
           ! grep -q '^--- SKIP' xfs-realimage.out
-          rm -f xfs-root.img ext4-root.img ext4-esp.img xfs-esp.img
+          rm "$WORK/xfs-root.img"
+
+      - name: Pull the subject image again
+        run: |
+          podman pull "$SUBJECT_IMAGE"
+          podman tag "$SUBJECT_IMAGE" "$SUBJECT_TAG"
 
       - name: Export the subject container filesystem
         run: |
           podman create --name export-oracle "$SUBJECT_TAG"
-          podman export export-oracle > export.tar
+          podman export export-oracle > "$WORK/export.tar"
           podman rm export-oracle
 
       - name: "Gate: the podman-export flatten oracle"
         # 2 GiB of live tree plus the export tar stay within the
         # runner budget; the test log reports the heap peak.
         run: |
-          CONTAINERFS_IMAGE=imgdir CONTAINERFS_EXPORT=export.tar \
+          CONTAINERFS_IMAGE="$WORK/imgdir" CONTAINERFS_EXPORT="$WORK/export.tar" \
             go test ./internal/containerfs/ -run TestFlattenMatchesPodmanExport -v -count=1 -timeout 1h | tee flatten.out
           ! grep -q '^--- SKIP' flatten.out
 
@@ -177,25 +233,26 @@ jobs:
         # The env var is named ...TAR, but the image loader also
         # accepts the extracted docker-save directory.
         run: |
-          OSTREE_REF_TAR=imgdir \
+          OSTREE_REF_TAR="$WORK/imgdir" \
             go test ./internal/ostree/ -run TestSynthMatchesReferenceRepo -v -count=1 -timeout 1h | tee realrepo.out
           ! grep -q '^--- SKIP' realrepo.out
-          rm -rf imgdir
+          rm -rf "$WORK/imgdir"
 
       - name: Generate the matchpathcon fixtures
         run: |
-          mkdir -p rootfs selinux
-          tar -xf export.tar -C rootfs
+          mkdir -p "$WORK/rootfs" selinux
+          tar -xf "$WORK/export.tar" -C "$WORK/rootfs"
           # matchpathcon lstats every path in the container, so each
           # kind must match the extracted file: a hardlink entry whose
           # target inode is a symlink extracts as a symlink.
-          (cd rootfs && find . -mindepth 1 \
+          here=$PWD
+          (cd "$WORK/rootfs" && find . -mindepth 1 \
             \( -type d -printf 'D\t%p\n' \) -o \
             \( -type f -printf 'F\t%p\n' \) -o \
             \( -type l -printf 'L\t%p\n' \) \
-            | sed 's|\t\./|\t/|' > ../paths-kinds.txt)
+            | sed 's|\t\./|\t/|' > "$here/paths-kinds.txt")
           cut -f2 paths-kinds.txt > paths.txt
-          fcdir=rootfs/etc/selinux/targeted/contexts/files
+          fcdir="$WORK/rootfs/etc/selinux/targeted/contexts/files"
           for f in file_contexts file_contexts.homedirs file_contexts.local file_contexts.subs file_contexts.subs_dist; do
             if [ -f "$fcdir/$f" ]; then
               cp "$fcdir/$f" selinux/
@@ -203,8 +260,8 @@ jobs:
           done
           test -s selinux/file_contexts
           test "$(wc -l < paths-kinds.txt)" -gt 100000
-          rm -rf rootfs export.tar
-          df -h /
+          rm -rf "$WORK/rootfs" "$WORK/export.tar"
+          df -h .
 
       - name: "Gate: the matchpathcon oracle"
         run: |
