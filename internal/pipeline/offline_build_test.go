@@ -26,26 +26,31 @@ import (
 	"github.com/alebcay/naedoko/internal/testutil/imagefixtures"
 )
 
-// gptPartitions parses the protective-MBR + GPT of a raw disk image and
-// returns the ESP and root partition (start, size) in sectors.
-func gptPartitions(t *testing.T, raw []byte) (espStart, espSize, rootStart, rootSize uint64) {
+// gptPartitions parses the protective-MBR + GPT of a raw disk image
+// given as an io.ReaderAt of size bytes (for example a lazy
+// QCOW2Reader) and returns the ESP and root partition (start, size) in
+// sectors. Only the header and entry sectors are read, never the whole
+// disk.
+func gptPartitions(t *testing.T, src io.ReaderAt, size int64) (espStart, espSize, rootStart, rootSize uint64) {
 	t.Helper()
-	if len(raw) < 1024*1024 {
-		t.Fatalf("raw image too small: %d", len(raw))
+	if size < 1024*1024 {
+		t.Fatalf("raw image too small: %d", size)
 	}
-	hdr := raw[512:1024]
+	hdr := make([]byte, 512)
+	mustReadAt(t, src, hdr, 512)
 	if string(hdr[:8]) != "EFI PART" {
 		t.Fatalf("no GPT header at sector 1: %q", hdr[:8])
 	}
 	entryLBA := binary.LittleEndian.Uint64(hdr[72:80])
 	numEntries := binary.LittleEndian.Uint32(hdr[80:84])
 	entrySize := binary.LittleEndian.Uint32(hdr[84:88])
-	if numEntries > 1024 || entrySize < 128 {
+	if numEntries > 1024 || entrySize < 128 || uint64(numEntries)*uint64(entrySize) > 1<<20 {
 		t.Fatalf("implausible GPT: %d entries of %d bytes", numEntries, entrySize)
 	}
+	entries := make([]byte, int64(numEntries)*int64(entrySize))
+	mustReadAt(t, src, entries, int64(entryLBA)*512)
 	for i := uint32(0); i < numEntries; i++ {
-		off := int64(entryLBA)*512 + int64(i)*int64(entrySize)
-		e := raw[off : off+int64(entrySize)]
+		e := entries[int64(i)*int64(entrySize):]
 		if binary.LittleEndian.Uint32(e[0:4]) == 0 {
 			continue
 		}
@@ -59,6 +64,25 @@ func gptPartitions(t *testing.T, raw []byte) (espStart, espSize, rootStart, root
 		}
 	}
 	return
+}
+
+// mustReadAt fills p from src at offset off.
+func mustReadAt(t *testing.T, src io.ReaderAt, p []byte, off int64) {
+	t.Helper()
+	if _, err := src.ReadAt(p, off); err != nil {
+		t.Fatalf("read %d bytes at %d: %v", len(p), off, err)
+	}
+}
+
+// readPartition materializes one partition (start/size in sectors) of a
+// lazily opened image. The XFS verifier needs the whole partition as a
+// byte slice; everything else in the pipeline reads through the lazy
+// reader.
+func readPartition(t *testing.T, r *disk.QCOW2Reader, start, size uint64) []byte {
+	t.Helper()
+	part := make([]byte, int64(size)*512)
+	mustReadAt(t, r, part, int64(start)*512)
+	return part
 }
 
 // TestKeepWorkOptOut: BCB_KEEP_WORK=1 keeps the staging directory (the
@@ -110,17 +134,14 @@ func TestOfflineBuildSyntheticImage(t *testing.T) {
 	if err := buildOfflineBootableImage(imgDir, out, 2, nil, false, &buildLog); err != nil {
 		t.Fatalf("buildOfflineBootableImage: %v\n%s", err, buildLog.String())
 	}
-	qcow2, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
 
-	// Unwrap to raw and parse the GPT.
-	raw, err := disk.ReadQCOW2ImageBytes(qcow2)
+	// Open the built image lazily and parse the GPT.
+	r, err := disk.OpenQCOW2(out)
 	if err != nil {
-		t.Fatalf("ReadQCOW2ImageBytes: %v", err)
+		t.Fatalf("OpenQCOW2: %v", err)
 	}
-	espStart, espSize, rootStart, rootSize := gptPartitions(t, raw)
+	defer r.Close()
+	espStart, espSize, rootStart, rootSize := gptPartitions(t, r, r.Size())
 	if espStart == 0 || rootStart == 0 {
 		t.Fatalf("GPT partitions not found (espStart=%d rootStart=%d)", espStart, rootStart)
 	}
@@ -134,7 +155,7 @@ func TestOfflineBuildSyntheticImage(t *testing.T) {
 	if rootStart != espOffsetSectors+espSize {
 		t.Errorf("root start = %d, want %d", rootStart, espOffsetSectors+espSize)
 	}
-	totalSectors := uint64(len(raw) / 512)
+	totalSectors := uint64(r.Size() / 512)
 	if want := totalSectors - rootStart - 33; rootSize != want {
 		t.Errorf("root size = %d sectors, want %d", rootSize, want)
 	}
@@ -143,7 +164,7 @@ func TestOfflineBuildSyntheticImage(t *testing.T) {
 	rootOffset := int64(rootStart) * 512
 	rootSizeBytes := int64(rootSize) * 512
 	sub := backend.Sub(
-		disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(raw)),
+		disk.NewReaderAtBackend(r, r.Size(), out),
 		rootOffset, rootSizeBytes,
 	)
 	fsys, err := ext4.Read(sub, rootSizeBytes, 0, 512)
@@ -535,20 +556,7 @@ func TestOfflineBuildPrunesUnreachableObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	qcow2, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := disk.ReadQCOW2ImageBytes(qcow2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, rootStart, rootSize := gptPartitions(t, raw)
-	sub := backend.Sub(disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(raw)), int64(rootStart)*512, int64(rootSize)*512)
-	fsys, err := ext4.Read(sub, int64(rootSize)*512, 0, 512)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fsys := openRootExt4(t, out)
 
 	// Walk the repository: the mode=bare repository ships no
 	// .file-xattrs-link objects; the planted unreachable objects are
@@ -671,23 +679,7 @@ func TestRepoBackedMergeCommitMetadata(t *testing.T) {
 	if err := buildOfflineBootableImage(imgDir, out, 2, nil, false, &buildLog); err != nil {
 		t.Fatalf("buildOfflineBootableImage: %v\n%s", err, buildLog.String())
 	}
-	qcow2, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := disk.ReadQCOW2ImageBytes(qcow2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, rootStart, rootSize := gptPartitions(t, raw)
-	sub := backend.Sub(
-		disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(raw)),
-		int64(rootStart)*512, int64(rootSize)*512,
-	)
-	fsys, err := ext4.Read(sub, int64(rootSize)*512, 0, 512)
-	if err != nil {
-		t.Fatalf("open bare ext4 root: %v", err)
-	}
+	fsys := openRootExt4(t, out)
 	readFile := func(path string) []byte {
 		t.Helper()
 		data, err := fsys.ReadFile(strings.TrimPrefix(path, "/"))
@@ -949,16 +941,7 @@ func TestChunkLayerRefs(t *testing.T) {
 	if err := buildOfflineBootableImage(imgDir, out, 2, nil, false, &buildLog); err != nil {
 		t.Fatalf("buildOfflineBootableImage: %v\n%s", err, buildLog.String())
 	}
-	raw, err := disk.ReadQCOW2ImageBytes(mustFile(t, out))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, rootStart, rootSize := gptPartitions(t, raw)
-	sub := backend.Sub(disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(raw)), int64(rootStart)*512, int64(rootSize)*512)
-	fsys, err := ext4.Read(sub, int64(rootSize)*512, 0, 512)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fsys := openRootExt4(t, out)
 	readFile := func(path string) []byte {
 		t.Helper()
 		data, err := fsys.ReadFile(strings.TrimPrefix(path, "/"))
@@ -1068,16 +1051,6 @@ func TestChunkLayerRefs(t *testing.T) {
 	if commitLayerTarget != img.CommitHash {
 		t.Errorf("commit layer blob ref points at %s, want the container commit %s", commitLayerTarget, img.CommitHash)
 	}
-}
-
-// mustFile reads a file that must exist.
-func mustFile(t *testing.T, path string) []byte {
-	t.Helper()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return data
 }
 
 // VariantBytesToString renders an "ay" GVariant value as a hex string.

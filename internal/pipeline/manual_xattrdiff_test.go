@@ -32,7 +32,7 @@ func TestXAttrDiff(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, rootStart, rootSize := gptPartitions(t, raw)
+		_, _, rootStart, rootSize := gptPartitions(t, bytes.NewReader(raw), int64(len(raw)))
 		if rootStart == 0 {
 			t.Fatalf("no root partition found in %s", path)
 		}
@@ -224,20 +224,7 @@ func TestRealImageClosure(t *testing.T) {
 	}
 	fmt.Printf("closure: %d objects\n", len(closure))
 
-	qcow2, err := os.ReadFile(imgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := disk.ReadQCOW2ImageBytes(qcow2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, rootStart, rootSize := gptPartitions(t, raw)
-	sub := backend.Sub(disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(raw)), int64(rootStart)*512, int64(rootSize)*512)
-	fsys, err := ext4.Read(sub, int64(rootSize)*512, 0, 512)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fsys := openRootExt4(t, imgPath)
 
 	missing := 0
 	corrupt := 0
@@ -281,20 +268,7 @@ func TestRealImageAllTimesZero(t *testing.T) {
 		t.Skip("set PHASE5B_IMAGE")
 	}
 
-	qcow2, err := os.ReadFile(imgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := disk.ReadQCOW2ImageBytes(qcow2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, rootStart, rootSize := gptPartitions(t, raw)
-	sub := backend.Sub(disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(raw)), int64(rootStart)*512, int64(rootSize)*512)
-	fsys, err := ext4.Read(sub, int64(rootSize)*512, 0, 512)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fsys := openRootExt4(t, imgPath)
 
 	bad := 0
 	checked := 0

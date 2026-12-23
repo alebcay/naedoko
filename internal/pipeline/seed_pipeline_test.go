@@ -7,11 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/alebcay/naedoko/internal/disk"
-	"github.com/alebcay/naedoko/internal/ext4"
 	"github.com/alebcay/naedoko/internal/seed"
 	"github.com/alebcay/naedoko/internal/testutil/imagefixtures"
-	"github.com/diskfs/go-diskfs/backend"
 )
 
 // TestRunOfflineBootableSeeded builds a synthetic image that carries no
@@ -117,25 +114,7 @@ machine_id = "` + machineID + `"
 		t.Errorf("the policy-answered stanza must not warn: %q", warnings.String())
 	}
 
-	qcow2, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := disk.ReadQCOW2ImageBytes(qcow2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, rootStart, rootSize := gptPartitions(t, raw)
-	rootOffset := int64(rootStart) * 512
-	rootSizeBytes := int64(rootSize) * 512
-	sub := backend.Sub(
-		disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(raw)),
-		rootOffset, rootSizeBytes,
-	)
-	fsys, err := ext4.Read(sub, rootSizeBytes, 0, 512)
-	if err != nil {
-		t.Fatalf("open bare ext4 root: %v", err)
-	}
+	fsys := openRootExt4(t, out)
 
 	readFile := func(path string) []byte {
 		t.Helper()

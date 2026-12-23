@@ -3,8 +3,8 @@ package pipeline
 import (
 	"encoding/binary"
 	"io"
-	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -13,8 +13,8 @@ import (
 )
 
 // buildSyntheticXFSImage builds the default synthetic bootc image with
-// --filesystem=xfs and returns the raw qcow2 bytes.
-func buildSyntheticXFSImage(t *testing.T) []byte {
+// --filesystem=xfs and returns the path of the qcow2 output.
+func buildSyntheticXFSImage(t *testing.T) string {
 	t.Helper()
 	img := imagefixtures.DefaultSyntheticBootcImage()
 	layer := imagefixtures.BuildLayer(t, img)
@@ -27,25 +27,23 @@ func buildSyntheticXFSImage(t *testing.T) []byte {
 	if err := RunOfflineBootableFS(dir, out, 2, "xfs", nil, false, io.Discard); err != nil {
 		t.Fatalf("RunOfflineBootableFS(xfs): %v", err)
 	}
-	qcow2, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(qcow2[:4]) != "QFI\xfb" {
-		t.Fatal("missing qcow2 magic")
-	}
-	raw, err := disk.ReadQCOW2ImageBytes(qcow2)
-	if err != nil {
-		t.Fatalf("ReadQCOW2ImageBytes: %v", err)
-	}
-	return raw
+	return out
 }
 
 func TestOfflineBuildXFSImage(t *testing.T) {
-	raw := buildSyntheticXFSImage(t)
+	out := buildSyntheticXFSImage(t)
+	r, err := disk.OpenQCOW2(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
 
-	_, _, rootStart, rootSize := gptPartitions(t, raw)
-	root := raw[rootStart*512 : (rootStart+rootSize)*512]
+	// VerifyXFSImage needs the whole root partition as one byte slice,
+	// so this test materializes just the partition (the rest of the
+	// image stays lazy) and returns the memory when it is done.
+	_, _, rootStart, rootSize := gptPartitions(t, r, r.Size())
+	root := readPartition(t, r, rootStart, rootSize)
+	defer debug.FreeOSMemory()
 
 	// Superblock sanity: XFSB magic at both primary and secondary AGs.
 	if got := binary.BigEndian.Uint32(root[:4]); got != 0x58465342 {

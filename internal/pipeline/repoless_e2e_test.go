@@ -24,6 +24,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -410,19 +411,16 @@ func TestRepolessUCoreBuildsXFS(t *testing.T) {
 	if err := RunOfflineBootableFS(imgPath, out, diskGiB, "xfs", nil, true, os.Stdout); err != nil {
 		t.Fatalf("RunOfflineBootableFS(xfs) error = %v (repo-less path must be implemented)", err)
 	}
-	data, err := os.ReadFile(out)
+	r, err := disk.OpenQCOW2(out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(data[:4]) != "QFI\xfb" {
-		t.Fatal("missing qcow2 magic")
-	}
-	raw, err := disk.ReadQCOW2ImageBytes(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, rootStart, rootSize := gptPartitions(t, raw)
-	root := raw[rootStart*512 : (rootStart+rootSize)*512]
+	defer r.Close()
+	// VerifyXFSImage needs the whole root partition as one byte slice;
+	// materialize just the partition (see TestOfflineBuildXFSImage).
+	_, _, rootStart, rootSize := gptPartitions(t, r, r.Size())
+	root := readPartition(t, r, rootStart, rootSize)
+	defer debug.FreeOSMemory()
 	if err := disk.VerifyXFSImage(root); err != nil {
 		t.Fatalf("XFS verification failed: %v", err)
 	}

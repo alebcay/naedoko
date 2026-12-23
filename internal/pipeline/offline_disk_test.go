@@ -118,27 +118,30 @@ func assertNoTempLeftovers(t *testing.T, dir string) {
 	}
 }
 
-// gptPartitionTypeGUIDs parses the GPT of a raw disk image and returns
-// the first little-endian uint32 of every partition's type GUID.
-func gptPartitionTypeGUIDs(t *testing.T, raw []byte) []uint32 {
+// gptPartitionTypeGUIDs parses the GPT of a raw disk image — any
+// io.ReaderAt of size bytes — and returns the first little-endian
+// uint32 of every partition's type GUID.
+func gptPartitionTypeGUIDs(t *testing.T, src io.ReaderAt, size int64) []uint32 {
 	t.Helper()
-	if len(raw) < 1024*1024 {
-		t.Fatalf("raw image too small: %d", len(raw))
+	if size < 1024*1024 {
+		t.Fatalf("raw image too small: %d", size)
 	}
-	hdr := raw[512:1024]
+	hdr := make([]byte, 512)
+	mustReadAt(t, src, hdr, 512)
 	if string(hdr[:8]) != "EFI PART" {
 		t.Fatalf("no GPT header at sector 1: %q", hdr[:8])
 	}
 	entryLBA := binary.LittleEndian.Uint64(hdr[72:80])
 	numEntries := binary.LittleEndian.Uint32(hdr[80:84])
 	entrySize := binary.LittleEndian.Uint32(hdr[84:88])
-	if numEntries > 1024 || entrySize < 128 {
+	if numEntries > 1024 || entrySize < 128 || uint64(numEntries)*uint64(entrySize) > 1<<20 {
 		t.Fatalf("implausible GPT: %d entries of %d bytes", numEntries, entrySize)
 	}
+	entries := make([]byte, int64(numEntries)*int64(entrySize))
+	mustReadAt(t, src, entries, int64(entryLBA)*512)
 	var types []uint32
 	for i := uint32(0); i < numEntries; i++ {
-		off := int64(entryLBA)*512 + int64(i)*int64(entrySize)
-		e := raw[off : off+int64(entrySize)]
+		e := entries[int64(i)*int64(entrySize):]
 		if binary.LittleEndian.Uint32(e[0:4]) == 0 {
 			continue
 		}
@@ -202,15 +205,12 @@ func TestOfflineBuildRootPartitionTypeFollowsImageArchitecture(t *testing.T) {
 	if err := buildOfflineBootableImage(imgDir, out, 2, nil, false, io.Discard); err != nil {
 		t.Fatalf("buildOfflineBootableImage: %v", err)
 	}
-	data, err := os.ReadFile(out)
+	r, err := disk.OpenQCOW2(out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := disk.ReadQCOW2ImageBytes(data)
-	if err != nil {
-		t.Fatalf("ReadQCOW2ImageBytes: %v", err)
-	}
-	types := gptPartitionTypeGUIDs(t, raw)
+	defer r.Close()
+	types := gptPartitionTypeGUIDs(t, r, r.Size())
 	const (
 		gptEFISystem   = 0xc12a7328
 		linuxFS        = 0x0fc63daf

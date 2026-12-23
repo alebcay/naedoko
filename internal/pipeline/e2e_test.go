@@ -29,35 +29,30 @@ func utf16le(s string) []byte {
 
 // checkOfflineDeploymentImage verifies an end-to-end built image: qcow2
 // magic, GPT layout, and the deployment tree contents in the ext4 root.
+// The image is read lazily (OpenQCOW2 + the read-only backend); the raw
+// disk is never expanded in memory.
 func checkOfflineDeploymentImage(t *testing.T, img *imagefixtures.SyntheticBootcImage, out string) {
 	t.Helper()
-	data, err := os.ReadFile(out)
+	r, err := disk.OpenQCOW2(out)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("OpenQCOW2(%s): %v", out, err)
 	}
-	if len(data) < 72 {
-		t.Fatalf("qcow2 too small: %d bytes", len(data))
-	}
-	if string(data[:4]) != "QFI\xfb" {
-		t.Fatal("missing qcow2 magic")
-	}
-
-	raw, err := disk.ReadQCOW2ImageBytes(data)
-	if err != nil {
-		t.Fatalf("ReadQCOW2ImageBytes() error = %v", err)
-	}
+	defer r.Close()
 
 	// GPT header at sector 1 (LBA 1, byte offset 512).
-	if string(raw[512:520]) != "EFI PART" {
+	var hdr [8]byte
+	mustReadAt(t, r, hdr[:], 512)
+	if string(hdr[:]) != "EFI PART" {
 		t.Error("GPT header magic missing at offset 512")
 	}
-	partArea := raw[1024 : 1024+128*128]
+	partArea := make([]byte, 128*128)
+	mustReadAt(t, r, partArea, 1024)
 	if !bytes.Contains(partArea, utf16le("root")) {
 		t.Error("GPT partition entry \"root\" not found")
 	}
 
-	_, _, rootStart, rootSize := gptPartitions(t, raw)
-	sub := backend.Sub(disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(append([]byte(nil), raw...))), int64(rootStart)*512, int64(rootSize)*512)
+	_, _, rootStart, rootSize := gptPartitions(t, r, r.Size())
+	sub := backend.Sub(disk.NewReaderAtBackend(r, r.Size(), out), int64(rootStart)*512, int64(rootSize)*512)
 	fsys, err := ext4.Read(sub, int64(rootSize)*512, 0, 512)
 	if err != nil {
 		t.Fatalf("ext4 read: %v", err)

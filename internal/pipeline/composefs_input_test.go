@@ -13,9 +13,7 @@ import (
 	"testing"
 
 	"github.com/alebcay/naedoko/internal/ext4"
-	"github.com/diskfs/go-diskfs/backend"
 
-	"github.com/alebcay/naedoko/internal/disk"
 	"github.com/alebcay/naedoko/internal/testutil/composefsfx"
 	"github.com/alebcay/naedoko/internal/testutil/imagefixtures"
 )
@@ -81,15 +79,8 @@ func sha256Sum(b []byte) [32]byte {
 // readDeploymentTree walks the ext4 filesystem in the built image starting
 // at relPrefix ("ostree/deploy/default/deploy/<commit>.0") and returns a
 // map of relative paths to per-node signatures.
-func readDeploymentTree(t *testing.T, raw []byte, relPrefix string) map[string]string {
+func readDeploymentTree(t *testing.T, fsys *ext4.FileSystem, relPrefix string) map[string]string {
 	t.Helper()
-
-	_, _, rootStart, rootSize := gptPartitions(t, raw)
-	sub := backend.Sub(disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(raw)), int64(rootStart)*512, int64(rootSize)*512)
-	fsys, err := ext4.Read(sub, int64(rootSize)*512, 0, 512)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	type node struct {
 		mode    uint32
@@ -209,18 +200,8 @@ func buildAndLog(t *testing.T, dir, out string) *bytes.Buffer {
 
 func readDeploymentFromImage(t *testing.T, out, relPrefix string) map[string]string {
 	t.Helper()
-	data, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data[:4]) != "QFI\xfb" {
-		t.Fatal("missing qcow2 magic")
-	}
-	raw, err := disk.ReadQCOW2ImageBytes(data)
-	if err != nil {
-		t.Fatalf("ReadQCOW2ImageBytes: %v", err)
-	}
-	return readDeploymentTree(t, raw, relPrefix)
+	fsys := openRootExt4(t, out)
+	return readDeploymentTree(t, fsys, relPrefix)
 }
 
 // deploymentPrefixOf returns the deployment prefix of a built image:
@@ -228,20 +209,7 @@ func readDeploymentFromImage(t *testing.T, out, relPrefix string) map[string]str
 // names a merge commit; the deployment content is the same.
 func deploymentPrefixOf(t *testing.T, out string) string {
 	t.Helper()
-	data, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := disk.ReadQCOW2ImageBytes(data)
-	if err != nil {
-		t.Fatalf("ReadQCOW2ImageBytes: %v", err)
-	}
-	_, _, rootStart, rootSize := gptPartitions(t, raw)
-	sub := backend.Sub(disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(raw)), int64(rootStart)*512, int64(rootSize)*512)
-	fsys, err := ext4.Read(sub, int64(rootSize)*512, 0, 512)
-	if err != nil {
-		t.Fatalf("ext4 read: %v", err)
-	}
+	fsys := openRootExt4(t, out)
 	refs, err := fsys.ReadFile("ostree/repo/refs/heads/default")
 	if err != nil {
 		t.Fatalf("read refs/heads/default: %v", err)

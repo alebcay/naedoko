@@ -2,6 +2,7 @@ package disk
 
 import (
 	"bytes"
+	"compress/flate"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -49,6 +50,13 @@ const (
 	qcow2CopiedFlag = uint64(1) << 63
 	// qcow2OffsetMask masks an L1 or L2 entry down to the cluster offset.
 	qcow2OffsetMask = uint64(0x00fffffffffffe00)
+	// qcow2CompressedFlag marks an L2 entry as a compressed-cluster
+	// descriptor (QEMU's "zlib" compression type: a raw deflate stream,
+	// no zlib header).
+	qcow2CompressedFlag = uint64(1) << 62
+	// qcow2SectorSize is the sector granularity of the compressed-data
+	// span in a compressed-cluster descriptor.
+	qcow2SectorSize = 512
 )
 
 // QCOW2Writer emits a minimal v2 qcow2 container.
@@ -326,54 +334,232 @@ func WriteQCOW2File(path string, rawImage []byte) error {
 	return nil
 }
 
-// ReadQCOW2ImageBytes reads a qcow2 container and returns the raw disk
-// image (the virtual disk content, without the qcow2 wrapper).
-func ReadQCOW2ImageBytes(qcow2 []byte) ([]byte, error) {
-	if len(qcow2) < 72 {
+// QCOW2Reader reads the raw guest disk out of a qcow2 container
+// lazily. OpenQCOW2 parses the header and the L1/L2 cluster mappings up
+// front (they are small); data clusters are read — and decompressed
+// when the image compresses them — on demand, and unallocated clusters
+// read as zeros. The reader is safe for concurrent use.
+type QCOW2Reader struct {
+	src       io.ReaderAt // the qcow2 container
+	closer    io.Closer   // non-nil when the reader owns an open file
+	fileSize  int64       // container size in bytes
+	wrapper   *QCOW2Writer
+	l2Entries uint64   // L2 entries per table
+	clusters  []uint64 // raw L2 entries, indexed by guest cluster
+}
+
+var _ io.ReaderAt = (*QCOW2Reader)(nil)
+
+// OpenQCOW2 opens the qcow2 container at path and returns a lazy
+// random-access reader over its guest disk. Close releases the file
+// handle.
+func OpenQCOW2(path string) (*QCOW2Reader, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open qcow2 %s: %w", path, err)
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("stat qcow2 %s: %w", path, err)
+	}
+	r, err := openQCOW2(f, st.Size())
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	r.closer = f
+	return r, nil
+}
+
+// openQCOW2 parses the header, the L1 table and every reachable L2
+// table of a fileSize-byte qcow2 container reachable through src,
+// validating every cluster mapping up front.
+func openQCOW2(src io.ReaderAt, fileSize int64) (*QCOW2Reader, error) {
+	if fileSize < 72 {
 		return nil, fmt.Errorf("qcow2 too short")
 	}
-	if string(qcow2[0:4]) != QCOW2Magic {
-		return nil, fmt.Errorf("not a qcow2 image (bad magic %q)", string(qcow2[0:4]))
+	header := make([]byte, 72)
+	if _, err := src.ReadAt(header, 0); err != nil {
+		return nil, fmt.Errorf("read qcow2 header: %w", err)
 	}
-	clusterBits := binary.BigEndian.Uint32(qcow2[20:24])
-	virtualSize := int64(binary.BigEndian.Uint64(qcow2[24:32]))
+	if string(header[0:4]) != QCOW2Magic {
+		return nil, fmt.Errorf("not a qcow2 image (bad magic %q)", string(header[0:4]))
+	}
+	clusterBits := binary.BigEndian.Uint32(header[20:24])
+	virtualSize := int64(binary.BigEndian.Uint64(header[24:32]))
 	wrapper, err := newQCOW2Writer(virtualSize, clusterBits)
 	if err != nil {
 		return nil, err
 	}
-	l1Clusters := wrapper.l1Clusters * wrapper.clusterSize
-	if uint64(len(qcow2)) < wrapper.l1Offset+l1Clusters {
-		return nil, fmt.Errorf("qcow2 too short for L1 table (%d bytes)", len(qcow2))
+	l1Size := int64(binary.BigEndian.Uint32(header[36:40]))
+	l1Offset := int64(binary.BigEndian.Uint64(header[40:48]))
+	if l1Offset < 0 || l1Size < 0 || l1Size > (fileSize-l1Offset)/8 {
+		return nil, fmt.Errorf("qcow2 too short for L1 table (%d bytes)", fileSize)
 	}
-	l2EntriesPerCluster := wrapper.clusterSize / 8
-	out := make([]byte, virtualSize)
-	for i := uint64(0); i < wrapper.l1Size; i++ {
-		l1Entry := binary.BigEndian.Uint64(qcow2[wrapper.l1Offset+i*8:])
-		l2Offset := l1Entry & qcow2OffsetMask
+	l1 := make([]byte, l1Size*8)
+	if _, err := src.ReadAt(l1, l1Offset); err != nil {
+		return nil, fmt.Errorf("read L1 table: %w", err)
+	}
+
+	r := &QCOW2Reader{
+		src:       src,
+		fileSize:  fileSize,
+		wrapper:   wrapper,
+		l2Entries: wrapper.clusterSize / 8,
+		clusters:  make([]uint64, wrapper.clusters),
+	}
+	l2 := make([]byte, wrapper.clusterSize)
+	for i := int64(0); i < l1Size; i++ {
+		l2Offset := binary.BigEndian.Uint64(l1[i*8:]) & qcow2OffsetMask
 		if l2Offset == 0 {
 			continue // entire L2 covers only sparse clusters
 		}
-		if l2Offset+wrapper.clusterSize > uint64(len(qcow2)) {
+		if l2Offset+wrapper.clusterSize > uint64(fileSize) {
 			return nil, fmt.Errorf("L2 table %d out of bounds", i)
 		}
-		l2 := qcow2[l2Offset : l2Offset+wrapper.clusterSize]
-		for j := uint64(0); j < l2EntriesPerCluster; j++ {
+		if _, err := src.ReadAt(l2, int64(l2Offset)); err != nil {
+			return nil, fmt.Errorf("read L2 table %d: %w", i, err)
+		}
+		for j := uint64(0); j < r.l2Entries; j++ {
+			clusterIndex := uint64(i)*r.l2Entries + j
+			if clusterIndex >= wrapper.clusters {
+				break // beyond the virtual size
+			}
 			e := binary.BigEndian.Uint64(l2[j*8:])
 			if e == 0 {
 				continue // sparse data cluster
 			}
-			clusterOffset := e & qcow2OffsetMask
-			clusterIndex := i*l2EntriesPerCluster + j
-			remaining := virtualSize - int64(clusterIndex*wrapper.clusterSize)
-			want := int64(wrapper.clusterSize)
-			if remaining < want {
-				want = remaining
+			if e&qcow2CompressedFlag != 0 {
+				if _, end := compressedSpan(e, clusterBits); end > uint64(fileSize) {
+					return nil, fmt.Errorf("compressed cluster %d out of bounds", clusterIndex)
+				}
+			} else {
+				want := int64(wrapper.clusterSize)
+				if remaining := virtualSize - int64(clusterIndex)*int64(wrapper.clusterSize); remaining < want {
+					want = remaining
+				}
+				if e&qcow2OffsetMask+uint64(want) > uint64(fileSize) {
+					return nil, fmt.Errorf("data cluster %d out of bounds", clusterIndex)
+				}
 			}
-			if clusterOffset+uint64(want) > uint64(len(qcow2)) {
-				return nil, fmt.Errorf("data cluster %d out of bounds", clusterIndex)
-			}
-			copy(out[clusterIndex*wrapper.clusterSize:], qcow2[clusterOffset:clusterOffset+uint64(want)])
+			r.clusters[clusterIndex] = e
 		}
+	}
+	return r, nil
+}
+
+// compressedSpan decodes a compressed-cluster descriptor: the byte
+// offset of the deflate stream and the end of the sector-granular span
+// it may occupy (decompression stops once a cluster is produced).
+func compressedSpan(e uint64, clusterBits uint32) (offset, end uint64) {
+	x := uint64(62 - (clusterBits - 8))
+	offset = e & ((1 << x) - 1)
+	sectors := (e >> x) & ((1 << (62 - x)) - 1)
+	base := offset &^ (qcow2SectorSize - 1)
+	return offset, base + (sectors+1)*qcow2SectorSize
+}
+
+// Size returns the guest virtual size in bytes.
+func (r *QCOW2Reader) Size() int64 { return r.wrapper.virtualSize }
+
+// Close releases the container file. It is a no-op when the reader
+// wraps an in-memory source.
+func (r *QCOW2Reader) Close() error {
+	if r.closer != nil {
+		return r.closer.Close()
+	}
+	return nil
+}
+
+// ReadAt implements io.ReaderAt over the guest disk. Unallocated
+// clusters read as zeros, compressed clusters decompress on demand,
+// and reads that would pass the virtual size come back short with
+// io.EOF.
+func (r *QCOW2Reader) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("negative offset %d", off)
+	}
+	n := int64(len(p))
+	if n == 0 {
+		return 0, nil
+	}
+	size := r.wrapper.virtualSize
+	if off >= size {
+		return 0, io.EOF
+	}
+	var err error
+	if n > size-off {
+		n = size - off
+		err = io.EOF
+	}
+	clusterSize := int64(r.wrapper.clusterSize)
+	cur, end := off, off+n
+	for cur < end {
+		clusterIndex := uint64(cur / clusterSize)
+		inCluster := cur - int64(clusterIndex)*clusterSize
+		segEnd := (int64(clusterIndex) + 1) * clusterSize
+		if segEnd > end {
+			segEnd = end
+		}
+		if rerr := r.readSegment(p[cur-off:segEnd-off], clusterIndex, inCluster); rerr != nil {
+			return int(cur - off), rerr
+		}
+		cur = segEnd
+	}
+	return int(n), err
+}
+
+// readSegment fills seg, which lies within one guest cluster, from the
+// cluster's mapping.
+func (r *QCOW2Reader) readSegment(seg []byte, clusterIndex uint64, inCluster int64) error {
+	e := r.clusters[clusterIndex]
+	switch {
+	case e == 0:
+		clear(seg) // unallocated cluster: reads as zeros
+	case e&qcow2CompressedFlag != 0:
+		buf := make([]byte, r.wrapper.clusterSize)
+		if err := r.decompressCluster(buf, e, clusterIndex); err != nil {
+			return err
+		}
+		copy(seg, buf[inCluster:])
+	default:
+		if _, err := r.src.ReadAt(seg, int64(e&qcow2OffsetMask)+inCluster); err != nil {
+			return fmt.Errorf("read data cluster %d: %w", clusterIndex, err)
+		}
+	}
+	return nil
+}
+
+// decompressCluster inflates one compressed cluster into dst, which
+// must be one cluster in size. openQCOW2 has already validated the
+// descriptor's span against the container size.
+func (r *QCOW2Reader) decompressCluster(dst []byte, e uint64, clusterIndex uint64) error {
+	offset, spanEnd := compressedSpan(e, r.wrapper.clusterBits)
+	compressed := make([]byte, spanEnd-offset)
+	if _, err := r.src.ReadAt(compressed, int64(offset)); err != nil {
+		return fmt.Errorf("read compressed cluster %d: %w", clusterIndex, err)
+	}
+	zr := flate.NewReader(bytes.NewReader(compressed))
+	defer zr.Close()
+	if _, err := io.ReadFull(zr, dst); err != nil {
+		return fmt.Errorf("decompress cluster %d: %w", clusterIndex, err)
+	}
+	return nil
+}
+
+// ReadQCOW2ImageBytes reads a qcow2 container and returns the raw disk
+// image (the virtual disk content, without the qcow2 wrapper). It
+// expands the whole virtual disk in memory; OpenQCOW2 serves the same
+// content lazily.
+func ReadQCOW2ImageBytes(qcow2 []byte) ([]byte, error) {
+	r, err := openQCOW2(bytes.NewReader(qcow2), int64(len(qcow2)))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, r.Size())
+	if _, err := r.ReadAt(out, 0); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

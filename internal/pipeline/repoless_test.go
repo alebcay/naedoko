@@ -26,6 +26,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -52,19 +53,18 @@ func renderRepolessImage(t *testing.T) string {
 }
 
 // openRootExt4 opens the root partition of a built qcow2 as an ext4
-// filesystem.
+// filesystem. The image is read lazily: the GPT comes from a few
+// random-access reads and the ext4 reader consumes the qcow2 through
+// the read-only backend, so the raw disk is never expanded in memory.
 func openRootExt4(t *testing.T, out string) *ext4.FileSystem {
 	t.Helper()
-	data, err := os.ReadFile(out)
+	r, err := disk.OpenQCOW2(out)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("OpenQCOW2(%s): %v", out, err)
 	}
-	raw, err := disk.ReadQCOW2ImageBytes(data)
-	if err != nil {
-		t.Fatalf("ReadQCOW2ImageBytes: %v", err)
-	}
-	_, _, rootStart, rootSize := gptPartitions(t, raw)
-	sub := backend.Sub(disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(raw)), int64(rootStart)*512, int64(rootSize)*512)
+	t.Cleanup(func() { _ = r.Close() })
+	_, _, rootStart, rootSize := gptPartitions(t, r, r.Size())
+	sub := backend.Sub(disk.NewReaderAtBackend(r, r.Size(), out), int64(rootStart)*512, int64(rootSize)*512)
 	fsys, err := ext4.Read(sub, int64(rootSize)*512, 0, 512)
 	if err != nil {
 		t.Fatalf("ext4 read: %v", err)
@@ -248,16 +248,16 @@ func TestRepolessEndToEndXFS(t *testing.T) {
 	if err := RunOfflineBootableFS(imgDir, out, 2, "xfs", nil, false, io.Discard); err != nil {
 		t.Fatalf("RunOfflineBootableFS(xfs) error = %v", err)
 	}
-	data, err := os.ReadFile(out)
+	r, err := disk.OpenQCOW2(out)
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := disk.ReadQCOW2ImageBytes(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, rootStart, rootSize := gptPartitions(t, raw)
-	root := raw[rootStart*512 : (rootStart+rootSize)*512]
+	defer r.Close()
+	// VerifyXFSImage needs the whole root partition as one byte slice;
+	// materialize just the partition (see TestOfflineBuildXFSImage).
+	_, _, rootStart, rootSize := gptPartitions(t, r, r.Size())
+	root := readPartition(t, r, rootStart, rootSize)
+	defer debug.FreeOSMemory()
 	if err := disk.VerifyXFSImage(root); err != nil {
 		t.Fatalf("VerifyXFSImage: %v", err)
 	}

@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/alebcay/naedoko/internal/ext4"
-	"github.com/diskfs/go-diskfs/backend"
 
 	"github.com/alebcay/naedoko/internal/composefs"
 	"github.com/alebcay/naedoko/internal/disk"
@@ -32,7 +31,7 @@ type deployNode struct {
 	isSymlink bool
 }
 
-func buildSyntheticQCOW2(t *testing.T) (raw []byte, commit string) {
+func buildSyntheticQCOW2(t *testing.T) (out string, commit string) {
 	t.Helper()
 	img := imagefixtures.DefaultSyntheticBootcImage()
 	layer := imagefixtures.BuildLayer(t, img)
@@ -41,41 +40,24 @@ func buildSyntheticQCOW2(t *testing.T) (raw []byte, commit string) {
 	dir := filepath.Join(t.TempDir(), "image")
 	imagefixtures.RenderDockerSaveImage(t, dir, layer, config)
 
-	out := filepath.Join(t.TempDir(), "out.qcow2")
+	out = filepath.Join(t.TempDir(), "out.qcow2")
 	if err := RunOfflineBootable(dir, out, 2, nil, false, io.Discard); err != nil {
 		t.Fatalf("RunOfflineBootable: %v", err)
 	}
-	data, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data[:4]) != "QFI\xfb" {
-		t.Fatal("missing qcow2 magic")
-	}
 	// The deployment is named by the merge commit that refs/heads/default
 	// names, not by the container commit.
-	imgRaw, err := disk.ReadQCOW2ImageBytes(data)
-	if err != nil {
-		t.Fatalf("ReadQCOW2ImageBytes: %v", err)
-	}
-	fsys := readExt4(t, imgRaw)
+	fsys := readExt4(t, out)
 	refs, err := fsys.ReadFile("ostree/repo/refs/heads/default")
 	if err != nil {
 		t.Fatalf("read refs/heads/default: %v", err)
 	}
 	commit = strings.TrimSpace(string(refs))
-	return data, commit
+	return out, commit
 }
 
-func readExt4(t *testing.T, raw []byte) *ext4.FileSystem {
+func readExt4(t *testing.T, out string) *ext4.FileSystem {
 	t.Helper()
-	_, _, rootStart, rootSize := gptPartitions(t, raw)
-	sub := backend.Sub(disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(raw)), int64(rootStart)*512, int64(rootSize)*512)
-	fsys, err := ext4.Read(sub, int64(rootSize)*512, 0, 512)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return fsys
+	return openRootExt4(t, out)
 }
 
 func walkDeployment(t *testing.T, fsys *ext4.FileSystem, deployPrefix string) map[string]*deployNode {
@@ -153,14 +135,10 @@ func walkDeployment(t *testing.T, fsys *ext4.FileSystem, deployPrefix string) ma
 // the classic checkout, that the image mirrors the deployment, and that
 // the boot configuration engages (does not disable) composefs.
 func TestOfflineBuildEmitsComposefsArtifact(t *testing.T) {
-	data, commit := buildSyntheticQCOW2(t)
-	raw, err := disk.ReadQCOW2ImageBytes(data)
-	if err != nil {
-		t.Fatalf("ReadQCOW2ImageBytes: %v", err)
-	}
+	out, commit := buildSyntheticQCOW2(t)
 
 	deployPrefix := "ostree/deploy/default/deploy/" + commit + ".0"
-	fsys := readExt4(t, raw)
+	fsys := readExt4(t, out)
 
 	// The artifact exists in the deployment, mode 0644.
 	st, err := fsys.Stat(deployPrefix + "/.ostree.cfs")
@@ -301,14 +279,16 @@ func isHex2Byte(s string) bool {
 // read-only-compatible VERITY feature (0x8000), required by ostree to
 // enable fs-verity on the emitted composefs image at boot.
 func TestExt4VerityFeature(t *testing.T) {
-	data, _ := buildSyntheticQCOW2(t)
-	raw, err := disk.ReadQCOW2ImageBytes(data)
+	out, _ := buildSyntheticQCOW2(t)
+	r, err := disk.OpenQCOW2(out)
 	if err != nil {
-		t.Fatalf("ReadQCOW2ImageBytes: %v", err)
+		t.Fatal(err)
 	}
-	_, _, rootStart, _ := gptPartitions(t, raw)
-	super := raw[rootStart*512+1024:]
-	roCompat := uint32(super[0x64]) | uint32(super[0x65])<<8 | uint32(super[0x66])<<16 | uint32(super[0x67])<<24
+	defer r.Close()
+	_, _, rootStart, _ := gptPartitions(t, r, r.Size())
+	super := make([]byte, 4)
+	mustReadAt(t, r, super, int64(rootStart)*512+1024+0x64)
+	roCompat := uint32(super[0]) | uint32(super[1])<<8 | uint32(super[2])<<16 | uint32(super[3])<<24
 	if roCompat&0x8000 == 0 {
 		t.Errorf("ext4 ro_compat features = %#010x, want VERITY (0x8000) set", roCompat)
 	}

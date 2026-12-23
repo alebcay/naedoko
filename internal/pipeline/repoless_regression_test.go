@@ -37,7 +37,7 @@ func TestRepoBackedRegressionFedoraBootc(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, rootStart, rootSize := gptPartitions(t, raw)
+		_, _, rootStart, rootSize := gptPartitions(t, bytes.NewReader(raw), int64(len(raw)))
 		b := disk.NewMemoryBackendFromBuffer(bytes.NewBuffer(raw))
 		sub := backend.Sub(b, int64(rootStart)*512, int64(rootSize)*512)
 		fsys, err := ext4.Read(sub, int64(rootSize)*512, 0, 512)
