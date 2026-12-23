@@ -273,12 +273,24 @@ func applyEntry(tree *stage.Tree, hdr *tar.Header, tr *tar.Reader, st *Stats) er
 		if !ok {
 			return fmt.Errorf("hardlink targets %q, which does not exist (tar order requires the data entry first)", hdr.Linkname)
 		}
-		if tn.Type != stage.TypeFile {
-			return fmt.Errorf("hardlink targets %q, which is not a regular file", hdr.Linkname)
-		}
-		replaceIfTypeDiffers(tree, abs, stage.TypeFile)
-		if err := tree.UpsertFile(abs, tn.Content, uint32(hdr.Mode), hdr.Uid, hdr.Gid, paxXattrs(hdr), ""); err != nil {
-			return err
+		switch tn.Type {
+		case stage.TypeFile:
+			replaceIfTypeDiffers(tree, abs, stage.TypeFile)
+			if err := tree.UpsertFile(abs, tn.Content, uint32(hdr.Mode), hdr.Uid, hdr.Gid, paxXattrs(hdr), ""); err != nil {
+				return err
+			}
+		case stage.TypeSymlink:
+			// A hardlink whose target inode is a symlink is another
+			// name for that symlink, not a regular file: bootc image
+			// layers hardlink /usr paths onto the repository's symlink
+			// .file objects, and every name materializes as a symlink
+			// with the same target string.
+			replaceIfTypeDiffers(tree, abs, stage.TypeSymlink)
+			if err := tree.UpsertSymlink(abs, tn.Target, hdr.Uid, hdr.Gid, paxXattrs(hdr), ""); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("hardlink targets %q, which is neither a regular file nor a symlink", hdr.Linkname)
 		}
 		st.Hardlinks++
 		return nil

@@ -64,13 +64,18 @@ Single mode, no mode flags. Parses `--disk-size=N`, `-v`,
 - `flatten.go` — `Flatten(layerPaths)` / `FlattenWithStats`: applies
   docker-save/OCI layer tars in manifest order to a `stage.Tree` with
   full OCI semantics — whiteouts (`.wh.<name>`, `.wh..wh..opq`, the
-  legacy char-device-0/0 form), hardlinks with shared content,
-  verbatim symlink targets, cross-layer type transitions, PAX xattrs
-  (`SCHILY.xattr.*` raw, `LIBARCHIVE.xattr.*` base64), gzip layers;
-  unsafe paths and device entries are rejected. Verified against
-  `podman export` of the real ucore image (all 67,560 entries match).
+  legacy char-device-0/0 form), hardlinks with shared content (a
+  hardlink naming a symlink inode materializes as a symlink; bootc
+  image layers hardlink `/usr` paths onto the repository's symlink
+  `.file` objects), verbatim symlink targets, cross-layer type
+  transitions, PAX xattrs (`SCHILY.xattr.*` raw, `LIBARCHIVE.xattr.*`
+  base64), gzip layers; unsafe paths and device entries are rejected.
+  Verified against `podman export` of the real ucore image (all
+  67,560 entries match).
 - `flatten_oracle_test.go` — env-gated podman-export comparison
-  (`CONTAINERFS_IMAGE`, `CONTAINERFS_EXPORT`).
+  (`CONTAINERFS_IMAGE`, `CONTAINERFS_EXPORT`). Directory mode and
+  ownership are compared only when the export side is not the
+  podman-normalized `0755 root:root` form.
 
 ## internal/selinux
 

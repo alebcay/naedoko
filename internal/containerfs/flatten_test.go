@@ -472,6 +472,38 @@ func TestFlattenHardlinkDotSlashLinkname(t *testing.T) {
 	}
 }
 
+func TestFlattenHardlinkToSymlink(t *testing.T) {
+	// bootc image layers hardlink /usr paths onto the repository's
+	// symlink .file objects; every name of the inode is a symlink with
+	// the same target string.
+	layer := writeLayer(t, "l.tar", []entry{
+		dir("usr/bin/", 0o755),
+		sym("sysroot/ostree/repo/objects/e4/obj.file", "xtables-nft-multi"),
+		hard("usr/bin/ip6tables-nft-save", "sysroot/ostree/repo/objects/e4/obj.file"),
+	}, false)
+	tree, stats, err := FlattenWithStats([]string{layer})
+	if err != nil {
+		t.Fatalf("Flatten: %v", err)
+	}
+	s, ok := tree.Node("/usr/bin/ip6tables-nft-save")
+	if !ok || s.Type != stage.TypeSymlink || s.Target != "xtables-nft-multi" {
+		t.Errorf("/usr/bin/ip6tables-nft-save = %+v, want a symlink to xtables-nft-multi", s)
+	}
+	if stats.Hardlinks != 1 {
+		t.Errorf("stats.Hardlinks = %d, want 1", stats.Hardlinks)
+	}
+}
+
+func TestFlattenHardlinkToDirectoryIsError(t *testing.T) {
+	layer := writeLayer(t, "l.tar", []entry{
+		dir("usr/share/", 0o755),
+		hard("usr/alias", "usr/share"),
+	}, false)
+	if _, _, err := FlattenWithStats([]string{layer}); err == nil {
+		t.Fatal("hardlink to a directory accepted")
+	}
+}
+
 func TestFlattenOpaqueMarkerOnMissingDir(t *testing.T) {
 	// The marker may precede the directory entry in its own layer; a
 	// missing directory is a no-op, and the later entries survive.
