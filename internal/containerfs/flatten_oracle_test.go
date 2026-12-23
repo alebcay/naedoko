@@ -80,7 +80,9 @@ func TestFlattenMatchesPodmanExport(t *testing.T) {
 	got := describeTree(tree)
 	want := readExportTar(t, exportPath)
 
-	compareTrees(t, got, want)
+	compareTrees(t, got, want, func(paths []string) map[string]desc {
+		return layerDirDescs(t, e.LayerPaths, paths)
+	})
 }
 
 func describeTree(tree *stage.Tree) map[string]desc {
@@ -200,28 +202,143 @@ func mustReadAll(t *testing.T, r io.Reader, n int64) []byte {
 // values podman writes when it does not preserve directory metadata:
 // its zstd:chunked-layer unpacker does not apply directory mode or
 // ownership from the layer TOC, so affected directories materialize as
-// 0755 root:root no matter what the image says. Such a desc cannot
-// verify the flatten's directory metadata; only presence is checked.
-// A plain (non-chunked) export preserves directory modes, so the
-// comparison stays strict wherever the export side is not this form.
+// 0755 root:root no matter what the image says. The desc alone cannot
+// tell that case from a directory that genuinely is 0755 root:root,
+// so such directories are verified against the image layers — the
+// last TypeDir entry, the same last-writer-wins rule the flatten
+// applies — instead of against the export. Paths no layer names are
+// implicit parents; their expected metadata is the 0755-root:root
+// default that both the flatten's implicit-parent creation and tar
+// extraction use, which is what the export reports. Every other entry
+// keeps the strict export comparison.
 func podmanDirNormalized(d desc) bool {
 	return d.Type == 'd' && d.Mode == 0o755 && d.UID == 0 && d.GID == 0
 }
 
-func compareTrees(t *testing.T, got, want map[string]desc) {
+// layerDirDescs streams the image layers once and returns the
+// directory metadata each named path receives from them: the last
+// TypeDir entry in manifest order, masked and owned exactly as the
+// flatten applies it. Paths no layer names are absent from the
+// result.
+func layerDirDescs(t *testing.T, layerPaths, paths []string) map[string]desc {
 	t.Helper()
-	var missing, extra, differing []string
+	wanted := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		wanted[p] = struct{}{}
+	}
+	out := map[string]desc{}
+	for _, lp := range layerPaths {
+		if err := scanLayerDirHeaders(lp, wanted, out); err != nil {
+			t.Fatalf("scan layer %s: %v", lp, err)
+		}
+	}
+	return out
+}
+
+// scanLayerDirHeaders records the TypeDir entries of one layer tar
+// (optionally gzipped) that fall in the wanted set. Later calls
+// overwrite earlier ones, which turns the map into the last-writer
+// record the flatten follows.
+func scanLayerDirHeaders(path string, wanted map[string]struct{}, out map[string]desc) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var r io.Reader = f
+	var magic [2]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil {
+		return err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if magic[0] == 0x1f && magic[1] == 0x8b {
+		gzr, err := gzip.NewReader(f)
+		if err != nil {
+			return err
+		}
+		defer gzr.Close()
+		r = gzr
+	}
+	tr := tar.NewReader(r)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if hdr.Typeflag != tar.TypeDir {
+			continue
+		}
+		name := normalizeEntryName(hdr.Name)
+		if name == "" {
+			continue
+		}
+		abs := "/" + name
+		if _, ok := wanted[abs]; !ok {
+			continue
+		}
+		out[abs] = desc{
+			Type: 'd',
+			Mode: uint32(hdr.Mode) & 0o7777,
+			UID:  hdr.Uid,
+			GID:  hdr.Gid,
+		}
+	}
+}
+
+// diffTrees computes every way the flattened tree differs from the
+// podman export. Directory entries whose export desc is the
+// podman-normalized 0755-root:root form are compared against the
+// image layers (through layerDirs) instead, because the export value
+// may be podman's default rather than the image's metadata; all other
+// entries are compared against the export directly.
+func diffTrees(got, want map[string]desc, layerDirs func(paths []string) map[string]desc) (missing, extra, differing []string) {
+	type dirCheck struct {
+		path string
+		gd   desc
+		wd   desc
+	}
+	var normalizedDirs []dirCheck
 	for p, wd := range want {
 		gd, ok := got[p]
 		if !ok {
 			missing = append(missing, p)
 			continue
 		}
+		// Even a matching export desc needs the layer check here: a
+		// flatten that wrongly writes 0755 root:root over a true
+		// non-0755 mode matches the normalized export exactly, and
+		// only the layer header exposes it.
+		if gd.Type == 'd' && podmanDirNormalized(wd) {
+			normalizedDirs = append(normalizedDirs, dirCheck{path: p, gd: gd, wd: wd})
+			continue
+		}
 		if gd != wd {
-			if gd.Type == 'd' && podmanDirNormalized(wd) {
-				continue
-			}
 			differing = append(differing, fmt.Sprintf("%s: flattened=%s export=%s", p, gd, wd))
+		}
+	}
+	if len(normalizedDirs) > 0 {
+		paths := make([]string, len(normalizedDirs))
+		for i, c := range normalizedDirs {
+			paths[i] = c.path
+		}
+		fromLayers := layerDirs(paths)
+		for _, c := range normalizedDirs {
+			expect, fromLayer := fromLayers[c.path]
+			if !fromLayer {
+				expect = c.wd
+			}
+			if c.gd != expect {
+				src := "layer"
+				if !fromLayer {
+					src = "export (no layer names this directory; implicit parent default)"
+				}
+				differing = append(differing, fmt.Sprintf("%s: flattened=%s %s=%s", c.path, c.gd, src, expect))
+			}
 		}
 	}
 	for p := range got {
@@ -232,6 +349,12 @@ func compareTrees(t *testing.T, got, want map[string]desc) {
 	sort.Strings(missing)
 	sort.Strings(extra)
 	sort.Strings(differing)
+	return missing, extra, differing
+}
+
+func compareTrees(t *testing.T, got, want map[string]desc, layerDirs func(paths []string) map[string]desc) {
+	t.Helper()
+	missing, extra, differing := diffTrees(got, want, layerDirs)
 	limit := func(label string, items []string) {
 		const n = 20
 		if len(items) == 0 {
@@ -251,5 +374,70 @@ func compareTrees(t *testing.T, got, want map[string]desc) {
 	limit("entries that differ", differing)
 	if len(missing) == 0 && len(extra) == 0 && len(differing) == 0 {
 		t.Logf("oracle: %d entries match podman export exactly", len(want))
+	}
+}
+
+// TestDiffTreesNormalizedDirUsesLayerMetadata pins the
+// podman-normalized-directory rule: a 0755-root:root export desc is
+// verified against the layer header, so a flatten that wrongly
+// writes the normalized form over a true non-0755 mode fails even
+// though it matches the export exactly.
+func TestDiffTreesNormalizedDirUsesLayerMetadata(t *testing.T) {
+	dir := func(mode uint32) desc { return desc{Type: 'd', Mode: mode} }
+	layerSays := map[string]desc{"/d": dir(0o700)}
+	layers := func(paths []string) map[string]desc { return layerSays }
+
+	tests := []struct {
+		name     string
+		got      map[string]desc
+		want     map[string]desc
+		layer    func(paths []string) map[string]desc
+		diffsLen int
+	}{
+		{
+			// podman normalized the export; the flatten holds the
+			// layer's true mode. No difference.
+			name:     "flatten holds the layer mode",
+			got:      map[string]desc{"/d": dir(0o700)},
+			want:     map[string]desc{"/d": dir(0o755)},
+			layer:    layers,
+			diffsLen: 0,
+		},
+		{
+			// The masked hole: the flatten wrongly writes the
+			// normalized form, matching the export. The layer header
+			// must expose it.
+			name:     "flatten writes the normalized form over a 0700 layer mode",
+			got:      map[string]desc{"/d": dir(0o755)},
+			want:     map[string]desc{"/d": dir(0o755)},
+			layer:    layers,
+			diffsLen: 1,
+		},
+		{
+			// No layer names the directory: an implicit parent, whose
+			// expected metadata is the export's 0755-root:root default.
+			name:     "implicit parent checked against the export",
+			got:      map[string]desc{"/d": dir(0o700)},
+			want:     map[string]desc{"/d": dir(0o755)},
+			layer:    func(paths []string) map[string]desc { return nil },
+			diffsLen: 1,
+		},
+		{
+			// A directory the export reports faithfully keeps the
+			// direct comparison.
+			name:     "faithful export directory stays strict",
+			got:      map[string]desc{"/d": dir(0o755)},
+			want:     map[string]desc{"/d": dir(0o700)},
+			layer:    layers,
+			diffsLen: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, differing := diffTrees(tt.got, tt.want, tt.layer)
+			if len(differing) != tt.diffsLen {
+				t.Errorf("differing = %v, want %d entries", differing, tt.diffsLen)
+			}
+		})
 	}
 }

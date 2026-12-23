@@ -73,9 +73,12 @@ Single mode, no mode flags. Parses `--disk-size=N`, `-v`,
   Verified against `podman export` of the real ucore image (all
   67,560 entries match).
 - `flatten_oracle_test.go` — env-gated podman-export comparison
-  (`CONTAINERFS_IMAGE`, `CONTAINERFS_EXPORT`). Directory mode and
-  ownership are compared only when the export side is not the
-  podman-normalized `0755 root:root` form.
+  (`CONTAINERFS_IMAGE`, `CONTAINERFS_EXPORT`). Directory entries whose
+  export descriptor is the podman-normalized `0755 root:root` form
+  are verified against the image layers (the last `TypeDir` entry,
+  matching the flatten's last-writer-wins rule) instead of against
+  the export, which podman's zstd:chunked unpacker may have
+  defaulted; everything else is compared against the export directly.
 
 ## internal/selinux
 
