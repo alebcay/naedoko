@@ -8,7 +8,7 @@
 
 **Tech Stack:** Go 1.x, QEMU/OVMF for the live gates.
 
-**Spec:** The verification record `docs/superpowers/plans/2026-12-21-files-only-seed-verification.md` names both as follow-ups; the seed spec defers matchpathcon explicitly.
+**Spec:** The verification record `docs/plans/2026-12-21-files-only-seed-verification.md` names both as follow-ups; the seed spec defers matchpathcon explicitly.
 
 ## Global Constraints
 
