@@ -29,9 +29,22 @@ name: Boot
 # ostree.prepare-root.composefs=0 through a rewritten ESP grub.cfg.
 #
 # TCG boots measured ~90 s to the prompt on a desktop arm64 host; the
-# hosted runners are slower, so the wait allows 30 minutes. Raise the
-# limit only on evidence from a run that timed out while still
-# progressing.
+# hosted runners are slower, so the wait allows 18 minutes per boot
+# attempt and 36 minutes overall. Raise the limits only on evidence
+# from a run that timed out while still progressing.
+#
+# First-boot race: the first boot of a fresh disk runs the /usr ->
+# /etc migration services (hwdb rebuild, catalog rebuild). The hwdb
+# rebuild stops udevd for its duration, and under TCG that stop can
+# outlast the serial getty's 45-second device-job window:
+# dev-ttyS0.device times out, the getty dependency fails permanently,
+# and no login prompt ever prints even though the system reaches
+# multi-user. The migration also stamps /etc/.updated
+# (systemd-update-done), and the image keeps /etc persistent, so a
+# reboot skips the rebuild and the getty wins. The boot step retries
+# ONLY when the serial log proves this race (the composefs root
+# mounted AND the getty dependency failed); a broken disk shows
+# neither signature and fails at the deadline.
 
 on:
   push:
@@ -205,42 +218,67 @@ jobs:
           # The VARS store must be writable: firmware settings persist
           # across boots inside the guest flash.
           cp "$vars" vars.fd
-          rm -f serial.log qemu.log
-          start=$SECONDS
-          "$qemu" -accel tcg -machine "$machine" -cpu "$cpu" -smp 2 -m 4096 \
-            -drive if=pflash,format=raw,file="$code",readonly=on \
-            -drive if=pflash,format=raw,file=vars.fd \
-            -drive file=disk.qcow2,if=virtio,format=qcow2 \
-            -display none -serial file:serial.log \
-            -nic none -no-reboot > qemu.log 2>&1 &
-          qemu_pid=$!
-          deadline=$((SECONDS + 30*60))
+          rm -f serial.log qemu.log serial-attempt-*.log qemu-attempt-*.log
+          attempt=1
           found=0
-          while [ $SECONDS -lt $deadline ]; do
-            if grep -aq 'fedora login:' serial.log 2>/dev/null; then
-              found=1
+          deadline=$((SECONDS + 36*60))
+          while :; do
+            start=$SECONDS
+            "$qemu" -accel tcg -machine "$machine" -cpu "$cpu" -smp 2 -m 4096 \
+              -drive if=pflash,format=raw,file="$code",readonly=on \
+              -drive if=pflash,format=raw,file=vars.fd \
+              -drive file=disk.qcow2,if=virtio,format=qcow2 \
+              -display none -serial file:serial.log \
+              -nic none -no-reboot > qemu.log 2>&1 &
+            qemu_pid=$!
+            attempt_deadline=$((SECONDS + 18*60))
+            if [ "$attempt_deadline" -gt "$deadline" ]; then
+              attempt_deadline=$deadline
+            fi
+            raced=0
+            while [ $SECONDS -lt $attempt_deadline ]; do
+              if grep -aq 'fedora login:' serial.log 2>/dev/null; then
+                found=1
+                break
+              fi
+              # The race signature: the composefs root mounted and the
+              # getty dependency died for good. Rebooting is the fix;
+              # the stamped /etc skips the migration on the next boot.
+              if grep -aq 'Dependency failed for.*serial-getty' serial.log 2>/dev/null && \
+                 grep -aqE 'erofs \(device [^)]+\): mounted with root inode' serial.log 2>/dev/null; then
+                raced=1
+                break
+              fi
+              kill -0 "$qemu_pid" 2>/dev/null || break
+              sleep 10
+            done
+            kill "$qemu_pid" 2>/dev/null || true
+            wait "$qemu_pid" 2>/dev/null || true
+            mv serial.log "serial-attempt-$attempt.log" 2>/dev/null || true
+            mv qemu.log "qemu-attempt-$attempt.log" 2>/dev/null || true
+            if [ "$found" = 1 ]; then
               break
             fi
-            kill -0 "$qemu_pid" 2>/dev/null || break
-            sleep 10
-          done
-          if [ "$found" != 1 ]; then
-            echo "=== no login prompt within 30 minutes; serial log tail ==="
-            tail -c 4000 serial.log || true
+            if [ "$raced" = 1 ] && [ "$attempt" -lt 3 ]; then
+              echo "attempt $attempt lost the serial getty to the first-boot udev race; rebooting"
+              attempt=$((attempt + 1))
+              continue
+            fi
+            echo "=== no login prompt; last serial log tail ==="
+            tail -c 4000 "serial-attempt-$attempt.log" || true
             echo "=== qemu stderr ==="
-            tail -c 2000 qemu.log || true
+            tail -c 2000 "qemu-attempt-$attempt.log" || true
             exit 1
-          fi
-          echo "login prompt after $((SECONDS - start))s"
-          kill "$qemu_pid" 2>/dev/null || true
-          wait "$qemu_pid" 2>/dev/null || true
+          done
+          echo "login prompt after $((SECONDS - start))s (attempt $attempt)"
+          winner="serial-attempt-$attempt.log"
           # The prompt alone does not prove the composefs path; the
           # engagement line is required as the gate.
-          if grep -aqE 'erofs \(device [^)]+\): mounted with root inode' serial.log; then
-            grep -aE 'erofs \(device [^)]+\): mounted with root inode' serial.log
+          if grep -aqE 'erofs \(device [^)]+\): mounted with root inode' "$winner"; then
+            grep -aE 'erofs \(device [^)]+\): mounted with root inode' "$winner"
           else
             echo "=== the boot reached the prompt without the composefs engagement line ==="
-            grep -a 'ostree-prepare-root' serial.log | tail -20 || true
+            grep -a 'ostree-prepare-root' "$winner" | tail -20 || true
             exit 1
           fi
 
@@ -251,8 +289,8 @@ jobs:
           name: serial-gate-${{ matrix.arch }}-${{ matrix.fs }}
           retention-days: 3
           path: |
-            serial.log
-            qemu.log
+            serial*.log
+            qemu*.log
 
   variety:
     name: Variety boot (${{ matrix.arch }}, ${{ matrix.fs }})
@@ -338,40 +376,65 @@ jobs:
           fi
           test -f "$code" -a -f "$vars"
           cp "$vars" vars.fd
-          rm -f serial.log qemu.log
-          start=$SECONDS
-          "$qemu" -accel tcg -machine "$machine" -cpu "$cpu" -smp 2 -m 4096 \
-            -drive if=pflash,format=raw,file="$code",readonly=on \
-            -drive if=pflash,format=raw,file=vars.fd \
-            -drive file=disk.raw,if=virtio,format=raw \
-            -display none -serial file:serial.log \
-            -nic none -no-reboot > qemu.log 2>&1 &
-          qemu_pid=$!
-          deadline=$((SECONDS + 30*60))
+          rm -f serial.log qemu.log serial-attempt-*.log qemu-attempt-*.log
+          # Same first-boot race and same reboot remedy as the gate
+          # cells; the health proof differs because this boot disables
+          # composefs: multi-user reached, not the engagement line.
+          attempt=1
           found=0
-          while [ $SECONDS -lt $deadline ]; do
-            if grep -aq 'fedora login:' serial.log 2>/dev/null; then
-              found=1
+          deadline=$((SECONDS + 36*60))
+          while :; do
+            start=$SECONDS
+            "$qemu" -accel tcg -machine "$machine" -cpu "$cpu" -smp 2 -m 4096 \
+              -drive if=pflash,format=raw,file="$code",readonly=on \
+              -drive if=pflash,format=raw,file=vars.fd \
+              -drive file=disk.raw,if=virtio,format=raw \
+              -display none -serial file:serial.log \
+              -nic none -no-reboot > qemu.log 2>&1 &
+            qemu_pid=$!
+            attempt_deadline=$((SECONDS + 18*60))
+            if [ "$attempt_deadline" -gt "$deadline" ]; then
+              attempt_deadline=$deadline
+            fi
+            raced=0
+            while [ $SECONDS -lt $attempt_deadline ]; do
+              if grep -aq 'fedora login:' serial.log 2>/dev/null; then
+                found=1
+                break
+              fi
+              if grep -aq 'Dependency failed for.*serial-getty' serial.log 2>/dev/null && \
+                 grep -aq 'Reached target.*multi-user' serial.log 2>/dev/null; then
+                raced=1
+                break
+              fi
+              kill -0 "$qemu_pid" 2>/dev/null || break
+              sleep 10
+            done
+            kill "$qemu_pid" 2>/dev/null || true
+            wait "$qemu_pid" 2>/dev/null || true
+            mv serial.log "serial-attempt-$attempt.log" 2>/dev/null || true
+            mv qemu.log "qemu-attempt-$attempt.log" 2>/dev/null || true
+            if [ "$found" = 1 ]; then
               break
             fi
-            kill -0 "$qemu_pid" 2>/dev/null || break
-            sleep 10
-          done
-          if [ "$found" != 1 ]; then
-            echo "=== no login prompt within 30 minutes; serial log tail ==="
-            tail -c 4000 serial.log || true
+            if [ "$raced" = 1 ] && [ "$attempt" -lt 3 ]; then
+              echo "attempt $attempt lost the serial getty to the first-boot udev race; rebooting"
+              attempt=$((attempt + 1))
+              continue
+            fi
+            echo "=== no login prompt; last serial log tail ==="
+            tail -c 4000 "serial-attempt-$attempt.log" || true
             echo "=== qemu stderr ==="
-            tail -c 2000 qemu.log || true
+            tail -c 2000 "qemu-attempt-$attempt.log" || true
             exit 1
-          fi
-          echo "login prompt after $((SECONDS - start))s"
-          kill "$qemu_pid" 2>/dev/null || true
-          wait "$qemu_pid" 2>/dev/null || true
+          done
+          echo "login prompt after $((SECONDS - start))s (attempt $attempt)"
+          winner="serial-attempt-$attempt.log"
           # This cell must boot the classic checkout: the bypass
           # argument on the command line and no composefs engagement
           # line in the log.
-          grep -a 'Kernel command line' serial.log | grep -a 'ostree.prepare-root.composefs=0'
-          if grep -aqE 'erofs \(device [^)]+\): mounted with root inode' serial.log; then
+          grep -a 'Kernel command line' "$winner" | grep -a 'ostree.prepare-root.composefs=0'
+          if grep -aqE 'erofs \(device [^)]+\): mounted with root inode' "$winner"; then
             echo "=== composefs engaged despite the bypass argument ==="
             exit 1
           fi
@@ -384,5 +447,5 @@ jobs:
           name: serial-variety-${{ matrix.arch }}-${{ matrix.fs }}
           retention-days: 3
           path: |
-            serial.log
-            qemu.log
+            serial*.log
+            qemu*.log
