@@ -181,7 +181,10 @@ OSTree-specific materialization lives in `internal/pipeline/offline_materialize.
 - `ext4_bare.go` — bare ext4 image writer used by the offline pipeline
   (files, dirs, symlinks, hardlinks, SELinux xattrs at creation,
   `lost+found`).
-- `qcow2.go` — sparse v2 qcow2 writer + reader (`ReadQCOW2ImageBytes`).
+- `qcow2.go` — sparse v2 qcow2 writer plus a lazy reader
+  (`OpenQCOW2` serves the guest disk over `ReadAt`, decompressing
+  compressed clusters on demand; `ReadQCOW2ImageBytes` is a thin
+  wrapper that expands the whole disk).
 - `fileentry.go` — `FileEntry` (shared between ext4 bare writer and pipeline).
 - `diskfs_interface.go` — `Directory`, `Entry`, `EntryType` (retained for the
   Btrfs placeholder filesystem, which fails loudly until implemented).
@@ -199,6 +202,8 @@ OSTree-specific materialization lives in `internal/pipeline/offline_materialize.
   CRC and ordering, cntbt == bnobt cross-check, inobt tree walk,
   directory trees, extent maps, xattrs, hardlinks, link counts).
 - `memory_backend.go` — in-memory backend for tests and image assembly.
+- `readerat_backend.go` — read-only `backend.Storage` over an
+  `io.ReaderAt` (a lazy `QCOW2Reader` feeds `ext4.Read` through it).
 - `mode.go`, `types.go` — mode/type helpers.
 
 ## internal/esp
