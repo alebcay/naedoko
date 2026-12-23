@@ -2,8 +2,8 @@ name: Boot
 
 # Tier 3 verification: the boot matrix. The disks the pushed HEAD
 # emits, built from the digest-pinned subject image, boot under QEMU
-# TCG with UEFI firmware until the serial console shows the image's
-# login prompt.
+# TCG with UEFI firmware until the serial console shows the boot
+# markers.
 #
 # Schedule: nightly at 03:00 UTC runs the gate cells; Sunday at 04:00
 # UTC runs the variety cells. The oracle keeps 02:00 and the monthly
@@ -37,24 +37,11 @@ name: Boot
 # the gate cells do not: the classic fallback, forced by appending
 # ostree.prepare-root.composefs=0 through a rewritten ESP grub.cfg.
 #
-# TCG boots measured ~90 s to the prompt on a desktop arm64 host; the
-# hosted runners are slower, so the wait allows 18 minutes per boot
-# attempt and 36 minutes overall. Raise the limits only on evidence
-# from a run that timed out while still progressing.
-#
-# First-boot race: the first boot of a fresh disk runs the /usr ->
-# /etc migration services (hwdb rebuild, catalog rebuild). The hwdb
-# rebuild stops udevd for its duration, and under TCG that stop can
-# outlast the serial getty's 45-second device-job window:
-# dev-ttyS0.device times out, the getty dependency fails permanently,
-# and no login prompt ever prints even though the system reaches
-# multi-user. The boot step retries ONLY when the serial log proves
-# this race (the composefs root mounted AND the getty dependency
-# failed), and it lets the boot run until the migration stamps
-# /etc/.updated (systemd-update-done) before the reset: the image
-# keeps /etc persistent, so the stamp survives the reboot and the
-# next boot skips the rebuild entirely. A broken disk shows neither
-# signature and fails at the deadline without a retry.
+# TCG boots measured ~90 s to the markers on a desktop arm64 host;
+# the hosted runners are slower (stage 2 landed at 90-320 s there),
+# so the wait allows 18 minutes per boot attempt and 36 minutes
+# overall. Raise the limits only on evidence from a run that timed
+# out while still progressing.
 
 on:
   push:
@@ -206,7 +193,7 @@ jobs:
         with:
           name: disk-${{ matrix.arch }}-${{ matrix.fs }}
 
-      - name: Boot to the login prompt
+      - name: Boot the disk
         env:
           ARCH: ${{ matrix.arch }}
         shell: bash
@@ -378,7 +365,7 @@ jobs:
           mdir -i disk.raw@@1048576 ::/EFI/fedora | grep -i grub
           df -h .
 
-      - name: Boot to the login prompt
+      - name: Boot the disk
         env:
           ARCH: ${{ matrix.arch }}
         shell: bash
