@@ -1,5 +1,25 @@
 # Devlog
 
+### Fixed — the flatten resolves hardlinks that name a symlink inode (2026-12-23)
+
+- The Tier 2 oracle bring-up found that the current
+  `quay.io/fedora/fedora-bootc:45` hardlinks `/usr` paths onto the
+  repository's symlink `.file` objects (the iptables multi-call
+  family, the deduplicated NVIDIA firmware). A hardlink entry whose
+  target inode is a symlink is another name for that symlink: it
+  materializes as a symlink with the same target string, not as a
+  regular file. `FlattenWithStats` now upserts a symlink for such
+  entries instead of failing the whole layer set; repository-less
+  images that use this construct build instead of erroring.
+- The podman-export oracle comparison no longer compares directory
+  mode and ownership when the exported descriptor is exactly
+  `0755 root:root`. podman's zstd:chunked unpacker does not apply
+  directory metadata from the layer TOC, so affected directories
+  materialize as `0755 root:root` no matter what the image says (450
+  of 129,152 entries on the pinned image). Plain images keep the
+  strict comparison; the flatten holds the image's true directory
+  modes.
+
 ### Changed — the ext4 writer becomes first-party (2026-12-22)
 
 - The ext4 writer is first-party (`internal/ext4`), ported from the
