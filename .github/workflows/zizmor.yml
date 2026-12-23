@@ -1,0 +1,32 @@
+name: Zizmor
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/**
+  push:
+    branches: [ main, develop ]
+    paths:
+      - .github/workflows/**
+
+permissions:
+  contents: read
+
+jobs:
+  zizmor:
+    name: Audit the workflow files
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install zizmor
+        # Pinned so a zizmor release cannot add an audit and redden
+        # old branches. Bump deliberately: update the pin, triage the
+        # new findings, adjust ignores, restore green.
+        run: pipx install zizmor==1.33.1 # zizmor: ignore[adhoc-packages]
+      - name: Audit
+        env:
+          # Lets the GitHub-API audits run without rate limits.
+          GH_TOKEN: ${{ github.token }}
+        run: zizmor .
