@@ -1,0 +1,600 @@
+name: Canary
+
+# Tier 4 verification: the monthly canary. The full oracle pipeline
+# and one boot cell run against the newest released fedora-bootc
+# instead of the digest-pinned subject, so upstream drift surfaces
+# here before it breaks the nightly verification.
+#
+# Schedule: monthly at 05:00 UTC on the 1st, plus manual dispatch.
+# The oracle keeps 02:00, the boot gate keeps 03:00 and the variety
+# cells keep 04:00, so no two scheduled workflows share one hour.
+#
+# Policy: the canary never gates a tag. It runs only on the schedule
+# and on manual dispatch, and a failure opens an issue instead of
+# blocking anything. A green canary run against a digest newer than
+# the pins in oracle.yml and boot.yml permits bumping those pins; the
+# bump is a manual follow-up, and each job's summary records the
+# digest the run used.
+#
+# The moving subject: the registry's `latest` tag, which tracks the
+# newest released Fedora. The numbered tags include branched
+# pre-releases and `rawhide` tracks rawhide, so neither is the
+# subject a pin bump would target. Each job resolves `latest` once to
+# its linux/amd64 manifest digest and pins the rest of its run to
+# that digest, so the registry cannot move the tag under a run in
+# flight.
+#
+# The oracle steps are copied from oracle.yml and the boot cell from
+# boot.yml rather than shared through a composite action: those
+# workflows are green and release-gating, and the canary may need to
+# diverge when a newer subject breaks an oracle. Keep the copies in
+# sync when the pinned workflows change.
+
+on:
+  schedule:
+    - cron: '0 5 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SUBJECT_TAG: quay.io/fedora/fedora-bootc:latest
+  # The subject needs 2.4 GiB on the root partition; the deployment
+  # tree plus the pruned repository. 2 GiB is the CLI floor and the
+  # build fails there. 4 GiB holds the content at 65% and keeps the
+  # build transient small enough for a hosted runner. A newer subject
+  # that no longer fits is a canary finding, not a reason to raise
+  # this quietly.
+  DISK_GIB: '4'
+
+jobs:
+  oracles:
+    name: Format oracles against the moving subject
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # The flatten and real-repo gates hold the image tree in memory
+      # (measured peaks under 3.5 GiB live). The soft limit keeps the
+      # GC from letting the heap drift toward the 16-GB runner
+      # ceiling: the hosted runner terminates steps that push memory
+      # too far, and a lower cap costs nothing at these live sizes.
+      GOMEMLIMIT: 7GiB
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+
+      - name: Install the oracle tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xfsprogs e2fsprogs erofs-utils qemu-utils dosfstools gdisk fdisk
+
+      - name: Build naedoko
+        shell: bash
+        run: go build -o naedoko ./cmd/naedoko
+
+      - name: Choose the scratch directory
+        # A build holds root.img, disk.raw and the streaming qcow2 at
+        # once (about 10 GiB), and the runner root volume has little
+        # room left: /mnt is a separate volume on hosted runners and
+        # carries the scratch when it can.
+        shell: bash
+        run: |
+          if [ -d /mnt ] && avail=$(df --output=avail -B1M /mnt 2>/dev/null | tail -1) && [ "$avail" -gt 10000 ] && mkdir -p /mnt/canary-scratch 2>/dev/null; then
+            echo "WORK=/mnt/canary-scratch" >> "$GITHUB_ENV"
+          else
+            mkdir -p work
+            echo "WORK=$PWD/work" >> "$GITHUB_ENV"
+          fi
+          df -h
+
+      - name: Resolve the moving subject to a digest
+        shell: bash
+        run: |
+          # `latest` is a manifest list; resolve its linux/amd64 child
+          # once and pin the rest of the run to that digest. If the
+          # registry ever stops exposing a list here, this step fails
+          # and the filed issue records it.
+          digest=$(podman manifest inspect "$SUBJECT_TAG" | jq -r '.manifests[] | select(.platform.architecture=="amd64") | .digest' | head -1)
+          test -n "$digest"
+          echo "SUBJECT_IMAGE=quay.io/fedora/fedora-bootc@$digest" >> "$GITHUB_ENV"
+          echo "moving subject resolved: $SUBJECT_TAG is quay.io/fedora/fedora-bootc@$digest (linux/amd64)"
+          echo "moving subject: \`$SUBJECT_TAG\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "linux/amd64 manifest digest: \`quay.io/fedora/fedora-bootc@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pull the subject image
+        shell: bash
+        run: |
+          podman pull "$SUBJECT_IMAGE"
+          podman tag "$SUBJECT_IMAGE" "$SUBJECT_TAG"
+
+      - name: Save the subject image to a docker-save directory
+        shell: bash
+        run: |
+          podman save -o "$WORK/image.tar" "$SUBJECT_TAG"
+          mkdir "$WORK/imgdir"
+          tar -xf "$WORK/image.tar" -C "$WORK/imgdir"
+          rm "$WORK/image.tar"
+          # The store copy is 2 GiB the disk builds need more; the
+          # export and matchpathcon steps pull it again. The digest
+          # reference keeps the image alive after the tag is removed,
+          # so both names must go.
+          podman rmi "$SUBJECT_IMAGE" "$SUBJECT_TAG"
+          df -h
+
+      - name: Build the ext4 disk
+        shell: bash
+        run: |
+          ./naedoko --verbose --filesystem=ext4 --disk-size="$DISK_GIB" "$WORK/imgdir" "$WORK/ext4.qcow2" 2>&1 | tee ext4-build.log
+          commit=$(grep -oE 'staged deployment for commit [0-9a-f]{64}' ext4-build.log | head -1 | grep -oE '[0-9a-f]{64}')
+          test -n "$commit"
+          echo "COMMIT=$commit" >> "$GITHUB_ENV"
+
+      - name: "Oracle: qemu-img check on the ext4 qcow2"
+        shell: bash
+        run: |
+          qemu-img check "$WORK/ext4.qcow2" | tee ext4.qemu-check
+          grep -q 'No errors were found' ext4.qemu-check
+
+      - name: "Oracle: GPT verification and partition carve (ext4)"
+        shell: bash
+        run: |
+          esp_type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+          fs=ext4
+          qemu-img convert -O raw "$WORK/$fs.qcow2" "$WORK/$fs.raw"
+          cd "$WORK"
+          # sgdisk regenerates a destroyed table from the backup GPT
+          # and exits 0 even when it fabricated an empty table, so
+          # the gate reads the output, not the exit code.
+          sgdisk -v "$fs.raw" | tee "sgdisk-$fs.out"
+          grep -q 'No problems found' "sgdisk-$fs.out"
+          ! grep -q 'Creating new GPT entries' "sgdisk-$fs.out"
+          ! grep -q 'Identified' "sgdisk-$fs.out"
+          sfdisk -J "$fs.raw" > "$fs.sfdisk.json"
+          # sfdisk falls back to the protective MBR when the GPT is
+          # gone; the label and layout assertions catch that.
+          test "$(jq -r '.partitiontable.label' "$fs.sfdisk.json")" = gpt
+          test "$(jq '.partitiontable.partitions | length' "$fs.sfdisk.json")" = 2
+          esp_start=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .start' "$fs.sfdisk.json")
+          esp_size=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .size' "$fs.sfdisk.json")
+          root_start=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)!=$t) | .start' "$fs.sfdisk.json")
+          root_size=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)!=$t) | .size' "$fs.sfdisk.json")
+          for v in "$esp_start" "$esp_size" "$root_start" "$root_size"; do
+            test -n "$v"
+          done
+          test "$esp_start" = 2048 -a "$esp_size" = 1048576 -a "$root_start" = 1050624
+          dd if="$fs.raw" of="$fs-esp.img" bs=512 skip="$esp_start" count="$esp_size" status=none conv=sparse
+          dd if="$fs.raw" of="$fs-root.img" bs=512 skip="$root_start" count="$root_size" status=none conv=sparse
+          rm "$fs.raw" "$fs.qcow2"
+          df -h .
+
+      - name: "Oracle: e2fsck -fn on the ext4 root"
+        shell: bash
+        run: e2fsck -fn "$WORK/ext4-root.img"
+
+      - name: "Oracle: fsck.vfat -n on the ext4 ESP"
+        shell: bash
+        run: fsck.vfat -n "$WORK/ext4-esp.img"
+
+      - name: "Oracle: fsck.erofs on the composefs artifact"
+        shell: bash
+        run: |
+          debugfs -R "dump /ostree/deploy/default/deploy/$COMMIT.0/.ostree.cfs root.cfs" "$WORK/ext4-root.img" 2>debugfs.err
+          cat debugfs.err
+          test -s root.cfs
+          fsck.erofs root.cfs
+          rm "$WORK/ext4-root.img" "$WORK/ext4-esp.img"
+
+      - name: Build the XFS disk
+        shell: bash
+        run: ./naedoko --filesystem=xfs --disk-size="$DISK_GIB" "$WORK/imgdir" "$WORK/xfs.qcow2"
+
+      - name: "Oracle: qemu-img check on the XFS qcow2"
+        shell: bash
+        run: |
+          qemu-img check "$WORK/xfs.qcow2" | tee xfs.qemu-check
+          grep -q 'No errors were found' xfs.qemu-check
+
+      - name: "Oracle: GPT verification and partition carve (XFS)"
+        shell: bash
+        run: |
+          esp_type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+          fs=xfs
+          qemu-img convert -O raw "$WORK/$fs.qcow2" "$WORK/$fs.raw"
+          cd "$WORK"
+          sgdisk -v "$fs.raw" | tee "sgdisk-$fs.out"
+          grep -q 'No problems found' "sgdisk-$fs.out"
+          ! grep -q 'Creating new GPT entries' "sgdisk-$fs.out"
+          ! grep -q 'Identified' "sgdisk-$fs.out"
+          sfdisk -J "$fs.raw" > "$fs.sfdisk.json"
+          test "$(jq -r '.partitiontable.label' "$fs.sfdisk.json")" = gpt
+          test "$(jq '.partitiontable.partitions | length' "$fs.sfdisk.json")" = 2
+          esp_start=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .start' "$fs.sfdisk.json")
+          esp_size=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .size' "$fs.sfdisk.json")
+          root_start=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)!=$t) | .start' "$fs.sfdisk.json")
+          root_size=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)!=$t) | .size' "$fs.sfdisk.json")
+          for v in "$esp_start" "$esp_size" "$root_start" "$root_size"; do
+            test -n "$v"
+          done
+          test "$esp_start" = 2048 -a "$esp_size" = 1048576 -a "$root_start" = 1050624
+          dd if="$fs.raw" of="$fs-esp.img" bs=512 skip="$esp_start" count="$esp_size" status=none conv=sparse
+          dd if="$fs.raw" of="$fs-root.img" bs=512 skip="$root_start" count="$root_size" status=none conv=sparse
+          rm "$fs.raw" "$fs.qcow2"
+          df -h .
+
+      - name: "Oracle: xfs_repair -n and xfs_db on the XFS root"
+        shell: bash
+        run: |
+          # The writer emits a single allocation group (agcount=1), so
+          # xfs_repair needs force_geometry before it enters its checks.
+          if xfs_repair -n -o force_geometry "$WORK/xfs-root.img" > xfs-repair.out 2>&1; then
+            cat xfs-repair.out
+          else
+            cat xfs-repair.out
+            # The emitted filesystem was never mounted; its zeroed log
+            # makes xfs_repair propose a log reformat. That proposal is
+            # the recorded benign deviation (Phase 6c), and the boot
+            # gate proves the disk boots. No corruption report may ride
+            # with it.
+            grep -q 'Would format log to cycle' xfs-repair.out
+            if grep -qiE 'corrupt|invalid|bad |error' xfs-repair.out; then
+              exit 1
+            fi
+          fi
+          xfs_db -c 'sb 0' -c 'print magicnum' "$WORK/xfs-root.img" | tee xfsdb.out
+          grep -q 'magicnum = 0x58465342' xfsdb.out
+
+      - name: "Oracle: fsck.vfat -n on the XFS ESP"
+        shell: bash
+        run: |
+          fsck.vfat -n "$WORK/xfs-esp.img"
+          rm "$WORK/xfs-esp.img"
+
+      - name: "Gate: the in-process XFS reader over the carved root"
+        # The reader loads the whole root partition (3.5 GiB apparent,
+        # sparse); one go test process per test keeps a single buffer
+        # alive and the heap cap below the runner's memory ceiling.
+        env:
+          GOMEMLIMIT: 6GiB
+        shell: bash
+        run: |
+          free -h
+          XFS_REAL_IMAGE="$WORK/xfs-root.img" go test ./internal/disk/ -run 'TestXFSRealImage$' -v -count=1 -timeout 1h | tee xfs-realimage.out
+          ! grep -q '^--- SKIP' xfs-realimage.out
+          XFS_REAL_IMAGE="$WORK/xfs-root.img" go test ./internal/disk/ -run TestXFSRealImageVarSkeleton -v -count=1 -timeout 1h | tee xfsvarskeleton.out
+          ! grep -q '^--- SKIP' xfsvarskeleton.out
+          rm "$WORK/xfs-root.img"
+          free -h
+
+      - name: Pull the subject image again
+        shell: bash
+        run: |
+          podman pull "$SUBJECT_IMAGE"
+          podman tag "$SUBJECT_IMAGE" "$SUBJECT_TAG"
+
+      - name: Export the subject container filesystem
+        shell: bash
+        run: |
+          podman create --name export-canary "$SUBJECT_TAG"
+          podman export export-canary > "$WORK/export.tar"
+          podman rm export-canary
+
+      - name: "Gate: the podman-export flatten oracle"
+        # 2 GiB of live tree plus the export tar stay within the
+        # runner budget; the test log reports the heap peak.
+        shell: bash
+        run: |
+          free -h
+          df -h .
+          CONTAINERFS_IMAGE="$WORK/imgdir" CONTAINERFS_EXPORT="$WORK/export.tar" \
+            go test ./internal/containerfs/ -run TestFlattenMatchesPodmanExport -v -count=1 -timeout 1h | tee flatten.out
+          ! grep -q '^--- SKIP' flatten.out
+
+      - name: "Gate: the real-repo oracle"
+        # The env var is named ...TAR, but the image loader also
+        # accepts the extracted docker-save directory.
+        shell: bash
+        run: |
+          OSTREE_REF_TAR="$WORK/imgdir" \
+            go test ./internal/ostree/ -run TestSynthMatchesReferenceRepo -v -count=1 -timeout 1h | tee realrepo.out
+          ! grep -q '^--- SKIP' realrepo.out
+          rm -rf "$WORK/imgdir"
+
+      - name: Generate the matchpathcon fixtures
+        shell: bash
+        run: |
+          mkdir -p "$WORK/rootfs" selinux
+          tar -xf "$WORK/export.tar" -C "$WORK/rootfs"
+          # matchpathcon lstats every path in the container, so each
+          # kind must match the extracted file: a hardlink entry whose
+          # target inode is a symlink extracts as a symlink.
+          here=$PWD
+          (cd "$WORK/rootfs" && find . -mindepth 1 \
+            \( -type d -printf 'D\t%p\n' \) -o \
+            \( -type f -printf 'F\t%p\n' \) -o \
+            \( -type l -printf 'L\t%p\n' \) \
+            | sed 's|\t\./|\t/|' > "$here/paths-kinds.txt")
+          cut -f2 paths-kinds.txt > paths.txt
+          fcdir="$WORK/rootfs/etc/selinux/targeted/contexts/files"
+          for f in file_contexts file_contexts.homedirs file_contexts.local file_contexts.subs file_contexts.subs_dist; do
+            if [ -f "$fcdir/$f" ]; then
+              cp "$fcdir/$f" selinux/
+            fi
+          done
+          test -s selinux/file_contexts
+          test "$(wc -l < paths-kinds.txt)" -gt 100000
+          rm -rf "$WORK/rootfs" "$WORK/export.tar"
+          df -h .
+
+      - name: "Gate: the matchpathcon oracle"
+        shell: bash
+        run: |
+          podman run --rm -i --entrypoint /bin/sh "$SUBJECT_TAG" -c 'xargs -d "\n" /usr/sbin/matchpathcon' \
+            < paths.txt > labels.txt
+          test -s labels.txt
+          local_fc=""
+          if [ -f selinux/file_contexts.local ]; then local_fc="$PWD/selinux/file_contexts.local"; fi
+          # The go test's working directory is the package source, so
+          # every fixture path must be absolute.
+          SELINUX_FCONTEXTS="$PWD/selinux/file_contexts" \
+          SELINUX_HOMEDIRS="$([ -f selinux/file_contexts.homedirs ] && echo "$PWD/selinux/file_contexts.homedirs")" \
+          SELINUX_LOCAL="$local_fc" \
+          SELINUX_SUBS="$([ -f selinux/file_contexts.subs ] && echo "$PWD/selinux/file_contexts.subs")" \
+          SELINUX_SUBS_DIST="$([ -f selinux/file_contexts.subs_dist ] && echo "$PWD/selinux/file_contexts.subs_dist")" \
+          SELINUX_ORACLE="$PWD/labels.txt" \
+          SELINUX_PATHS="$PWD/paths-kinds.txt" \
+            go test ./internal/selinux/ -run TestLabelerMatchesMatchpathcon -v -count=1 -timeout 1h | tee selinux.out
+          ! grep -q '^--- SKIP' selinux.out
+
+  boot:
+    name: Gate boot (x86_64, ext4) against the moving subject
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # The build holds the deployment tree in memory (measured peaks
+      # under 3.5 GiB live); the cap keeps the heap away from the
+      # runner ceiling, as in the oracles job.
+      GOMEMLIMIT: 7GiB
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+
+      - name: Install QEMU and the UEFI firmware
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf
+          ls -la /usr/share/OVMF
+
+      - name: Build naedoko
+        shell: bash
+        run: go build -o naedoko ./cmd/naedoko
+
+      - name: Choose the scratch directory
+        # A build holds the image layers, root.img, the raw disk and
+        # the streaming qcow2 at once (about 13 GiB), and the runner
+        # root volume has little room left: /mnt is a separate volume
+        # on hosted runners and carries the scratch when it has at
+        # least 15000 MiB free, which leaves headroom above the
+        # build's need.
+        shell: bash
+        run: |
+          if [ -d /mnt ] && avail=$(df --output=avail -B1M /mnt 2>/dev/null | tail -1) && [ "$avail" -ge 15000 ] && mkdir -p /mnt/canary-boot-scratch 2>/dev/null; then
+            echo "WORK=/mnt/canary-boot-scratch" >> "$GITHUB_ENV"
+          else
+            mkdir -p work
+            echo "WORK=$PWD/work" >> "$GITHUB_ENV"
+          fi
+          df -h
+
+      - name: Resolve the moving subject to a digest
+        shell: bash
+        run: |
+          # Same resolution as the oracles job: the digest is fixed
+          # before the first pull, so the registry cannot move the tag
+          # under this job while it runs.
+          digest=$(podman manifest inspect "$SUBJECT_TAG" | jq -r '.manifests[] | select(.platform.architecture=="amd64") | .digest' | head -1)
+          test -n "$digest"
+          echo "SUBJECT_IMAGE=quay.io/fedora/fedora-bootc@$digest" >> "$GITHUB_ENV"
+          echo "moving subject resolved: $SUBJECT_TAG is quay.io/fedora/fedora-bootc@$digest (linux/amd64)"
+          echo "moving subject: \`$SUBJECT_TAG\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "linux/amd64 manifest digest: \`quay.io/fedora/fedora-bootc@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pull and extract the subject image
+        shell: bash
+        run: |
+          # The build reads the layers only; it runs no image
+          # binaries.
+          podman pull "$SUBJECT_IMAGE"
+          podman tag "$SUBJECT_IMAGE" "$SUBJECT_TAG"
+          podman save -o "$WORK/image.tar" "$SUBJECT_TAG"
+          mkdir "$WORK/imgdir"
+          tar -xf "$WORK/image.tar" -C "$WORK/imgdir"
+          rm "$WORK/image.tar"
+          # The store copy is 2 GiB, and the disk build needs more space.
+          podman rmi "$SUBJECT_IMAGE" "$SUBJECT_TAG"
+          df -h
+
+      - name: Build the disk
+        shell: bash
+        run: |
+          ./naedoko --verbose --filesystem=ext4 --disk-size="$DISK_GIB" "$WORK/imgdir" "$WORK/disk.qcow2" 2>&1 | tee build.log
+          # The boot step needs the root UUID, the deployment commit
+          # and the kernel version to render a direct-boot
+          # configuration if a future cell forces one; the gate cell
+          # boots the stock entry, so these only record the subject.
+          uuid=$(sed -n 's/^root filesystem UUID //p' build.log | head -1)
+          read -r commit kver < <(sed -nE 's/^staged deployment for commit ([0-9a-f]{64}) \(kernel ([^)]+)\)\.?$/\1 \2/p' build.log | head -1)
+          test -n "$uuid" -a -n "$commit" -a -n "$kver"
+          printf 'arch=x86_64\nfs=ext4\nuuid=%s\ncommit=%s\nkver=%s\n' \
+            "$uuid" "$commit" "$kver" > meta
+          cat meta
+          rm -rf "$WORK/imgdir"
+          df -h
+
+      - name: Boot the disk
+        shell: bash
+        run: |
+          code=/usr/share/OVMF/OVMF_CODE_4M.fd
+          vars=/usr/share/OVMF/OVMF_VARS_4M.fd
+          test -f "$code" -a -f "$vars"
+          # The VARS store must be writable: firmware settings persist
+          # across boots inside the guest flash.
+          cp "$vars" vars.fd
+          rm -f serial.log qemu.log serial-attempt-*.log qemu-attempt-*.log
+          # The gate markers are printk-level and deterministic; the
+          # serial getty is not in the signal path. Stage 1 (the
+          # kernel banner) proves the firmware -> bootloader -> kernel
+          # -> serial chain; stage 2 (multi-user.target reached)
+          # proves systemd brought the base system up. The composefs
+          # engagement line is required on top: reaching multi-user
+          # without it means ostree silently fell back to the classic
+          # checkout (docs/bootable-offline.md).
+          attempt=1
+          found=0
+          deadline=$((SECONDS + 36*60))
+          while :; do
+            start=$SECONDS
+            qemu-system-x86_64 -accel tcg -machine q35 -cpu max -smp 2 -m 4096 \
+              -drive if=pflash,format=raw,file="$code",readonly=on \
+              -drive if=pflash,format=raw,file=vars.fd \
+              -drive file="$WORK/disk.qcow2",if=virtio,format=qcow2 \
+              -display none -serial file:serial.log \
+              -nic none -no-reboot > qemu.log 2>&1 &
+            qemu_pid=$!
+            attempt_deadline=$((SECONDS + 18*60))
+            if [ "$attempt_deadline" -gt "$deadline" ]; then
+              attempt_deadline=$deadline
+            fi
+            stage1=0
+            stage1_at=0
+            while [ $SECONDS -lt $attempt_deadline ]; do
+              if [ "$stage1" = 0 ] && grep -aq 'Linux version' serial.log 2>/dev/null; then
+                stage1=1
+                stage1_at=$SECONDS
+                echo "stage 1 (kernel banner on serial) after $((SECONDS - start))s"
+              fi
+              if grep -aq 'Reached target.*multi-user.target' serial.log 2>/dev/null; then
+                found=1
+                break
+              fi
+              kill -0 "$qemu_pid" 2>/dev/null || break
+              sleep 10
+            done
+            kill "$qemu_pid" 2>/dev/null || true
+            wait "$qemu_pid" 2>/dev/null || true
+            mv serial.log "serial-attempt-$attempt.log" 2>/dev/null || true
+            mv qemu.log "qemu-attempt-$attempt.log" 2>/dev/null || true
+            if [ "$found" = 1 ]; then
+              break
+            fi
+            if [ "$attempt" -lt 2 ]; then
+              echo "attempt $attempt timed out without the stage-2 marker; one retry"
+              attempt=$((attempt + 1))
+              continue
+            fi
+            echo "=== stage 2 never appeared (attempt $attempt); stage 1 seen: $stage1 ==="
+            tail -n 80 "serial-attempt-$attempt.log" || true
+            echo "=== qemu stderr ==="
+            tail -c 2000 "qemu-attempt-$attempt.log" || true
+            exit 1
+          done
+          # Stage 2 alone is not enough: stage 1 proves the firmware,
+          # bootloader, kernel and serial chain. Requiring it here also
+          # guarantees stage1_at is a real timestamp.
+          test "$stage1" = 1
+          winner="serial-attempt-$attempt.log"
+          echo "stage 1 at +$((stage1_at - start))s; stage 2 (multi-user.target reached) at +$((SECONDS - start))s (attempt $attempt)"
+          grep -a 'Reached target.*multi-user.target' "$winner" | head -1 || true
+          # The login prompt is an observation, never the gate: the
+          # serial getty races the first-boot udev coldplug under TCG.
+          if grep -aq 'fedora login:' "$winner"; then
+            echo "observation: the serial login prompt also appeared"
+          else
+            echo "observation: the serial login prompt did not appear within the window"
+          fi
+          if grep -aqE 'erofs \(device [^)]+\): mounted with root inode' "$winner"; then
+            grep -aE 'erofs \(device [^)]+\): mounted with root inode' "$winner"
+          else
+            echo "=== multi-user reached without the composefs engagement line ==="
+            grep -a 'ostree-prepare-root' "$winner" | tail -20 || true
+            exit 1
+          fi
+
+      - name: Upload the serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: canary-serial-x86_64-ext4
+          retention-days: 3
+          path: |
+            serial*.log
+            qemu*.log
+            meta
+            build.log
+
+  file-issue:
+    name: Open an issue for the failure
+    needs: [oracles, boot]
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Collect the failing steps and open the issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          # gh run view --log refuses a run still in progress, and
+          # this job is part of its own run, so the failed jobs' logs
+          # come from the REST API: needs guarantees those jobs are
+          # complete before this one starts.
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+            --jq '.jobs[] | select(.conclusion == "failure") | [.id, .name] | @tsv' > failed-jobs.tsv
+          test -s failed-jobs.tsv
+          {
+            echo "The monthly canary failed. The canary never gates a release; this issue is the follow-up signal. A green canary run against a digest newer than the oracle and boot pins permits bumping those pins; the bump is a manual follow-up."
+            echo
+            echo "Run: $run_url"
+            echo "Trigger: ${{ github.event_name }}"
+            echo
+            echo "## Subject resolution"
+          } > issue-body.md
+          # A failed log download must not stop the issue; the run
+          # link alone still routes the failure to a human.
+          while IFS=$'\t' read -r job_id job_name; do
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/logs" \
+              | perl -pe 's/\e\[[0-9;]*[mK]//g' > "job-$job_id.log" \
+              || echo "(the log download failed for this job)" > "job-$job_id.log"
+          done < failed-jobs.tsv
+          grep -Eh 'moving subject resolved: .*@sha256:[0-9a-f]{12,64}' job-*.log >> issue-body.md || true
+          while IFS=$'\t' read -r job_id job_name; do
+            {
+              echo
+              echo "## $job_name: failing steps' log tail"
+              echo
+              echo '```'
+              tail -n 150 "job-$job_id.log"
+              echo '```'
+            } >> issue-body.md
+          done < failed-jobs.tsv
+          gh issue create \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "canary failed: run #${{ github.run_number }}" \
+            --body-file issue-body.md
