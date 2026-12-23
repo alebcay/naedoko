@@ -205,10 +205,19 @@ jobs:
           rm "$WORK/xfs-esp.img"
 
       - name: "Gate: the in-process XFS reader over the carved root"
+        # The reader loads the whole root partition (3.5 GiB apparent,
+        # sparse); one go test process per test keeps a single buffer
+        # alive and the heap cap below the runner's memory ceiling.
+        env:
+          GOMEMLIMIT: 6GiB
         run: |
-          XFS_REAL_IMAGE="$WORK/xfs-root.img" go test ./internal/disk/ -run TestXFSRealImage -v -count=1 -timeout 1h | tee xfs-realimage.out
+          free -h
+          XFS_REAL_IMAGE="$WORK/xfs-root.img" go test ./internal/disk/ -run 'TestXFSRealImage$' -v -count=1 -timeout 1h | tee xfs-realimage.out
           ! grep -q '^--- SKIP' xfs-realimage.out
+          XFS_REAL_IMAGE="$WORK/xfs-root.img" go test ./internal/disk/ -run TestXFSRealImageVarSkeleton -v -count=1 -timeout 1h | tee xfsvarskeleton.out
+          ! grep -q '^--- SKIP' xfsvarskeleton.out
           rm "$WORK/xfs-root.img"
+          free -h
 
       - name: Pull the subject image again
         run: |
@@ -225,6 +234,8 @@ jobs:
         # 2 GiB of live tree plus the export tar stay within the
         # runner budget; the test log reports the heap peak.
         run: |
+          free -h
+          df -h .
           CONTAINERFS_IMAGE="$WORK/imgdir" CONTAINERFS_EXPORT="$WORK/export.tar" \
             go test ./internal/containerfs/ -run TestFlattenMatchesPodmanExport -v -count=1 -timeout 1h | tee flatten.out
           ! grep -q '^--- SKIP' flatten.out
