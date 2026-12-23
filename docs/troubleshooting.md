@@ -7,7 +7,7 @@ This guide covers common problems when using naedoko.
 ### Symptoms
 
 ```
-resolving image localhost/ucore:latest
+resolving image quay.io/example/bootc:latest
 root filesystem UUID ...
 Error: the image is a bootc container image but ships no OSTree repository
 (no sysroot/ostree/repo/config in any layer). This tool builds the disk
