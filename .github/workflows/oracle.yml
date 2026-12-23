@@ -38,9 +38,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      # The flatten and real-repo gates hold the image tree in memory;
-      # the soft limit keeps the heap clear of the runner ceiling.
-      GOMEMLIMIT: 12GiB
+      # The flatten and real-repo gates hold the image tree in memory
+      # (measured peaks under 3.5 GiB live). The soft limit keeps the
+      # GC from letting the heap drift toward the 16-GB runner
+      # ceiling: the hosted runner terminates steps that push memory
+      # too far, and a lower cap costs nothing at these live sizes.
+      GOMEMLIMIT: 7GiB
     steps:
       - uses: actions/checkout@v4
 
@@ -88,8 +91,10 @@ jobs:
           tar -xf "$WORK/image.tar" -C "$WORK/imgdir"
           rm "$WORK/image.tar"
           # The store copy is 2 GiB the disk builds need more; the
-          # export and matchpathcon steps pull it again.
-          podman rmi "$SUBJECT_TAG"
+          # export and matchpathcon steps pull it again. The digest
+          # reference keeps the image alive after the tag is removed,
+          # so both names must go.
+          podman rmi "$SUBJECT_IMAGE" "$SUBJECT_TAG"
           df -h
 
       - name: Build the ext4 disk
