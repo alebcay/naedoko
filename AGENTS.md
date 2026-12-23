@@ -82,6 +82,19 @@ Each bullet says what to write instead:
 - "In today's fast-paced world" / "In conclusion" / "In this document":
   cut the phrase.
 
+## Commit messages
+
+Use the conventional commit format: `type(scope): subject`.
+
+- Use a conventional type, such as `feat`, `fix`, `docs`, `ci`,
+  `refactor`, `test`, or `chore`. A package or topic name is not a
+  type. Name the package in the scope: `feat(xfs):`, not `xfs:`.
+- Write the subject in imperative mood, as an order: "add", not
+  "added" or "adds". Do not write a statement about the code.
+  `ci: the boot gate enforces stage 1` states a fact. Write
+  `ci: enforce stage 1 in the boot gate`.
+- State one change in the subject. Put the details in the body.
+
 ## Layout
 
 - `cmd/naedoko/`: thin main; the CLI wiring is in `internal/cli`
