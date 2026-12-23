@@ -41,12 +41,12 @@ Input classes the spec implies but no ordinary test exercises; each line's test 
 
 The tree holds the uncommitted review fixes (findings 1-6) from the earlier session. Commit them as one commit so task commits stay clean.
 
-Run: `cd /Users/caxu/ucore && git status --short`
+Run: `cd ~/ucore && git status --short`
 Expected: only `.superpowers/`, `output/disk.qcow2` and `seedgen/`-related entries may remain untracked after the commit.
 
 - [ ] **Step 2: Verify the suite is green before starting**
 
-Run: `cd /Users/caxu/ucore/bootc-qcow2-builder && gofmt -l internal/ && go vet ./internal/... ./cmd/... && go test ./internal/...`
+Run: `cd ~/ucore/bootc-qcow2-builder && gofmt -l internal/ && go vet ./internal/... ./cmd/... && go test ./internal/...`
 Expected: no gofmt output, vet clean, all tests pass.
 
 ---
@@ -88,7 +88,7 @@ Expected: no gofmt output, vet clean, all tests pass.
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cd /Users/caxu/ucore/bootc-qcow2-builder && go test ./internal/seed/ -run TestLoad`
+Run: `cd ~/ucore/bootc-qcow2-builder && go test ./internal/seed/ -run TestLoad`
 Expected: FAIL (functions undefined).
 
 - [ ] **Step 3: Export `stage.Normalize` and implement `manifest.go`**
@@ -235,7 +235,7 @@ Expected: FAIL (API mismatch).
 
 - [ ] **Step 4: Run the whole suite**
 
-Run: `cd /Users/caxu/ucore/bootc-qcow2-builder && gofmt -l internal/ && go vet ./internal/... ./cmd/... && go test ./internal/... && ./hack/check-exec-command.sh`
+Run: `cd ~/ucore/bootc-qcow2-builder && gofmt -l internal/ && go vet ./internal/... ./cmd/... && go test ./internal/... && ./hack/check-exec-command.sh`
 Expected: all clean, all pass.
 
 - [ ] **Step 5: Commit**
@@ -270,7 +270,7 @@ Relocate `config_test.go` (all cases: valid table, every error case, the example
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `cd /Users/caxu/ucore/seedgen && go test ./...`
+Run: `cd ~/ucore/seedgen && go test ./...`
 Expected: FAIL (module empty).
 
 - [ ] **Step 3: Implement `table.go` and a stub `main.go`**
@@ -350,7 +350,7 @@ README sections describe the two-step flow (`ucore-seedgen` then `bootc-qcow2-bu
 
 - [ ] **Step 3: Verify and commit**
 
-Run: `cd /Users/caxu/ucore/bootc-qcow2-builder && go test ./internal/...`
+Run: `cd ~/ucore/bootc-qcow2-builder && go test ./internal/...`
 Expected: PASS.
 
 ```bash

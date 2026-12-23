@@ -50,8 +50,9 @@ The subtree imports seven packages from the upstream module —
 naedoko is Apache-2.0 (see the root `LICENSE` file). The copied subtree
 keeps its upstream license: **MIT**. The ported files carry no
 per-file license headers, and the `LICENSE` copy that traveled with the
-vendored tree was deleted with it. This document therefore reproduces
-the upstream `LICENSE` file in full (see the end of this document).
+vendored tree was deleted with it. `internal/ext4/LICENSE` carries the
+upstream file, byte-identical to v1.9.6. This document also reproduces
+it in full (see the end of this document).
 
 Some earlier internal records call the subtree Apache-2.0. They are
 wrong. The upstream `LICENSE` file is the authority, and it is the MIT

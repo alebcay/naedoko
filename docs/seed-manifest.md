@@ -141,6 +141,10 @@ The resolution order:
    The warning also fires when a blanket answer supplied the type: the
    label of `/etc` or `/var` itself, or a catch-all rule of the policy.
 
+The image's `selinux/config` selects the policy that supplies the type
+(its SELINUXTYPE line); without a config the `targeted` policy
+directory is preferred, else the first in sorted order.
+
 One exception belongs to the machine-id primitive: `/var/lib/dbus` and
 everything below it take `system_dbusd_var_lib_t` when neither the
 manifest nor the image supplies a type. The type is part of the
