@@ -50,11 +50,13 @@ jobs:
           go-version: '1.25'
 
       - name: Install the oracle tools
+        shell: bash
         run: |
           sudo apt-get update
           sudo apt-get install -y xfsprogs e2fsprogs erofs-utils qemu-utils dosfstools gdisk fdisk
 
       - name: Build naedoko
+        shell: bash
         run: go build -o naedoko ./cmd/naedoko
 
       - name: Choose the scratch directory
@@ -62,6 +64,7 @@ jobs:
         # once (about 10 GiB), and the runner root volume has little
         # room left: /mnt is a separate volume on hosted runners and
         # carries the scratch when it can.
+        shell: bash
         run: |
           if [ -d /mnt ] && avail=$(df --output=avail -B1M /mnt 2>/dev/null | tail -1) && [ "$avail" -gt 10000 ] && mkdir -p /mnt/oracle-scratch 2>/dev/null; then
             echo "WORK=/mnt/oracle-scratch" >> "$GITHUB_ENV"
@@ -72,11 +75,13 @@ jobs:
           df -h
 
       - name: Pull the subject image
+        shell: bash
         run: |
           podman pull "$SUBJECT_IMAGE"
           podman tag "$SUBJECT_IMAGE" "$SUBJECT_TAG"
 
       - name: Save the subject image to a docker-save directory
+        shell: bash
         run: |
           podman save -o "$WORK/image.tar" "$SUBJECT_TAG"
           mkdir "$WORK/imgdir"
@@ -88,6 +93,7 @@ jobs:
           df -h
 
       - name: Build the ext4 disk
+        shell: bash
         run: |
           ./naedoko --verbose --filesystem=ext4 --disk-size="$DISK_GIB" "$WORK/imgdir" "$WORK/ext4.qcow2" 2>&1 | tee ext4-build.log
           commit=$(grep -oE 'staged deployment for commit [0-9a-f]{64}' ext4-build.log | head -1 | grep -oE '[0-9a-f]{64}')
@@ -95,11 +101,13 @@ jobs:
           echo "COMMIT=$commit" >> "$GITHUB_ENV"
 
       - name: "Oracle: qemu-img check on the ext4 qcow2"
+        shell: bash
         run: |
           qemu-img check "$WORK/ext4.qcow2" | tee ext4.qemu-check
           grep -q 'No errors were found' ext4.qemu-check
 
       - name: "Oracle: GPT verification and partition carve (ext4)"
+        shell: bash
         run: |
           esp_type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
           fs=ext4
@@ -131,12 +139,15 @@ jobs:
           df -h .
 
       - name: "Oracle: e2fsck -fn on the ext4 root"
+        shell: bash
         run: e2fsck -fn "$WORK/ext4-root.img"
 
       - name: "Oracle: fsck.vfat -n on the ext4 ESP"
+        shell: bash
         run: fsck.vfat -n "$WORK/ext4-esp.img"
 
       - name: "Oracle: fsck.erofs on the composefs artifact"
+        shell: bash
         run: |
           debugfs -R "dump /ostree/deploy/default/deploy/$COMMIT.0/.ostree.cfs root.cfs" "$WORK/ext4-root.img" 2>debugfs.err
           cat debugfs.err
@@ -145,14 +156,17 @@ jobs:
           rm "$WORK/ext4-root.img" "$WORK/ext4-esp.img"
 
       - name: Build the XFS disk
+        shell: bash
         run: ./naedoko --filesystem=xfs --disk-size="$DISK_GIB" "$WORK/imgdir" "$WORK/xfs.qcow2"
 
       - name: "Oracle: qemu-img check on the XFS qcow2"
+        shell: bash
         run: |
           qemu-img check "$WORK/xfs.qcow2" | tee xfs.qemu-check
           grep -q 'No errors were found' xfs.qemu-check
 
       - name: "Oracle: GPT verification and partition carve (XFS)"
+        shell: bash
         run: |
           esp_type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
           fs=xfs
@@ -179,6 +193,7 @@ jobs:
           df -h .
 
       - name: "Oracle: xfs_repair -n and xfs_db on the XFS root"
+        shell: bash
         run: |
           # The writer emits a single allocation group (agcount=1), so
           # xfs_repair needs force_geometry before it enters its checks.
@@ -200,6 +215,7 @@ jobs:
           grep -q 'magicnum = 0x58465342' xfsdb.out
 
       - name: "Oracle: fsck.vfat -n on the XFS ESP"
+        shell: bash
         run: |
           fsck.vfat -n "$WORK/xfs-esp.img"
           rm "$WORK/xfs-esp.img"
@@ -210,6 +226,7 @@ jobs:
         # alive and the heap cap below the runner's memory ceiling.
         env:
           GOMEMLIMIT: 6GiB
+        shell: bash
         run: |
           free -h
           XFS_REAL_IMAGE="$WORK/xfs-root.img" go test ./internal/disk/ -run 'TestXFSRealImage$' -v -count=1 -timeout 1h | tee xfs-realimage.out
@@ -220,11 +237,13 @@ jobs:
           free -h
 
       - name: Pull the subject image again
+        shell: bash
         run: |
           podman pull "$SUBJECT_IMAGE"
           podman tag "$SUBJECT_IMAGE" "$SUBJECT_TAG"
 
       - name: Export the subject container filesystem
+        shell: bash
         run: |
           podman create --name export-oracle "$SUBJECT_TAG"
           podman export export-oracle > "$WORK/export.tar"
@@ -233,6 +252,7 @@ jobs:
       - name: "Gate: the podman-export flatten oracle"
         # 2 GiB of live tree plus the export tar stay within the
         # runner budget; the test log reports the heap peak.
+        shell: bash
         run: |
           free -h
           df -h .
@@ -243,6 +263,7 @@ jobs:
       - name: "Gate: the real-repo oracle"
         # The env var is named ...TAR, but the image loader also
         # accepts the extracted docker-save directory.
+        shell: bash
         run: |
           OSTREE_REF_TAR="$WORK/imgdir" \
             go test ./internal/ostree/ -run TestSynthMatchesReferenceRepo -v -count=1 -timeout 1h | tee realrepo.out
@@ -250,6 +271,7 @@ jobs:
           rm -rf "$WORK/imgdir"
 
       - name: Generate the matchpathcon fixtures
+        shell: bash
         run: |
           mkdir -p "$WORK/rootfs" selinux
           tar -xf "$WORK/export.tar" -C "$WORK/rootfs"
@@ -275,18 +297,21 @@ jobs:
           df -h .
 
       - name: "Gate: the matchpathcon oracle"
+        shell: bash
         run: |
           podman run --rm -i --entrypoint /bin/sh "$SUBJECT_TAG" -c 'xargs -d "\n" /usr/sbin/matchpathcon' \
             < paths.txt > labels.txt
           test -s labels.txt
           local_fc=""
-          if [ -f selinux/file_contexts.local ]; then local_fc="selinux/file_contexts.local"; fi
-          SELINUX_FCONTEXTS=selinux/file_contexts \
-          SELINUX_HOMEDIRS="$([ -f selinux/file_contexts.homedirs ] && echo selinux/file_contexts.homedirs)" \
+          if [ -f selinux/file_contexts.local ]; then local_fc="$PWD/selinux/file_contexts.local"; fi
+          # The go test's working directory is the package source, so
+          # every fixture path must be absolute.
+          SELINUX_FCONTEXTS="$PWD/selinux/file_contexts" \
+          SELINUX_HOMEDIRS="$([ -f selinux/file_contexts.homedirs ] && echo "$PWD/selinux/file_contexts.homedirs")" \
           SELINUX_LOCAL="$local_fc" \
-          SELINUX_SUBS="$([ -f selinux/file_contexts.subs ] && echo selinux/file_contexts.subs)" \
-          SELINUX_SUBS_DIST="$([ -f selinux/file_contexts.subs_dist ] && echo selinux/file_contexts.subs_dist)" \
-          SELINUX_ORACLE=labels.txt \
-          SELINUX_PATHS=paths-kinds.txt \
+          SELINUX_SUBS="$([ -f selinux/file_contexts.subs ] && echo "$PWD/selinux/file_contexts.subs")" \
+          SELINUX_SUBS_DIST="$([ -f selinux/file_contexts.subs_dist ] && echo "$PWD/selinux/file_contexts.subs_dist")" \
+          SELINUX_ORACLE="$PWD/labels.txt" \
+          SELINUX_PATHS="$PWD/paths-kinds.txt" \
             go test ./internal/selinux/ -run TestLabelerMatchesMatchpathcon -v -count=1 -timeout 1h | tee selinux.out
           ! grep -q '^--- SKIP' selinux.out
