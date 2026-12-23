@@ -93,11 +93,12 @@ No external tools are required at runtime (pure Go). You need `podman` or
 |----------|---------------|-----------|-------|
 | Linux    | ✅ CI `ubuntu-latest` | ✅ | CI is the boot-verification authority for image changes; `xfs_repair -n` available for XFS verification |
 | macOS    | ✅ CI `macos-latest` | manual (QEMU + HVF) | development platform; whichever image is emitted is verified on Linux CI |
-| Windows  | ✅ CI `windows-latest` | ❌ no boot test | CI runs the test suite on Windows; registry pull needs podman/docker |
+| Windows  | ✅ CI `windows-latest` (build) | ❌ no boot test | CI builds on Windows; the test-compat pass is pending (hosted-runner time limits on the pipeline e2e); registry pull needs podman/docker |
 
 The tool is pure Go and does not require Linux for building or testing.
 The Linux CI job is the authority for anything that changes the emitted
-images; Windows runs the same test suite as the other platforms.
+images; the Windows job validates compilation until the test-compat
+pass lands.
 
 ## Installing
 
