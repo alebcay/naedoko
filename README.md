@@ -100,7 +100,8 @@ The Linux CI jobs are the authority for anything that changes the
 emitted images: the `oracle` workflow checks the emitted formats with
 external tools, and the `boot` workflow
 ([`.github/workflows/boot.yml`](.github/workflows/boot.yml)) boots the
-emitted disks under QEMU until the login prompt. Windows runs the same
+emitted disks under QEMU to a completed userspace, with kernel and
+systemd output on the serial console. Windows runs the same
 suite except the `internal/pipeline`
 package, which builds multi-GiB disks and exceeds the hosted runner's
 IO budget; ubuntu and macOS cover it.
@@ -289,13 +290,16 @@ The `boot` workflow (`.github/workflows/boot.yml`) runs on every push
 to `main`, nightly at 03:00 UTC, and on manual dispatch. It builds one
 disk per matrix cell from the same digest-pinned subject (ext4 and XFS
 roots on the x86_64 and arm64 images) and boots each under QEMU TCG
-with UEFI firmware to the serial login prompt. A gate cell is green
-only when the serial log holds the prompt string and the composefs
-engagement line (`erofs (device ...): mounted with root inode`); the
-prompt alone does not prove the composefs path. The Sunday 04:00 UTC
-run adds the variety cells: the same disks booted through the classic
-fallback path, with `ostree.prepare-root.composefs=0` appended by the
-loader. The variety cells never block a release.
+with UEFI firmware. A gate cell is green only when the serial console
+shows the kernel banner (`Linux version`), systemd's
+multi-user-target-reached line, and the composefs engagement line
+(`erofs (device ...): mounted with root inode`): together they prove
+the machine boots to a completed userspace through the composefs root.
+Whether the serial login prompt also appears is recorded as an
+observation and never gates the cell. The Sunday 04:00 UTC run adds
+the variety cells: the same disks booted through the classic fallback
+path, with `ostree.prepare-root.composefs=0` appended by the loader.
+The variety cells never block a release.
 
 ## Architecture
 
