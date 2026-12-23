@@ -27,10 +27,9 @@ jobs:
 
     - name: Test
       # -short skips the multi-GB ext4 regression tests (hosted-runner
-      # limits). GOMEMLIMIT bounds the heap: the e2e verification path
-      # holds ~4 GB per test, and without the limit the package ratchets
-      # to ~15 GB RSS and the ubuntu runner dies (no swap). A lazy
-      # qcow2 reader that removes the spike is a queued follow-up.
+      # limits). GOMEMLIMIT is belt: the lazy qcow2 reader keeps the
+      # e2e verification's heap flat, and the limit stops a regression
+      # from ratcheting past what the ubuntu runner (no swap) survives.
       env:
         GOMEMLIMIT: 6GiB
       run: go test -short ./...
@@ -56,14 +55,19 @@ jobs:
       run: go build ./...
 
     - name: Test
-      # The pipeline e2e builds 2-GiB disks; windows hosted IO is ~10x
-      # slower and the package exceeds the 10m timeout (601s, progressing
-      # not hung). Ubuntu and macOS cover it. Every other package runs
-      # here: this is the platform-compat leg.
+      # internal/pipeline builds multi-GiB disks; windows hosted IO is
+      # ~10x slower and the package exceeds the 10m timeout. Ubuntu
+      # and macOS cover it. Every other package runs here: this is the
+      # platform-compat leg.
       shell: bash
       env:
         GOMEMLIMIT: 6GiB
-      run: go test -short $(go list ./... | grep -v internal/pipeline)
+      run: go test -short $(go list ./... | grep -v 'internal/pipeline$')
+
+    - name: Vet
+      # go test skips internal/pipeline on this leg; vet still
+      # type-checks its test files under GOOS=windows.
+      run: go vet ./...
 
   lint:
     runs-on: ubuntu-latest

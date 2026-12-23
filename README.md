@@ -93,13 +93,13 @@ No external tools are required at runtime (pure Go). You need `podman` or
 |----------|---------------|-----------|-------|
 | Linux    | ✅ CI `ubuntu-latest` | ✅ | CI is the boot-verification authority for image changes; `xfs_repair -n` available for XFS verification |
 | macOS    | ✅ CI `macos-latest` | manual (QEMU + HVF) | development platform; whichever image is emitted is verified on Linux CI |
-| Windows  | ✅ CI `windows-latest` | ❌ no boot test | CI runs the full suite except the pipeline e2e, which exceeds the hosted runner's IO budget; ubuntu and macOS cover it; registry pull needs podman/docker |
+| Windows  | ✅ CI `windows-latest` | ❌ no boot test | CI runs the full suite except the `internal/pipeline` package, which exceeds the hosted runner's IO budget; ubuntu and macOS cover it; registry pull needs podman/docker |
 
 The tool is pure Go and does not require Linux for building or testing.
 The Linux CI job is the authority for anything that changes the emitted
-images. Windows runs the same suite except the pipeline e2e: that
-package builds multi-GiB disks and exceeds the hosted runner's IO
-budget, so ubuntu and macOS cover it.
+images. Windows runs the same suite except the `internal/pipeline`
+package, which builds multi-GiB disks and exceeds the hosted runner's
+IO budget; ubuntu and macOS cover it.
 
 ## Installing
 
@@ -176,8 +176,9 @@ go test ./...
 ```
 
 CI runs `go test -short ./...`: the multi-GB ext4 regression tests skip
-in short mode, because they exhaust hosted-runner resources. Run the
-full suite without `-short` locally.
+in short mode, because they exhaust hosted-runner resources. On
+Windows, CI runs every package except `internal/pipeline` (see
+Platform support). Run the full suite without `-short` locally.
 
 Tests cover the parser (against GLib-produced golden fixtures), the tree walker,
 the layer loader, and the full offline pipeline: the end-to-end tests build a
