@@ -11,6 +11,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 
@@ -852,7 +854,10 @@ func TestWarnDerivedLayers(t *testing.T) {
 
 // splitLayerTar splits a layer tar into two: entries whose object name
 // ends .file go to the second (chunk) layer, everything else to the
-// first (commit) layer. It returns the chunk layer's .file checksums.
+// first (commit) layer. One .file object stays in the commit layer,
+// like a real image's first layer, so the commit layer carries both
+// the .commit object and chunk content. It returns the chunk layer's
+// .file checksums.
 func splitLayerTar(t *testing.T, layer []byte) (commitLayer, chunkLayer []byte, chunkObjects []string) {
 	t.Helper()
 	in := tar.NewReader(bytes.NewReader(layer))
@@ -861,6 +866,7 @@ func splitLayerTar(t *testing.T, layer []byte) (commitLayer, chunkLayer []byte, 
 		data []byte
 	}
 	var commit, chunk []entry
+	fileKeptInCommit := false
 	for {
 		hdr, err := in.Next()
 		if err == io.EOF {
@@ -877,7 +883,8 @@ func splitLayerTar(t *testing.T, layer []byte) (commitLayer, chunkLayer []byte, 
 			}
 		}
 		clean := filepath.ToSlash(filepath.Clean(hdr.Name))
-		if strings.HasSuffix(clean, ".file") {
+		isFileObject := strings.HasSuffix(clean, ".file")
+		if isFileObject && fileKeptInCommit {
 			chunk = append(chunk, e)
 			rest := strings.TrimPrefix(clean, "sysroot/ostree/repo/objects/")
 			parts := strings.Split(rest, "/")
@@ -886,6 +893,7 @@ func splitLayerTar(t *testing.T, layer []byte) (commitLayer, chunkLayer []byte, 
 			}
 		} else {
 			commit = append(commit, e)
+			fileKeptInCommit = fileKeptInCommit || isFileObject
 		}
 	}
 	write := func(entries []entry) []byte {
@@ -906,6 +914,9 @@ func splitLayerTar(t *testing.T, layer []byte) (commitLayer, chunkLayer []byte, 
 		}
 		return buf.Bytes()
 	}
+	// Write the chunk layer's entries in reverse: the dirtree order the
+	// build emits must come from its own sort, not from the tar order.
+	slices.Reverse(chunk)
 	return write(commit), write(chunk), chunkObjects
 }
 
@@ -959,8 +970,8 @@ func TestChunkLayerRefs(t *testing.T) {
 
 	// The chunk blob ref exists and names the chunk layer's digest.
 	sum := sha256.Sum256(chunkLayer)
-	refName := "ostree/repo/refs/heads/ostree/container/blob/sha256_3A_" + hex.EncodeToString(sum[:])
-	chunkCommit := strings.TrimSpace(string(readFile("/" + refName)))
+	chunkRef := "sha256_3A_" + hex.EncodeToString(sum[:])
+	chunkCommit := strings.TrimSpace(string(readFile("/ostree/repo/refs/heads/ostree/container/blob/" + chunkRef)))
 
 	// The commit matches the object-set shape.
 	commitData := readFile("/ostree/repo/objects/" + chunkCommit[:2] + "/" + chunkCommit[2:] + ".commit")
@@ -975,14 +986,25 @@ func TestChunkLayerRefs(t *testing.T) {
 		t.Errorf("chunk commit carries %d metadata keys, want none", len(ci.Metadata))
 	}
 
+	// The root dirmeta is the importer default: root:root, 0755, no
+	// xattrs.
+	metaData := readFile("/ostree/repo/objects/" + ci.DirMetaHash[:2] + "/" + ci.DirMetaHash[2:] + ".dirmeta")
+	meta, err := ostree.ParseDirMeta(metaData)
+	if err != nil {
+		t.Fatalf("parse the chunk commit dirmeta: %v", err)
+	}
+	if meta.UID != 0 || meta.GID != 0 || meta.Mode != 0o40755 || len(meta.Xattrs) != 0 {
+		t.Errorf("chunk dirmeta = uid %d, gid %d, mode %#o, %d xattrs; want uid 0, gid 0, mode %#o, none", meta.UID, meta.GID, meta.Mode, len(meta.Xattrs), 0o40755)
+	}
+
 	// The tree is flat: one file per chunk object, named by its own
-	// checksum.
+	// checksum, in the bytewise sorted order libostree writes.
 	treeData := readFile("/ostree/repo/objects/" + ci.TreeHash[:2] + "/" + ci.TreeHash[2:] + ".dirtree")
 	tv, err := ostree.ParseGVariant("(a(say)a(say))", treeData)
 	if err != nil {
 		t.Fatalf("parse the chunk dirtree: %v", err)
 	}
-	got := map[string]bool{}
+	names := make([]string, 0, len(tv.Children[0].Children))
 	for _, f := range tv.Children[0].Children {
 		if len(f.Children) != 2 {
 			t.Fatalf("dirtree file entry has %d members", len(f.Children))
@@ -992,15 +1014,17 @@ func TestChunkLayerRefs(t *testing.T) {
 		if name != checksum {
 			t.Errorf("tree file %q does not name its own checksum %q", name, checksum)
 		}
-		got[name] = true
+		names = append(names, name)
 	}
-	if len(got) != len(chunkObjects) {
-		t.Errorf("chunk tree holds %d files, want %d", len(got), len(chunkObjects))
+	if !slices.IsSorted(names) {
+		t.Errorf("dirtree file names are not bytewise sorted: %v", names)
+	}
+	want := slices.Clone(chunkObjects)
+	sort.Strings(want)
+	if !slices.Equal(names, want) {
+		t.Errorf("dirtree file names = %v, want the sorted chunk objects %v", names, want)
 	}
 	for _, h := range chunkObjects {
-		if !got[h] {
-			t.Errorf("chunk tree is missing the object %s", h)
-		}
 		// The referenced object is staged in the repository. Some
 		// objects are symlinks (their read would follow the link), so
 		// assert presence through the shard directory listing.
@@ -1017,6 +1041,32 @@ func TestChunkLayerRefs(t *testing.T) {
 		if !found {
 			t.Errorf("the chunk object %s is not staged in the repository", h)
 		}
+	}
+
+	// The blob ref directory holds exactly the commit layer's ref and
+	// the chunk layer's. The commit layer carries the .commit object
+	// (layerHasCommit[0]), so it gets no synthesized chunk ref; its
+	// blob ref is the container-store one and must point at the
+	// container commit.
+	blobEntries, err := fsys.ReadDir("ostree/repo/refs/heads/ostree/container/blob")
+	if err != nil {
+		t.Fatalf("read the blob ref directory: %v", err)
+	}
+	gotRefs := make([]string, 0, len(blobEntries))
+	for _, e := range blobEntries {
+		gotRefs = append(gotRefs, e.Name())
+	}
+	sort.Strings(gotRefs)
+	commitLayerSum := sha256.Sum256(commitLayer)
+	commitLayerRef := "sha256_3A_" + hex.EncodeToString(commitLayerSum[:])
+	wantRefs := []string{chunkRef, commitLayerRef}
+	sort.Strings(wantRefs)
+	if !slices.Equal(gotRefs, wantRefs) {
+		t.Fatalf("blob refs = %v, want exactly the commit layer's %s and the chunk layer's %s", gotRefs, commitLayerRef, chunkRef)
+	}
+	commitLayerTarget := strings.TrimSpace(string(readFile("/ostree/repo/refs/heads/ostree/container/blob/" + commitLayerRef)))
+	if commitLayerTarget != img.CommitHash {
+		t.Errorf("commit layer blob ref points at %s, want the container commit %s", commitLayerTarget, img.CommitHash)
 	}
 }
 
