@@ -62,6 +62,8 @@ jobs:
       GOMEMLIMIT: 7GiB
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -362,6 +364,8 @@ jobs:
       GOMEMLIMIT: 7GiB
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -552,16 +556,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      actions: read
-      issues: write
+      actions: read # lists the failed jobs for the issue body
+      issues: write # opens the canary failure issue
     steps:
       - name: Collect the failing steps and open the issue
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          # Env indirection, never template expansion inside run:.
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
-          run_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          run_url="$RUN_URL"
           # gh run view --log refuses a run still in progress, and
           # this job is part of its own run, so the failed jobs' logs
           # come from the REST API: needs guarantees those jobs are
@@ -573,7 +581,7 @@ jobs:
             echo "The monthly canary failed. The canary never gates a release; this issue is the follow-up signal. A green canary run against a digest newer than the oracle and boot pins permits bumping those pins; the bump is a manual follow-up."
             echo
             echo "Run: $run_url"
-            echo "Trigger: ${{ github.event_name }}"
+            echo "Trigger: $EVENT_NAME"
             echo
             echo "## Subject resolution"
           } > issue-body.md
@@ -599,5 +607,5 @@ jobs:
           done < failed-jobs.tsv
           gh issue create \
             --repo "$GITHUB_REPOSITORY" \
-            --title "canary failed: run #${{ github.run_number }}" \
+            --title "canary failed: run #$RUN_NUMBER" \
             --body-file issue-body.md
