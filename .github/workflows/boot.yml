@@ -1,0 +1,388 @@
+name: Boot
+
+# Tier 3 verification: the boot matrix. The disks the pushed HEAD
+# emits, built from the digest-pinned subject image, boot under QEMU
+# TCG with UEFI firmware until the serial console shows the image's
+# login prompt.
+#
+# Schedule: nightly at 03:00 UTC runs the gate cells; Sunday at 04:00
+# UTC runs the variety cells. The oracle keeps 02:00 and the monthly
+# canary keeps an hour of its own, so no two scheduled workflows share
+# one.
+#
+# The gate cell is green only when the serial log holds BOTH the
+# verified prompt string (`fedora login:`, from the split-era boot
+# verification) and the composefs engagement line (`erofs (device
+# ...): mounted with root inode`). Boot-to-login alone does not prove
+# the composefs path: ostree silently falls back to the classic
+# checkout when composefs cannot engage
+# (docs/bootable-offline.md).
+#
+# Backend note: the subject image carries a classic OSTree repository
+# (a repo config in every layer, no .ostree.cfs), so every build takes
+# the classic input path and no flag can force the other. Every
+# emitted disk still boots composefs-engaged: the build emits
+# .ostree.cfs and the stock BLS entry leaves it enabled. A
+# composefs-input image is not producible from this subject and stays
+# a manual gate. The variety cells therefore cover the one boot mode
+# the gate cells do not: the classic fallback, forced by appending
+# ostree.prepare-root.composefs=0 through a rewritten ESP grub.cfg.
+#
+# TCG boots measured ~90 s to the prompt on a desktop arm64 host; the
+# hosted runners are slower, so the wait allows 30 minutes. Raise the
+# limit only on evidence from a run that timed out while still
+# progressing.
+
+on:
+  push:
+    branches: [ main ]
+  schedule:
+    - cron: '0 3 * * *'   # nightly gate
+    - cron: '0 4 * * 0'   # weekly variety cells
+  workflow_dispatch:
+    inputs:
+      variety:
+        description: 'Run the weekly variety cells too'
+        type: boolean
+        default: false
+
+env:
+  # Per-architecture manifest digests of quay.io/fedora/fedora-bootc:45.
+  # The deployment origin records a registry tag, so the saved image
+  # must carry one: pull by digest, restore the tag, save by tag.
+  SUBJECT_IMAGE_AMD64: quay.io/fedora/fedora-bootc@sha256:44b5c3f848198bb17c2a1f779a2cd9af6a53af906cde31b6b086dee577afb515
+  SUBJECT_IMAGE_ARM64: quay.io/fedora/fedora-bootc@sha256:d4339449640034dee95421d311a3eaf8595be43c5f589990dc298654491d4a66
+  SUBJECT_TAG: quay.io/fedora/fedora-bootc:45
+  # The subject needs 2.4 GiB on the root partition. 2 GiB is the CLI
+  # floor and the build fails there; 4 GiB holds the content at 65%.
+  DISK_GIB: '4'
+
+jobs:
+  build:
+    name: Build the disk (${{ matrix.arch }}, ${{ matrix.fs }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+        fs: [ext4, xfs]
+    env:
+      # The build holds the deployment tree in memory (measured peaks
+      # under 3.5 GiB live); the cap keeps the heap away from the
+      # runner ceiling, as in the oracle job.
+      GOMEMLIMIT: 7GiB
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+
+      - name: Build naedoko
+        shell: bash
+        run: go build -o naedoko ./cmd/naedoko
+
+      - name: Choose the scratch directory
+        # A build holds the image layers, root.img, the raw disk and
+        # the streaming qcow2 at once (about 13 GiB), and the runner
+        # root volume has little room left: /mnt is a separate volume
+        # on hosted runners and carries the scratch when it can.
+        shell: bash
+        run: |
+          if [ -d /mnt ] && avail=$(df --output=avail -B1M /mnt 2>/dev/null | tail -1) && [ "$avail" -gt 12000 ] && mkdir -p /mnt/boot-scratch 2>/dev/null; then
+            echo "WORK=/mnt/boot-scratch" >> "$GITHUB_ENV"
+          else
+            mkdir -p work
+            echo "WORK=$PWD/work" >> "$GITHUB_ENV"
+          fi
+          df -h
+
+      - name: Pull and extract the subject image
+        env:
+          ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          # The build reads the layers only; it runs no image
+          # binaries, so the foreign-architecture arm64 pull needs no
+          # emulation.
+          if [ "$ARCH" = x86_64 ]; then
+            image="$SUBJECT_IMAGE_AMD64"
+            platform=linux/amd64
+          else
+            image="$SUBJECT_IMAGE_ARM64"
+            platform=linux/arm64
+          fi
+          podman pull --platform "$platform" "$image"
+          podman tag "$image" "$SUBJECT_TAG"
+          podman save -o "$WORK/image.tar" "$SUBJECT_TAG"
+          mkdir "$WORK/imgdir"
+          tar -xf "$WORK/image.tar" -C "$WORK/imgdir"
+          rm "$WORK/image.tar"
+          # The store copy is 2 GiB the disk build needs more.
+          podman rmi "$image" "$SUBJECT_TAG"
+          df -h
+
+      - name: Build the disk
+        env:
+          ARCH: ${{ matrix.arch }}
+          FS: ${{ matrix.fs }}
+        shell: bash
+        run: |
+          ./naedoko --verbose --filesystem="$FS" --disk-size="$DISK_GIB" "$WORK/imgdir" "$WORK/disk.qcow2" 2>&1 | tee build.log
+          # The boot steps need the root UUID, the deployment commit
+          # and the kernel version to render a direct-boot
+          # configuration.
+          uuid=$(sed -n 's/^root filesystem UUID //p' build.log | head -1)
+          read -r commit kver < <(sed -nE 's/^staged deployment for commit ([0-9a-f]{64}) \(kernel ([^)]+)\)\.?$/\1 \2/p' build.log | head -1)
+          test -n "$uuid" -a -n "$commit" -a -n "$kver"
+          printf 'arch=%s\nfs=%s\nuuid=%s\ncommit=%s\nkver=%s\n' \
+            "$ARCH" "$FS" "$uuid" "$commit" "$kver" > "$WORK/meta"
+          cat "$WORK/meta"
+          rm -rf "$WORK/imgdir"
+          df -h
+
+      - name: Upload the disk
+        uses: actions/upload-artifact@v4
+        with:
+          name: disk-${{ matrix.arch }}-${{ matrix.fs }}
+          # The disk is rebuilt every run; one day is enough to debug
+          # a failure from its serial log.
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ env.WORK }}/disk.qcow2
+            ${{ env.WORK }}/meta
+
+  gate:
+    name: Gate boot (${{ matrix.arch }}, ${{ matrix.fs }})
+    needs: build
+    # Push to main, manual dispatch and the nightly cron run the gate
+    # cells; the weekly cron belongs to the variety cells alone.
+    if: >-
+      github.event_name != 'schedule' ||
+      github.event.schedule == '0 3 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+        fs: [ext4, xfs]
+    steps:
+      - name: Install QEMU and the UEFI firmware
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64
+          ls -la /usr/share/OVMF /usr/share/AAVMF
+
+      - name: Download the disk
+        uses: actions/download-artifact@v4
+        with:
+          name: disk-${{ matrix.arch }}-${{ matrix.fs }}
+
+      - name: Boot to the login prompt
+        env:
+          ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          if [ "$ARCH" = x86_64 ]; then
+            qemu="qemu-system-x86_64"
+            machine=q35
+            cpu=max
+            code=/usr/share/OVMF/OVMF_CODE_4M.fd
+            vars=/usr/share/OVMF/OVMF_VARS_4M.fd
+          else
+            qemu="qemu-system-aarch64"
+            machine=virt
+            cpu=cortex-a57
+            code=/usr/share/AAVMF/AAVMF_CODE.fd
+            vars=/usr/share/AAVMF/AAVMF_VARS.fd
+          fi
+          test -f "$code" -a -f "$vars"
+          # The VARS store must be writable: firmware settings persist
+          # across boots inside the guest flash.
+          cp "$vars" vars.fd
+          rm -f serial.log qemu.log
+          start=$SECONDS
+          "$qemu" -accel tcg -machine "$machine" -cpu "$cpu" -smp 2 -m 4096 \
+            -drive if=pflash,format=raw,file="$code",readonly=on \
+            -drive if=pflash,format=raw,file=vars.fd \
+            -drive file=disk.qcow2,if=virtio,format=qcow2 \
+            -display none -serial file:serial.log \
+            -nic none -no-reboot > qemu.log 2>&1 &
+          qemu_pid=$!
+          deadline=$((SECONDS + 30*60))
+          found=0
+          while [ $SECONDS -lt $deadline ]; do
+            if grep -aq 'fedora login:' serial.log 2>/dev/null; then
+              found=1
+              break
+            fi
+            kill -0 "$qemu_pid" 2>/dev/null || break
+            sleep 10
+          done
+          if [ "$found" != 1 ]; then
+            echo "=== no login prompt within 30 minutes; serial log tail ==="
+            tail -c 4000 serial.log || true
+            echo "=== qemu stderr ==="
+            tail -c 2000 qemu.log || true
+            exit 1
+          fi
+          echo "login prompt after $((SECONDS - start))s"
+          kill "$qemu_pid" 2>/dev/null || true
+          wait "$qemu_pid" 2>/dev/null || true
+          # The prompt alone does not prove the composefs path; the
+          # engagement line is required as the gate.
+          if grep -aqE 'erofs \(device [^)]+\): mounted with root inode' serial.log; then
+            grep -aE 'erofs \(device [^)]+\): mounted with root inode' serial.log
+          else
+            echo "=== the boot reached the prompt without the composefs engagement line ==="
+            grep -a 'ostree-prepare-root' serial.log | tail -20 || true
+            exit 1
+          fi
+
+      - name: Upload the serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: serial-gate-${{ matrix.arch }}-${{ matrix.fs }}
+          retention-days: 3
+          path: |
+            serial.log
+            qemu.log
+
+  variety:
+    name: Variety boot (${{ matrix.arch }}, ${{ matrix.fs }})
+    needs: build
+    # The weekly cron and the manual dispatch with the variety flag
+    # run the non-blocking cells.
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.variety ||
+      github.event_name == 'schedule' && github.event.schedule == '0 4 * * 0'
+    # A variety cell never blocks a release; the gate cells carry the
+    # blocking duty.
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+        fs: [ext4, xfs]
+    steps:
+      - name: Install QEMU, the UEFI firmware and mtools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 qemu-utils mtools
+
+      - name: Download the disk
+        uses: actions/download-artifact@v4
+        with:
+          name: disk-${{ matrix.arch }}-${{ matrix.fs }}
+
+      - name: Force the classic fallback boot
+        # The ESP grub.cfg chainloads the root filesystem grub.cfg,
+        # whose blscfg reads the BLS entry verbatim; no knob appends a
+        # kernel argument there. A rewritten ESP grub.cfg boots the
+        # kernel directly with the same options plus the composefs
+        # bypass, mirroring what the loader-level edit in
+        # docs/bootable-offline.md describes.
+        env:
+          ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          uuid=$(sed -n 's/^uuid=//p' meta | head -1)
+          commit=$(sed -n 's/^commit=//p' meta | head -1)
+          kver=$(sed -n 's/^kver=//p' meta | head -1)
+          test -n "$uuid" -a -n "$commit" -a -n "$kver"
+          qemu-img convert -O raw disk.qcow2 disk.raw
+          if [ "$ARCH" = x86_64 ]; then
+            console="console=tty0 console=ttyS0,115200n8"
+          else
+            # arm64 hands the kernel a console through the device
+            # tree stdout-path.
+            console=""
+          fi
+          cat > grub-direct.cfg <<EOF
+          search --fs-uuid "$uuid" --set=root --no-floppy
+          linux /boot/ostree/default-$commit/vmlinuz-$kver root=UUID=$uuid rw ostree=/ostree/boot.0/default/$commit/0 ostree.prepare-root.composefs=0 $console
+          initrd /boot/ostree/default-$commit/initramfs-$kver.img
+          boot
+          EOF
+          # The ESP partition starts at LBA 2048.
+          mcopy -o -i disk.raw@@1048576 grub-direct.cfg ::/EFI/fedora/grub.cfg
+          mdir -i disk.raw@@1048576 ::/EFI/fedora | grep -i grub
+          df -h .
+
+      - name: Boot to the login prompt
+        env:
+          ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          if [ "$ARCH" = x86_64 ]; then
+            qemu="qemu-system-x86_64"
+            machine=q35
+            cpu=max
+            code=/usr/share/OVMF/OVMF_CODE_4M.fd
+            vars=/usr/share/OVMF/OVMF_VARS_4M.fd
+          else
+            qemu="qemu-system-aarch64"
+            machine=virt
+            cpu=cortex-a57
+            code=/usr/share/AAVMF/AAVMF_CODE.fd
+            vars=/usr/share/AAVMF/AAVMF_VARS.fd
+          fi
+          test -f "$code" -a -f "$vars"
+          cp "$vars" vars.fd
+          rm -f serial.log qemu.log
+          start=$SECONDS
+          "$qemu" -accel tcg -machine "$machine" -cpu "$cpu" -smp 2 -m 4096 \
+            -drive if=pflash,format=raw,file="$code",readonly=on \
+            -drive if=pflash,format=raw,file=vars.fd \
+            -drive file=disk.raw,if=virtio,format=raw \
+            -display none -serial file:serial.log \
+            -nic none -no-reboot > qemu.log 2>&1 &
+          qemu_pid=$!
+          deadline=$((SECONDS + 30*60))
+          found=0
+          while [ $SECONDS -lt $deadline ]; do
+            if grep -aq 'fedora login:' serial.log 2>/dev/null; then
+              found=1
+              break
+            fi
+            kill -0 "$qemu_pid" 2>/dev/null || break
+            sleep 10
+          done
+          if [ "$found" != 1 ]; then
+            echo "=== no login prompt within 30 minutes; serial log tail ==="
+            tail -c 4000 serial.log || true
+            echo "=== qemu stderr ==="
+            tail -c 2000 qemu.log || true
+            exit 1
+          fi
+          echo "login prompt after $((SECONDS - start))s"
+          kill "$qemu_pid" 2>/dev/null || true
+          wait "$qemu_pid" 2>/dev/null || true
+          # This cell must boot the classic checkout: the bypass
+          # argument on the command line and no composefs engagement
+          # line in the log.
+          grep -a 'Kernel command line' serial.log | grep -a 'ostree.prepare-root.composefs=0'
+          if grep -aqE 'erofs \(device [^)]+\): mounted with root inode' serial.log; then
+            echo "=== composefs engaged despite the bypass argument ==="
+            exit 1
+          fi
+          echo "classic fallback boot confirmed"
+
+      - name: Upload the serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: serial-variety-${{ matrix.arch }}-${{ matrix.fs }}
+          retention-days: 3
+          path: |
+            serial.log
+            qemu.log

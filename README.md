@@ -91,13 +91,17 @@ No external tools are required at runtime (pure Go). You need `podman` or
 
 | Platform | Build + tests | Boot test | Notes |
 |----------|---------------|-----------|-------|
-| Linux    | ✅ CI `ubuntu-latest` | ✅ | CI is the boot-verification authority for image changes; `xfs_repair -n` available for XFS verification |
+| Linux    | ✅ CI `ubuntu-latest` | ✅ `Boot` workflow, nightly | QEMU TCG + UEFI (OVMF, AAVMF); the matrix covers x86_64 and arm64 with ext4 and XFS roots; `xfs_repair -n` available for XFS verification |
 | macOS    | ✅ CI `macos-latest` | manual (QEMU + HVF) | development platform; whichever image is emitted is verified on Linux CI |
 | Windows  | ✅ CI `windows-latest` | ❌ no boot test | CI runs the full suite except the `internal/pipeline` package, which exceeds the hosted runner's IO budget; ubuntu and macOS cover it; registry pull needs podman/docker |
 
 The tool is pure Go and does not require Linux for building or testing.
-The Linux CI job is the authority for anything that changes the emitted
-images. Windows runs the same suite except the `internal/pipeline`
+The Linux CI jobs are the authority for anything that changes the
+emitted images: the `oracle` workflow checks the emitted formats with
+external tools, and the `boot` workflow
+([`.github/workflows/boot.yml`](.github/workflows/boot.yml)) boots the
+emitted disks under QEMU until the login prompt. Windows runs the same
+suite except the `internal/pipeline`
 package, which builds multi-GiB disks and exceeds the hosted runner's
 IO budget; ubuntu and macOS cover it.
 
@@ -280,6 +284,18 @@ gate, and the XFS reader over the carved root.
 The digest pin makes every run verify the same bytes. The moving `:45`
 tag belongs to the monthly canary; a green canary run against a newer
 image is the signal to bump the pin.
+
+The `boot` workflow (`.github/workflows/boot.yml`) runs on every push
+to `main`, nightly at 03:00 UTC, and on manual dispatch. It builds one
+disk per matrix cell from the same digest-pinned subject (ext4 and XFS
+roots on the x86_64 and arm64 images) and boots each under QEMU TCG
+with UEFI firmware to the serial login prompt. A gate cell is green
+only when the serial log holds the prompt string and the composefs
+engagement line (`erofs (device ...): mounted with root inode`); the
+prompt alone does not prove the composefs path. The Sunday 04:00 UTC
+run adds the variety cells: the same disks booted through the classic
+fallback path, with `ostree.prepare-root.composefs=0` appended by the
+loader. The variety cells never block a release.
 
 ## Architecture
 
