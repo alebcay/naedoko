@@ -84,7 +84,8 @@ Each bullet says what to write instead:
 
 ## Commit messages
 
-Use the conventional commit format: `type(scope): subject`.
+Use the conventional commit format: `type(scope): subject`. CI lints
+the pull request title against this format with commitlint.
 
 - Use a conventional type, such as `feat`, `fix`, `docs`, `ci`,
   `refactor`, `test`, or `chore`. A package or topic name is not a

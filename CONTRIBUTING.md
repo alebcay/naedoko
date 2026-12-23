@@ -28,7 +28,8 @@ Use the GitHub issue tracker. Include:
    ```bash
    go test ./...
    ```
-5. Commit with a clear message
+5. Commit with a conventional commit subject; see "Commit messages"
+   in `AGENTS.md`
 6. Push your branch and submit a pull request
 
 ## Development setup
@@ -120,7 +121,7 @@ naedoko/
 ├── tests/               # deprecated shell-era scripts
 ├── hack/                # development tooling (the exec-command purity gate)
 ├── examples/            # the seed-manifest example
-├── .github/workflows/   # CI: Linux + macOS + Windows build/test, lint
+├── .github/workflows/   # CI: build/test matrix, lint, commitlint and zizmor pull request gates
 ├── Makefile             # convenience targets — use `go build`/`go test` at the repo root
 ├── README.md
 └── CONTRIBUTING.md
@@ -130,7 +131,8 @@ See `docs/architecture.md` for the full diagram.
 
 ## Pull request process
 
-1. Title: clear and descriptive
+1. Title: the conventional commit format; CI lints the title with
+   commitlint
 2. Description: what changes and why
 3. Tests: add/update tests
 4. Documentation: update `README.md` / `docs/` as needed
