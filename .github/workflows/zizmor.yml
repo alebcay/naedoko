@@ -4,10 +4,12 @@ on:
   pull_request:
     paths:
       - .github/workflows/**
+      - .github/dependabot.yml
   push:
     branches: [ main, develop ]
     paths:
       - .github/workflows/**
+      - .github/dependabot.yml
 
 permissions:
   contents: read
