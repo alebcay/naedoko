@@ -28,7 +28,7 @@ env:
   SUBJECT_TAG: quay.io/fedora/fedora-bootc:45
   # The subject needs 2.4 GiB on the root partition; the deployment
   # tree plus the pruned repository. 2 GiB is the CLI floor and the
-  # build fails there. 4 GiB holds the content at 68% and keeps the
+  # build fails there. 4 GiB holds the content at 65% and keeps the
   # build transient small enough for a hosted runner.
   DISK_GIB: '4'
 
