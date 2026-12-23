@@ -1,0 +1,224 @@
+name: Oracle
+
+# Tier 2 verification: the oracle job. Every external format verifier
+# runs against disks that the pushed HEAD emits, built from a
+# digest-pinned subject image, and the env-gated in-process oracles
+# draw their fixtures from the same image.
+#
+# Schedule: nightly at 02:00 UTC. The boot gate and the monthly canary
+# keep their own hours, so no two scheduled workflows share one.
+#
+# The digest pin makes every run verify the same bytes. The moving
+# :45 tag belongs to the monthly canary alone; a green canary run
+# against a newer image is the signal to bump this pin.
+
+on:
+  push:
+    branches: [ main ]
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+env:
+  # linux/amd64 manifest digest of quay.io/fedora/fedora-bootc:45.
+  # The arm64 cells of the boot workflow pin their own arch digest.
+  SUBJECT_IMAGE: quay.io/fedora/fedora-bootc@sha256:44b5c3f848198bb17c2a1f779a2cd9af6a53af906cde31b6b086dee577afb515
+  # The deployment origin records a registry tag, so the saved image
+  # must carry one: pull by digest, restore the tag, save by tag.
+  SUBJECT_TAG: quay.io/fedora/fedora-bootc:45
+  # The subject needs about 3.9 GiB on the root partition. 2 GiB is
+  # the CLI floor and the build fails there; 5 GiB leaves headroom
+  # for image growth until the next pin bump.
+  DISK_GIB: '5'
+
+jobs:
+  oracle:
+    name: Format oracles against the emitted disk
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # The flatten and real-repo gates hold the image tree in memory;
+      # the soft limit keeps the heap clear of the runner ceiling.
+      GOMEMLIMIT: 12GiB
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+
+      - name: Install the oracle tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xfsprogs e2fsprogs erofs-utils qemu-utils dosfstools gdisk fdisk
+
+      - name: Build naedoko
+        run: go build -o naedoko ./cmd/naedoko
+
+      - name: Pull the subject image
+        run: |
+          podman pull "$SUBJECT_IMAGE"
+          podman tag "$SUBJECT_IMAGE" "$SUBJECT_TAG"
+
+      - name: Save the subject image to a docker-save directory
+        run: |
+          podman save -o image.tar "$SUBJECT_TAG"
+          mkdir imgdir
+          tar -xf image.tar -C imgdir
+          rm image.tar
+          df -h /
+
+      - name: Build the ext4 disk
+        run: |
+          ./naedoko --verbose --filesystem=ext4 --disk-size="$DISK_GIB" imgdir ext4.qcow2 2>&1 | tee ext4-build.log
+          commit=$(grep -oE 'staged deployment for commit [0-9a-f]{64}' ext4-build.log | head -1 | grep -oE '[0-9a-f]{64}')
+          test -n "$commit"
+          echo "COMMIT=$commit" >> "$GITHUB_ENV"
+
+      - name: Build the XFS disk
+        run: ./naedoko --filesystem=xfs --disk-size="$DISK_GIB" imgdir xfs.qcow2
+
+      - name: "Oracle: qemu-img check on both qcow2 outputs"
+        run: |
+          for fs in ext4 xfs; do
+            qemu-img check "$fs.qcow2" | tee "$fs.qemu-check"
+            grep -q 'No errors were found' "$fs.qemu-check"
+          done
+
+      - name: "Oracle: GPT verification, convert to raw, carve the partitions"
+        run: |
+          esp_type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+          for fs in ext4 xfs; do
+            qemu-img convert -O raw "$fs.qcow2" "$fs.raw"
+            # sgdisk regenerates a destroyed table from the backup GPT
+            # and exits 0 even when it fabricated an empty table, so
+            # the gate reads the output, not the exit code.
+            sgdisk -v "$fs.raw" | tee "sgdisk-$fs.out"
+            grep -q 'No problems found' "sgdisk-$fs.out"
+            ! grep -q 'Creating new GPT entries' "sgdisk-$fs.out"
+            ! grep -q 'Identified' "sgdisk-$fs.out"
+            sfdisk -J "$fs.raw" > "$fs.sfdisk.json"
+            # sfdisk falls back to the protective MBR when the GPT is
+            # gone; the label and layout assertions catch that.
+            test "$(jq -r '.partitiontable.label' "$fs.sfdisk.json")" = gpt
+            test "$(jq '.partitiontable.partitions | length' "$fs.sfdisk.json")" = 2
+            esp_start=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .start' "$fs.sfdisk.json")
+            esp_size=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .size' "$fs.sfdisk.json")
+            root_start=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)!=$t) | .start' "$fs.sfdisk.json")
+            root_size=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)!=$t) | .size' "$fs.sfdisk.json")
+            for v in "$esp_start" "$esp_size" "$root_start" "$root_size"; do
+              test -n "$v"
+            done
+            test "$esp_start" = 2048 -a "$esp_size" = 1048576 -a "$root_start" = 1050624
+            dd if="$fs.raw" of="$fs-esp.img" bs=512 skip="$esp_start" count="$esp_size" status=none conv=sparse
+            dd if="$fs.raw" of="$fs-root.img" bs=512 skip="$root_start" count="$root_size" status=none conv=sparse
+            rm "$fs.raw" "$fs.qcow2"
+            df -h /
+          done
+
+      - name: "Oracle: e2fsck -fn on the ext4 root"
+        run: e2fsck -fn ext4-root.img
+
+      - name: "Oracle: xfs_repair -n and xfs_db on the XFS root"
+        run: |
+          # The writer emits a single allocation group (agcount=1), so
+          # xfs_repair needs force_geometry before it enters its checks.
+          if xfs_repair -n -o force_geometry xfs-root.img > xfs-repair.out 2>&1; then
+            cat xfs-repair.out
+          else
+            cat xfs-repair.out
+            # The emitted filesystem was never mounted; its zeroed log
+            # makes xfs_repair propose a log reformat. That proposal is
+            # the recorded benign deviation (Phase 6c), and the boot
+            # gate proves the disk boots. No corruption report may ride
+            # with it.
+            grep -q 'Would format log to cycle' xfs-repair.out
+            if grep -qiE 'corrupt|invalid|bad |error' xfs-repair.out; then
+              exit 1
+            fi
+          fi
+          xfs_db -c 'sb 0' -c 'print magicnum' xfs-root.img | tee xfsdb.out
+          grep -q 'magicnum = 0x58465342' xfsdb.out
+
+      - name: "Oracle: fsck.vfat -n on the ESPs"
+        run: |
+          fsck.vfat -n ext4-esp.img
+          fsck.vfat -n xfs-esp.img
+
+      - name: "Oracle: fsck.erofs on the composefs artifact"
+        run: |
+          debugfs -R "dump /ostree/deploy/default/deploy/$COMMIT.0/.ostree.cfs root.cfs" ext4-root.img 2>debugfs.err
+          cat debugfs.err
+          test -s root.cfs
+          fsck.erofs root.cfs
+
+      - name: "Gate: the in-process XFS reader over the carved root"
+        run: |
+          XFS_REAL_IMAGE="$PWD/xfs-root.img" go test ./internal/disk/ -run TestXFSRealImage -v -count=1 -timeout 1h | tee xfs-realimage.out
+          ! grep -q '^--- SKIP' xfs-realimage.out
+          rm -f xfs-root.img ext4-root.img ext4-esp.img xfs-esp.img
+
+      - name: Export the subject container filesystem
+        run: |
+          podman create --name export-oracle "$SUBJECT_TAG"
+          podman export export-oracle > export.tar
+          podman rm export-oracle
+
+      - name: "Gate: the podman-export flatten oracle"
+        # 2 GiB of live tree plus the export tar stay within the
+        # runner budget; the test log reports the heap peak.
+        run: |
+          CONTAINERFS_IMAGE=imgdir CONTAINERFS_EXPORT=export.tar \
+            go test ./internal/containerfs/ -run TestFlattenMatchesPodmanExport -v -count=1 -timeout 1h | tee flatten.out
+          ! grep -q '^--- SKIP' flatten.out
+
+      - name: "Gate: the real-repo oracle"
+        # The env var is named ...TAR, but the image loader also
+        # accepts the extracted docker-save directory.
+        run: |
+          OSTREE_REF_TAR=imgdir \
+            go test ./internal/ostree/ -run TestSynthMatchesReferenceRepo -v -count=1 -timeout 1h | tee realrepo.out
+          ! grep -q '^--- SKIP' realrepo.out
+          rm -rf imgdir
+
+      - name: Generate the matchpathcon fixtures
+        run: |
+          mkdir -p rootfs selinux
+          tar -xf export.tar -C rootfs
+          # matchpathcon lstats every path in the container, so each
+          # kind must match the extracted file: a hardlink entry whose
+          # target inode is a symlink extracts as a symlink.
+          (cd rootfs && find . -mindepth 1 \
+            \( -type d -printf 'D\t%p\n' \) -o \
+            \( -type f -printf 'F\t%p\n' \) -o \
+            \( -type l -printf 'L\t%p\n' \) \
+            | sed 's|\t\./|\t/|' > ../paths-kinds.txt)
+          cut -f2 paths-kinds.txt > paths.txt
+          fcdir=rootfs/etc/selinux/targeted/contexts/files
+          for f in file_contexts file_contexts.homedirs file_contexts.local file_contexts.subs file_contexts.subs_dist; do
+            if [ -f "$fcdir/$f" ]; then
+              cp "$fcdir/$f" selinux/
+            fi
+          done
+          test -s selinux/file_contexts
+          test "$(wc -l < paths-kinds.txt)" -gt 100000
+          rm -rf rootfs export.tar
+          df -h /
+
+      - name: "Gate: the matchpathcon oracle"
+        run: |
+          podman run --rm -i --entrypoint /bin/sh "$SUBJECT_TAG" -c 'xargs -d "\n" /usr/sbin/matchpathcon' \
+            < paths.txt > labels.txt
+          test -s labels.txt
+          local_fc=""
+          if [ -f selinux/file_contexts.local ]; then local_fc="selinux/file_contexts.local"; fi
+          SELINUX_FCONTEXTS=selinux/file_contexts \
+          SELINUX_HOMEDIRS="$([ -f selinux/file_contexts.homedirs ] && echo selinux/file_contexts.homedirs)" \
+          SELINUX_LOCAL="$local_fc" \
+          SELINUX_SUBS="$([ -f selinux/file_contexts.subs ] && echo selinux/file_contexts.subs)" \
+          SELINUX_SUBS_DIST="$([ -f selinux/file_contexts.subs_dist ] && echo selinux/file_contexts.subs_dist)" \
+          SELINUX_ORACLE=labels.txt \
+          SELINUX_PATHS=paths-kinds.txt \
+            go test ./internal/selinux/ -run TestLabelerMatchesMatchpathcon -v -count=1 -timeout 1h | tee selinux.out
+          ! grep -q '^--- SKIP' selinux.out

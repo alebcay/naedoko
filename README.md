@@ -260,6 +260,27 @@ qemu-img info output.qcow2   # inspect size, virtual size, format
 qemu-img check output.qcow2  # validate container integrity (expects "No errors were found")
 ```
 
+## Verification CI
+
+The `oracle` workflow (`.github/workflows/oracle.yml`) runs on every
+push to `main` and nightly at 02:00 UTC. It builds one ext4 disk and
+one XFS disk from a digest-pinned subject image
+(`quay.io/fedora/fedora-bootc:45`, amd64 digest recorded in the
+workflow env) and verifies the emitted disks with external tools:
+`qemu-img check` on both qcow2 outputs, `sgdisk -v` and the partition
+layout on each raw disk, `e2fsck -fn` on the ext4 root,
+`xfs_repair -n` plus an `xfs_db` superblock check on the XFS root,
+`fsck.vfat -n` on both ESPs, and `fsck.erofs` on the `.ostree.cfs`
+artifact extracted with `debugfs`. The same run wires the env-gated
+in-process oracles with fixtures from the same image: the matchpathcon
+comparison (labels from `matchpathcon` run inside the image's own
+container), the podman-export flatten oracle, the real-repo encoder
+gate, and the XFS reader over the carved root.
+
+The digest pin makes every run verify the same bytes. The moving `:45`
+tag belongs to the monthly canary; a green canary run against a newer
+image is the signal to bump the pin.
+
 ## Architecture
 
 See [`docs/architecture.md`](docs/architecture.md) for the detailed pipeline,
