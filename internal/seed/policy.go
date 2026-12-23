@@ -290,11 +290,8 @@ func loadPolicy(tree *stage.Tree, deployUsrEtc string) *policy {
 	}
 	if policyDir == "" {
 		// No config: fall back to a policy directory in the tree.
-		// Prefer the base name targeted. Targeted is the default
-		// policy on Fedora-family systems. The plain sorted scan
-		// picks mls first on a multi-policy image, and that is the
-		// wrong policy for such an image. The config above stays
-		// authoritative; this fallback runs only without it.
+		// Prefer targeted, the Fedora-family default; the config
+		// above stays authoritative.
 		const marker = "/contexts/files/file_contexts"
 		fallback := ""
 		for _, p := range tree.Paths() {

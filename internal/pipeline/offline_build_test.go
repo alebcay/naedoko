@@ -976,14 +976,23 @@ func TestChunkLayerRefs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse the chunk commit dirmeta: %v", err)
 	}
-	if meta.UID != 0 || meta.GID != 0 || meta.Mode != 0o40755 || len(meta.Xattrs) != 0 {
-		t.Errorf("chunk dirmeta = uid %d, gid %d, mode %#o, %d xattrs; want uid 0, gid 0, mode %#o, none", meta.UID, meta.GID, meta.Mode, len(meta.Xattrs), 0o40755)
+	if meta.UID != 0 {
+		t.Errorf("chunk dirmeta uid = %d, want 0", meta.UID)
+	}
+	if meta.GID != 0 {
+		t.Errorf("chunk dirmeta gid = %d, want 0", meta.GID)
+	}
+	if meta.Mode != 0o40755 {
+		t.Errorf("chunk dirmeta mode = %#o, want %#o", meta.Mode, 0o40755)
+	}
+	if len(meta.Xattrs) != 0 {
+		t.Errorf("chunk dirmeta carries %d xattrs, want none", len(meta.Xattrs))
 	}
 
 	// The tree is flat: one file per chunk object, named by its own
 	// checksum, in the bytewise sorted order libostree writes.
 	treeData := readFile("/ostree/repo/objects/" + ci.TreeHash[:2] + "/" + ci.TreeHash[2:] + ".dirtree")
-	tv, err := ostree.ParseGVariant("(a(say)a(say))", treeData)
+	tv, err := ostree.ParseGVariant("(a(say)a(sayay))", treeData)
 	if err != nil {
 		t.Fatalf("parse the chunk dirtree: %v", err)
 	}

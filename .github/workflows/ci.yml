@@ -61,6 +61,7 @@ jobs:
       # platform-compat leg.
       shell: bash
       env:
+        # Stays despite the pipeline exclusion: belt against a verification-heap regression.
         GOMEMLIMIT: 6GiB
       run: go test -short $(go list ./... | grep -v 'internal/pipeline$')
 

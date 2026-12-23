@@ -166,10 +166,8 @@ func addFileContexts(t *testing.T, tree *stage.Tree, policyName, typ string) {
 }
 
 // TestLoadPolicyFallbackPrefersTargeted: an image without a
-// selinux/config can ship more than one policy. The fallback must pick
-// targeted. Targeted is the Fedora-family default. The sorted scan
-// alone picks mls first, and mls is the wrong policy for such an
-// image.
+// selinux/config can ship more than one policy. The fallback picks
+// targeted, the Fedora-family default.
 func TestLoadPolicyFallbackPrefersTargeted(t *testing.T) {
 	tree := newDeployTree(t)
 	addFileContexts(t, tree, "mls", "mls_motd_t")
