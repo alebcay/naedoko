@@ -155,4 +155,4 @@ smallest complete manifest. A test loads it with the parser, so it
 stays valid. Copy it to start a manifest of your own.
 
 The design record of the files-only seed lives in
-[`docs/superpowers/specs/2026-12-21-files-only-seed-design.md`](superpowers/specs/2026-12-21-files-only-seed-design.md).
+[`docs/specs/2026-12-21-files-only-seed-design.md`](specs/2026-12-21-files-only-seed-design.md).

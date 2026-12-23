@@ -96,7 +96,7 @@ management plane. Both are fixed and verified live: `bootc upgrade` on
 a seeded fedora-bootc disk pulls the image, stages the new deployment,
 reboots onto it, and the seeded identity — hostname, hosts with
 labels, the machine-id kernel argument — survives. See
-`docs/superpowers/plans/2026-12-21-files-only-seed-verification.md`.
+`docs/plans/2026-12-21-files-only-seed-verification.md`.
 
 - The deployment commit is a synthesized merge commit: the container
   commit's tree and timestamp, its selected metadata keys (`version`,
@@ -153,7 +153,7 @@ Also the deferred minors from the review:
 ### Changed — the seed is files-only; the tool is workload-blind (2026-12-21)
 
 `--seed` now works on any bootc image, k3s or not, ucore or not. The
-design: `docs/superpowers/specs/2026-12-21-files-only-seed-design.md`.
+design: `docs/specs/2026-12-21-files-only-seed-design.md`.
 
 - The manifest replaces the cluster table. A manifest holds machines;
   each machine holds `machine_id` (32 hex characters, generated when

@@ -8,7 +8,7 @@
 
 **Tech Stack:** Go, QEMU/OVMF for the live gates.
 
-**Spec:** `bootc-qcow2-builder/docs/superpowers/specs/2026-12-21-files-only-seed-design.md` (goals section) and the findings in `docs/superpowers/plans/2026-12-21-files-only-seed-verification.md`.
+**Spec:** `docs/specs/2026-12-21-files-only-seed-design.md` (goals section) and the findings in `docs/plans/2026-12-21-files-only-seed-verification.md`.
 
 ## Global Constraints
 

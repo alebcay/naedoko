@@ -8,7 +8,7 @@
 
 **Tech Stack:** Go 1.x, BurntSushi/toml (parsing and encoding), gopkg.in/yaml.v3 (generator only), QEMU/OVMF for the live gate.
 
-**Spec:** `bootc-qcow2-builder/docs/superpowers/specs/2026-12-21-files-only-seed-design.md` — read it first; this plan argues from it.
+**Spec:** `docs/specs/2026-12-21-files-only-seed-design.md` — read it first; this plan argues from it.
 
 ## Global Constraints
 
@@ -363,10 +363,10 @@ git commit -m "docs: the files-only seed workflow"
 ### Task 8: Live acceptance gate (QEMU)
 
 **Files:**
-- Create: `docs/superpowers/plans/2026-12-21-files-only-seed-verification.md` (results log)
+- Create: `docs/plans/2026-12-21-files-only-seed-verification.md` (results log)
 
 **Interfaces:**
-- Consumes: everything above; the two-node QEMU harness and OVMF flow from the prior plan (`docs/superpowers/plans/2026-12-21-machine-identity-image.md`).
+- Consumes: everything above; the two-node QEMU harness and OVMF flow from the prior plan (`docs/plans/2026-12-21-machine-identity-image.md`).
 
 - [ ] **Step 1: ucore-hci regression (transient /etc, /var channel)**
 
@@ -383,6 +383,6 @@ Inside the same VM, run `bootc upgrade` (or `bootc switch` to a second tag), reb
 - [ ] **Step 4: Record results and commit**
 
 ```bash
-git add docs/superpowers/plans/2026-12-21-files-only-seed-verification.md
+git add docs/plans/2026-12-21-files-only-seed-verification.md
 git commit -m "verify: live acceptance of the files-only seed"
 ```
