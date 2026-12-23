@@ -37,11 +37,10 @@ name: Boot
 # the gate cells do not: the classic fallback, forced by appending
 # ostree.prepare-root.composefs=0 through a rewritten ESP grub.cfg.
 #
-# TCG boots measured ~90 s to the markers on a desktop arm64 host;
-# the hosted runners are slower (stage 2 landed at 90-320 s there),
-# so the wait allows 18 minutes per boot attempt and 36 minutes
-# overall. Raise the limits only on evidence from a run that timed
-# out while still progressing.
+# TCG boots reach the markers in minutes; the wait allows 18 minutes
+# per boot attempt and 36 minutes overall, so a heavily loaded runner
+# still passes. Raise the limits only on evidence from a run that
+# timed out while still progressing.
 
 on:
   push:
@@ -98,10 +97,12 @@ jobs:
         # A build holds the image layers, root.img, the raw disk and
         # the streaming qcow2 at once (about 13 GiB), and the runner
         # root volume has little room left: /mnt is a separate volume
-        # on hosted runners and carries the scratch when it can.
+        # on hosted runners and carries the scratch when it has at
+        # least 15000 MiB free, which leaves headroom above the
+        # build's need.
         shell: bash
         run: |
-          if [ -d /mnt ] && avail=$(df --output=avail -B1M /mnt 2>/dev/null | tail -1) && [ "$avail" -gt 12000 ] && mkdir -p /mnt/boot-scratch 2>/dev/null; then
+          if [ -d /mnt ] && avail=$(df --output=avail -B1M /mnt 2>/dev/null | tail -1) && [ "$avail" -ge 15000 ] && mkdir -p /mnt/boot-scratch 2>/dev/null; then
             echo "WORK=/mnt/boot-scratch" >> "$GITHUB_ENV"
           else
             mkdir -p work
@@ -130,7 +131,7 @@ jobs:
           mkdir "$WORK/imgdir"
           tar -xf "$WORK/image.tar" -C "$WORK/imgdir"
           rm "$WORK/image.tar"
-          # The store copy is 2 GiB the disk build needs more.
+          # The store copy is 2 GiB, and the disk build needs more space.
           podman rmi "$image" "$SUBJECT_TAG"
           df -h
 
@@ -270,6 +271,10 @@ jobs:
             tail -c 2000 "qemu-attempt-$attempt.log" || true
             exit 1
           done
+          # Stage 2 alone is not enough: stage 1 proves the firmware,
+          # bootloader, kernel and serial chain. Requiring it here also
+          # guarantees stage1_at is a real timestamp.
+          test "$stage1" = 1
           winner="serial-attempt-$attempt.log"
           echo "stage 1 at +$((stage1_at - start))s; stage 2 (multi-user.target reached) at +$((SECONDS - start))s (attempt $attempt)"
           grep -a 'Reached target.*multi-user.target' "$winner" | head -1 || true
@@ -437,6 +442,10 @@ jobs:
             tail -c 2000 "qemu-attempt-$attempt.log" || true
             exit 1
           done
+          # Stage 2 alone is not enough: stage 1 proves the firmware,
+          # bootloader, kernel and serial chain. Requiring it here also
+          # guarantees stage1_at is a real timestamp.
+          test "$stage1" = 1
           winner="serial-attempt-$attempt.log"
           echo "stage 1 at +$((stage1_at - start))s; stage 2 (multi-user.target reached) at +$((SECONDS - start))s (attempt $attempt)"
           grep -a 'Reached target.*multi-user.target' "$winner" | head -1 || true
