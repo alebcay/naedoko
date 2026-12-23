@@ -263,9 +263,9 @@ qemu-img check output.qcow2  # validate container integrity (expects "No errors 
 ## Verification CI
 
 The `oracle` workflow (`.github/workflows/oracle.yml`) runs on every
-push to `main` and nightly at 02:00 UTC. It builds one ext4 disk and
-one XFS disk from a digest-pinned subject image
-(`quay.io/fedora/fedora-bootc:45`, amd64 digest recorded in the
+push to `main`, nightly at 02:00 UTC, and on manual dispatch. It
+builds one ext4 disk and one XFS disk from a digest-pinned subject
+image (`quay.io/fedora/fedora-bootc:45`, amd64 digest recorded in the
 workflow env) and verifies the emitted disks with external tools:
 `qemu-img check` on both qcow2 outputs, `sgdisk -v` and the partition
 layout on each raw disk, `e2fsck -fn` on the ext4 root,

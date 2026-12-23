@@ -11,14 +11,17 @@
   regular file. `FlattenWithStats` now upserts a symlink for such
   entries instead of failing the whole layer set; repository-less
   images that use this construct build instead of erroring.
-- The podman-export oracle comparison no longer compares directory
-  mode and ownership when the exported descriptor is exactly
-  `0755 root:root`. podman's zstd:chunked unpacker does not apply
-  directory metadata from the layer TOC, so affected directories
-  materialize as `0755 root:root` no matter what the image says (450
-  of 129,152 entries on the pinned image). Plain images keep the
-  strict comparison; the flatten holds the image's true directory
-  modes.
+- The podman-export oracle comparison verifies directory mode and
+  ownership against the image layers whenever the exported descriptor
+  is exactly `0755 root:root`. podman's zstd:chunked unpacker does
+  not apply directory metadata from the layer TOC, so affected
+  directories materialize as `0755 root:root` no matter what the
+  image says (450 of 129,152 entries on the pinned image), and the
+  export value alone cannot be told from a directory that genuinely
+  is `0755 root:root`. The layer headers carry the truth in both
+  cases — the last `TypeDir` entry, the same last-writer-wins rule
+  the flatten applies — so nothing is skipped and a flatten
+  regression on any directory fails the oracle.
 
 ### Changed — the ext4 writer becomes first-party (2026-12-22)
 
