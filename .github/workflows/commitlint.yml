@@ -1,0 +1,34 @@
+name: Commitlint
+
+on:
+  pull_request:
+    # `edited` re-runs the gate when the title changes; without it a
+    # renamed title keeps its stale green check.
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  commitlint:
+    name: Lint the pull request title
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # LTS Node; commitlint 21 supports it.
+          node-version: '24'
+      - name: Install commitlint
+        # Ad-hoc install by design: the repository has no package.json,
+        # and the pinned majors keep a commitlint release from
+        # changing the rules under an open pull request. Bumps are
+        # deliberate.
+        run: npm install --no-save @commitlint/cli@21 @commitlint/config-conventional@21 # zizmor: ignore[adhoc-packages]
+      - name: Lint the title
+        env:
+          # Env indirection, never template expansion in run:.
+          TITLE: ${{ github.event.pull_request.title }}
+        run: echo "$TITLE" | npx commitlint
