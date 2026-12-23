@@ -2,6 +2,8 @@ package seed
 
 import (
 	"testing"
+
+	"github.com/alebcay/naedoko/internal/stage"
 )
 
 // fcRealistic mirrors the shape of a real Fedora policy: subtree-root
@@ -147,5 +149,58 @@ func TestMatchNoPolicy(t *testing.T) {
 	var p *policy
 	if got, specific := p.match("/etc/hostname", false); got != "" || specific {
 		t.Errorf("nil policy answered: %q, %v", got, specific)
+	}
+}
+
+// addFileContexts adds a file_contexts file under the named policy
+// directory of the deployment. The file holds one rule. The rule
+// carries the given type. The type tells the test which policy
+// answered a lookup.
+func addFileContexts(t *testing.T, tree *stage.Tree, policyName, typ string) {
+	t.Helper()
+	path := seedTestDeployPrefix + "/usr/etc/selinux/" + policyName + "/contexts/files/file_contexts"
+	rule := "/etc/motd  system_u:object_r:" + typ + ":s0\n"
+	if err := tree.AddFile(path, []byte(rule), 0o644, 0, 0, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestLoadPolicyFallbackPrefersTargeted: an image without a
+// selinux/config can ship more than one policy. The fallback must pick
+// targeted. Targeted is the Fedora-family default. The sorted scan
+// alone picks mls first, and mls is the wrong policy for such an
+// image.
+func TestLoadPolicyFallbackPrefersTargeted(t *testing.T) {
+	tree := newDeployTree(t)
+	addFileContexts(t, tree, "mls", "mls_motd_t")
+	addFileContexts(t, tree, "targeted", "targeted_motd_t")
+	p := loadPolicy(tree, seedTestDeployPrefix+"/usr/etc")
+	if p == nil {
+		t.Fatal("loadPolicy found no policy")
+	}
+	got, specific := p.match("/etc/motd", false)
+	if got != "targeted_motd_t" || !specific {
+		t.Errorf("the config-less fallback resolved %q, specific=%v; want targeted_motd_t", got, specific)
+	}
+}
+
+// TestLoadPolicyConfigSelectsPolicy: the SELINUXTYPE line in
+// selinux/config selects the policy. The targeted preference applies
+// only without a config. With a config the named policy wins, even
+// when targeted is also present.
+func TestLoadPolicyConfigSelectsPolicy(t *testing.T) {
+	tree := newDeployTree(t)
+	addFileContexts(t, tree, "mls", "mls_motd_t")
+	addFileContexts(t, tree, "targeted", "targeted_motd_t")
+	cfg := seedTestDeployPrefix + "/usr/etc/selinux/config"
+	if err := tree.AddFile(cfg, []byte("SELINUXTYPE=mls\n"), 0o644, 0, 0, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	p := loadPolicy(tree, seedTestDeployPrefix+"/usr/etc")
+	if p == nil {
+		t.Fatal("loadPolicy found no policy")
+	}
+	if got, _ := p.match("/etc/motd", false); got != "mls_motd_t" {
+		t.Errorf("the config-selected policy lost: got %q, want mls_motd_t", got)
 	}
 }

@@ -270,7 +270,8 @@ func (p *policy) match(path string, isDir bool) (string, bool) {
 // (file_contexts.local) and the /var alias substitutions
 // (file_contexts.subs_dist and .subs). The SELINUXTYPE from
 // /usr/etc/selinux/config selects the policy directory; without a
-// config the first policy found is used.
+// config the fallback prefers targeted, else the first policy in
+// sorted path order is used.
 func loadPolicy(tree *stage.Tree, deployUsrEtc string) *policy {
 	read := func(p string) []byte {
 		if n, ok := tree.Node(p); ok && n.Type == stage.TypeFile {
@@ -288,14 +289,29 @@ func loadPolicy(tree *stage.Tree, deployUsrEtc string) *policy {
 		}
 	}
 	if policyDir == "" {
-		// Fall back to the first policy directory in sorted path order.
+		// No config: fall back to a policy directory in the tree.
+		// Prefer the base name targeted. Targeted is the default
+		// policy on Fedora-family systems. The plain sorted scan
+		// picks mls first on a multi-policy image, and that is the
+		// wrong policy for such an image. The config above stays
+		// authoritative; this fallback runs only without it.
+		const marker = "/contexts/files/file_contexts"
+		fallback := ""
 		for _, p := range tree.Paths() {
-			const marker = "/contexts/files/file_contexts"
-			if i := strings.LastIndex(p, marker); i > 0 && strings.Contains(p[:i], "/selinux/") {
-				policyDir = p[:i]
+			i := strings.LastIndex(p, marker)
+			if i <= 0 || !strings.Contains(p[:i], "/selinux/") {
+				continue
+			}
+			dir := p[:i]
+			if strings.HasSuffix(dir, "/targeted") {
+				fallback = dir
 				break
 			}
+			if fallback == "" {
+				fallback = dir
+			}
 		}
+		policyDir = fallback
 	}
 	if policyDir == "" {
 		return nil
