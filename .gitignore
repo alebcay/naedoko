@@ -4,3 +4,9 @@
 *.qcow2
 *.raw
 /output/
+
+# Rust fuzz build output. The committed seed corpus under
+# crates/*/fuzz/corpus stays tracked.
+crates/*/fuzz/target
+crates/*/fuzz/artifacts
+crates/*/fuzz/coverage
