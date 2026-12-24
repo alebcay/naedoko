@@ -362,6 +362,57 @@ fn rejects_group_count_overflow() {
 }
 
 #[test]
+fn group_count_covers_only_the_data_blocks() {
+    // The groups divide the data blocks, from s_first_data_block
+    // onward (<https://docs.kernel.org/filesystems/ext4/super.html>:
+    // the field is "First data block"). A 1024-byte-block filesystem
+    // keeps block 0 in use for the boot sector
+    // (<https://docs.kernel.org/filesystems/ext4/blockgroup.html>:
+    // "block 0 is marked in use and the superblock goes in block 1"),
+    // so 8193 blocks hold 8192 data blocks: one group, where dividing
+    // all 8193 blocks would round up to a phantom second group.
+    let mut b = synthetic();
+    b[0x18..0x1C].copy_from_slice(&0u32.to_le_bytes()); // s_log_block_size: 1024-byte blocks
+    b[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // s_first_data_block
+    b[0x20..0x24].copy_from_slice(&8192u32.to_le_bytes()); // s_blocks_per_group
+    b[0x04..0x08].copy_from_slice(&8193u32.to_le_bytes()); // s_blocks_count_lo
+    assert_eq!(Superblock::parse(&b).unwrap().group_count(), 1);
+
+    // Without the boot block the same block count makes two groups:
+    // the first data block is what the count turns on.
+    let mut b = synthetic();
+    b[0x20..0x24].copy_from_slice(&8192u32.to_le_bytes()); // s_blocks_per_group
+    b[0x04..0x08].copy_from_slice(&8193u32.to_le_bytes()); // s_blocks_count_lo
+    assert_eq!(Superblock::parse(&b).unwrap().group_count(), 2);
+}
+
+#[test]
+fn rejects_first_data_block_at_or_past_the_end() {
+    // s_first_data_block at 0x14 against s_blocks_count_lo at 0x4: a
+    // first data block at or past the end of the filesystem leaves no
+    // data block to group.
+    for first in [0x8000u32, 0x8001] {
+        let mut b = synthetic();
+        b[0x14..0x18].copy_from_slice(&first.to_le_bytes());
+        assert!(
+            matches!(Superblock::parse(&b), Err(Ext4Error::BadGeometry)),
+            "s_first_data_block {first} must fail parse"
+        );
+    }
+}
+
+#[test]
+fn rejects_zero_first_data_block_on_1k_blocks() {
+    // s_first_data_block "must be at least 1 for 1k-block filesystems"
+    // (<https://docs.kernel.org/filesystems/ext4/super.html>): block 0
+    // is in use for the boot sector
+    // (<https://docs.kernel.org/filesystems/ext4/blockgroup.html>).
+    let mut b = synthetic();
+    b[0x18..0x1C].copy_from_slice(&0u32.to_le_bytes()); // s_log_block_size: 1024-byte blocks
+    assert!(matches!(Superblock::parse(&b), Err(Ext4Error::BadGeometry)));
+}
+
+#[test]
 fn rejects_zero_counts() {
     // A filesystem has inodes and blocks, and it spreads its inodes
     // over groups: s_inodes_count at 0x0, s_blocks_count_lo at 0x4 and

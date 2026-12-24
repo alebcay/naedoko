@@ -5,6 +5,11 @@
 //! malformed structure it meets with [`Ext4Error`]: it never panics
 //! and never guesses. The format reference is the kernel ext4
 //! documentation at <https://docs.kernel.org/filesystems/ext4/>.
+//!
+//! The kernel ignores unknown compat and ro_compat bits at mount; this
+//! reader rejects any bit outside the `SUPPORTED` sets of
+//! [`FeaturesCompat`], [`FeaturesIncompat`] and [`FeaturesRoCompat`],
+//! and those three consts form the single change point.
 
 mod error;
 mod superblock;
