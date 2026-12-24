@@ -49,6 +49,23 @@ jobs:
     runs-on: windows-latest
     name: Build and test (windows-latest)
     steps:
+    - name: Enable long paths
+      # Same reason as the Rust workflow: the ext4 corpus has a
+      # 50-deep directory chain under
+      # crates/naedoko-ext4/testdata/scenarios, and its checkout
+      # paths exceed the 260-character MAX_PATH limit that
+      # git-for-windows enforces when core.longpaths is false.
+      # The runner images ship that default, so set the flag
+      # before the checkout, or the checkout fails with
+      # "Filename too long".
+      shell: pwsh
+      run: |
+        git config --system core.longpaths true
+        # Idempotent defensive set: the image build already sets
+        # this registry value to 1 (actions/runner-images,
+        # images/windows/scripts/build/Configure-BaseImage.ps1).
+        Set-ItemProperty -Path HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem -Name LongPathsEnabled -Value 1
+
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
         persist-credentials: false
