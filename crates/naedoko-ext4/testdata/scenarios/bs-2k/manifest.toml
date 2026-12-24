@@ -1,0 +1,24 @@
+# The bs-2k scenario: the smoke and dirs trees on 2048-byte blocks.
+# The block size is the whole delta: the first data block stays 0, the
+# superblock's first byte lives in block 0 and the group-descriptor
+# table starts in block 1, and the wide directory of the dirs tree
+# spans three 2048-byte blocks where the 1024-byte geometry spans
+# five. The image spans two block groups — s_blocks_per_group is
+# 16384 on this geometry — the same multi-group shape bs-1k pins from
+# the other side of the block-size range. The 18432 blocks leave
+# group 1 with 2048 of them: mke2fs silently shrinks the filesystem
+# back to one group when the last group holds fewer blocks than its
+# backup structures need, and the threshold sits near 1280 on this
+# geometry, so a smaller tail loses the second group.
+#
+# The tree is the union of the smoke and dirs scenario trees, as in
+# bs-1k.
+
+[fs]
+blocks = 18432
+block_size = 2048
+inode_size = 512
+features = "64bit,flex_bg,metadata_csum,extent,has_journal,dir_index,huge_file,sparse_super,large_file,dir_nlink,extra_isize,resize_inode"
+uuid = "8d4c2f7b-1e6a-4b39-c8d2-5a0b3f7e9c1d"
+hash_seed = "66778899aabbccddeeff001122334455"
+reindex = false

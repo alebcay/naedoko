@@ -74,8 +74,9 @@ impl FileSystem<'_> {
     /// conformant creator can store — empty, or holding `/` or a NUL,
     /// the separator and the terminator every VFS name is built from
     /// (kernel fs/namei.c) — fails with [`Ext4Error::BadDirectory`],
-    /// and a symlink target that is not UTF-8 fails with
-    /// [`Ext4Error::BadInode`], because the entry's path is text. An
+    /// and a symlink target that is not UTF-8, or that holds a NUL
+    /// inside, fails with [`Ext4Error::BadInode`], because the entry's
+    /// path is text and the target becomes a path. An
     /// inode whose `i_mode` type names a fifo, a device or a socket
     /// fails with [`Ext4Error::BadInode`]: the tree carries no such
     /// kind, and the corpus and the phase-3b writer emit none.
@@ -103,6 +104,14 @@ impl FileSystem<'_> {
                 MODE_SYMLINK => {
                     let target = self.read_symlink(ino)?;
                     let target = String::from_utf8(target).map_err(|_| Ext4Error::BadInode)?;
+                    // The target becomes a path the same way a dirent
+                    // name does, and the same VFS rule applies: a
+                    // NUL-terminated byte string cannot hold a NUL
+                    // inside (kernel fs/namei.c), so a target with one
+                    // names a different path than its size claims.
+                    if target.contains('\0') {
+                        return Err(Ext4Error::BadInode);
+                    }
                     TreeKind::Symlink { target }
                 }
                 MODE_REG => TreeKind::File {
