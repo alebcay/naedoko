@@ -54,3 +54,54 @@ pub enum Value<'a> {
     /// An `m` value: `None` is Nothing, `Some` holds the Just value.
     Maybe(Option<Box<Value<'a>>>),
 }
+
+impl Value<'_> {
+    /// Reads a `u` value's raw bytes as a little-endian `u32`.
+    ///
+    /// GVariant stores its own integers in little-endian byte order.
+    /// Returns `None` for every variant other than [`Value::Uint32`],
+    /// including the [`Value::Int32`] that an `i` or `h` value
+    /// decodes to.
+    pub fn u32_le(&self) -> Option<u32> {
+        match self {
+            Value::Uint32(raw) => Some(u32::from_le_bytes(*raw)),
+            _ => None,
+        }
+    }
+
+    /// Reads a `u` value's raw bytes as a big-endian `u32`.
+    ///
+    /// OSTree stores the uid, gid and mode fields of dirmeta objects
+    /// in big-endian byte order. Returns `None` for every variant
+    /// other than [`Value::Uint32`], including the [`Value::Int32`]
+    /// that an `i` or `h` value decodes to.
+    pub fn u32_be(&self) -> Option<u32> {
+        match self {
+            Value::Uint32(raw) => Some(u32::from_be_bytes(*raw)),
+            _ => None,
+        }
+    }
+
+    /// Reads a `t` value's raw bytes as a little-endian `u64`.
+    ///
+    /// Returns `None` for every variant other than [`Value::Uint64`],
+    /// including the [`Value::Int64`] that an `x` value decodes to.
+    pub fn u64_le(&self) -> Option<u64> {
+        match self {
+            Value::Uint64(raw) => Some(u64::from_le_bytes(*raw)),
+            _ => None,
+        }
+    }
+
+    /// Reads a `t` value's raw bytes as a big-endian `u64`.
+    ///
+    /// OSTree stores commit timestamps in big-endian byte order.
+    /// Returns `None` for every variant other than [`Value::Uint64`],
+    /// including the [`Value::Int64`] that an `x` value decodes to.
+    pub fn u64_be(&self) -> Option<u64> {
+        match self {
+            Value::Uint64(raw) => Some(u64::from_be_bytes(*raw)),
+            _ => None,
+        }
+    }
+}
