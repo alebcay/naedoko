@@ -1,0 +1,20 @@
+# The dirs scenario: the tree the linear-directory reader must walk.
+# One empty directory (the .gitkeep convention; staging drops the
+# marker and the image keeps the directory), one chain of fifty
+# nested directories ending in a leaf file, one file whose name is
+# 255 bytes (the format's maximum; "file names cannot be longer than
+# 255 bytes", https://docs.kernel.org/filesystems/ext4/directory.html),
+# and one directory whose entries spill past a single block: twenty
+# files of 200-byte names, each a 208-byte record, 4160 bytes past
+# the 4060 the first block holds after dot, dotdot and the checksum
+# tail. Every directory stays linear: reindex stays false, so
+# e2fsck -fD never builds an htree and task 10 has its own scenario.
+
+[fs]
+blocks = 4096
+block_size = 4096
+inode_size = 512
+features = "64bit,flex_bg,metadata_csum,extent,has_journal,dir_index,huge_file,sparse_super,large_file,dir_nlink,extra_isize,resize_inode"
+uuid = "4d8e6f2a-3c5b-4a71-9b2d-8e7f1a3c5b6d"
+hash_seed = "2233445566778899aabbccddeeff0011"
+reindex = false
