@@ -19,6 +19,7 @@ mod group;
 mod inode;
 mod superblock;
 mod ty;
+mod walk;
 mod xattr;
 
 pub use dir::RawDirEntry;
@@ -28,6 +29,7 @@ pub use group::GroupDesc;
 pub use inode::InodeData;
 pub use superblock::{Features, FeaturesCompat, FeaturesIncompat, FeaturesRoCompat, Superblock};
 pub use ty::{Block, Group, Inode};
+pub use walk::{TreeEntry, TreeKind};
 
 use extent::EXTENTS_FLAG;
 use naedoko_block::BlockDevice;
