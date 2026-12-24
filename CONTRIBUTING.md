@@ -77,13 +77,21 @@ skip gracefully if `qemu-img` is not available.
 
 ### Before you push
 
-All of these must pass; CI enforces them:
+All of these must pass. During the migration the Go gates govern the Go
+tool and the Rust gates govern the workspace under `crates/`; CI enforces
+both sets on every push:
 
 ```bash
 gofmt -l .                  # no output
 go vet ./...
 go test ./...               # everything
-sh hack/check-exec-command.sh   # no unexpected subprocess call sites
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo deny check
+sh hack/check-exec-command.sh   # no unexpected subprocess call sites, Go or Rust
+sh hack/check-ordered-collections.sh
+sh hack/check-pure-rust.sh
 ```
 
 ### Go style
