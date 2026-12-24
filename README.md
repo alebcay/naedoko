@@ -120,15 +120,14 @@ The resulting binary is self-contained. A fresh clone builds in plain
 module mode with no local setup: the ext4 writer is first-party
 ([`internal/ext4`](internal/ext4); provenance in
 [`docs/ext4-writer.md`](docs/ext4-writer.md)), and everything it uses
-from go-diskfs comes from plain upstream modules. To install a specific
-commit without a checkout:
+from go-diskfs comes from plain upstream modules. To install a release
+without a checkout:
 
 ```bash
-go install github.com/alebcay/naedoko/cmd/naedoko@<commit>
+go install github.com/alebcay/naedoko/cmd/naedoko@v0.1.0
 ```
 
-The first tagged release, v0.1.0, follows the verification CI; until it
-lands, pin a commit — no tag exists yet.
+The install line also takes a commit SHA (`@<sha>`) or `@main`.
 
 ## Usage
 
