@@ -111,8 +111,9 @@ mod glib_vectors {
     }
 
     // The corrupt-offset vectors, one test per test_normal_checking_* function
-    // of glib/tests/gvariant.c. GLib normalises each input; the decoder must
-    // reject it with BadFraming and never panic.
+    // of glib/tests/gvariant.c. GLib normalises each input; the decoder
+    // must reject each corrupt input with BadFraming and never panic,
+    // except the two minimal-sized cases below, which decode.
 
     #[test]
     fn normal_checking_tuples() {
