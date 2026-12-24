@@ -117,6 +117,20 @@ pub struct Sparse {
     pub runs: Vec<SparseRun>,
 }
 
+/// A `[[symlink]]` record: a slow symlink whose target no host
+/// filesystem can stage, written into the image by the generator's
+/// debugfs fixup after mke2fs packs the tree.
+#[derive(Debug)]
+pub struct Symlink {
+    /// The image path of the symlink, starting with `/`.
+    pub path: String,
+    /// The target's length in bytes: the pattern repeated to the
+    /// length.
+    pub length: u64,
+    /// The pattern text the target repeats up to the length.
+    pub pattern: String,
+}
+
 /// A scenario manifest: the oracle every fixture test asserts against.
 #[derive(Debug)]
 pub struct Manifest {
@@ -130,6 +144,8 @@ pub struct Manifest {
     pub hardlinks: Vec<Hardlink>,
     /// The `[[sparse]]` records.
     pub sparse: Vec<Sparse>,
+    /// The `[[symlink]]` records.
+    pub symlinks: Vec<Symlink>,
 }
 
 /// Loads and validates the manifest of the scenario named `name`.
@@ -167,12 +183,14 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
     let xattrs = validate_xattrs(raw.xattrs)?;
     let hardlinks = validate_hardlinks(raw.hardlinks)?;
     let sparse = validate_sparse(raw.sparse, fs.block_size)?;
+    let symlinks = validate_symlinks(raw.symlinks, fs.block_size)?;
     Ok(Manifest {
         fs,
         overrides,
         xattrs,
         hardlinks,
         sparse,
+        symlinks,
     })
 }
 
@@ -189,6 +207,8 @@ struct RawManifest {
     hardlinks: Vec<RawHardlink>,
     #[serde(rename = "sparse", default)]
     sparse: Vec<RawSparse>,
+    #[serde(rename = "symlink", default)]
+    symlinks: Vec<RawSymlink>,
 }
 
 #[derive(Deserialize)]
@@ -234,6 +254,15 @@ struct RawSparse {
     size: u64,
     #[serde(rename = "run", default)]
     runs: Vec<RawSparseRun>,
+}
+
+/// A `[[symlink]]` record as serde reads it, before value validation.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSymlink {
+    path: String,
+    length: u64,
+    pattern: String,
 }
 
 /// A `[[sparse.run]]` record as serde reads it, before value
@@ -489,6 +518,53 @@ fn check_path(path: &str, table: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates the `[[symlink]]` records.
+///
+/// The record exists to build a slow symlink, so its target must be at
+/// least the 60 bytes that stop a target fitting in `i_block`
+/// (<https://docs.kernel.org/filesystems/ext4/ifork.html>) — a shorter
+/// target belongs in `tree/` as a git-native symlink — and under the
+/// block size, the most e2fsprogs writes: `ext2fs_symlink` refuses a
+/// target of a whole block or more (e2fsprogs lib/ext2fs/symlink.c),
+/// and e2fsck's pass 1 requires a slow symlink to span exactly one
+/// data block (e2fsck pass1.c, e2fsck_pass1_check_symlink). The
+/// pattern carries no whitespace, because the generator hands the
+/// finished target to debugfs as one command argument.
+fn validate_symlinks(raw: Vec<RawSymlink>, block_size: u32) -> Result<Vec<Symlink>, String> {
+    let mut seen = BTreeSet::new();
+    let mut symlinks = Vec::new();
+    for r in raw {
+        check_path(&r.path, "[[symlink]]")?;
+        if r.length < 60 {
+            return Err(format!(
+                "[[symlink]] length must be at least 60 bytes, the smallest slow target: {}",
+                r.length
+            ));
+        }
+        if r.length >= u64::from(block_size) {
+            return Err(format!(
+                "[[symlink]] length must stay under the block size, the most e2fsprogs writes: {}",
+                r.length
+            ));
+        }
+        if r.pattern.is_empty() || r.pattern.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "[[symlink]] pattern must be non-empty text without whitespace: {:?}",
+                r.pattern
+            ));
+        }
+        if !seen.insert(r.path.clone()) {
+            return Err(format!("[[symlink]] lists the path {:?} twice", r.path));
+        }
+        symlinks.push(Symlink {
+            path: r.path,
+            length: r.length,
+            pattern: r.pattern,
+        });
+    }
+    Ok(symlinks)
+}
+
 /// Parses the dashed UUID form the manifest pins: five hex groups of
 /// 8, 4, 4, 4 and 12 digits separated by dashes.
 fn parse_uuid(s: &str) -> Result<[u8; 16], String> {
@@ -652,6 +728,7 @@ fn loads_the_smoke_manifest() {
     assert!(m.xattrs.is_empty());
     assert!(m.hardlinks.is_empty());
     assert!(m.sparse.is_empty());
+    assert!(m.symlinks.is_empty());
 }
 
 /// The smoke manifest's [fs] table as text: the base every rejection
@@ -676,6 +753,7 @@ fn parses_the_canonical_fs_table() {
     assert_eq!(m.xattrs.len(), 0);
     assert_eq!(m.hardlinks.len(), 0);
     assert_eq!(m.sparse.len(), 0);
+    assert_eq!(m.symlinks.len(), 0);
 }
 
 #[test]
@@ -783,6 +861,7 @@ paths = ["/a.txt", "/link-to-a.txt"]
     assert_eq!(m.xattrs[0].value, b"system".to_vec());
     assert_eq!(m.hardlinks.len(), 1);
     assert_eq!(m.hardlinks[0].paths, ["/a.txt", "/link-to-a.txt"]);
+    assert!(m.symlinks.is_empty());
 }
 
 #[test]
@@ -904,6 +983,7 @@ fn loads_the_sparse_manifest() {
     assert!(m.overrides.is_empty());
     assert!(m.xattrs.is_empty());
     assert!(m.hardlinks.is_empty());
+    assert!(m.symlinks.is_empty());
 }
 
 /// A `[[sparse]]` record with one pattern run and one source run: the
@@ -1103,4 +1183,170 @@ source = ""
 "#
     );
     assert!(parse_manifest(&text).unwrap_err().contains("relative"));
+}
+
+/// A `[[symlink]]` record: the base every symlink test below breaks in
+/// exactly one place. The bounds it pins are the record's contract: a
+/// slow symlink's target runs from the 60 bytes that stop it fitting
+/// in `i_block` to just under the block size.
+const SYMLINK_RECORD: &str = r#"[[symlink]]
+path = "/slow-link"
+length = 4095
+pattern = "naedoko-slow-target-"
+"#;
+
+#[test]
+fn loads_the_symlinks_manifest() {
+    let m = load_manifest("symlinks");
+    assert_eq!(m.fs.blocks, 4096);
+    assert_eq!(m.fs.block_size, 4096);
+    assert_eq!(m.fs.inode_size, 512);
+    assert!(!m.fs.reindex);
+    assert_eq!(m.fs.features.len(), 12);
+    assert_eq!(
+        m.fs.uuid,
+        [
+            0x7b, 0x3d, 0x9f, 0x2e, 0x5c, 0x4a, 0x4e, 0x81, 0x9d, 0x6f, 0x2a, 0x8c, 0x4b, 0x5e,
+            0x1d, 0x7f
+        ]
+    );
+    assert_eq!(
+        m.fs.hash_seed,
+        [
+            0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
+            0x11, 0x22
+        ]
+    );
+    assert!(m.overrides.is_empty());
+    assert!(m.xattrs.is_empty());
+    assert!(m.hardlinks.is_empty());
+    assert!(m.sparse.is_empty());
+    assert_eq!(m.symlinks.len(), 1);
+    let link = &m.symlinks[0];
+    assert_eq!(link.path, "/slow-link");
+    assert_eq!(link.length, 4095);
+    assert_eq!(link.pattern, "naedoko-slow-target-");
+}
+
+#[test]
+fn manifest_parses_symlink_records() {
+    let m = parse_manifest(&format!("{FS_TABLE}{SYMLINK_RECORD}")).unwrap();
+    assert_eq!(m.symlinks.len(), 1);
+    assert_eq!(m.symlinks[0].path, "/slow-link");
+    assert_eq!(m.symlinks[0].length, 4095);
+    assert_eq!(m.symlinks[0].pattern, "naedoko-slow-target-");
+}
+
+#[test]
+fn manifest_rejects_unknown_symlink_key() {
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[symlink]]
+path = "/slow-link"
+length = 4095
+pattern = "x"
+unexpected = 1
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("unexpected"));
+}
+
+#[test]
+fn manifest_rejects_symlink_missing_field() {
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[symlink]]
+path = "/slow-link"
+length = 4095
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("pattern"));
+}
+
+#[test]
+fn manifest_rejects_symlink_path_without_slash() {
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[symlink]]
+path = "slow-link"
+length = 4095
+pattern = "x"
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("path"));
+}
+
+#[test]
+fn manifest_rejects_duplicate_symlink_paths() {
+    let text = format!("{FS_TABLE}{SYMLINK_RECORD}{SYMLINK_RECORD}");
+    assert!(parse_manifest(&text).unwrap_err().contains("twice"));
+}
+
+#[test]
+fn manifest_rejects_symlink_length_below_the_slow_bound() {
+    // 59 bytes fit in i_block: a fast symlink, which belongs in tree/
+    // as a git-native symlink, not in a [[symlink]] record.
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[symlink]]
+path = "/slow-link"
+length = 59
+pattern = "x"
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("60"));
+}
+
+#[test]
+fn manifest_rejects_symlink_length_at_the_block_size() {
+    // A whole block of target text: e2fsprogs' ext2fs_symlink refuses
+    // it, so the generator could never build the record.
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[symlink]]
+path = "/slow-link"
+length = 4096
+pattern = "x"
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("block size"));
+}
+
+#[test]
+fn manifest_rejects_symlink_pattern_empty() {
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[symlink]]
+path = "/slow-link"
+length = 4095
+pattern = ""
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("whitespace"));
+}
+
+#[test]
+fn manifest_rejects_symlink_pattern_with_whitespace() {
+    // The target travels to debugfs as one command argument, so a
+    // space inside the pattern would split it. The tab and the two
+    // escapes reach the validator through TOML's own unescaping.
+    for pattern in [
+        "slow target",
+        "slow\ttarget",
+        "slow\\rtarget",
+        "slow\\ntarget",
+    ] {
+        let record = format!(
+            r#"[[symlink]]
+path = "/slow-link"
+length = 4095
+pattern = "{pattern}"
+"#
+        );
+        let text = format!("{FS_TABLE}{record}");
+        assert!(
+            parse_manifest(&text).unwrap_err().contains("whitespace"),
+            "the pattern {pattern:?} must be rejected"
+        );
+    }
 }

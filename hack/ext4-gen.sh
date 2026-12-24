@@ -33,6 +33,19 @@
 # the runs into it, so the untouched ranges stay holes; mke2fs -d then
 # packs the runs as the file's only extents and leaves the holes
 # absent from the extent tree.
+#
+# The manifest's [[symlink]] tables materialize the other shape git
+# cannot hold: a slow symlink whose target passes what a host
+# filesystem can stage (macOS caps a target at 1023 bytes) or what
+# mke2fs -d can pack (e2fsprogs' ext2fs_symlink refuses a target of a
+# whole block or more, and e2fsck's pass 1 requires a slow symlink to
+# span exactly one data block). A record names its image path, the
+# target's length in bytes, and a pattern the generator repeats up to
+# the length; the fixup pass below writes the link into the image with
+# `debugfs symlink` after mke2fs packs the tree. The length must be at
+# least 60 bytes, the smallest slow target, and under the block size;
+# the pattern must be text without whitespace, because it travels as
+# one debugfs argument.
 
 set -eu
 
@@ -119,6 +132,9 @@ AWK
 #                                       staging: write one data run; kind is
 #                                       pattern (arg is text) or file (arg is
 #                                       a relative path under tree/)
+#   symlink <path> <len> <pattern>      fixup: debugfs writes the slow symlink
+#                                       after mke2fs packs the tree; pattern is
+#                                       the text the target repeats to len
 cat >/tmp/fixups.awk <<'AWK'
 function fail(msg) {
 	printf "ext4-gen: manifest: %s\n", msg > "/dev/stderr"
@@ -228,7 +244,30 @@ function flush_sparse(   i, size, off, len, parts, prevend) {
 	delete sh
 }
 
-BEGIN { kind = ""; sparse_open = 0; run_open = 0; nsruns = 0 }
+# flush_symlink emits one [[symlink]] record once its fields are known
+# and the bounds hold. The length bounds are the format's own: 60 is
+# the smallest slow target (a shorter one fits in i_block and belongs
+# in tree/ as a git-native symlink), and the block size is the largest
+# slow target e2fsprogs writes (ext2fs_symlink refuses a target of a
+# whole block or more, and e2fsck's pass 1 requires a slow symlink to
+# span exactly one data block). The pattern carries no whitespace,
+# because the fixup pass hands it to debugfs as one argument.
+function flush_symlink(   len) {
+	if (!symlink_open) return
+	if (!("path" in syh) || !("length" in syh) || !("pattern" in syh))
+		fail("a [[symlink]] record misses a field")
+	if (substr(sypath, 1, 1) != "/") fail("a [[symlink]] path must start with /: " sypath)
+	len = int_dec(sylength, "length")
+	if (len < 60) fail("a [[symlink]] length must be at least 60 bytes, the smallest slow target: " sylength)
+	if (len >= block_size) fail("a [[symlink]] length must stay under the block size, the most e2fsprogs writes: " sylength)
+	if (sypattern == "" || sypattern ~ /[ \t\r\n]/)
+		fail("a [[symlink]] pattern must be non-empty text without whitespace: " sypattern)
+	printf "symlink\t%s\t%d\t%s\n", sypath, len, sypattern
+	symlink_open = 0
+	delete syh
+}
+
+BEGIN { kind = ""; sparse_open = 0; run_open = 0; nsruns = 0; symlink_open = 0 }
 
 /^[ \t]*\[\[?[a-z.]+\]\]?[ \t]*(#.*)?$/ {
 	emit_record()
@@ -245,6 +284,7 @@ BEGIN { kind = ""; sparse_open = 0; run_open = 0; nsruns = 0 }
 		next
 	}
 	flush_sparse()
+	flush_symlink()
 	if (header == "[fs]") { sect = "fs"; next }
 	if (header == "[[override]]") { sect = "override"; kind = "override"; delete have; next }
 	if (header == "[[xattr]]") { sect = "xattr"; kind = "xattr"; delete have; next }
@@ -253,6 +293,12 @@ BEGIN { kind = ""; sparse_open = 0; run_open = 0; nsruns = 0 }
 		sect = "sparse"
 		sparse_open = 1
 		delete sh
+		next
+	}
+	if (header == "[[symlink]]") {
+		sect = "symlink"
+		symlink_open = 1
+		delete syh
 		next
 	}
 	fail("unknown table header: " $0)
@@ -318,6 +364,14 @@ BEGIN { kind = ""; sparse_open = 0; run_open = 0; nsruns = 0 }
 		else fail("unknown [[sparse]] key: " k)
 		next
 	}
+	if (sect == "symlink") {
+		if (k in syh) fail("key listed twice in one record: " k)
+		if (k == "path") { sypath = v; syh[k] = 1 }
+		else if (k == "length") { sylength = v; syh[k] = 1 }
+		else if (k == "pattern") { sypattern = v; syh[k] = 1 }
+		else fail("unknown [[symlink]] key: " k)
+		next
+	}
 	if (sect == "sparse_run") {
 		if (k in rh) fail("key listed twice in one record: " k)
 		if (k == "offset") { roffset = v; rh[k] = 1 }
@@ -334,6 +388,7 @@ END {
 	emit_record()
 	flush_run()
 	flush_sparse()
+	flush_symlink()
 }
 AWK
 
@@ -377,7 +432,7 @@ seed=$(printf '%s' "$hash_seed" | gawk '{
 	printf "%s-%s-%s-%s-%s\n", substr($0, 1, 8), substr($0, 9, 4), substr($0, 13, 4), substr($0, 17, 4), substr($0, 21, 12)
 }')
 
-gawk -f /tmp/fixups.awk "$manifest" >/tmp/fixups
+gawk -v block_size="$block_size" -f /tmp/fixups.awk "$manifest" >/tmp/fixups
 
 dnf -y install e2fsprogs >/dev/null
 
@@ -443,7 +498,7 @@ while IFS="$tab" read -r tag a b c d e; do
 	case $tag in
 	sparse) apply_sparse "$a" "$b" ;;
 	sparse-run) apply_sparse_run "$a" "$b" "$c" "$d" "$e" ;;
-	override|xattr|link|linkcount) ;;
+	override|xattr|link|linkcount|symlink) ;;
 	*) die "unknown fixup record: $tag" ;;
 	esac
 done </tmp/fixups
@@ -502,6 +557,27 @@ apply_linkcount() {
 	debugfs -w -R "sif $1 links_count $2" "$img" </dev/null >/dev/null
 }
 
+# apply_symlink writes one slow symlink into the image after mke2fs
+# packs the tree. The target text is the pattern repeated up to the
+# length; debugfs's `symlink` builds the inode through e2fsprogs'
+# ext2fs_symlink, the same code mke2fs -d uses, so the link lands in
+# the shape every conformant creator writes: one data block, one
+# extent, the extents flag set.
+apply_symlink() {
+	path=$1
+	length=$2
+	pattern=$3
+	[ -e "$staging$path" ] && die "a [[symlink]] path already exists in the tree: $path"
+	[ -d "$(dirname "$staging$path")" ] || die "a [[symlink]] path has no parent directory in the tree: $path"
+	target=$(gawk -v pat="$pattern" -v len="$length" 'BEGIN {
+		if (pat == "" || pat ~ /[ \t\n\r]/) { print "bad pattern" >"/dev/stderr"; exit 3 }
+		s = ""
+		while (length(s) < len) s = s pat
+		printf "%s", substr(s, 1, len)
+	}') || die "a [[symlink]] pattern failed: $pattern"
+	debugfs -w -R "symlink $path $target" "$img" </dev/null >/dev/null
+}
+
 tab=$(printf '\t')
 while IFS="$tab" read -r tag a b c d; do
 	case $tag in
@@ -509,6 +585,7 @@ while IFS="$tab" read -r tag a b c d; do
 	xattr) apply_xattr "$a" "$b" "$c" ;;
 	link) apply_link "$a" "$b" ;;
 	linkcount) apply_linkcount "$a" "$b" ;;
+	symlink) apply_symlink "$a" "$b" "$c" ;;
 	sparse|sparse-run) ;;
 	*) die "unknown fixup record: $tag" ;;
 	esac

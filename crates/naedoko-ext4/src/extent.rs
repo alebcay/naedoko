@@ -16,7 +16,7 @@ const EXTENT_MAGIC: u16 = 0xF30A;
 /// The extents flag in `i_flags`
 /// (<https://docs.kernel.org/filesystems/ext4/inodes.html>: 0x80000,
 /// "Inode uses extents").
-const EXTENTS_FLAG: u32 = 0x80000;
+pub(crate) const EXTENTS_FLAG: u32 = 0x80000;
 
 /// The size of an extent header in bytes: four 16-bit fields and a
 /// 32-bit generation
