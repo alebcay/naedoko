@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+pub mod kit;
+
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -81,6 +83,40 @@ pub struct Hardlink {
     pub paths: Vec<String>,
 }
 
+/// A `[[sparse.run]]` record: one data run of a sparse file.
+#[derive(Debug)]
+pub struct SparseRun {
+    /// The run's first byte, as an offset into the file.
+    pub offset: u64,
+    /// The run's length in bytes.
+    pub length: u64,
+    /// The run's content: the pattern text repeated to the length, or
+    /// the bytes of a file under the scenario's `tree/`.
+    pub content: SparseContent,
+}
+
+/// What fills a data run.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SparseContent {
+    /// Text the generator repeats up to the run's length.
+    Pattern(String),
+    /// A file under `tree/`, relative to the scenario directory, whose
+    /// size must equal the run's length.
+    Source(String),
+}
+
+/// A `[[sparse]]` record: a file git cannot hold, materialized during
+/// staging.
+#[derive(Debug)]
+pub struct Sparse {
+    /// The image path of the file, starting with `/`.
+    pub path: String,
+    /// The file's total size in bytes, holes included.
+    pub size: u64,
+    /// The data runs, ordered by offset.
+    pub runs: Vec<SparseRun>,
+}
+
 /// A scenario manifest: the oracle every fixture test asserts against.
 #[derive(Debug)]
 pub struct Manifest {
@@ -92,6 +128,8 @@ pub struct Manifest {
     pub xattrs: Vec<Xattr>,
     /// The `[[hardlink]]` groups.
     pub hardlinks: Vec<Hardlink>,
+    /// The `[[sparse]]` records.
+    pub sparse: Vec<Sparse>,
 }
 
 /// Loads and validates the manifest of the scenario named `name`.
@@ -128,11 +166,13 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
     let overrides = validate_overrides(raw.overrides)?;
     let xattrs = validate_xattrs(raw.xattrs)?;
     let hardlinks = validate_hardlinks(raw.hardlinks)?;
+    let sparse = validate_sparse(raw.sparse, fs.block_size)?;
     Ok(Manifest {
         fs,
         overrides,
         xattrs,
         hardlinks,
+        sparse,
     })
 }
 
@@ -147,6 +187,8 @@ struct RawManifest {
     xattrs: Vec<RawXattr>,
     #[serde(rename = "hardlink", default)]
     hardlinks: Vec<RawHardlink>,
+    #[serde(rename = "sparse", default)]
+    sparse: Vec<RawSparse>,
 }
 
 #[derive(Deserialize)]
@@ -182,6 +224,27 @@ struct RawXattr {
 #[serde(deny_unknown_fields)]
 struct RawHardlink {
     paths: Vec<String>,
+}
+
+/// A `[[sparse]]` record as serde reads it, before value validation.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSparse {
+    path: String,
+    size: u64,
+    #[serde(rename = "run", default)]
+    runs: Vec<RawSparseRun>,
+}
+
+/// A `[[sparse.run]]` record as serde reads it, before value
+/// validation.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSparseRun {
+    offset: u64,
+    length: u64,
+    pattern: Option<String>,
+    source: Option<String>,
 }
 
 fn validate_fs(raw: RawFs) -> Result<Fs, String> {
@@ -315,6 +378,108 @@ fn validate_hardlinks(raw: Vec<RawHardlink>) -> Result<Vec<Hardlink>, String> {
         hardlinks.push(Hardlink { paths: r.paths });
     }
     Ok(hardlinks)
+}
+
+/// The largest file size the reader accepts: `ee_block` is a 32-bit
+/// logical block number, so a file can span at most `2^32` blocks
+/// (<https://docs.kernel.org/filesystems/ext4/ifork.html>). A size
+/// past that bound names blocks no extent tree can address.
+const MAX_SPARSE_SIZE_BLOCKS: u64 = 1 << 32;
+
+fn validate_sparse(raw: Vec<RawSparse>, block_size: u32) -> Result<Vec<Sparse>, String> {
+    let mut seen = BTreeSet::new();
+    let mut sparse = Vec::new();
+    for r in raw {
+        check_path(&r.path, "[[sparse]]")?;
+        if r.size < 1 {
+            return Err("[[sparse]] size must be at least one byte".to_string());
+        }
+        if let Some(bound) = MAX_SPARSE_SIZE_BLOCKS.checked_mul(u64::from(block_size))
+            && r.size > bound
+        {
+            return Err(format!(
+                "[[sparse]] size must stay within the 2^32 logical blocks the extent format addresses: {}",
+                r.size
+            ));
+        }
+        if !seen.insert(r.path.clone()) {
+            return Err(format!("[[sparse]] lists the path {:?} twice", r.path));
+        }
+        let mut end = 0u64;
+        let mut runs = Vec::new();
+        for run in r.runs {
+            let content = match (run.pattern, run.source) {
+                (Some(pattern), None) => {
+                    if pattern.is_empty()
+                        || pattern
+                            .chars()
+                            .any(|c| matches!(c, '\t' | '\n' | '\r' | '\0'))
+                    {
+                        return Err(format!(
+                            "[[sparse.run]] pattern must be text without tab, newline or NUL: {pattern:?}"
+                        ));
+                    }
+                    SparseContent::Pattern(pattern)
+                }
+                (None, Some(source)) => {
+                    if source.is_empty()
+                        || source.starts_with('/')
+                        || source.contains('\t')
+                        || source.contains('\n')
+                        || source.split('/').any(|part| part == "..")
+                    {
+                        return Err(format!(
+                            "[[sparse.run]] source must be a relative path without ..: {source:?}"
+                        ));
+                    }
+                    SparseContent::Source(source)
+                }
+                (Some(_), Some(_)) => {
+                    return Err(
+                        "[[sparse.run]] names both pattern and source; it must name one"
+                            .to_string(),
+                    );
+                }
+                (None, None) => {
+                    return Err(
+                        "[[sparse.run]] names neither pattern nor source; it must name one"
+                            .to_string(),
+                    );
+                }
+            };
+            let run_end = run
+                .offset
+                .checked_add(run.length)
+                .ok_or_else(|| "[[sparse.run]] offset plus length overflows".to_string())?;
+            if run.length < 1 {
+                return Err("[[sparse.run]] length must be at least one byte".to_string());
+            }
+            if run_end > r.size {
+                return Err(format!(
+                    "[[sparse.run]] reaches past the [[sparse]] size: {}",
+                    r.path
+                ));
+            }
+            if run.offset < end {
+                return Err(format!(
+                    "[[sparse.run]] offsets must be ordered and must not overlap: {}",
+                    r.path
+                ));
+            }
+            end = run_end;
+            runs.push(SparseRun {
+                offset: run.offset,
+                length: run.length,
+                content,
+            });
+        }
+        sparse.push(Sparse {
+            path: r.path,
+            size: r.size,
+            runs,
+        });
+    }
+    Ok(sparse)
 }
 
 fn check_path(path: &str, table: &str) -> Result<(), String> {
@@ -486,6 +651,7 @@ fn loads_the_smoke_manifest() {
     assert!(m.overrides.is_empty());
     assert!(m.xattrs.is_empty());
     assert!(m.hardlinks.is_empty());
+    assert!(m.sparse.is_empty());
 }
 
 /// The smoke manifest's [fs] table as text: the base every rejection
@@ -509,6 +675,7 @@ fn parses_the_canonical_fs_table() {
     assert_eq!(m.overrides.len(), 0);
     assert_eq!(m.xattrs.len(), 0);
     assert_eq!(m.hardlinks.len(), 0);
+    assert_eq!(m.sparse.len(), 0);
 }
 
 #[test]
@@ -712,4 +879,228 @@ paths = ["a.txt", "/link-to-a.txt"]
 "#
     );
     assert!(parse_manifest(&text).unwrap_err().contains("/"));
+}
+
+#[test]
+fn loads_the_sparse_manifest() {
+    let m = load_manifest("sparse");
+    assert_eq!(m.sparse.len(), 1);
+    let file = &m.sparse[0];
+    assert_eq!(file.path, "/sparse.bin");
+    assert_eq!(file.size, 4_194_304);
+    assert_eq!(file.runs.len(), 2);
+    assert_eq!(file.runs[0].offset, 0);
+    assert_eq!(file.runs[0].length, 12_288);
+    assert_eq!(
+        file.runs[0].content,
+        SparseContent::Pattern("naedoko-head-".to_string())
+    );
+    assert_eq!(file.runs[1].offset, 4_190_208);
+    assert_eq!(file.runs[1].length, 4096);
+    assert_eq!(
+        file.runs[1].content,
+        SparseContent::Source("tail.bin".to_string())
+    );
+    assert!(m.overrides.is_empty());
+    assert!(m.xattrs.is_empty());
+    assert!(m.hardlinks.is_empty());
+}
+
+/// A `[[sparse]]` record with one pattern run and one source run: the
+/// base every sparse rejection test below breaks in exactly one place.
+const SPARSE_RECORD: &str = r#"[[sparse]]
+path = "/sparse.bin"
+size = 4194304
+
+[[sparse.run]]
+offset = 0
+length = 12288
+pattern = "naedoko-head-"
+
+[[sparse.run]]
+offset = 4190208
+length = 4096
+source = "tail.bin"
+"#;
+
+#[test]
+fn manifest_parses_sparse_records() {
+    let m = parse_manifest(&format!("{FS_TABLE}{SPARSE_RECORD}")).unwrap();
+    assert_eq!(m.sparse.len(), 1);
+    assert_eq!(m.sparse[0].runs.len(), 2);
+    assert_eq!(m.sparse[0].runs[1].offset, 4_190_208);
+}
+
+#[test]
+fn manifest_rejects_unknown_sparse_key() {
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[sparse]]
+path = "/sparse.bin"
+size = 4096
+unexpected = 1
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("unexpected"));
+}
+
+#[test]
+fn manifest_rejects_sparse_missing_field() {
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[sparse]]
+path = "/sparse.bin"
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("size"));
+}
+
+#[test]
+fn manifest_rejects_sparse_path_without_slash() {
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[sparse]]
+path = "sparse.bin"
+size = 4096
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("path"));
+}
+
+#[test]
+fn manifest_rejects_duplicate_sparse_paths() {
+    let text = format!(
+        "{FS_TABLE}{SPARSE_RECORD}{}",
+        r#"[[sparse]]
+path = "/sparse.bin"
+size = 4096
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("twice"));
+}
+
+#[test]
+fn manifest_rejects_sparse_size_beyond_the_extent_format() {
+    // One byte past 2^32 logical blocks of 4096 bytes: the size names
+    // blocks no ee_block value can address.
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[sparse]]
+path = "/sparse.bin"
+size = 17592186044417
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("2^32"));
+}
+
+#[test]
+fn manifest_rejects_sparse_run_past_the_size() {
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[sparse]]
+path = "/sparse.bin"
+size = 4096
+
+[[sparse.run]]
+offset = 4090
+length = 16
+pattern = "x"
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("size"));
+}
+
+#[test]
+fn manifest_rejects_sparse_runs_out_of_order() {
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[sparse]]
+path = "/sparse.bin"
+size = 4096
+
+[[sparse.run]]
+offset = 100
+length = 16
+pattern = "x"
+
+[[sparse.run]]
+offset = 50
+length = 16
+pattern = "x"
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("overlap"));
+}
+
+#[test]
+fn manifest_rejects_sparse_run_with_both_contents() {
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[sparse]]
+path = "/sparse.bin"
+size = 4096
+
+[[sparse.run]]
+offset = 0
+length = 16
+pattern = "x"
+source = "tail.bin"
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("both"));
+}
+
+#[test]
+fn manifest_rejects_sparse_run_with_neither_content() {
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[sparse]]
+path = "/sparse.bin"
+size = 4096
+
+[[sparse.run]]
+offset = 0
+length = 16
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("neither"));
+}
+
+#[test]
+fn manifest_rejects_sparse_run_source_escape() {
+    for source in ["/tail.bin", "../tail.bin", "sub/../../tail.bin"] {
+        let record = format!(
+            r#"[[sparse]]
+path = "/sparse.bin"
+size = 4096
+
+[[sparse.run]]
+offset = 0
+length = 16
+source = "{source}"
+"#
+        );
+        let text = format!("{FS_TABLE}{record}");
+        assert!(
+            parse_manifest(&text).unwrap_err().contains("relative"),
+            "the source {source:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn manifest_rejects_sparse_run_source_empty() {
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[sparse]]
+path = "/sparse.bin"
+size = 4096
+
+[[sparse.run]]
+offset = 0
+length = 16
+source = ""
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("relative"));
 }

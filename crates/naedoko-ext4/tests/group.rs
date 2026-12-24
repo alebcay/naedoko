@@ -4,6 +4,7 @@
 
 mod harness;
 
+use harness::kit::{SMOKE_SEED, crc32c, descriptor_checksum, le_u16, le_u32};
 use naedoko_block::InMemory;
 use naedoko_ext4::{
     Block, Ext4Error, FeaturesIncompat, FeaturesRoCompat, FileSystem, Group, Superblock,
@@ -20,45 +21,6 @@ const GDT_OFFSET: usize = 4096;
 /// The descriptor size the smoke fixture's superblock names.
 const DESC_SIZE: usize = 64;
 
-/// The seed the smoke fixture stores, `s_checksum_seed` at superblock
-/// offset 0x270: crc32c(~0, s_uuid) as mke2fs computed it.
-const SMOKE_SEED: u32 = 0xD0EDEE62;
-
-/// crc32c from first principles, independent of the reader's crc-crate
-/// plumbing: the Castagnoli polynomial 0x1EDC6F41 in its reflected
-/// form 0x82F63B78, the register continued from `seed`, no final XOR.
-/// That is the kernel's crc32c() written out bit by bit
-/// (lib/crc32/crc32-main.c), and the e2fsprogs values written into the
-/// smoke fixture anchor it.
-fn crc32c(seed: u32, data: &[u8]) -> u32 {
-    let mut crc = seed;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = if crc & 1 == 0 {
-                crc >> 1
-            } else {
-                (crc >> 1) ^ 0x82F6_3B78
-            };
-        }
-    }
-    crc
-}
-
-/// The checksum `ext4_group_desc_csum` computes under metadata_csum:
-/// the seed, the group number as little-endian bytes, the descriptor
-/// bytes before bg_checksum, two zero bytes in place of bg_checksum,
-/// then the rest of the descriptor
-/// (<https://docs.kernel.org/filesystems/ext4/group_descr.html>:
-/// "crc32c(sb_uuid+group_num+bg_desc) & 0xFFFF", with the uuid folded
-/// in through the seed).
-fn descriptor_checksum(seed: u32, group: u32, desc: &[u8]) -> u32 {
-    let csum = crc32c(seed, &group.to_le_bytes());
-    let csum = crc32c(csum, &desc[..0x1E]);
-    let csum = crc32c(csum, &[0, 0]);
-    crc32c(csum, &desc[0x20..])
-}
-
 /// Recomputes group 0's bg_checksum in place after a mutation, so the
 /// mutation reaches the geometry check instead of the checksum.
 fn fix_desc_checksum(data: &mut [u8]) {
@@ -72,16 +34,6 @@ fn fix_desc_checksum(data: &mut [u8]) {
 fn set_desc_u32(data: &mut [u8], at: usize, value: u32) {
     data[GDT_OFFSET + at..GDT_OFFSET + at + 4].copy_from_slice(&value.to_le_bytes());
     fix_desc_checksum(data);
-}
-
-/// Reads a little-endian u32.
-fn le_u32(b: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(b[offset..offset + 4].try_into().unwrap())
-}
-
-/// Reads a little-endian u16.
-fn le_u16(b: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes(b[offset..offset + 2].try_into().unwrap())
 }
 
 #[test]

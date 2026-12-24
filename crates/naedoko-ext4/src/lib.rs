@@ -198,25 +198,29 @@ impl<'a> FileSystem<'a> {
     /// Reads the data of the inode numbered `ino`.
     ///
     /// The inode's extent tree maps its logical blocks to the device's
-    /// physical blocks (<https://docs.kernel.org/filesystems/ext4/ifork.html>),
-    /// and the returned bytes number exactly the inode's size: a block
-    /// inside an unwritten extent reads as zeros, and so does a block
-    /// past the last extent, a hole in a sparse file. An inode of size
-    /// zero returns no bytes.
+    /// physical blocks (<https://docs.kernel.org/filesystems/ext4/ifork.html>):
+    /// a depth-zero root holds its extents in the inode itself, and a
+    /// deeper tree is walked one node block per level. The returned
+    /// bytes number exactly the inode's size: a block inside an
+    /// unwritten extent reads as zeros, and so does a block no extent
+    /// covers, a hole in a sparse file. An inode of size zero returns
+    /// no bytes.
     ///
     /// An inode without the extents flag (0x80000) in its `i_flags`
     /// uses the old direct/indirect block map, which the reader does
     /// not follow: it fails with [`Ext4Error::BadInode`], as does a
-    /// size past the 2^32 logical blocks the extent format addresses,
-    /// and a malformed tree fails with [`Ext4Error::BadExtent`]. A
-    /// device that ends inside a block the tree claims fails with
+    /// size past the 2^32 logical blocks the extent format addresses.
+    /// A malformed tree or node fails with [`Ext4Error::BadExtent`],
+    /// and under `metadata_csum` a node whose checksum does not match
+    /// fails with [`Ext4Error::ChecksumMismatch`]. A device that ends
+    /// inside a block the tree claims fails with
     /// [`Ext4Error::Truncated`], under `metadata_csum` a checksum that
     /// does not match the inode's record fails with
     /// [`Ext4Error::ChecksumMismatch`], and a device read failure fails
     /// with [`Ext4Error::Io`].
     pub fn read_file(&self, ino: Inode) -> Result<Vec<u8>, Ext4Error> {
         let inode = self.read_inode(ino)?;
-        let map = ExtentMap::from_inode(&inode)?;
+        let map = ExtentMap::from_inode(self, ino, &inode)?;
         let size = inode.size;
         if size == 0 {
             return Ok(Vec::new());
@@ -239,7 +243,7 @@ impl<'a> FileSystem<'a> {
             let file_offset = logical.checked_mul(block_size).ok_or(Ext4Error::BadInode)?;
             let take = usize::try_from((size - file_offset).min(block_size))
                 .map_err(|_| Ext4Error::BadInode)?;
-            match map.block_at(logical) {
+            match map.block_at(logical)? {
                 Some((physical, false)) => {
                     let offset = physical
                         .byte_offset(block_size)

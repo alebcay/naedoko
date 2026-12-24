@@ -1,0 +1,38 @@
+# The sparse scenario: a 4 MiB file with one data run at its start and
+# one at its end, and a hole of true absence in the middle. Git cannot
+# hold a sparse file, so the generator materializes it during staging:
+# each [[sparse]] record names a path and a total size, and each
+# [[sparse.run]] sub-record names one data run — its offset and length
+# in bytes plus exactly one content source. A pattern is text the
+# generator repeats up to the length; a source is a file under tree/
+# whose size must equal the length. Runs must be ordered, must not
+# overlap, and must end at or before the size; the size must stay
+# within the 2^32 logical blocks the extent format addresses. The
+# untouched ranges stay holes, and mke2fs -d packs the runs as the
+# file's only extents.
+
+[fs]
+blocks = 4096
+block_size = 4096
+inode_size = 512
+features = "64bit,flex_bg,metadata_csum,extent,has_journal,dir_index,huge_file,sparse_super,large_file,dir_nlink,extra_isize,resize_inode"
+uuid = "3a7c5e91-2b4d-4f60-8a0c-9d1e2f3a4b5c"
+hash_seed = "112233445566778899aabbccddeeff00"
+reindex = false
+
+# The sparse file itself: 4 MiB declared, 12 KiB written at the start
+# (the pattern "naedoko-head-" repeated to 12288 bytes), one block
+# written at the very end (the committed tree/tail.bin, 4096 bytes).
+[[sparse]]
+path = "/sparse.bin"
+size = 4194304
+
+[[sparse.run]]
+offset = 0
+length = 12288
+pattern = "naedoko-head-"
+
+[[sparse.run]]
+offset = 4190208
+length = 4096
+source = "tail.bin"
