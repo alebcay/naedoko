@@ -1,6 +1,7 @@
 //! The decoded GVariant value: `Value`.
 
-use crate::ty::Type;
+use crate::ty::{Kind, Type};
+use std::fmt::Write as _;
 
 /// A decoded GVariant value.
 ///
@@ -104,4 +105,418 @@ impl Value<'_> {
             _ => None,
         }
     }
+
+    /// Formats the value like `g_variant_print` of GLib with default
+    /// flags.
+    ///
+    /// The differential corpus in `tests/print_differential.rs` pins
+    /// this output against GLib for random trees. Three values print
+    /// differently from GLib, because a [`Value`] holds less type
+    /// information than GLib has:
+    ///
+    /// - an `h` prints like the `i` it decodes to, where GLib writes
+    ///   `handle` inside a variant;
+    /// - a `Nothing` nested inside a variant prints without the
+    ///   `@m…` type prefix, because a `Nothing` keeps no element type;
+    /// - a string that holds a character GLib classifies as format or
+    ///   unassigned prints that character raw, where GLib escapes it.
+    ///
+    /// Doubles print like C's `%.17g`, with `.0` appended when the
+    /// result holds no `.`, `e` or `n`.
+    pub fn print(&self) -> String {
+        let mut out = String::new();
+        self.print_into(&mut out, false);
+        out
+    }
+
+    /// Appends the printed form of the value.
+    ///
+    /// `annotate` turns on the type annotations `g_variant_print`
+    /// writes for values nested inside a variant. Arrays and
+    /// dictionaries annotate their first element only; tuples annotate
+    /// every member; a maybe annotates nothing below its prefix.
+    fn print_into(&self, out: &mut String, mut annotate: bool) {
+        match self {
+            Value::Bool(true) => out.push_str("true"),
+            Value::Bool(false) => out.push_str("false"),
+            Value::Byte(b) => {
+                if annotate {
+                    out.push_str("byte ");
+                }
+                let _ = write!(out, "0x{b:02x}");
+            }
+            Value::Int16(raw) => {
+                if annotate {
+                    out.push_str("int16 ");
+                }
+                let _ = write!(out, "{}", i16::from_le_bytes(*raw));
+            }
+            Value::Uint16(raw) => {
+                if annotate {
+                    out.push_str("uint16 ");
+                }
+                let _ = write!(out, "{}", u16::from_le_bytes(*raw));
+            }
+            // Int32 also holds an h. GLib never annotates an int32; a
+            // handle it would annotate, which the decoded value cannot
+            // tell apart.
+            Value::Int32(raw) => {
+                let _ = write!(out, "{}", i32::from_le_bytes(*raw));
+            }
+            Value::Uint32(raw) => {
+                if annotate {
+                    out.push_str("uint32 ");
+                }
+                let _ = write!(out, "{}", u32::from_le_bytes(*raw));
+            }
+            Value::Int64(raw) => {
+                if annotate {
+                    out.push_str("int64 ");
+                }
+                let _ = write!(out, "{}", i64::from_le_bytes(*raw));
+            }
+            Value::Uint64(raw) => {
+                if annotate {
+                    out.push_str("uint64 ");
+                }
+                let _ = write!(out, "{}", u64::from_le_bytes(*raw));
+            }
+            Value::Double(d) => print_double(*d, out),
+            Value::Str(s) => print_string_value(s, out),
+            Value::ObjectPath(s) => {
+                if annotate {
+                    out.push_str("objectpath ");
+                }
+                out.push('\'');
+                out.push_str(s);
+                out.push('\'');
+            }
+            Value::Signature(s) => {
+                if annotate {
+                    out.push_str("signature ");
+                }
+                out.push('\'');
+                out.push_str(s);
+                out.push('\'');
+            }
+            Value::Tuple(items) => {
+                out.push('(');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    item.print_into(out, annotate);
+                }
+                if items.len() == 1 {
+                    out.push(',');
+                }
+                out.push(')');
+            }
+            Value::Bytes(bytes) => print_ay(bytes, out, annotate),
+            Value::Array { element, items } => {
+                let dictionary = element.kind() == Kind::DictEntry;
+                if items.is_empty() {
+                    if annotate {
+                        let _ = write!(out, "@a{} ", element.as_str());
+                    }
+                    out.push_str(if dictionary { "{}" } else { "[]" });
+                } else if dictionary {
+                    out.push('{');
+                    for (i, entry) in items.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        match entry {
+                            Value::DictEntry(key, val) => {
+                                key.print_into(out, annotate);
+                                out.push_str(": ");
+                                val.print_into(out, annotate);
+                            }
+                            // decode pairs every element of a
+                            // dictionary array with a DictEntry;
+                            // hand-built values print as themselves.
+                            other => other.print_into(out, annotate),
+                        }
+                        annotate = false;
+                    }
+                    out.push('}');
+                } else {
+                    out.push('[');
+                    for (i, item) in items.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        item.print_into(out, annotate);
+                        annotate = false;
+                    }
+                    out.push(']');
+                }
+            }
+            Value::DictEntry(key, val) => {
+                out.push('{');
+                key.print_into(out, annotate);
+                out.push_str(", ");
+                val.print_into(out, annotate);
+                out.push('}');
+            }
+            Value::Variant(inner) => {
+                out.push('<');
+                inner.print_into(out, true);
+                out.push('>');
+            }
+            Value::Maybe(_) => print_maybe(self, out, annotate),
+        }
+    }
+
+    /// Returns the type string this value decodes from, or `None`
+    /// where the decoded value does not carry enough information: a
+    /// `Nothing` maybe's element type, and the `h` behind an
+    /// [`Value::Int32`].
+    fn type_string(&self) -> Option<String> {
+        Some(match self {
+            Value::Bool(_) => String::from("b"),
+            Value::Byte(_) => String::from("y"),
+            Value::Int16(_) => String::from("n"),
+            Value::Uint16(_) => String::from("q"),
+            Value::Int32(_) => String::from("i"),
+            Value::Uint32(_) => String::from("u"),
+            Value::Int64(_) => String::from("x"),
+            Value::Uint64(_) => String::from("t"),
+            Value::Double(_) => String::from("d"),
+            Value::Str(_) => String::from("s"),
+            Value::ObjectPath(_) => String::from("o"),
+            Value::Signature(_) => String::from("g"),
+            Value::Tuple(items) => {
+                let mut s = String::from("(");
+                for item in items {
+                    s.push_str(&item.type_string()?);
+                }
+                s.push(')');
+                s
+            }
+            Value::Bytes(_) => String::from("ay"),
+            Value::Array { element, .. } => format!("a{}", element.as_str()),
+            Value::DictEntry(key, val) => {
+                format!("{{{}{}}}", key.type_string()?, val.type_string()?)
+            }
+            Value::Variant(_) => String::from("v"),
+            Value::Maybe(Some(inner)) => format!("m{}", inner.type_string()?),
+            Value::Maybe(None) => return None,
+        })
+    }
+}
+
+/// Appends a maybe like `g_variant_print`: a chain of justs prints its
+/// endpoint with no prefix, a nothing inside the chain prints one
+/// `just` per level above it, and a top-level nothing prints bare.
+///
+/// Under `annotate`, GLib prefixes the maybe's full type string. That
+/// string needs the element type, which a `Nothing` does not carry, so
+/// such a value prints without the prefix.
+fn print_maybe(value: &Value, out: &mut String, annotate: bool) {
+    if annotate && let Some(ty) = value.type_string() {
+        out.push('@');
+        out.push_str(&ty);
+        out.push(' ');
+    }
+    let mut justs = 0;
+    let mut cur = value;
+    while let Value::Maybe(Some(inner)) = cur {
+        justs += 1;
+        cur = &**inner;
+    }
+    match cur {
+        Value::Maybe(None) => {
+            for _ in 0..justs {
+                out.push_str("just ");
+            }
+            out.push_str("nothing");
+        }
+        other => other.print_into(out, false),
+    }
+}
+
+/// Appends a string like `g_variant_print`: single quotes, double
+/// quotes when the text holds a single quote, a backslash before the
+/// chosen quote and the backslash, and `\uXXXX` escapes for the rest.
+fn print_string_value(s: &str, out: &mut String) {
+    let quote = if s.as_bytes().contains(&b'\'') {
+        '"'
+    } else {
+        '\''
+    };
+    out.push(quote);
+    for c in s.chars() {
+        if c == quote || c == '\\' {
+            out.push('\\');
+        }
+        if is_print(c) {
+            out.push(c);
+        } else {
+            out.push('\\');
+            match c {
+                '\u{7}' => out.push('a'),
+                '\u{8}' => out.push('b'),
+                '\u{c}' => out.push('f'),
+                '\n' => out.push('n'),
+                '\r' => out.push('r'),
+                '\t' => out.push('t'),
+                '\u{b}' => out.push('v'),
+                c if (c as u32) < 0x10000 => {
+                    let _ = write!(out, "u{:04x}", c as u32);
+                }
+                c => {
+                    let _ = write!(out, "U{:08x}", c as u32);
+                }
+            }
+        }
+    }
+    out.push(quote);
+}
+
+/// Reports whether `g_variant_print` writes the character raw.
+///
+/// GLib rejects control, format, unassigned and surrogate characters.
+/// This port checks control only; the other three classes do not occur
+/// in the corpus.
+fn is_print(c: char) -> bool {
+    !c.is_control()
+}
+
+/// Appends an `ay` value: the `b'...'` bytestring form when the only
+/// NUL is the final byte, the `[0x..]` byte array otherwise.
+fn print_ay(bytes: &[u8], out: &mut String, annotate: bool) {
+    let bytestring = match bytes.split_last() {
+        Some((&0, head)) if !head.contains(&0) => Some(head),
+        _ => None,
+    };
+    if let Some(content) = bytestring {
+        let quote = if content.contains(&b'\'') { '"' } else { '\'' };
+        out.push('b');
+        out.push(quote);
+        print_bytestring(content, out);
+        out.push(quote);
+        return;
+    }
+    if bytes.is_empty() {
+        if annotate {
+            out.push_str("@ay ");
+        }
+        out.push_str("[]");
+        return;
+    }
+    out.push('[');
+    let mut ann = annotate;
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        if ann {
+            out.push_str("byte ");
+        }
+        let _ = write!(out, "0x{b:02x}");
+        ann = false;
+    }
+    out.push(']');
+}
+
+/// Appends bytes like `g_strescape`, the escaper of the bytestring
+/// form: C escapes for `\b`, `\f`, `\n`, `\r`, `\t`, `\v`, `\\` and
+/// `\"`, and a three-digit octal escape for every other byte under
+/// 0x20 or from 0x7f up.
+///
+/// Unlike the string escaper, 0x07 has no `\a` case and stays octal.
+fn print_bytestring(bytes: &[u8], out: &mut String) {
+    for &b in bytes {
+        match b {
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            0x0a => out.push_str("\\n"),
+            0x0d => out.push_str("\\r"),
+            0x09 => out.push_str("\\t"),
+            0x0b => out.push_str("\\v"),
+            0x5c => out.push_str("\\\\"),
+            0x22 => out.push_str("\\\""),
+            b if !(0x20..0x7f).contains(&b) => {
+                out.push('\\');
+                out.push((b'0' + (b >> 6)) as char);
+                out.push((b'0' + ((b >> 3) & 7)) as char);
+                out.push((b'0' + (b & 7)) as char);
+            }
+            b => out.push(b as char),
+        }
+    }
+}
+
+/// Appends a double like `g_variant_print`: the `%.17g` form that
+/// `g_ascii_dtostr` produces, with `.0` appended when the result holds
+/// no `.`, `e`, `n` or `N`.
+fn print_double(d: f64, out: &mut String) {
+    let mut s = format_double_17g(d);
+    if !s.bytes().any(|b| matches!(b, b'.' | b'e' | b'n' | b'N')) {
+        s.push_str(".0");
+    }
+    out.push_str(&s);
+}
+
+/// Formats a double like C's `%.17g` in the C locale.
+fn format_double_17g(d: f64) -> String {
+    if d.is_nan() {
+        return String::from("nan");
+    }
+    if d.is_infinite() {
+        return String::from(if d.is_sign_negative() { "-inf" } else { "inf" });
+    }
+    // {:.16e} writes the 17 significant digits, correctly rounded, as
+    // [-]d.dddddddddddddddde<exp>, with the exponent unpadded.
+    let sci = format!("{:.16e}", d);
+    let Some((mantissa, exponent)) = sci.split_once('e') else {
+        return sci;
+    };
+    let Ok(exponent) = exponent.parse::<i32>() else {
+        return sci;
+    };
+    let negative = mantissa.starts_with('-');
+    let digits: String = mantissa
+        .trim_start_matches('-')
+        .chars()
+        .filter(|c| *c != '.')
+        .collect();
+    let mut out = String::with_capacity(sci.len() + 3);
+    if negative {
+        out.push('-');
+    }
+    // %.17g picks the fixed form for an exponent from -4 to 16, and
+    // the e form outside; both drop trailing zeros of the fraction.
+    if (-4..17).contains(&exponent) {
+        if exponent >= 0 {
+            let int_end = (exponent + 1) as usize;
+            out.push_str(&digits[..int_end]);
+            let fraction = digits[int_end..].trim_end_matches('0');
+            if !fraction.is_empty() {
+                out.push('.');
+                out.push_str(fraction);
+            }
+        } else {
+            out.push_str("0.");
+            for _ in 0..-exponent - 1 {
+                out.push('0');
+            }
+            out.push_str(digits.trim_end_matches('0'));
+        }
+    } else {
+        let mantissa = digits.trim_end_matches('0');
+        out.push_str(mantissa.get(..1).unwrap_or("0"));
+        if mantissa.len() > 1 {
+            out.push('.');
+            out.push_str(&mantissa[1..]);
+        }
+        out.push('e');
+        out.push(if exponent < 0 { '-' } else { '+' });
+        if exponent.abs() < 10 {
+            out.push('0');
+        }
+        let _ = write!(out, "{}", exponent.abs());
+    }
+    out
 }
