@@ -61,6 +61,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "naedoko-ext4"
+version = "0.1.0"
+dependencies = [
+ "naedoko-block",
+ "thiserror",
+]
+
+[[package]]
 name = "naedoko-gvariant"
 version = "0.1.0"
 dependencies = [
