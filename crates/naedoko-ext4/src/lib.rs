@@ -14,11 +14,13 @@
 mod csum;
 mod error;
 mod group;
+mod inode;
 mod superblock;
 mod ty;
 
 pub use error::Ext4Error;
 pub use group::GroupDesc;
+pub use inode::InodeData;
 pub use superblock::{Features, FeaturesCompat, FeaturesIncompat, FeaturesRoCompat, Superblock};
 pub use ty::{Block, Group, Inode};
 
@@ -145,5 +147,47 @@ impl<'a> FileSystem<'a> {
         self.device
             .read_at(offset, &mut bytes[..desc_size as usize])?;
         GroupDesc::parse(sb, group, &bytes[..desc_size as usize])
+    }
+
+    /// Reads and verifies the inode numbered `ino`.
+    ///
+    /// The inode lives in the block group named by
+    /// `(ino - 1) / s_inodes_per_group`, at index
+    /// `(ino - 1) % s_inodes_per_group` of that group's inode table
+    /// (<https://docs.kernel.org/filesystems/ext4/inodes.html>).
+    /// "There is no inode 0", and a number above `s_inodes_count`
+    /// names nothing: both fail with [`Ext4Error::BadInode`]. A record
+    /// whose `i_extra_isize` is not a multiple of four or reaches past
+    /// the record fails with [`Ext4Error::BadInode`] as well, and
+    /// under `metadata_csum` a checksum that does not match the
+    /// record's bytes fails with [`Ext4Error::ChecksumMismatch`]. A
+    /// device that ends inside the record fails with
+    /// [`Ext4Error::Truncated`], a group the descriptor table does not
+    /// hold fails with [`Ext4Error::BadGeometry`], and a device read
+    /// failure fails with [`Ext4Error::Io`].
+    pub fn read_inode(&self, ino: Inode) -> Result<InodeData, Ext4Error> {
+        let sb = &self.superblock;
+        if ino.0 == 0 || u64::from(ino.0) > sb.inodes_count() {
+            return Err(Ext4Error::BadInode);
+        }
+        let index = ino.0 - 1;
+        let desc = self.group_descriptor(Group(index / sb.inodes_per_group()))?;
+        let within = u64::from(index % sb.inodes_per_group())
+            .checked_mul(u64::from(sb.inode_size()))
+            .ok_or(Ext4Error::BadGeometry)?;
+        let offset = desc
+            .inode_table()
+            .byte_offset(sb.block_size())
+            .and_then(|start| start.checked_add(within))
+            .ok_or(Ext4Error::BadGeometry)?;
+        let end = offset
+            .checked_add(u64::from(sb.inode_size()))
+            .ok_or(Ext4Error::BadGeometry)?;
+        if end > self.device.size() {
+            return Err(Ext4Error::Truncated);
+        }
+        let mut record = vec![0u8; usize::from(sb.inode_size())];
+        self.device.read_at(offset, &mut record)?;
+        InodeData::parse(sb, ino, &record)
     }
 }

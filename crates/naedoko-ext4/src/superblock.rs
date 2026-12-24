@@ -16,7 +16,7 @@ const MAX_LOG_BLOCK_SIZE: u32 = 53;
 /// The size of the base inode structure, in bytes
 /// (<https://docs.kernel.org/filesystems/ext4/inodes.html>: the inode
 /// fields up to `i_projid` end at 0x80).
-const BASE_INODE_SIZE: u16 = 128;
+pub(crate) const BASE_INODE_SIZE: u16 = 128;
 
 /// The group-descriptor size without the 64bit feature, in bytes
 /// (<https://docs.kernel.org/filesystems/ext4/group_descr.html>: the
