@@ -17,7 +17,12 @@ fn load_fixture(i: usize) -> (Type, Vec<u8>, String) {
     let stem = dir.join(format!("random-{i}"));
     let type_text = std::fs::read_to_string(stem.with_extension("type"))
         .unwrap_or_else(|e| panic!("read random-{i}.type: {e}"));
-    let ty = Type::parse(type_text.trim_end())
+    // Both text fixtures hold one LF-terminated line, the form the
+    // generator writes and .gitattributes pins. Reading exactly that
+    // keeps a line-ending-broken checkout failing at this file's own
+    // parse instead of silently passing a trimmed read.
+    let type_line = type_text.strip_suffix('\n').unwrap_or(&type_text);
+    let ty = Type::parse(type_line)
         .unwrap_or_else(|e| panic!("parse random-{i}.type {type_text:?}: {e:?}"));
     let bytes = std::fs::read(stem.with_extension("gv"))
         .unwrap_or_else(|e| panic!("read random-{i}.gv: {e}"));

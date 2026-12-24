@@ -2,3 +2,16 @@
 # Windows checkouts (Windows is a Tier 1 build platform, see CI).
 *.go   text eol=lf
 *.sh   text eol=lf
+
+# The GVariant fixture data is byte-precise test input: the decoder
+# tests and the print differential compare against the committed
+# bytes, so no checkout may convert it. Windows runners default to
+# core.autocrlf=true, which rewrites unattributed text files. The
+# .gv files and the fuzz corpus hold serialised bytes, so -text keeps
+# git from treating them as text at all; the line-based .type,
+# .print and manifest files stay in the LF form the generator writes.
+*.gv    -text
+*.type  text eol=lf
+*.print text eol=lf
+crates/naedoko-gvariant/testdata/golden/manifest text eol=lf
+crates/naedoko-gvariant/fuzz/corpus/** -text
