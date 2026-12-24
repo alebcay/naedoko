@@ -14,9 +14,12 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.dependencies]
-thiserror = "2"
+bitflags = "2"
 serde = { version = "1", features = ["derive"] }
+thiserror = "2"
 toml = "0.9"
+uuid = { version = "1", default-features = false }
+zerocopy = { version = "0.8", features = ["derive"] }
 
 [profile.release]
 overflow-checks = true
