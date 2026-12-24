@@ -20,12 +20,18 @@
 // https://raw.githubusercontent.com/GNOME/glib/glib-2-90/glib/tests/gvariant.c
 //
 // GLib normalises every corrupt-offset input and carries on. This decoder
-// rejects such framing with DecodeError::BadFraming instead, the divergence
-// pinned in the plan: the Go decoder tolerates the framing and returns
-// empty values. The byteswap and the string grammar-validation tables of
-// the same file are not ported: the crate has no byteswap, and it checks
-// s, o and g for a NUL and UTF-8 but not for the object-path and
-// signature grammars, like the Go decoder.
+// rejects eleven of the thirteen vectors below with DecodeError::BadFraming;
+// the two minimal-sized vectors decode, as their own comments record. Only
+// the three array rejections are the divergence pinned in the plan: the Go
+// decoder's array framing tolerates those inputs and returns empty values.
+// Its tuple framing and its variant type-string parse, like this decoder,
+// already reject the other eight.
+//
+// The byteswap and the string grammar-validation tables of the same file
+// are not ported: the crate has no byteswap, and it checks s, o and g for
+// a NUL and UTF-8 but for no grammar. Only the missing grammar checks
+// match the Go decoder; the NUL and UTF-8 checks are the string
+// divergence pinned in the plan.
 //
 // The C testcase() macro stores `sizeof binary - 1` bytes, so each C string
 // loses its own terminating NUL. Rust byte strings carry no implicit NUL,
