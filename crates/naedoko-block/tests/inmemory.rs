@@ -2,6 +2,8 @@
 
 //! Tests for the in-memory block device.
 
+use std::io;
+
 use naedoko_block::{BlockDevice, InMemory};
 
 #[test]
@@ -25,13 +27,22 @@ fn read_past_end_errors() {
     let mut buf = [0u8; 4];
 
     // The range starts inside the device but ends past it.
-    assert!(dev.read_at(6, &mut buf).is_err());
+    assert_eq!(
+        dev.read_at(6, &mut buf).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
 
     // The range starts past the end.
-    assert!(dev.read_at(10, &mut buf).is_err());
+    assert_eq!(
+        dev.read_at(10, &mut buf).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
 
     // The end offset does not fit in a u64.
-    assert!(dev.read_at(u64::MAX, &mut buf).is_err());
+    assert_eq!(
+        dev.read_at(u64::MAX, &mut buf).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
 }
 
 #[test]
@@ -51,7 +62,10 @@ fn write_extends_size() {
     assert_eq!(tail, [0xA5; 2]);
 
     // An offset whose end does not fit in a u64 must not wrap into a write.
-    assert!(dev.write_at(u64::MAX, &[0xA5]).is_err());
+    assert_eq!(
+        dev.write_at(u64::MAX, &[0xA5]).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
     assert_eq!(dev.size(), 10);
 }
 
@@ -65,4 +79,19 @@ fn hole_reads_zero() {
     let mut buf = [0xFF; 64];
     dev.read_at(0, &mut buf).unwrap();
     assert_eq!(buf, [0; 64]);
+}
+
+#[test]
+fn zero_length_ops_are_noops() {
+    let mut dev = InMemory::new(4);
+
+    // Zero-length reads succeed at any offset, even past the end.
+    dev.read_at(100, &mut []).unwrap();
+    dev.read_at(u64::MAX, &mut []).unwrap();
+
+    // Zero-length writes succeed at any offset, and they never
+    // extend the device.
+    dev.write_at(100, &[]).unwrap();
+    dev.write_at(u64::MAX, &[]).unwrap();
+    assert_eq!(dev.size(), 4);
 }
