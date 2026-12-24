@@ -1,0 +1,37 @@
+# The inode-256 scenario: the smoke and dirs trees on 256-byte inode
+# records, the smaller of the two inode sizes the corpus commits. The
+# inode size is the whole delta. Every inode still carries the
+# extended fields past the 128-byte base structure — s_inode_size 256
+# leaves room for them and mke2fs writes i_extra_isize 32, so
+# i_checksum_hi and the extra time words are present, exactly as on
+# the 512-byte records — but the inode-body xattr area shrinks to
+# 256 - (128 + 32) = 96 bytes, and the staging container's 50-byte
+# security.selinux label still fits it with room to spare, so the
+# round trip reads the label from the smaller area.
+#
+# The scenario also carries the corpus's one [[override]] record: an
+# exact mode and owner no checkout can hold. The generator's debugfs
+# `sif` fixup writes them onto hello.txt after mke2fs packs the tree,
+# so the round trip pins the [[override]] semantics against a real
+# image — the derivation's override branch is exercised here and
+# nowhere else. This variant carries it because its inode records are
+# the corpus's smallest, which proves the fixup and the reader agree
+# on where the mode and owner live whatever the record size.
+#
+# The tree is the union of the smoke and dirs scenario trees, as in
+# bs-1k.
+
+[fs]
+blocks = 4096
+block_size = 4096
+inode_size = 256
+features = "64bit,flex_bg,metadata_csum,extent,has_journal,dir_index,huge_file,sparse_super,large_file,dir_nlink,extra_isize,resize_inode"
+uuid = "4f7a3d1c-9b5e-4a68-b2f0-6c1d8e3a5b7f"
+hash_seed = "778899aabbccddeeff00112233445566"
+reindex = false
+
+[[override]]
+path = "/hello.txt"
+mode = 0o600
+uid = 1000
+gid = 1000

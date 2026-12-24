@@ -1,0 +1,3 @@
+Hello from the naedoko-ext4 smoke scenario.
+
+mke2fs packs this tree; the reader must read these exact bytes back.

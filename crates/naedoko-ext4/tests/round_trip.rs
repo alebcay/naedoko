@@ -1,5 +1,7 @@
 //! The round trip: `extract_tree` returns the tree each fixture was
-//! built from, and a truncated image never returns a tree at all.
+//! built from, a truncated image fails where the walk claims bytes
+//! past the cut, and corrupt records fail with the error that names
+//! them.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -7,8 +9,7 @@ mod harness;
 
 use harness::expected::expected_tree;
 use naedoko_block::InMemory;
-use naedoko_ext4::{Ext4Error, ExtentMap, FileSystem, Group, Inode, TreeEntry};
-use std::collections::{BTreeMap, BTreeSet};
+use naedoko_ext4::{Ext4Error, ExtentMap, FileSystem, Inode, TreeEntry};
 
 /// The scenarios the phase has committed so far.
 const SCENARIOS: [&str; 7] = [
@@ -20,19 +21,6 @@ const SCENARIOS: [&str; 7] = [
     "xattrs",
     "hardlinks",
 ];
-
-/// The extents flag in `i_flags`: 0x80000
-/// (<https://docs.kernel.org/filesystems/ext4/inodes.html>).
-const EXTENTS_FLAG: u32 = 0x80000;
-
-/// The mode bits that name a file's type: the `i_mode` table's
-/// "mutually-exclusive file types" run from 0x1000 to 0xC000
-/// (<https://docs.kernel.org/filesystems/ext4/inodes.html>).
-const MODE_TYPE_MASK: u16 = 0xF000;
-
-/// The `i_mode` type of a directory: S_IFDIR, 0x4000
-/// (<https://docs.kernel.org/filesystems/ext4/inodes.html>).
-const MODE_DIR: u16 = 0x4000;
 
 /// Opens the scenario's fixture and extracts its tree.
 fn extracted(name: &str) -> Vec<TreeEntry> {
@@ -94,7 +82,7 @@ fn truncation_sweep_never_panics() {
         if name != "smoke" && !full {
             continue;
         }
-        sweep(name);
+        harness::truncation::sweep(name);
     }
 }
 
@@ -206,138 +194,37 @@ fn rejects_a_name_the_vfs_cannot_store() {
     ));
 }
 
-/// Cuts the scenario's fixture at every boundary the helper derives
-/// and asserts each cut fails the extraction.
-///
-/// Every boundary sits where a structure the walk itself reads begins,
-/// so no cut can leave the whole tree readable: the inode table blocks
-/// all lie below the data blocks the root directory needs, and each
-/// later boundary names a structure a reachable inode claims.
-fn sweep(name: &str) {
-    let data = harness::load_fixture(name);
-    for (cut, want_truncated) in boundaries(&data) {
-        let dev = InMemory::with_data(data[..cut].to_vec());
-        let result = FileSystem::open(&dev).and_then(|fs| fs.extract_tree());
-        if want_truncated {
-            assert!(
-                matches!(result, Err(Ext4Error::Truncated)),
-                "a device cut at byte {cut} of {name} must fail with Truncated"
-            );
-        } else {
-            assert!(
-                result.is_err(),
-                "a device cut at byte {cut} of {name} must fail"
-            );
-        }
-    }
-}
-
-/// Derives the truncation boundaries of `data` from the reader's own
-/// parsed structures, with each cut mapped to whether it must fail
-/// with `Truncated` in particular.
-///
-/// The byte offsets come from the parsed superblock, the parsed group
-/// descriptors, the parsed inode records and the parsed extent maps,
-/// never from the fixture's bytes, so regenerating a fixture cannot
-/// move a structure past the sweep.
-fn boundaries(data: &[u8]) -> BTreeMap<usize, bool> {
-    let dev = InMemory::with_data(data.to_vec());
+#[test]
+fn rejects_a_symlink_target_the_vfs_cannot_store() {
+    // The same VFS rule applies to a symlink's target: the kernel
+    // resolves a target as a path, and every path is a NUL-terminated
+    // byte string (kernel fs/namei.c), so a target holding a NUL names
+    // one path up to the NUL and gibberish past it. No conformant
+    // creator writes one — ext4_symlink stores the target the VFS
+    // handed it (kernel fs/ext4/namei.c), and the VFS cannot hand it a
+    // string with a NUL inside — so the walk must refuse the shape
+    // with BadInode, not return a target no path can carry.
+    let dev: InMemory = InMemory::with_data(harness::load_fixture("symlinks"));
     let fs = FileSystem::open(&dev).unwrap();
-    let sb = fs.superblock();
-    let bs = usize::try_from(sb.block_size()).unwrap();
+    let manifest = harness::load_manifest("symlinks");
+    // The symlinks fixture's checksum seed: crc32c(~0, s_uuid), the
+    // value mke2fs computed.
+    let seed = harness::kit::crc32c(u32::MAX, &manifest.fs.uuid);
+    let table = harness::kit::table_start(&fs);
+    let fast = fs.lookup(Inode(2), b"fast-link").unwrap();
 
-    let mut cuts: BTreeMap<usize, bool> = BTreeMap::new();
-    // A boundary marked `truncated` must fail with Truncated; any
-    // other boundary must fail at all. The superblock sweep meets both
-    // shapes (a cut before the magic is NotExt4), so it asserts only
-    // failure.
-    let mark = |cuts: &mut BTreeMap<usize, bool>, at: usize, truncated: bool| {
-        let set = cuts.get(&at).copied().unwrap_or(false) | truncated;
-        cuts.insert(at, set);
-    };
+    let mut data = harness::load_fixture("symlinks");
+    // The fast link's target sits in i_block at record offset 0x28
+    // (<https://docs.kernel.org/filesystems/ext4/inodes.html>): a NUL
+    // replaces its sixth byte, inside the 59 the size claims.
+    let base = table + (fast.0 as usize - 1) * harness::kit::SMOKE_INODE_SIZE;
+    data[base + 0x28 + 5] = 0;
+    harness::kit::rechecksum_with(seed, &mut data, table, fast.0);
 
-    // The superblock: 1024 bytes at byte 1024
-    // (<https://docs.kernel.org/filesystems/ext4/super.html>), so the
-    // region ends at byte 2048. Every 64-byte boundary from 0 through
-    // it cuts the image inside or short of the superblock.
-    for at in (0..=2048usize).step_by(64) {
-        mark(&mut cuts, at, false);
-    }
-
-    // Each group descriptor. The descriptors form "a single table that
-    // follows the superblock in the first block group"
-    // (<https://docs.kernel.org/filesystems/ext4/blockgroup.html>): the
-    // block after the block that holds the superblock's first byte.
-    let gdt = (1024 / bs + 1) * bs;
-    let desc_size = usize::from(sb.desc_size());
-    // Each inode table block. The table spans the group's
-    // s_inodes_per_group records of s_inode_size bytes, rounded up to
-    // whole blocks (<https://docs.kernel.org/filesystems/ext4/inodes.html>).
-    let inode_size = usize::from(sb.inode_size());
-    let per_block = bs / inode_size;
-    let table_blocks = (sb.inodes_per_group() as usize).div_ceil(per_block);
-    for group in 0..sb.group_count() {
-        let at = gdt + group as usize * desc_size;
-        mark(&mut cuts, at, true);
-        let table =
-            usize::try_from(fs.group_descriptor(Group(group)).unwrap().inode_table().0).unwrap();
-        for block in 0..table_blocks {
-            mark(&mut cuts, (table + block) * bs, true);
-        }
-    }
-
-    // The first data block, s_first_data_block: 0 on this geometry, so
-    // the cut falls before the superblock and only failure is
-    // asserted (<https://docs.kernel.org/filesystems/ext4/super.html>).
-    mark(&mut cuts, sb.first_data_block() as usize * bs, false);
-
-    // The root directory's first data block, from its own extent map.
-    let root = fs.read_inode(Inode(2)).unwrap();
-    if let Ok(Some((physical, _))) =
-        ExtentMap::from_inode(&fs, Inode(2), &root).and_then(|map| map.block_at(0))
-    {
-        mark(&mut cuts, usize::try_from(physical.0).unwrap() * bs, true);
-    }
-
-    // Every reachable inode: the external xattr block its i_file_acl
-    // names, and the first extent index block its tree claims.
-    let mut stack = vec![Inode(2)];
-    let mut seen = BTreeSet::new();
-    while let Some(ino) = stack.pop() {
-        if !seen.insert(ino) {
-            continue;
-        }
-        let inode = fs.read_inode(ino).unwrap();
-        if inode.file_acl != 0 {
-            mark(
-                &mut cuts,
-                usize::try_from(inode.file_acl).unwrap() * bs,
-                true,
-            );
-        }
-        // The extent root in i_block: eh_magic u16 at 0, eh_depth u16
-        // at 6 (<https://docs.kernel.org/filesystems/ext4/ifork.html>).
-        // A depth of one or more names interior index entries; the
-        // first sits at offset 12, its child block number widening
-        // from ei_leaf_lo u32 at 16 and ei_leaf_hi u16 at 20 the way
-        // the kernel's ext4_idx_pblock widens it.
-        if inode.flags & EXTENTS_FLAG != 0 {
-            let magic = u16::from_le_bytes([inode.block[0], inode.block[1]]);
-            let depth = u16::from_le_bytes([inode.block[6], inode.block[7]]);
-            if magic == 0xF30A && depth >= 1 {
-                let lo = u32::from_le_bytes(inode.block[16..20].try_into().unwrap());
-                let hi = u16::from_le_bytes(inode.block[20..22].try_into().unwrap());
-                let block = u64::from(lo) | (u64::from(hi) << 32);
-                mark(&mut cuts, usize::try_from(block).unwrap() * bs, true);
-            }
-        }
-        if inode.mode & MODE_TYPE_MASK == MODE_DIR {
-            for entry in fs.list_dir(ino).unwrap() {
-                if entry.name != b"." && entry.name != b".." {
-                    stack.push(entry.ino);
-                }
-            }
-        }
-    }
-    cuts
+    let dev = InMemory::with_data(data);
+    let fs = FileSystem::open(&dev).unwrap();
+    // `read_symlink` keeps the raw bytes — the reader-level API makes
+    // no narrowing — so the walk is where the shape must fail.
+    assert_eq!(fs.read_symlink(fast).unwrap()[5], 0);
+    assert!(matches!(fs.extract_tree(), Err(Ext4Error::BadInode)));
 }

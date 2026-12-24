@@ -4,6 +4,7 @@
 
 pub mod expected;
 pub mod kit;
+pub mod truncation;
 
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -43,8 +44,12 @@ pub struct Fs {
     pub block_size: u32,
     /// The inode size in bytes: 256 or 512.
     pub inode_size: u16,
-    /// The features the manifest names.
+    /// The features the manifest names as set.
     pub features: Vec<Feature>,
+    /// The features the manifest names with a caret: removed from the
+    /// defaults mke2fs would otherwise merge them into, so the image
+    /// carries the bit clear.
+    pub features_off: Vec<Feature>,
     /// The filesystem UUID.
     pub uuid: [u8; 16],
     /// The htree hash seed.
@@ -290,7 +295,7 @@ fn validate_fs(raw: RawFs) -> Result<Fs, String> {
             raw.inode_size
         ));
     }
-    let features = parse_features(&raw.features)?;
+    let (features, features_off) = parse_features(&raw.features)?;
     let uuid = parse_uuid(&raw.uuid)?;
     let hash_seed = parse_hex_16(&raw.hash_seed, "[fs] hash_seed")?;
     Ok(Fs {
@@ -298,6 +303,7 @@ fn validate_fs(raw: RawFs) -> Result<Fs, String> {
         block_size: raw.block_size,
         inode_size: raw.inode_size,
         features,
+        features_off,
         uuid,
         hash_seed,
         reindex: raw.reindex,
@@ -306,20 +312,35 @@ fn validate_fs(raw: RawFs) -> Result<Fs, String> {
 
 /// Splits the feature string into checked features, rejecting unknown
 /// and duplicate names.
-fn parse_features(text: &str) -> Result<Vec<Feature>, String> {
+///
+/// A name prefixed with a caret removes the feature instead of setting
+/// it: the generator passes the string to `mke2fs -O` verbatim, and
+/// `-O` merges its list into the defaults, so a feature is off only
+/// when the caret names it. The two lists stay disjoint: a feature
+/// listed twice, or listed both set and removed, contradicts itself.
+fn parse_features(text: &str) -> Result<(Vec<Feature>, Vec<Feature>), String> {
     let mut features = Vec::new();
-    for name in text.split(',') {
-        let name = name.trim();
-        let feature =
+    let mut features_off = Vec::new();
+    for entry in text.split(',') {
+        let entry = entry.trim();
+        let (removal, name) = match entry.strip_prefix('^') {
+            Some(name) => (true, name),
+            None => (false, entry),
+        };
+        let found =
             feature(name).ok_or_else(|| format!("[fs] features: unknown feature name {name:?}"))?;
-        if features.contains(&feature) {
+        if features.contains(&found) || features_off.contains(&found) {
             return Err(format!(
                 "[fs] features: the feature {name:?} is listed twice"
             ));
         }
-        features.push(feature);
+        if removal {
+            features_off.push(found);
+        } else {
+            features.push(found);
+        }
     }
-    Ok(features)
+    Ok((features, features_off))
 }
 
 /// The manifest's feature names and their superblock bits, verified
@@ -673,6 +694,7 @@ fn loads_the_smoke_manifest() {
         ]
     );
     assert_eq!(m.fs.features.len(), 12);
+    assert!(m.fs.features_off.is_empty());
     // The three masks each hold named bits from the default feature
     // string, with the values the kernel superblock documentation
     // records (https://docs.kernel.org/filesystems/ext4/super.html).
@@ -796,6 +818,59 @@ fn manifest_rejects_unknown_feature() {
 fn manifest_rejects_duplicate_feature() {
     let text = FS_TABLE.replace("\"64bit,flex_bg", "\"64bit,64bit,flex_bg");
     assert!(parse_manifest(&text).unwrap_err().contains("twice"));
+}
+
+#[test]
+fn manifest_parses_feature_removals() {
+    // mke2fs merges the -O list into its defaults, so a feature the
+    // manifest leaves out is still on: the caret names the removal.
+    let text = FS_TABLE.replace("features = \"64bit,", "features = \"^64bit,");
+    let m = parse_manifest(&text).unwrap();
+    assert_eq!(m.fs.features.len(), 11);
+    assert!(!m.fs.features.iter().any(|f| f.name == "64bit"));
+    assert_eq!(m.fs.features_off.len(), 1);
+    assert!(m.fs.features_off.contains(&Feature {
+        name: "64bit",
+        mask: Mask::Incompat,
+        bit: 0x80
+    }));
+}
+
+#[test]
+fn manifest_rejects_unknown_removed_feature() {
+    let text = FS_TABLE.replace("features = \"64bit,", "features = \"^nonsense,");
+    assert!(parse_manifest(&text).unwrap_err().contains("nonsense"));
+}
+
+#[test]
+fn manifest_rejects_duplicate_removed_feature() {
+    let text = FS_TABLE.replace("features = \"64bit,", "features = \"^64bit,^64bit,");
+    assert!(parse_manifest(&text).unwrap_err().contains("twice"));
+}
+
+#[test]
+fn manifest_rejects_a_feature_both_set_and_removed() {
+    // The caret would win at mke2fs, silently; the loader refuses the
+    // contradiction instead.
+    let text = FS_TABLE.replace("features = \"64bit,", "features = \"64bit,^64bit,");
+    assert!(parse_manifest(&text).unwrap_err().contains("twice"));
+}
+
+#[test]
+fn loads_the_no_metacsum_manifest() {
+    // The one corpus manifest whose caret names a real removal: the
+    // loader reads it, and the round trip reads the image it made.
+    let m = load_manifest("no-metacsum");
+    assert_eq!(m.fs.blocks, 4096);
+    assert_eq!(m.fs.features.len(), 11);
+    assert!(!m.fs.features.iter().any(|f| f.name == "metadata_csum"));
+    assert_eq!(m.fs.features_off.len(), 1);
+    assert!(m.fs.features_off.contains(&Feature {
+        name: "metadata_csum",
+        mask: Mask::RoCompat,
+        bit: 0x400
+    }));
+    assert!(m.overrides.is_empty());
 }
 
 #[test]

@@ -1,0 +1,27 @@
+# The bs-1k scenario: the smoke and dirs trees on 1024-byte blocks,
+# the geometry the other eleven scenarios do not hold. The block size
+# is the whole delta: mke2fs puts the first data block at block 1
+# ("must be at least 1 for 1k-block filesystems",
+# https://docs.kernel.org/filesystems/ext4/super.html), so the boot
+# block stays outside every group and the group-descriptor table
+# starts in block 2, the block after the one the superblock's first
+# byte lives in. The 16 MiB of the image also spans two block groups
+# — s_blocks_per_group is 8192 on this geometry — so the reader meets
+# a group count above one, whatever flex_bg does with the second
+# group's metadata.
+#
+# The tree is the union of the smoke and dirs scenario trees: one
+# file, one empty directory, one chain of fifty nested directories,
+# one 255-byte file name and one directory whose entries spill past a
+# single block. On 1024-byte blocks the wide directory spans five
+# blocks where the 4096-byte geometry spans two, so the linear walk
+# crosses block ends the other geometries never show it.
+
+[fs]
+blocks = 16384
+block_size = 1024
+inode_size = 512
+features = "64bit,flex_bg,metadata_csum,extent,has_journal,dir_index,huge_file,sparse_super,large_file,dir_nlink,extra_isize,resize_inode"
+uuid = "6b1e9a4d-8c3f-4e27-a5b0-1d9f7e3c2a6b"
+hash_seed = "5566778899aabbccddeeff0011223344"
+reindex = false

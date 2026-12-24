@@ -10,6 +10,13 @@
 # <scenario-dir>/<name>.img, where <name> is the scenario directory's
 # basename.
 #
+# The manifest's [fs] features string names the features mke2fs -O
+# receives verbatim. mke2fs merges the -O list into its default
+# feature set, so a feature the string leaves out stays on; a feature
+# named with a leading caret (^64bit) is removed from the defaults
+# instead. The manifest decides what the image carries, and the strict
+# loader in the tests rejects a name it does not know, set or removed.
+#
 # tree/ is copied to a container-local staging directory and chowned to
 # root:root, so mke2fs -d records uid/gid 0 whatever the host checkout
 # owns. Files named .gitkeep only mark directories that git cannot hold

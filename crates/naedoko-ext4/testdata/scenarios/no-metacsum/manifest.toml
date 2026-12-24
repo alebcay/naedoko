@@ -1,0 +1,25 @@
+# The no-metacsum scenario: the smoke and dirs trees without the
+# metadata_csum feature, the geometry the checksum era of ext4
+# preceded. The dropped feature is the whole delta, named with a caret
+# because mke2fs merges the -O list into its defaults.
+#
+# The reader checks the feature flag before every checksum it would
+# verify: the inode record, the group descriptor, the directory leaf
+# tail, the htree index tail and the external xattr block all skip
+# their crc32c when the feature is off, and a directory block ends at
+# its last entry with no 12-byte checksum tail carved out of it. The
+# gdt_csum-era legacy crc16 checksums are not implemented — the
+# manifest names no such feature, so the image carries neither bit,
+# and the test asserts plain extraction.
+#
+# The tree is the union of the smoke and dirs scenario trees, as in
+# bs-1k.
+
+[fs]
+blocks = 4096
+block_size = 4096
+inode_size = 512
+features = "64bit,flex_bg,extent,has_journal,dir_index,huge_file,sparse_super,large_file,dir_nlink,extra_isize,resize_inode,^metadata_csum"
+uuid = "7a2f8c5e-3d1b-4e79-b6a4-9c0e2d5f8b3c"
+hash_seed = "99aabbccddeeff001122334455667788"
+reindex = false

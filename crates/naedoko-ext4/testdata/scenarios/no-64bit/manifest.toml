@@ -1,0 +1,27 @@
+# The no-64bit scenario: the smoke and dirs trees without the 64bit
+# feature, the geometry every filesystem smaller than 2^32 blocks can
+# carry. The dropped feature is the whole delta, and because mke2fs
+# merges the -O list into its defaults, the manifest must name the
+# feature with a caret to remove it: the caret entries travel to
+# mke2fs verbatim.
+#
+# Without the feature the group descriptor keeps its 32-byte base
+# size — no high halves, and a descriptor table of 32 bytes per group
+# — s_blocks_count_hi is ignored and the block count reads from
+# s_blocks_count_lo alone, and an inode's external xattr block widens
+# from i_file_acl_lo alone, the rule both the kernel and e2fsprogs
+# read by. The metadata_csum checksums stay on: the crc32c over the
+# 32-byte descriptor bytes covers the whole record, because the bytes
+# past bg_checksum that the 64-bit form adds are absent.
+#
+# The tree is the union of the smoke and dirs scenario trees, as in
+# bs-1k.
+
+[fs]
+blocks = 4096
+block_size = 4096
+inode_size = 512
+features = "flex_bg,metadata_csum,extent,has_journal,dir_index,huge_file,sparse_super,large_file,dir_nlink,extra_isize,resize_inode,^64bit"
+uuid = "2c9e5b3a-7f4d-4c16-a8e1-0b3d6f9c2e4a"
+hash_seed = "8899aabbccddeeff0011223344556677"
+reindex = false
