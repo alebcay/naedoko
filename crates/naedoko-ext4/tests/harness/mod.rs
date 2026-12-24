@@ -972,6 +972,19 @@ paths = ["a.txt", "/link-to-a.txt"]
 }
 
 #[test]
+fn manifest_rejects_duplicate_hardlink_paths() {
+    // One group listing a path twice fails the within-group check
+    // before the cross-group one, so the "twice" message wins.
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[hardlink]]
+paths = ["/a.txt", "/a.txt"]
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("twice"));
+}
+
+#[test]
 fn manifest_rejects_hardlink_path_in_two_groups() {
     // A path belongs to one group: two groups naming it would fix its
     // inode's links_count twice, to conflicting counts.
