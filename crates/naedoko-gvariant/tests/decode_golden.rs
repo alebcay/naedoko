@@ -293,6 +293,18 @@ fn golden_commit() {
 }
 
 #[test]
+fn golden_all_gv_entries() {
+    // Every gv entry in the manifest must decode, including the
+    // fixtures no focused test reads: XattrsLinkATxt, DirMetaEmpty,
+    // DirTreeEtc and DirTreeEmpty.
+    let m = load_manifest();
+    for (name, _) in &m.gv_types {
+        let bytes = fixture(name);
+        decode_fixture(&m, name, &bytes);
+    }
+}
+
+#[test]
 fn accessors_byte_order() {
     // The integer variants keep the raw wire bytes; the accessors
     // assemble them in the requested byte order.
