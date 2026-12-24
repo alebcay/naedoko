@@ -20,6 +20,15 @@ correctness. Behavior does not change. Same CLI, same flags, same exit
 codes, same seed manifest, same interoperation with bootc, ostree,
 GRUB2, e2fsck, xfs_repair, fsck.vfat, sgdisk, debugfs and qemu-img.
 
+The tool exists because the bootc ecosystem's builders run on a live
+Linux host: bootc-image-builder drives privileged build steps, and
+bcvk boots an ephemeral VM of the image so the image installs itself.
+naedoko synthesizes the same artifacts from format code alone, so it
+stays portable to macOS and Windows, builds offline and cross-arch (an
+amd64 image assembles on an arm64 host, because nothing from the
+image is ever executed), and stays unprivileged: no root, no mounts,
+no FUSE, no user namespaces, no virtualization stack.
+
 ## Goals
 
 - Every on-disk struct is expressed so a wrong offset, width or
@@ -135,6 +144,22 @@ GRUB2, e2fsck, xfs_repair, fsck.vfat, sgdisk, debugfs and qemu-img.
    once. The parser is built on a library, clap by default, with
    lexopt as the lightweight alternative if the dependency weight
    matters.
+9. **Ecosystem reuse.** The maintainer asked whether bootc-ecosystem
+   crates and tools can replace first-party code. The three goals
+   (portable to macOS and Windows, offline and cross-arch,
+   unprivileged) filter out the ecosystem's builders: bootc and
+   bootupd assume a running Linux host, ostree-rs and ostree-ext bind
+   libostree (C, Linux-only), bootc-image-builder drives privileged
+   builds, and bcvk boots an ephemeral VM of the image, which needs a
+   Linux host virt stack and the image's own architecture. The
+   survivors are generic format crates. Chosen: adopt gptman for GPT
+   and the protective MBR, with the first-party crate reduced to a
+   thin layout module, and adopt oci-spec for the OCI-layout
+   manifest, index and config types. Rejected with reasons: fatfs
+   for the ESP, crosvm's qcow2, and the gvariant crate (see the
+   audit below). ostree-ext and containers/image stay reference
+   implementations for the chunked-layer digest interop, never
+   dependencies.
 
 ## Crate architecture
 
@@ -145,10 +170,10 @@ GRUB2, e2fsck, xfs_repair, fsck.vfat, sgdisk, debugfs and qemu-img.
 | `naedoko-ext4` | spec-driven from the format references and the recorded semantics in `docs/ext4-writer.md` | writer and reader, original code, corpus-tested |
 | `naedoko-xfs` | `internal/disk` (xfs files) | writer and verification reader |
 | `naedoko-qcow2` | `internal/disk/qcow2.go` | v2 writer and reader |
-| `naedoko-gpt` | go-diskfs `partition/gpt` usage | protective MBR and GPT writer, first-party |
+| `naedoko-gpt` | gptman wrapped in a thin first-party layout module | the fixed partition layout: ESP and root placement, labels, type GUIDs, disk GUID |
 | `naedoko-fat` | `internal/esp` | FAT32 writer |
 | `naedoko-erofs` | `internal/composefs` | composefs emitter and verification reader |
-| `naedoko-oci-image` | `internal/image`, `internal/backend` | docker-save, OCI layout, tar extraction, format detection |
+| `naedoko-oci-image` | `internal/image`, `internal/backend` | docker-save, OCI layout (types from oci-spec), tar extraction, format detection |
 | `naedoko-ostree` | `internal/ostree`, `internal/containerfs` | object store, tree walk, closure, repo synthesis |
 | `naedoko-selinux` | `internal/selinux` | `selabel_file` port |
 | `naedoko-seed` | `internal/seed` | manifest, label resolution, injection |
@@ -192,9 +217,53 @@ External dependencies, all pure Rust: zerocopy, bitflags, a crc32c
 implementation from a dual-licensed crate (the Go tree's crc package is
 go-diskfs code and is not carried over), sha2, flate2
 (rust backend, also the EROFS deflate decoder), lz4_flex (EROFS LZ4
-decode), tar, toml, serde, serde_json, uuid, regex, hex, and a
-pure-Rust xz decoder (lzma-rs or lzma-rust, decode-only, gated by the
-fuzz targets). Development: cargo-fuzz, cargo-deny, tempfile.
+decode), tar, toml, serde, serde_json, uuid, regex, hex, a pure-Rust
+xz decoder (lzma-rs or lzma-rust, decode-only, gated by the fuzz
+targets), gptman (GPT and the protective MBR, default features off so
+the Linux-only nix feature stays out), and oci-spec (the OCI manifest,
+index and config types, image feature). Development: cargo-fuzz,
+cargo-deny, tempfile.
+
+### Ecosystem reuse audit
+
+How the bootc ecosystem answers each need, and what the port adopts.
+The binding filters are the tool's three goals: portable to macOS and
+Windows, offline and cross-arch, unprivileged.
+
+| Component | Ecosystem's answer | Decision |
+|---|---|---|
+| GVariant | bootc reads OSTree objects two ways: `glib::Variant` through the libostree bindings where it holds a repo, and the pure-Rust `gvariant` crate (zero-copy macro-typed views) for raw-byte reads of dirtrees and xattrs; the zbus project also split GVariant support into `zgvariant` (2026, serde-based) | keep the first-party decoder; reasons below |
+| GPT, protective MBR | `gptman`: pure Rust, MIT OR Apache-2.0, CI on Linux, macOS and Windows, writes the protective MBR | adopt; `naedoko-gpt` becomes a thin layout module wrapping it |
+| OCI manifest, index, config | `oci-spec` from the youki ecosystem: pure Rust, feature-gated image module | adopt for the OCI-layout side; docker-save's manifest.json is not OCI and stays hand-rolled |
+| qcow2 | crosvm's `disk` crate (a runtime block device coupled to crosvm's base crate) and `qcow2-rs` (async, io_uring-oriented) | first-party writer stays: one-shot serial emission with our own sparseness rules |
+| FAT32 | `fatfs`: pure Rust, read and write, LFN, volume formatting | first-party writer stays: minimal 8.3 output, byte control, zero timestamps |
+| ext4, XFS, composefs/EROFS | nothing pure-Rust exists; libext2fs, xfsprogs and libcomposefs are C | first-party, as already decided; the C tools stay oracles |
+| OSTree object access | `ostree-rs` and `ostree-ext` bind libostree (C, Linux-only); bootc vendors `ostree-ext` in-tree | reference implementations, never dependencies |
+| chunked-layer digest interop | containers/image (Go) and `ostree-ext` (Rust, bindings-coupled) | first-party port of the existing Go logic; the static interop checks pin it |
+| disk image production | `bootc-image-builder` drives privileged builds; `bcvk to-disk` boots an ephemeral VM of the image and runs `bootc install` inside it | no reuse: bcvk achieves host-unprivileged but needs a Linux virt stack (qemu, virtiofsd), boots the image's own architecture, and runs the image's installer |
+
+The GVariant row is the closest call in the audit, because the
+`gvariant` crate is bootc-validated for exactly naedoko's objects.
+Three properties keep the first-party decoder ahead:
+
+1. The OSTree big-endian quirk. Dirmeta uid/gid/mode and the commit
+   timestamp are stored big-endian inside the little-endian GVariant
+   container. A spec-conforming decoder, the crate included, returns
+   byte-swapped values there, so the caller re-swaps regardless. The
+   first-party decoder keeps raw integer bytes and exposes `u32_be`
+   and `u64_be`, which makes the quirk explicit at the API instead of
+   a caller-side swap.
+2. Dynamic metadata. The commit's `a{sv}` holds runtime-typed values
+   the tree walk consumes generically. The crate's compile-time macro
+   views fit fixed shapes like dirtrees, not open dicts.
+3. Alignment. The crate requires aligned buffers, and OSTree objects
+   arrive packed at arbitrary offsets inside tar layers, so every
+   object would pay an alignment copy. The first-party decoder reads
+   bytewise from any offset.
+
+The crate stays useful as a dev-time differential oracle for the
+quirk-free object types (dirtrees, xattrs). A later plan may add it
+as a dev-dependency behind a comparison test.
 
 ## Type-level guarantee program
 
