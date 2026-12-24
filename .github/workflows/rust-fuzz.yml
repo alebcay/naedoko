@@ -17,18 +17,22 @@ jobs:
       # package root, so rustup resolves the workspace's stable pin in
       # the root rust-toolchain.toml and the -Zsanitizer build fails on
       # it. This override forces nightly, which fuzz/rust-toolchain.toml
-      # pins for builds run from inside the fuzz directory.
-      RUSTUP_TOOLCHAIN: nightly
+      # pins for builds run from inside the fuzz directory. The dated
+      # channel is deliberate: it moves only as its own commit, so a
+      # red job means a decoder crash, not a toolchain break.
+      RUSTUP_TOOLCHAIN: nightly-2026-12-24
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       - name: Install the nightly toolchain
-        run: rustup toolchain install nightly
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN"
 
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked
+        # The version is deliberate: it moves only as its own commit,
+        # so a red job means a decoder crash, not a tool break.
+        run: cargo install cargo-fuzz --locked --version 0.13.2
 
       - name: Fuzz parse_type
         working-directory: crates/naedoko-gvariant
