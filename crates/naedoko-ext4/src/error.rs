@@ -15,7 +15,7 @@ pub enum Ext4Error {
     NotExt4,
     /// The superblock names a feature the reader does not support: a
     /// bit outside the supported set in any of the three feature
-    /// masks.
+    /// masks, or a metadata checksum algorithm other than crc32c.
     #[error("the superblock names an unsupported feature")]
     BadFeatureSet,
     /// The superblock describes geometry no filesystem can have: a

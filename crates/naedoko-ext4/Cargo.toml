@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 bitflags.workspace = true
+crc.workspace = true
 naedoko-block = { path = "../naedoko-block" }
 thiserror.workspace = true
 uuid.workspace = true

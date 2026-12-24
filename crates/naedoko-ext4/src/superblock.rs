@@ -22,13 +22,23 @@ const BASE_INODE_SIZE: u16 = 128;
 /// (<https://docs.kernel.org/filesystems/ext4/group_descr.html>: the
 /// descriptor "was only 32 bytes long and therefore ends at
 /// bg_checksum").
-const BASE_DESC_SIZE: u16 = 32;
+pub(crate) const BASE_DESC_SIZE: u16 = 32;
 
 /// The group-descriptor size the 64bit feature requires at minimum
 /// (<https://docs.kernel.org/filesystems/ext4/group_descr.html>: with
 /// the feature the descriptor "expands to at least the 64 bytes",
 /// ending at `bg_reserved`).
-const MIN_DESC_SIZE_64BIT: u16 = 64;
+pub(crate) const MIN_DESC_SIZE_64BIT: u16 = 64;
+
+/// The largest group-descriptor size the kernel accepts
+/// (kernel fs/ext4/ext4.h: EXT4_MAX_DESC_SIZE is EXT4_MIN_BLOCK_SIZE,
+/// 1024).
+pub(crate) const MAX_DESC_SIZE: u16 = 1024;
+
+/// The metadata checksum algorithm the reader implements: crc32c
+/// (<https://docs.kernel.org/filesystems/ext4/super.html>: of
+/// s_checksum_type, "The only valid value is 1 (crc32c)").
+const CRC32C_CHECKSUM_TYPE: u8 = 1;
 
 bitflags! {
     /// `s_feature_compat`, the compatible feature set at superblock
@@ -378,14 +388,16 @@ impl Superblock {
     ///
     /// A magic other than 0xEF53 fails with [`Ext4Error::NotExt4`]. A
     /// bit outside the supported set in any of the three feature masks
-    /// fails with [`Ext4Error::BadFeatureSet`]. Geometry no filesystem
-    /// can have fails with [`Ext4Error::BadGeometry`]: a zero count, a
-    /// block size that does not hold in a `u64`, a first data block at
-    /// or past the last block or left at zero on a 1024-byte-block
-    /// filesystem, an inode size outside the 128-byte base structure
-    /// and the block size, a group count that does not hold in a
-    /// `u32`, or a descriptor size below 64 bytes under the 64bit
-    /// feature.
+    /// fails with [`Ext4Error::BadFeatureSet`], and so does a
+    /// `metadata_csum` filesystem whose checksum algorithm is not
+    /// crc32c. Geometry no filesystem can have fails with
+    /// [`Ext4Error::BadGeometry`]: a zero count, a block size that
+    /// does not hold in a `u64`, a first data block at or past the
+    /// last block or left at zero on a 1024-byte-block filesystem, an
+    /// inode size outside the 128-byte base structure and the block
+    /// size, a group count that does not hold in a `u32`, or a
+    /// descriptor size under the 64bit feature outside the 64 to 1024
+    /// power-of-two range the kernel accepts.
     pub fn parse(bytes: &[u8; 1024]) -> Result<Superblock, Ext4Error> {
         // read_from_bytes cannot fail here: the parameter is a
         // 1024-byte array and the const size assertion above pins the
@@ -406,6 +418,15 @@ impl Superblock {
         if !(FeaturesCompat::SUPPORTED.contains(features.compat)
             && FeaturesIncompat::SUPPORTED.contains(features.incompat)
             && FeaturesRoCompat::SUPPORTED.contains(features.ro_compat))
+        {
+            return Err(Ext4Error::BadFeatureSet);
+        }
+
+        // Under metadata_csum the checksum algorithm is crc32c and
+        // nothing else; without the feature the field names nothing
+        // and the kernel ignores it.
+        if features.ro_compat.contains(FeaturesRoCompat::METADATA_CSUM)
+            && raw.s_checksum_type != CRC32C_CHECKSUM_TYPE
         {
             return Err(Ext4Error::BadFeatureSet);
         }
@@ -464,8 +485,11 @@ impl Superblock {
         }
 
         let desc_size = if features.incompat.contains(FeaturesIncompat::_64BIT) {
+            // The kernel accepts sizes from the 64-byte minimum to
+            // 1024 in powers of two, and rejects everything else as an
+            // "unsupported descriptor size" (kernel fs/ext4/super.c).
             let size = raw.s_desc_size.get();
-            if size < MIN_DESC_SIZE_64BIT {
+            if !(MIN_DESC_SIZE_64BIT..=MAX_DESC_SIZE).contains(&size) || !size.is_power_of_two() {
                 return Err(Ext4Error::BadGeometry);
             }
             size
@@ -544,19 +568,29 @@ impl Superblock {
         }
     }
 
-    /// Returns the metadata checksum seed: `s_checksum_seed` when the
-    /// field is nonzero, `None` when the seed is not stored and must
-    /// be derived as crc32c of the UUID
-    /// (<https://docs.kernel.org/filesystems/ext4/super.html>:
-    /// "This value is crc32c(~0, $orig_fs_uuid)").
-    pub fn checksum_seed(&self) -> Option<u32> {
-        let stored = self.raw.s_checksum_seed.get();
-        (stored != 0).then_some(stored)
+    /// Returns the metadata checksum seed the kernel precomputes at
+    /// mount (kernel fs/ext4/super.c): `s_checksum_seed` when the
+    /// csum_seed feature stores it in the superblock, else
+    /// crc32c(~0, `s_uuid`)
+    /// (<https://docs.kernel.org/filesystems/ext4/super.html>: "This
+    /// value is crc32c(~0, $orig_fs_uuid)"). Filesystems without
+    /// `metadata_csum` never use the seed.
+    pub fn checksum_seed(&self) -> u32 {
+        if self
+            .features()
+            .incompat
+            .contains(FeaturesIncompat::CSUM_SEED)
+        {
+            self.raw.s_checksum_seed.get()
+        } else {
+            crate::csum::crc32c(u32::MAX, &self.raw.s_uuid)
+        }
     }
 
     /// Returns the group-descriptor size in bytes: `s_desc_size` when
-    /// the 64bit feature is set, at least 64 bytes; otherwise the
-    /// 32-byte base descriptor.
+    /// the 64bit feature is set, a power of two from 64 to 1024
+    /// (kernel fs/ext4/super.c); otherwise the 32-byte base
+    /// descriptor.
     pub fn desc_size(&self) -> u16 {
         self.desc_size
     }
