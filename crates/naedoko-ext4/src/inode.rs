@@ -2,7 +2,7 @@
 
 use crate::csum;
 use crate::superblock::{BASE_INODE_SIZE, Superblock};
-use crate::{Ext4Error, FeaturesRoCompat, Inode};
+use crate::{Ext4Error, FeaturesIncompat, FeaturesRoCompat, Inode};
 use zerocopy::FromBytes;
 use zerocopy::byteorder::little_endian::{U16, U32};
 
@@ -140,6 +140,13 @@ pub struct InodeData {
     /// `i_extra_isize`: the size of the extended fields past the
     /// 128-byte base structure, and zero on a record that holds none.
     pub extra_isize: u16,
+    /// `i_file_acl_lo` and `l_i_file_acl_high`: the block that holds
+    /// the inode's external extended attributes, zero when there is
+    /// none (<https://docs.kernel.org/filesystems/ext4/inodes.html>).
+    /// The high half counts only under the 64bit feature, the rule
+    /// both the kernel and e2fsprogs read by (kernel fs/ext4/inode.c;
+    /// e2fsprogs lib/ext2fs/ext_attr.c, ext2fs_file_acl_block).
+    pub file_acl: u64,
 }
 
 impl InodeData {
@@ -251,6 +258,11 @@ impl InodeData {
             },
             generation: raw.i_generation.get(),
             extra_isize,
+            file_acl: if sb.features().incompat.contains(FeaturesIncompat::_64BIT) {
+                u64::from(raw.i_file_acl_lo.get()) | (u64::from(raw.l_i_file_acl_high.get()) << 32)
+            } else {
+                u64::from(raw.i_file_acl_lo.get())
+            },
         })
     }
 }

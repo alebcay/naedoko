@@ -18,9 +18,11 @@
 #
 # The manifest's [[override]], [[xattr]] and [[hardlink]] tables hold
 # what mke2fs cannot express; debugfs applies them (sif, ea_set, ln)
-# after mke2fs runs. reindex = true runs `e2fsck -fyD` to force htree
-# indexes. Regeneration needs podman and network access; CI never runs
-# this script, and the committed image is ground truth.
+# after mke2fs runs. xattr values travel through a materialized value
+# file (ea_set -f), never through an argument: NUL and newline bytes
+# cannot ride an argv string. reindex = true runs `e2fsck -fyD` to
+# force htree indexes. Regeneration needs podman and network access;
+# CI never runs this script, and the committed image is ground truth.
 #
 # The manifest's [[sparse]] tables materialize what git cannot hold:
 # a sparse file, named by its path and total size, with one
@@ -530,11 +532,18 @@ apply_override() {
 	debugfs -w -R "sif $path gid $gid" "$img" </dev/null >/dev/null
 }
 
+# apply_xattr writes one attribute. The value travels through a file,
+# never through an argument: "ea_set -f <value_file> [-r] <file> <attr>"
+# reads the value from the file byte by byte, while the argv form cannot
+# carry a NUL (execve ends every argument at the first one) or a newline
+# (debugfs reads one request per line). The value file is materialized
+# from the manifest's value_hex, so the committed bytes are exactly the
+# bytes the strict loader decodes from the manifest.
 apply_xattr() {
 	path=$1
 	xname=$2
 	hex=$3
-	val=$(printf '%s' "$hex" | gawk '{
+	esc=$(printf '%s' "$hex" | gawk '{
 		s = tolower($0)
 		if (length(s) == 0 || length(s) % 2 != 0) { print "bad value_hex length" >"/dev/stderr"; exit 3 }
 		out = ""
@@ -546,7 +555,8 @@ apply_xattr() {
 		}
 		print out
 	}') || die "an [[xattr]] value_hex is not hex: $hex"
-	debugfs -w -R "ea_set $path $xname $(printf '%b' "$val")" "$img" </dev/null >/dev/null
+	printf '%b' "$esc" >/tmp/xattr-value.bin
+	debugfs -w -R "ea_set -f /tmp/xattr-value.bin $path $xname" "$img" </dev/null >/dev/null
 }
 
 apply_link() {

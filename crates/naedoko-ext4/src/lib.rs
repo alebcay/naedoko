@@ -19,6 +19,7 @@ mod group;
 mod inode;
 mod superblock;
 mod ty;
+mod xattr;
 
 pub use dir::RawDirEntry;
 pub use error::Ext4Error;
@@ -31,6 +32,17 @@ pub use ty::{Block, Group, Inode};
 use extent::EXTENTS_FLAG;
 use naedoko_block::BlockDevice;
 use superblock::EXT4_MAGIC;
+
+/// The extended attributes of one inode: name and value pairs, both
+/// byte strings.
+///
+/// The names are the full on-disk names — the prefix `e_name_index`
+/// names plus the stored bytes — with no NUL inside: on disk the name
+/// "Does not include trailing NULL"
+/// (<https://docs.kernel.org/filesystems/ext4/attributes.html>), and
+/// the API adds none. The values are the stored bytes verbatim, binary
+/// or text.
+pub type XattrList = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// The mode bits that name a file's type: the `i_mode` table's
 /// "mutually-exclusive file types" run from 0x1000 to 0xC000
@@ -193,6 +205,19 @@ impl<'a> FileSystem<'a> {
     /// [`Ext4Error::BadGeometry`], and a device read failure fails
     /// with [`Ext4Error::Io`].
     pub fn read_inode(&self, ino: Inode) -> Result<InodeData, Ext4Error> {
+        let record = self.inode_record(ino)?;
+        InodeData::parse(&self.superblock, ino, &record)
+    }
+
+    /// Reads the raw `s_inode_size` record of the inode `ino`.
+    ///
+    /// The geometry errors are the ones [`FileSystem::read_inode`]
+    /// documents: a number no inode table holds fails with
+    /// [`Ext4Error::BadInode`], an inode-table offset that overflows
+    /// or reaches past the device fails with
+    /// [`Ext4Error::BadGeometry`] or [`Ext4Error::Truncated`], and a
+    /// device read failure fails with [`Ext4Error::Io`].
+    fn inode_record(&self, ino: Inode) -> Result<Vec<u8>, Ext4Error> {
         let sb = &self.superblock;
         if ino.0 == 0 || u64::from(ino.0) > sb.inodes_count() {
             return Err(Ext4Error::BadInode);
@@ -215,7 +240,7 @@ impl<'a> FileSystem<'a> {
         }
         let mut record = vec![0u8; usize::from(sb.inode_size())];
         self.device.read_at(offset, &mut record)?;
-        InodeData::parse(sb, ino, &record)
+        Ok(record)
     }
 
     /// Reads the data of the inode numbered `ino`.
@@ -435,5 +460,45 @@ impl<'a> FileSystem<'a> {
         } else {
             self.read_file(ino)
         }
+    }
+
+    /// Lists the extended attributes of the inode `ino`.
+    ///
+    /// "There are two places where extended attributes can be found"
+    /// (<https://docs.kernel.org/filesystems/ext4/attributes.html>):
+    /// the inode body — "between the end of each inode entry and the
+    /// beginning of the next inode entry", past the 128-byte base
+    /// structure and `i_extra_isize` — and "the block pointed to by
+    /// inode.i_file_acl". The listing reads the ibody pairs first and
+    /// the block's after them, the order the kernel's listxattr
+    /// returns them in (kernel fs/ext4/xattr.c, `ext4_listxattr`).
+    /// Each pair is the attribute's full name — the prefix its
+    /// `e_name_index` names plus the stored bytes — and its value,
+    /// both byte strings: "Keys are generally assumed to be ASCIIZ
+    /// strings, whereas values can be strings or binary data", and
+    /// the reader returns exactly the stored bytes of each. An inode
+    /// that holds none anywhere returns an empty list.
+    ///
+    /// The listing rejects what the kernel's `check_xattrs` refuses
+    /// (kernel fs/ext4/xattr.c) with [`Ext4Error::BadXattr`]: an entry
+    /// whose successor's marker does not fit its area, a name holding
+    /// a NUL inside its `e_name_len` bytes, a value offset past the
+    /// area or reaching into the entry array, a value whose size or
+    /// 4-rounded size does not fit, a name index the documented table
+    /// names no prefix for, a nonzero `e_value_inum`, whose ea_inode
+    /// feature the reader refuses at open, and an external block whose
+    /// magic or block count is wrong, or whose number the filesystem
+    /// does not hold. Under `metadata_csum` an external block whose
+    /// `h_checksum` does not match its bytes fails with
+    /// [`Ext4Error::ChecksumMismatch`]. A device that ends inside the
+    /// external block fails with [`Ext4Error::Truncated`], and the
+    /// errors of [`FileSystem::read_inode`] pass through.
+    pub fn xattrs(&self, ino: Inode) -> Result<XattrList, Ext4Error> {
+        let record = self.inode_record(ino)?;
+        let inode = InodeData::parse(&self.superblock, ino, &record)?;
+        let mut out = Vec::new();
+        xattr::list_ibody(&inode, &record, &mut out)?;
+        xattr::list_block(&self.superblock, self.device, inode.file_acl, &mut out)?;
+        Ok(out)
     }
 }
