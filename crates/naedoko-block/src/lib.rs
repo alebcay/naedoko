@@ -1,0 +1,86 @@
+//! The block-device abstraction for the naedoko disk writers.
+//!
+//! Every format crate reads and writes a disk image through a
+//! [`BlockDevice`]. [`InMemory`] stores the image in a `Vec<u8>` and
+//! backs the tests.
+
+use std::io;
+
+/// A random-access block device.
+///
+/// A device is a byte sequence with a size. Reads and writes cover a
+/// complete range: they fill the whole buffer or fail.
+pub trait BlockDevice {
+    /// Returns the size of the device in bytes.
+    fn size(&self) -> u64;
+
+    /// Reads exactly `buf.len()` bytes at `offset` into `buf`.
+    ///
+    /// The read fails when any part of the range lies past the end of
+    /// the device, or when the end offset does not fit in a `u64`.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+
+    /// Writes exactly `buf.len()` bytes at `offset` from `buf`.
+    ///
+    /// A write past the end extends the device. The gap between the old
+    /// end and the written range reads as zero bytes. The write fails
+    /// when the end offset does not fit in a `u64`.
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()>;
+}
+
+/// A [`BlockDevice`] that an in-memory buffer backs.
+pub struct InMemory {
+    data: Vec<u8>,
+}
+
+impl InMemory {
+    /// Creates a device of `size` zero bytes.
+    pub fn new(size: u64) -> InMemory {
+        InMemory {
+            data: vec![0; size as usize],
+        }
+    }
+
+    /// Creates a device that holds `data`.
+    pub fn with_data(data: Vec<u8>) -> InMemory {
+        InMemory { data }
+    }
+}
+
+impl BlockDevice for InMemory {
+    fn size(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let end = range_end(offset, buf.len())?;
+        if end > self.size() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("read of bytes {offset}..{end} lies past the end of the device"),
+            ));
+        }
+        buf.copy_from_slice(&self.data[offset as usize..end as usize]);
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        let end = range_end(offset, buf.len())?;
+        if end > self.size() {
+            self.data.resize(end as usize, 0);
+        }
+        self.data[offset as usize..end as usize].copy_from_slice(buf);
+        Ok(())
+    }
+}
+
+/// Returns the exclusive end of the byte range at `offset` that spans
+/// `len` bytes, or an error when that end does not fit in a `u64`.
+fn range_end(offset: u64, len: usize) -> io::Result<u64> {
+    offset.checked_add(len as u64).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "offset plus length overflows u64",
+        )
+    })
+}

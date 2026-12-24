@@ -1,5 +1,6 @@
 # Build artifacts
 /naedoko
+/target
 *.qcow2
 *.raw
 /output/
