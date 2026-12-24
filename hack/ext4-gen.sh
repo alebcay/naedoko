@@ -21,6 +21,18 @@
 # after mke2fs runs. reindex = true runs `e2fsck -fD` to force htree
 # indexes. Regeneration needs podman and network access; CI never runs
 # this script, and the committed image is ground truth.
+#
+# The manifest's [[sparse]] tables materialize what git cannot hold:
+# a sparse file, named by its path and total size, with one
+# [[sparse.run]] sub-record per data run. A run names its offset and
+# length in bytes plus exactly one content source: pattern = "text"
+# repeats the text up to the length, source = "relative/path" copies a
+# file from tree/ whose size must equal the length. Runs must be
+# ordered, must not overlap and must end at or before the size. The
+# staging pass below creates each file empty at its size and writes
+# the runs into it, so the untouched ranges stay holes; mke2fs -d then
+# packs the runs as the file's only extents and leaves the holes
+# absent from the extent tree.
 
 set -eu
 
@@ -102,6 +114,11 @@ AWK
 #   xattr <path> <name> <value_hex>
 #   link <src> <dst>                    one per extra hardlink member
 #   linkcount <src> <count>             the group size, after its links
+#   sparse <path> <size>                staging: create the empty file at size
+#   sparse-run <path> <off> <len> <kind> <arg>
+#                                       staging: write one data run; kind is
+#                                       pattern (arg is text) or file (arg is
+#                                       a relative path under tree/)
 cat >/tmp/fixups.awk <<'AWK'
 function fail(msg) {
 	printf "ext4-gen: manifest: %s\n", msg > "/dev/stderr"
@@ -119,10 +136,14 @@ function oct2dec(s,   i, c, d, n) {
 	return n
 }
 
-function mode_dec(v) {
-	if (v ~ /^0o[0-7]+$/) return oct2dec(substr(v, 3))
-	if (v ~ /^[0-9]+$/) return v + 0
-	fail("mode must be octal (0o) or decimal: " v)
+function mode_dec(v,   n) {
+	if (v ~ /^0o[0-7]+$/) n = oct2dec(substr(v, 3))
+	else if (v ~ /^[0-9]+$/) n = v + 0
+	else fail("mode must be octal (0o) or decimal: " v)
+	# The strict loader rejects anything past the permission bits; a
+	# mode with type bits belongs to no manifest record.
+	if (n > 511) fail("mode must hold permission bits only (up to 0o777): " v)
+	return n
 }
 
 function int_dec(v, what) {
@@ -168,17 +189,72 @@ function emit_record() {
 	delete have
 }
 
-BEGIN { kind = "" }
+# flush_run buffers one [[sparse.run]] record into the open [[sparse]]
+# record's run list; flush_sparse emits the sparse record with its
+# runs once its size is known and the bounds hold.
+function flush_run() {
+	if (!run_open) return
+	if (!sparse_open) fail("a [[sparse.run]] record has no open [[sparse]] record")
+	if (!("offset" in rh) || !("length" in rh) || (("pattern" in rh) == ("source" in rh)))
+		fail("a [[sparse.run]] record misses a field, or names both pattern and source")
+	if (rkind == "pattern" && (rarg == "" || rarg ~ /[\t\n\r]/))
+		fail("a pattern must be non-empty text without tab or newline: " rarg)
+	if (rkind == "file" && (rarg == "" || substr(rarg, 1, 1) == "/" || rarg ~ /\.\./ || rarg ~ /[\t\n\r]/))
+		fail("a source must be a non-empty relative path without .. or whitespace: " rarg)
+	sruns[++nsruns] = int_dec(roffset, "offset") "\t" int_dec(rlen, "length") "\t" rkind "\t" rarg
+	run_open = 0
+	delete rh
+}
 
-/^[ \t]*\[\[?[a-z]+\]\]?[ \t]*(#.*)?$/ {
+function flush_sparse(   i, size, off, len, parts, prevend) {
+	if (!sparse_open) return
+	if (!("path" in sh) || !("size" in sh)) fail("a [[sparse]] record misses a field")
+	if (substr(spath, 1, 1) != "/") fail("a [[sparse]] path must start with /: " spath)
+	size = int_dec(ssize, "size")
+	if (size < 1) fail("a [[sparse]] size must be at least one byte")
+	printf "sparse\t%s\t%d\n", spath, size
+	prevend = 0
+	for (i = 1; i <= nsruns; i++) {
+		split(sruns[i], parts, "\t")
+		off = parts[1] + 0
+		len = parts[2] + 0
+		if (off + len > size) fail("a [[sparse.run]] reaches past the [[sparse]] size: " spath)
+		if (off < prevend) fail("[[sparse.run]] offsets must be ordered and must not overlap: " spath)
+		prevend = off + len
+		printf "sparse-run\t%s\t%s\n", spath, sruns[i]
+	}
+	sparse_open = 0
+	nsruns = 0
+	delete sh
+}
+
+BEGIN { kind = ""; sparse_open = 0; run_open = 0; nsruns = 0 }
+
+/^[ \t]*\[\[?[a-z.]+\]\]?[ \t]*(#.*)?$/ {
 	emit_record()
+	flush_run()
 	header = $0
 	gsub(/[ \t\r]/, "", header)
 	sub(/#.*$/, "", header)
+	if (header == "[[sparse.run]]") {
+		# A run belongs to the sparse record still open; every other
+		# header closes it below.
+		sect = "sparse_run"
+		run_open = 1
+		delete rh
+		next
+	}
+	flush_sparse()
 	if (header == "[fs]") { sect = "fs"; next }
 	if (header == "[[override]]") { sect = "override"; kind = "override"; delete have; next }
 	if (header == "[[xattr]]") { sect = "xattr"; kind = "xattr"; delete have; next }
 	if (header == "[[hardlink]]") { sect = "hardlink"; kind = "hardlink"; delete have; next }
+	if (header == "[[sparse]]") {
+		sect = "sparse"
+		sparse_open = 1
+		delete sh
+		next
+	}
 	fail("unknown table header: " $0)
 }
 
@@ -235,10 +311,30 @@ BEGIN { kind = "" }
 		have[k] = 1
 		next
 	}
+	if (sect == "sparse") {
+		if (k in sh) fail("key listed twice in one record: " k)
+		if (k == "path") { spath = v; sh[k] = 1 }
+		else if (k == "size") { ssize = v; sh[k] = 1 }
+		else fail("unknown [[sparse]] key: " k)
+		next
+	}
+	if (sect == "sparse_run") {
+		if (k in rh) fail("key listed twice in one record: " k)
+		if (k == "offset") { roffset = v; rh[k] = 1 }
+		else if (k == "length") { rlen = v; rh[k] = 1 }
+		else if (k == "pattern") { rkind = "pattern"; rarg = v; rh[k] = 1 }
+		else if (k == "source") { rkind = "file"; rarg = v; rh[k] = 1 }
+		else fail("unknown [[sparse.run]] key: " k)
+		next
+	}
 	fail("a key outside any table: " $0)
 }
 
-END { emit_record() }
+END {
+	emit_record()
+	flush_run()
+	flush_sparse()
+}
 AWK
 
 fs_value() {
@@ -289,6 +385,74 @@ mkdir -p "$staging"
 cp -a /scenario/tree/. "$staging"
 chown -R 0:0 "$staging"
 find "$staging" -name .gitkeep -delete
+
+apply_sparse() {
+	path=$1
+	size=$2
+	src="$staging$path"
+	[ -e "$src" ] && die "an [[sparse]] path already exists in the tree: $path"
+	[ -d "$(dirname "$src")" ] || die "an [[sparse]] path has no parent directory in the tree: $path"
+	# The file starts empty at its declared size; the runs below write
+	# into it and the untouched ranges stay holes.
+	: > "$src"
+	truncate -s "$size" "$src"
+	printf '%s\t%s\n' "$path" "$size" >>/tmp/sparse-list
+}
+
+apply_sparse_run() {
+	path=$1
+	off=$2
+	len=$3
+	kind=$4
+	arg=$5
+	src="$staging$path"
+	[ -f "$src" ] || die "an [[sparse.run]] names no [[sparse]] file: $path"
+	case $off in ''|*[!0-9]*) die "an [[sparse.run]] offset must be an integer: $off" ;; esac
+	case $len in ''|*[!0-9]*) die "an [[sparse.run]] length must be an integer: $len" ;; esac
+	if [ "$kind" = pattern ]; then
+		awk -v pat="$arg" -v len="$len" 'BEGIN {
+			if (pat == "" || pat ~ /[\t\n\r]/) { print "bad pattern" >"/dev/stderr"; exit 3 }
+			s = ""
+			while (length(s) < len) s = s pat
+			printf "%s", substr(s, 1, len)
+		}' >/tmp/sparse-run.bin || die "a [[sparse.run]] pattern failed: $arg"
+	elif [ "$kind" = file ]; then
+		case $arg in ''|/*|*..*) die "an [[sparse.run]] source must be a relative path without ..: $arg" ;; esac
+		[ -f "$staging/$arg" ] || die "an [[sparse.run]] source is not in the tree: $arg"
+		sz=$(stat -c %s "$staging/$arg")
+		[ "$sz" -eq "$len" ] ||
+			die "an [[sparse.run]] source must be exactly the run length: $arg is $sz bytes, the run is $len"
+		cp "$staging/$arg" /tmp/sparse-run.bin
+	else
+		die "unknown [[sparse.run]] kind: $kind"
+	fi
+	if [ "$off" -eq 0 ]; then
+		cat /tmp/sparse-run.bin > "$src"
+	else
+		# seek=1 at bs=$off writes at byte offset $off; writing past
+		# the end extends the file through a hole.
+		dd if=/tmp/sparse-run.bin of="$src" bs="$off" seek=1 conv=notrunc status=none
+	fi
+}
+
+# Staging pass: materialize the sparse files before mke2fs packs the
+# tree. The image fixups below run after mke2fs instead.
+: >/tmp/sparse-list
+tab=$(printf '\t')
+while IFS="$tab" read -r tag a b c d e; do
+	case $tag in
+	sparse) apply_sparse "$a" "$b" ;;
+	sparse-run) apply_sparse_run "$a" "$b" "$c" "$d" "$e" ;;
+	override|xattr|link|linkcount) ;;
+	*) die "unknown fixup record: $tag" ;;
+	esac
+done </tmp/fixups
+
+# A trailing hole past the last run must survive: the runs end where
+# they end, and the declared size is the file's size.
+while IFS="$tab" read -r path size; do
+	truncate -s "$size" "$staging$path"
+done </tmp/sparse-list
 
 mke2fs -q -t ext4 -b "$block_size" -I "$inode_size" -O "$features" -U "$uuid" \
 	-E hash_seed="$seed" -d "$staging" -F "$img" "$blocks"
@@ -345,6 +509,7 @@ while IFS="$tab" read -r tag a b c d; do
 	xattr) apply_xattr "$a" "$b" "$c" ;;
 	link) apply_link "$a" "$b" ;;
 	linkcount) apply_linkcount "$a" "$b" ;;
+	sparse|sparse-run) ;;
 	*) die "unknown fixup record: $tag" ;;
 	esac
 done </tmp/fixups

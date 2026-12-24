@@ -4,103 +4,9 @@
 
 mod harness;
 
+use harness::kit::{SMOKE_INODE_SIZE, le_u16, le_u32, put, rechecksum, smoke_record, table_start};
 use naedoko_block::InMemory;
-use naedoko_ext4::{Block, Ext4Error, ExtentMap, FileSystem, Group, Inode};
-
-/// The checksum seed the smoke fixture stores at superblock offset
-/// 0x270: crc32c(~0, s_uuid) as mke2fs computed it.
-const SMOKE_SEED: u32 = 0xD0EDEE62;
-
-/// The smoke fixture's inode record size: the manifest's `[fs]`
-/// inode_size.
-const SMOKE_INODE_SIZE: usize = 512;
-
-/// crc32c from first principles, independent of the reader's crc-crate
-/// plumbing: the Castagnoli polynomial 0x1EDC6F41 in its reflected
-/// form 0x82F63B78, the register continued from `seed`, no final XOR.
-/// That is the kernel's crc32c() written out bit by bit
-/// (lib/crc32/crc32-main.c), and the e2fsprogs values written into the
-/// smoke fixture anchor it.
-fn crc32c(seed: u32, data: &[u8]) -> u32 {
-    let mut crc = seed;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = if crc & 1 == 0 {
-                crc >> 1
-            } else {
-                (crc >> 1) ^ 0x82F6_3B78
-            };
-        }
-    }
-    crc
-}
-
-/// The checksum the kernel's `ext4_inode_csum` computes under
-/// metadata_csum (fs/ext4/inode.c): crc32c over the seed, the inode
-/// number and the generation as little-endian u32s, then the record's
-/// bytes with `i_checksum_lo` zeroed — and `i_checksum_hi` zeroed too
-/// when `has_hi` says the extended area holds it. The inode
-/// documentation sums the rule up as "calculated against the FS UUID,
-/// the inode number, and the inode structure itself"
-/// (<https://docs.kernel.org/filesystems/ext4/inodes.html>).
-fn inode_checksum(seed: u32, ino: u32, generation: u32, record: &[u8], has_hi: bool) -> u32 {
-    let csum = crc32c(seed, &ino.to_le_bytes());
-    let csum = crc32c(csum, &generation.to_le_bytes());
-    let csum = crc32c(csum, &record[..0x7C]);
-    let csum = crc32c(csum, &[0, 0]);
-    if record.len() < 0x82 {
-        return crc32c(csum, &record[0x7E..]);
-    }
-    let csum = crc32c(csum, &record[0x7E..0x82]);
-    if has_hi {
-        let csum = crc32c(csum, &[0, 0]);
-        crc32c(csum, &record[0x84..])
-    } else {
-        crc32c(csum, &record[0x82..])
-    }
-}
-
-/// Reads a little-endian u16 at `at`.
-fn le_u16(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes(b[at..at + 2].try_into().unwrap())
-}
-
-/// Reads a little-endian u32 at `at`.
-fn le_u32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
-}
-
-/// Writes `bytes` into `data` at `at`.
-fn put(data: &mut [u8], at: usize, bytes: &[u8]) {
-    data[at..at + bytes.len()].copy_from_slice(bytes);
-}
-
-/// The byte offset of the smoke fixture's inode table, from the
-/// reader's own group descriptor.
-fn table_start(fs: &FileSystem) -> usize {
-    let block = fs.group_descriptor(Group(0)).unwrap().inode_table().0;
-    usize::try_from(block * fs.superblock().block_size()).unwrap()
-}
-
-/// The smoke fixture's record of `ino`.
-fn smoke_record(data: &[u8], table: usize, ino: u32) -> &[u8] {
-    &data[table + (ino as usize - 1) * SMOKE_INODE_SIZE..][..SMOKE_INODE_SIZE]
-}
-
-/// Stores a fresh checksum over the record of `ino`, exactly where the
-/// reader verifies it: `i_checksum_lo` always, `i_checksum_hi` when
-/// `i_extra_isize` says the extended area holds it.
-fn rechecksum(data: &mut [u8], table: usize, ino: u32) {
-    let at = table + (ino as usize - 1) * SMOKE_INODE_SIZE;
-    let record = &data[at..at + SMOKE_INODE_SIZE];
-    let has_hi = 0x80 + usize::from(le_u16(record, 0x80)) >= 0x84;
-    let calc = inode_checksum(SMOKE_SEED, ino, le_u32(record, 0x64), record, has_hi);
-    put(data, at + 0x7C, &(calc as u16).to_le_bytes());
-    if has_hi {
-        put(data, at + 0x82, &((calc >> 16) as u16).to_le_bytes());
-    }
-}
+use naedoko_ext4::{Block, Ext4Error, ExtentMap, FileSystem, Inode};
 
 /// The committed source tree's hello.txt: the content the fixture must
 /// read back.
@@ -173,9 +79,10 @@ fn header_magic_is_f30a() {
     let phys = physical_of(raw);
 
     // The reader resolves the same tree.
-    let map = ExtentMap::from_inode(&fs.read_inode(Inode(14)).unwrap()).unwrap();
-    assert_eq!(map.block_at(0), Some((Block(phys), false)));
-    assert_eq!(map.block_at(1), None);
+    let inode = fs.read_inode(Inode(14)).unwrap();
+    let map = ExtentMap::from_inode(&fs, Inode(14), &inode).unwrap();
+    assert_eq!(map.block_at(0).unwrap(), Some((Block(phys), false)));
+    assert_eq!(map.block_at(1).unwrap(), None);
 }
 
 #[test]
@@ -196,8 +103,8 @@ fn unwritten_extents_read_as_zero() {
     let dev = InMemory::with_data(data);
     let fs = FileSystem::open(&dev).unwrap();
     let inode = fs.read_inode(Inode(14)).unwrap();
-    let map = ExtentMap::from_inode(&inode).unwrap();
-    assert_eq!(map.block_at(0), Some((Block(phys), true)));
+    let map = ExtentMap::from_inode(&fs, Inode(14), &inode).unwrap();
+    assert_eq!(map.block_at(0).unwrap(), Some((Block(phys), true)));
     let content = fs.read_file(Inode(14)).unwrap();
     assert_eq!(content.len(), 114);
     assert!(content.iter().all(|&b| b == 0));
@@ -239,8 +146,9 @@ fn ee_len_8000_is_an_initialized_extent() {
 
     let dev = InMemory::with_data(data);
     let fs = FileSystem::open(&dev).unwrap();
-    let map = ExtentMap::from_inode(&fs.read_inode(Inode(14)).unwrap()).unwrap();
-    assert_eq!(map.block_at(0), Some((Block(phys), false)));
+    let inode = fs.read_inode(Inode(14)).unwrap();
+    let map = ExtentMap::from_inode(&fs, Inode(14), &inode).unwrap();
+    assert_eq!(map.block_at(0).unwrap(), Some((Block(phys), false)));
     assert_eq!(fs.read_file(Inode(14)).unwrap(), hello_source());
 }
 
@@ -274,10 +182,11 @@ fn rejects_logical_blocks_out_of_order() {
 
     let dev = InMemory::with_data(grown.clone());
     let fs = FileSystem::open(&dev).unwrap();
-    let map = ExtentMap::from_inode(&fs.read_inode(Inode(14)).unwrap()).unwrap();
-    assert_eq!(map.block_at(0), Some((Block(phys), false)));
-    assert_eq!(map.block_at(1), Some((Block(phys), false)));
-    assert_eq!(map.block_at(2), None);
+    let inode = fs.read_inode(Inode(14)).unwrap();
+    let map = ExtentMap::from_inode(&fs, Inode(14), &inode).unwrap();
+    assert_eq!(map.block_at(0).unwrap(), Some((Block(phys), false)));
+    assert_eq!(map.block_at(1).unwrap(), Some((Block(phys), false)));
+    assert_eq!(map.block_at(2).unwrap(), None);
     let mut expected = data[start..start + bs].to_vec();
     expected.extend_from_slice(&data[start..start + bs]);
     assert_eq!(fs.read_file(Inode(14)).unwrap(), expected);
@@ -361,8 +270,8 @@ fn reads_empty_file() {
     let fs = FileSystem::open(&dev).unwrap();
     let inode = fs.read_inode(Inode(3)).unwrap();
     assert_eq!(inode.size, 0);
-    let map = ExtentMap::from_inode(&inode).unwrap();
-    assert_eq!(map.block_at(0), None);
+    let map = ExtentMap::from_inode(&fs, Inode(3), &inode).unwrap();
+    assert_eq!(map.block_at(0).unwrap(), None);
     let content = fs.read_file(Inode(3)).unwrap();
     assert!(content.is_empty());
 }
@@ -380,7 +289,7 @@ fn rejects_inodes_without_the_extents_flag() {
     let inode = fs.read_inode(Inode(3)).unwrap();
     assert_eq!(inode.flags & 0x80000, 0);
     assert!(matches!(
-        ExtentMap::from_inode(&inode),
+        ExtentMap::from_inode(&fs, Inode(3), &inode),
         Err(Ext4Error::BadInode)
     ));
     assert!(matches!(fs.read_file(Inode(3)), Err(Ext4Error::BadInode)));
