@@ -37,8 +37,12 @@ GRUB2, e2fsck, xfs_repair, fsck.vfat, sgdisk, debugfs and qemu-img.
 
 - No new features. The port freezes behavior.
 - No cross-language byte-identity for the ext4 and XFS output.
-  Determinism is preserved: identical inputs produce identical bytes
-  across builds of the same code.
+  Determinism is preserved where it exists today: the golden writer
+  build and the per-crate golden vectors are byte-stable across
+  builds. The full disk keeps its per-build random UUIDs (root
+  filesystem UUID, partition GUIDs, GPT disk GUID), exactly as the Go
+  tool does today. Deriving those from the input, for whole-disk
+  reproducibility, is a possible later change and outside this port.
 - No crates.io publication during the rewrite.
 
 ## Anti-goals
@@ -61,6 +65,11 @@ GRUB2, e2fsck, xfs_repair, fsck.vfat, sgdisk, debugfs and qemu-img.
   package.
 - Registry pulls still go through `podman` or `docker`. This stays the
   only permitted subprocess, enforced by the exec-purity gate.
+- The stdout lines the workflows parse are part of the frozen CLI
+  surface: `root filesystem UUID <uuid>` and `staged deployment for
+  commit <64 hex> (kernel <kver>)`. The oracle, boot and canary
+  workflows extract the UUID, commit and kernel version from them, so
+  the Rust logging reproduces them exactly, pinned by tests.
 - Tests stay memory-backed. The rule is language-neutral: tests must
   not touch the host filesystem in ways that break portability.
 - Go freezes during the migration window. Critical fixes only.
@@ -89,12 +98,25 @@ GRUB2, e2fsck, xfs_repair, fsck.vfat, sgdisk, debugfs and qemu-img.
    story and a small supply chain. Allowing C bindings buys a
    battle-tested xz decoder at the cost of build complexity on Windows
    and a larger audit surface. Chosen: pure Rust.
+5. **Foreign composefs inputs.** Keep the backend with matched
+   coverage, keep it for uncompressed artifacts only, or drop it.
+   Dropping is a behavior regression for a supported input class.
+   Uncompressed-only would stop converting artifacts that convert
+   today. Chosen: keep, matching the go-diskfs reader's LZ4 and
+   deflate decode through pure-Rust crates, with LZO failing loudly as
+   the one recorded gap.
+6. **Canary contract tests.** Automated static checks plus the manual
+   live gate, or a live CI cell. The live cell needs emulated
+   networking and a second boot, new CI infrastructure during the
+   rewrite. Chosen: static checks automated and added to the cutover
+   criteria; the live `bootc upgrade` and `bootc switch` check stays a
+   manual gate, as today.
 
 ## Crate architecture
 
 | Crate | Origin | Contents |
 |---|---|---|
-| `naedoko-block` | go-diskfs `backend` | block-device trait, sparse file writer, in-memory backend |
+| `naedoko-block` | fresh design replacing go-diskfs `backend` | block-device trait, sparse file writer, in-memory backend |
 | `naedoko-gvariant` | `internal/ostree/gvariant.go` | type-string parser, decoder, golden fixtures |
 | `naedoko-ext4` | `internal/ext4` | writer, reader, ported upstream suite; MIT-derived |
 | `naedoko-xfs` | `internal/disk` (xfs files) | writer and verification reader |
@@ -111,9 +133,16 @@ GRUB2, e2fsck, xfs_repair, fsck.vfat, sgdisk, debugfs and qemu-img.
 
 Dependency rules: a format crate depends on `naedoko-block` and its own
 codec needs, nothing else from the workspace. No format crate depends on
-another format crate. Only the binary crate composes them. The EROFS
-reader reads naedoko's own output (chunk-based, uncompressed);
-compression decode stays out unless a gate needs it.
+another format crate. Only the binary crate composes them.
+
+The EROFS reader covers two input classes: naedoko's own chunk-based,
+uncompressed output, and foreign composefs artifacts (`.ostree.cfs`,
+`rootfs.composefs`) that input images ship, which may use compressed
+inodes. The reader decodes LZ4 and deflate through pure-Rust crates,
+matching the coverage of the go-diskfs reader it replaces. LZO has no
+mature pure-Rust decoder: an LZO-compressed artifact fails loudly, and
+that corner is recorded as the one coverage gap. Binding minilzo later
+would be an explicit purity exception.
 
 Conventions shared by every crate:
 
@@ -136,7 +165,8 @@ Conventions shared by every crate:
 
 External dependencies, all pure Rust: zerocopy, bitflags, a crc32c
 implementation (the ported first-party crc is acceptable), sha2, flate2
-(rust backend), tar, toml, serde, serde_json, uuid, regex, hex, and a
+(rust backend, also the EROFS deflate decoder), lz4_flex (EROFS LZ4
+decode), tar, toml, serde, serde_json, uuid, regex, hex, and a
 pure-Rust xz decoder (lzma-rs or lzma-rust, decode-only, gated by the
 fuzz targets). Development: cargo-fuzz, cargo-deny, tempfile.
 
@@ -183,11 +213,14 @@ Concrete instances:
 | Windows pipeline skip | same skip |
 
 The canary interop contracts get their own tests so they are pinned
-independently of either implementation: chunk-layer caching refs are
-pre-staged, the diff-id fallback is present, seeded identity survives
-`bootc upgrade` and `bootc switch`, and the BLS entry carries
-`systemd.machine_id=`. Each is a check on emitted output, not on
-implementation internals.
+independently of either implementation. Three are static checks on the
+emitted disk: chunk-layer caching refs are pre-staged, the diff-id
+fallback is present, and the BLS entry carries
+`systemd.machine_id=`. They are automated and join the cutover
+criteria. The fourth, seeded identity surviving `bootc upgrade` and
+`bootc switch`, stays a manual live gate, exactly as today; automating
+it would need emulated networking and a second boot, a new class of CI
+infrastructure that the rewrite does not add.
 
 ### External corpora
 
@@ -253,23 +286,34 @@ hold:
   variety cells
 - one canary run green against the moving `latest` tag
 - all fuzz targets clean over their corpus and budget
-- two builds of one input produce identical SHA-256, and the golden
-  hashes are re-pinned to that output
+- two runs of the golden writer build and of each per-crate golden
+  vector produce identical SHA-256, and those hashes are re-pinned to
+  the Rust output. The full-disk comparison is excluded, because the
+  pipeline draws fresh UUIDs per build today and keeps doing so
+- the static canary contract checks green: caching refs pre-staged,
+  diff-id fallback present, `systemd.machine_id=` in the BLS entry
 
 ## Migration mechanics
 
 - Same repository. The Cargo workspace grows under `crates/` beside the
   Go module. The Go module keeps building and releasing until cutover.
   At cutover the Go code, its CI steps and the Go toolchain are deleted.
-- CI: a Rust workflow grows phase by phase. From phase 4 the oracle,
-  boot and canary workflows run a Rust-binary matrix cell alongside the
-  Go cell. At cutover the Go cells are removed.
+- CI: a Rust workflow grows phase by phase. From phase 5, when the
+  Rust CLI can build the pinned subject, the oracle, boot and canary
+  workflows run a Rust-binary matrix cell alongside the Go cell. At
+  cutover the Go cells are removed.
+- Install paths: today users install with `go install`. The cutover
+  phase adds a release workflow, which does not exist today: prebuilt
+  binaries for all three operating systems from native runners, and
+  `cargo install --git` from the release tag, which works without
+  crates.io publication.
 - Go freeze: critical fixes only, each ported forward when the covering
   crate lands.
 - Versioning: the CLI continues its version numbering. The cutover
   ships as a minor release whose notes name the implementation change.
   Workspace crates stay 0.x until a publish decision.
-- Licensing: new crates are Apache-2.0. `naedoko-ext4` keeps the
+- Licensing: new crates are Apache-2.0. `naedoko-block` is fresh code,
+  so it carries no go-diskfs provenance. `naedoko-ext4` keeps the
   MIT-derived provenance chain; `docs/ext4-writer.md` is rewritten to
   record the full chain, go-diskfs to Go port to Rust port.
 - Toolchain: pinned stable through `rust-toolchain.toml`, MSRV policy
@@ -294,9 +338,10 @@ hold:
 5. **Domain and pipeline.** oci-image, ostree, selinux, seed, stage,
    pipeline, cli. Exit: the Rust binary builds the pinned subject, and
    the oracle, boot and canary workflows are green against it.
-6. **Cutover.** Re-pin the goldens, flip the release workflow, delete
-   Go, update the docs (AGENTS.md commands and rules, architecture,
-   ext4 provenance).
+6. **Cutover.** Re-pin the goldens, add the release workflow with
+   prebuilt artifacts for the three operating systems, delete Go,
+   update the docs (AGENTS.md commands and rules, architecture, ext4
+   provenance, README install instructions).
 
 A no-go decision, if it comes, is expected in phase 3. That is why the
 riskiest crate is early.
@@ -324,7 +369,8 @@ riskiest crate is early.
 - The xz decoder choice between lzma-rs and lzma-rust, under the
   decode-only and fuzzed requirement.
 - CLI argument parsing implementation, bound by flag-for-flag
-  compatibility including the `--` terminator and the exit codes.
+  compatibility including the `--` terminator, the exit codes, and the
+  workflow-parsed stdout lines listed in the constraints.
 - The exact contents of the e2fsprogs-style and mkfs.xfs matrices,
   seeded from the scenario lists above.
 - CI workflow file layout.
