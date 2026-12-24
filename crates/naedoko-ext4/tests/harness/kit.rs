@@ -150,10 +150,18 @@ pub fn smoke_record(data: &[u8], table: usize, ino: u32) -> &[u8] {
 /// reader verifies it: `i_checksum_lo` always, `i_checksum_hi` when
 /// `i_extra_isize` says the extended area holds it.
 pub fn rechecksum(data: &mut [u8], table: usize, ino: u32) {
+    rechecksum_with(SMOKE_SEED, data, table, ino);
+}
+
+/// Stores a fresh checksum over the record of `ino` on a fixture whose
+/// checksum seed is `seed`: crc32c(~0, s_uuid) as mke2fs computed it.
+/// The smoke fixture passes [`SMOKE_SEED`]; a scenario test derives its
+/// own seed from the manifest's UUID.
+pub fn rechecksum_with(seed: u32, data: &mut [u8], table: usize, ino: u32) {
     let at = table + (ino as usize - 1) * SMOKE_INODE_SIZE;
     let record = &data[at..at + SMOKE_INODE_SIZE];
     let has_hi = 0x80 + usize::from(le_u16(record, 0x80)) >= 0x84;
-    let calc = inode_checksum(SMOKE_SEED, ino, le_u32(record, 0x64), record, has_hi);
+    let calc = inode_checksum(seed, ino, le_u32(record, 0x64), record, has_hi);
     put(data, at + 0x7C, &(calc as u16).to_le_bytes());
     if has_hi {
         put(data, at + 0x82, &((calc >> 16) as u16).to_le_bytes());

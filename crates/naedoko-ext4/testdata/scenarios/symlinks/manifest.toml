@@ -1,0 +1,42 @@
+# The symlinks scenario: the fast/slow boundary and both slow shapes
+# the ext4 ecosystem can write.
+#
+# "The target of a symbolic link will be stored in this field [i_block]
+# if the target string is less than 60 bytes long. Otherwise, either
+# extents or block maps will be used to allocate data blocks to store
+# the link target" (https://docs.kernel.org/filesystems/ext4/ifork.html,
+# Symbolic Links). The tree pins that boundary from both sides with
+# git-native symlinks: fast-link holds a 59-byte target, the largest a
+# fast symlink stores in i_block, and boundary-link holds a 60-byte
+# target, the smallest an extent-backed data block holds.
+#
+# The tree also holds multi-block-target.txt, a 4200-byte regular
+# file. The reader's test flips its mode to a symlink in memory: a
+# multi-block slow symlink is a shape the format allows and the kernel
+# reads, but no corpus creator can write it into a fixture (the limits
+# above), so the test materializes it by hand.
+#
+# The [[symlink]] record materializes what no host filesystem can
+# stage: a target of 4095 bytes, the longest slow symlink target any
+# conformant creator writes. macOS caps a symlink target at 1023 bytes,
+# so the tree cannot hold it; e2fsprogs' ext2fs_symlink refuses a
+# target of a whole block or more, and e2fsck's pass 1 requires a slow
+# symlink to span exactly one data block, so nothing longer can be
+# packed or verified either. The generator writes the link into the
+# image with debugfs after mke2fs packs the tree; length is the
+# target's size in bytes and pattern is the text the generator repeats
+# up to the length.
+
+[fs]
+blocks = 4096
+block_size = 4096
+inode_size = 512
+features = "64bit,flex_bg,metadata_csum,extent,has_journal,dir_index,huge_file,sparse_super,large_file,dir_nlink,extra_isize,resize_inode"
+uuid = "7b3d9f2e-5c4a-4e81-9d6f-2a8c4b5e1d7f"
+hash_seed = "33445566778899aabbccddeeff001122"
+reindex = false
+
+[[symlink]]
+path = "/slow-link"
+length = 4095
+pattern = "naedoko-slow-target-"

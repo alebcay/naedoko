@@ -28,6 +28,7 @@ pub use inode::InodeData;
 pub use superblock::{Features, FeaturesCompat, FeaturesIncompat, FeaturesRoCompat, Superblock};
 pub use ty::{Block, Group, Inode};
 
+use extent::EXTENTS_FLAG;
 use naedoko_block::BlockDevice;
 use superblock::EXT4_MAGIC;
 
@@ -39,6 +40,17 @@ const MODE_TYPE_MASK: u16 = 0xF000;
 /// The `i_mode` type of a directory: S_IFDIR, 0x4000
 /// (<https://docs.kernel.org/filesystems/ext4/inodes.html>).
 const MODE_DIR: u16 = 0x4000;
+
+/// The `i_mode` type of a symlink: S_IFLNK, 0xA000
+/// (<https://docs.kernel.org/filesystems/ext4/inodes.html>).
+const MODE_SYMLINK: u16 = 0xA000;
+
+/// The exclusive bound of the fast-symlink size: a target "will be
+/// stored in this field [i_block] if the target string is less than 60
+/// bytes long" (<https://docs.kernel.org/filesystems/ext4/ifork.html>),
+/// so a size below 60 names a target inside the 60-byte `i_block` and
+/// a size of 60 or more names one in the data blocks.
+const FAST_SYMLINK_LIMIT: u64 = 60;
 
 /// The byte offset of the superblock: the first 1024 bytes of the
 /// device are reserved for boot sectors and partition tables, and the
@@ -355,5 +367,56 @@ impl<'a> FileSystem<'a> {
             }
         }
         Err(Ext4Error::NotFound)
+    }
+
+    /// Reads the target of the symlink inode `ino`.
+    ///
+    /// "The target of a symbolic link will be stored in this field
+    /// [i_block] if the target string is less than 60 bytes long.
+    /// Otherwise, either extents or block maps will be used to
+    /// allocate data blocks to store the link target"
+    /// (<https://docs.kernel.org/filesystems/ext4/ifork.html>): a
+    /// target shorter than 60 bytes comes back straight from the
+    /// inode's `i_block`, and a longer one reads through the extent
+    /// map like any file's data. The target's size equals its length,
+    /// so the returned bytes number exactly `i_size`.
+    ///
+    /// An inode whose `i_mode` type is not a symlink (0xA000) fails
+    /// with [`Ext4Error::BadInode`], as does a fast symlink of size
+    /// zero — the kernel refuses the same shape at inode read
+    /// ("invalid fast symlink length", kernel fs/ext4/inode.c) — and a
+    /// fast symlink with the extents flag set, a shape no conformant
+    /// creator writes and e2fsck's pass 1 refuses (kernel
+    /// fs/ext4/namei.c clears the flag; e2fsck pass1.c). The errors of
+    /// [`FileSystem::read_inode`] and [`FileSystem::read_file`] pass
+    /// through, among them [`Ext4Error::BadInode`] for a slow symlink
+    /// without the extents flag, whose indirect block map the reader
+    /// does not follow, and [`Ext4Error::Truncated`] for a device cut
+    /// inside a data block the target claims.
+    pub fn read_symlink(&self, ino: Inode) -> Result<Vec<u8>, Ext4Error> {
+        let inode = self.read_inode(ino)?;
+        if inode.mode & MODE_TYPE_MASK != MODE_SYMLINK {
+            return Err(Ext4Error::BadInode);
+        }
+        if inode.size < FAST_SYMLINK_LIMIT {
+            // A target is a byte string on disk, not text: the kernel
+            // stores the bytes readlink(2) returns and validates no
+            // encoding. The reader returns the raw bytes for the same
+            // reason — a String would force a reject-or-lossy choice
+            // the format never asks for.
+            if inode.size == 0 {
+                return Err(Ext4Error::BadInode);
+            }
+            if inode.flags & EXTENTS_FLAG != 0 {
+                return Err(Ext4Error::BadInode);
+            }
+            // The size is under 60, so it always fits a usize; the
+            // checked conversion keeps the method panic-free all the
+            // same.
+            let size = usize::try_from(inode.size).map_err(|_| Ext4Error::BadInode)?;
+            Ok(inode.block[..size].to_vec())
+        } else {
+            self.read_file(ino)
+        }
     }
 }
