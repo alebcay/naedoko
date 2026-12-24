@@ -50,6 +50,11 @@ jobs:
       run: sh hack/check-pure-rust.sh
 
     - name: Cargo deny
+      # Bash on every runner: under the Windows default PowerShell the
+      # script gates only the last command's exit code, so a failed
+      # install could be masked by a passing check. The version pin
+      # keeps the install reproducible.
+      shell: bash
       run: |
-        cargo install cargo-deny --locked
+        cargo install cargo-deny --locked --version 0.22.3
         cargo deny check
