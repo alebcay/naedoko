@@ -365,7 +365,8 @@ const _: () = assert!(core::mem::size_of::<RawSuperblock>() == 1024);
 pub struct Superblock {
     /// The on-disk bytes.
     raw: RawSuperblock,
-    /// The block-group count: the block count divided into groups of
+    /// The block-group count: the data blocks, from the first data
+    /// block to the end of the filesystem, divided into groups of
     /// `s_blocks_per_group` blocks, rounded up.
     group_count: u32,
     /// The effective group-descriptor size in bytes.
@@ -379,10 +380,12 @@ impl Superblock {
     /// bit outside the supported set in any of the three feature masks
     /// fails with [`Ext4Error::BadFeatureSet`]. Geometry no filesystem
     /// can have fails with [`Ext4Error::BadGeometry`]: a zero count, a
-    /// block size that does not hold in a `u64`, an inode size outside
-    /// the 128-byte base structure and the block size, a group count
-    /// that does not hold in a `u32`, or a descriptor size below 64
-    /// bytes under the 64bit feature.
+    /// block size that does not hold in a `u64`, a first data block at
+    /// or past the last block or left at zero on a 1024-byte-block
+    /// filesystem, an inode size outside the 128-byte base structure
+    /// and the block size, a group count that does not hold in a
+    /// `u32`, or a descriptor size below 64 bytes under the 64bit
+    /// feature.
     pub fn parse(bytes: &[u8; 1024]) -> Result<Superblock, Ext4Error> {
         // read_from_bytes cannot fail here: the parameter is a
         // 1024-byte array and the const size assertion above pins the
@@ -430,9 +433,27 @@ impl Superblock {
         if blocks_count == 0 {
             return Err(Ext4Error::BadGeometry);
         }
+        let first_data_block = u64::from(raw.s_first_data_block.get());
+        // The first data block sits inside the filesystem: at or past
+        // the last block there is no data block to group, and the
+        // subtraction below would wrap.
+        if first_data_block >= blocks_count {
+            return Err(Ext4Error::BadGeometry);
+        }
+        // A 1024-byte-block filesystem keeps block 0 in use for the
+        // boot sector, so its data starts at block 1 at the earliest
+        // (<https://docs.kernel.org/filesystems/ext4/super.html>:
+        // s_first_data_block "must be at least 1 for 1k-block
+        // filesystems").
+        if block_size == 1024 && first_data_block == 0 {
+            return Err(Ext4Error::BadGeometry);
+        }
+        // The groups cover the data blocks, from s_first_data_block
+        // onward, so the boot block before them belongs to no group.
         // The rounded-up quotient; a count past u32::MAX cannot name a
         // group.
-        let group_count = blocks_count.div_ceil(u64::from(raw.s_blocks_per_group.get()));
+        let group_count =
+            (blocks_count - first_data_block).div_ceil(u64::from(raw.s_blocks_per_group.get()));
         if group_count > u64::from(u32::MAX) {
             return Err(Ext4Error::BadGeometry);
         }
@@ -496,8 +517,13 @@ impl Superblock {
         self.raw.s_inodes_per_group.get()
     }
 
-    /// Returns the block-group count: the block count divided into
-    /// groups of `s_blocks_per_group` blocks, rounded up.
+    /// Returns the block-group count: the data blocks, from the first
+    /// data block to the end of the filesystem, divided into groups
+    /// of `s_blocks_per_group` blocks, rounded up. The boot block
+    /// that precedes the first data block on a 1024-byte-block
+    /// filesystem belongs to no group
+    /// (<https://docs.kernel.org/filesystems/ext4/super.html>:
+    /// `s_first_data_block` is "First data block").
     pub fn group_count(&self) -> u32 {
         self.group_count
     }
