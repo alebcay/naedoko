@@ -39,3 +39,17 @@ jobs:
 
     - name: Test
       run: cargo test --workspace
+
+    - name: Exec purity
+      run: sh hack/check-exec-command.sh
+
+    - name: Ordered collections
+      run: sh hack/check-ordered-collections.sh
+
+    - name: Pure Rust
+      run: sh hack/check-pure-rust.sh
+
+    - name: Cargo deny
+      run: |
+        cargo install cargo-deny --locked
+        cargo deny check

@@ -1,0 +1,24 @@
+# cargo-deny configuration. CI runs `cargo deny check` after the
+# tests, which runs the advisories, bans, licenses and sources
+# checks.
+#
+# The advisories check runs at its defaults (RustSec database).
+# cargo-deny rejects `multiple-versions` in [advisories]: the
+# duplicate-version rule belongs to [bans].
+
+# Only the licenses the design permits. Dual-licensed crates pass
+# when either side of the expression is on this list.
+[licenses]
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+# Duplicate versions warn rather than fail: the dev-tool trees
+# (tempfile and later cargo-fuzz) are not curated.
+multiple-versions = "warn"
