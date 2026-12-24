@@ -1,0 +1,332 @@
+# Rust rewrite: language port of naedoko
+
+Date: 2026-12-23
+Status: approved approach, design pending review
+Affects: the whole repository
+
+## Intent
+
+Rewrite naedoko in Rust so that classes of bugs move from the gates into
+the type system. Today the correctness burden sits almost entirely on the
+test architecture: golden hashes, the oracle workflow, the boot gate. The
+Go code is disciplined, but the language cannot express the invariants
+the format code depends on. Silent integer wrap, hand-computed struct
+offsets, raw flag constants and unordered map iteration are all allowed
+by the compiler, and each is only caught late, if at all.
+
+The Rust port moves those invariants into types so the compiler enforces
+them. The gates stay. They change role: from primary defense to proof of
+correctness. Behavior does not change. Same CLI, same flags, same exit
+codes, same seed manifest, same interoperation with bootc, ostree,
+GRUB2, e2fsck, xfs_repair, fsck.vfat, sgdisk, debugfs and qemu-img.
+
+## Goals
+
+- Every on-disk struct is expressed so a wrong offset, width or
+  endianness fails to compile or fails a pinned test. Never a silent
+  write.
+- Each format reader and writer lives in its own crate, private but
+  publish-ready.
+- Every existing gate keeps running or has an equivalent replacement.
+  The oracle, boot and canary workflows keep their scope and their
+  subject image, and run against the Rust binary before cutover.
+- The ext4 and XFS writers reach readiness through ported test cases
+  plus external corpora, not through byte comparison with Go output.
+
+## Non-goals
+
+- No new features. The port freezes behavior.
+- No cross-language byte-identity for the ext4 and XFS output.
+  Determinism is preserved: identical inputs produce identical bytes
+  across builds of the same code.
+- No crates.io publication during the rewrite.
+
+## Anti-goals
+
+- C bindings anywhere. A binding to liblzma or liblz4 is a design
+  failure even where it would simplify one decoder.
+- Losing the canary interop contracts. `bootc upgrade` and `bootc
+  switch` must keep working on built disks, and seeded identity must
+  survive them.
+
+## Constraints
+
+- Pure Rust, no C bindings. xz decode uses a pure-Rust decoder. The
+  requirement is decode-only, which the pure-Rust options satisfy.
+- Unprivileged and offline build, as today: no root, no loop devices,
+  no mounts. Test-time oracles may use containers through podman or
+  docker, following the existing `buildimg-nodocker.sh` pattern.
+- CI on Linux, macOS and Windows. The Linux jobs stay the authority for
+  emitted images. The Windows runner keeps skipping the pipeline
+  package.
+- Registry pulls still go through `podman` or `docker`. This stays the
+  only permitted subprocess, enforced by the exec-purity gate.
+- Tests stay memory-backed. The rule is language-neutral: tests must
+  not touch the host filesystem in ways that break portability.
+- Go freezes during the migration window. Critical fixes only.
+
+## Approaches considered
+
+1. **Equivalence proof for ext4 and XFS.** Byte-identity against the
+   pinned Go binary versus oracle-only equivalence. Byte-identity gives
+   the strongest migration signal, but it forces the Rust writer to
+   mirror go-diskfs allocation algorithms exactly, which blocks a typed
+   redesign of those algorithms. Oracle-only equivalence rests on
+   e2fsck, xfs_repair, debugfs and xfs_db, plus the boot gate, plus
+   re-pinned determinism hashes. Chosen: oracle-only, with the coverage
+   gap closed by the external corpora below. The maintainer prioritizes
+   corner-case coverage over algorithm mirroring.
+2. **Go during the window.** Dual maintenance keeps fixes flowing to
+   users but doubles every change and lets the two implementations
+   drift apart. Freeze accepts slower fixes and keeps the window short.
+   Chosen: freeze. Critical fixes go to Go first, then port forward
+   when the covering crate lands.
+3. **Crate publication.** Publishing during the rewrite adds a support
+   burden while the APIs are still moving. Private crates with
+   publishable hygiene (rustdoc, semver discipline, decided licenses)
+   cost little and keep the option open. Chosen: private, publish-ready.
+4. **Purity.** Pure Rust keeps the self-contained cross-platform build
+   story and a small supply chain. Allowing C bindings buys a
+   battle-tested xz decoder at the cost of build complexity on Windows
+   and a larger audit surface. Chosen: pure Rust.
+
+## Crate architecture
+
+| Crate | Origin | Contents |
+|---|---|---|
+| `naedoko-block` | go-diskfs `backend` | block-device trait, sparse file writer, in-memory backend |
+| `naedoko-gvariant` | `internal/ostree/gvariant.go` | type-string parser, decoder, golden fixtures |
+| `naedoko-ext4` | `internal/ext4` | writer, reader, ported upstream suite; MIT-derived |
+| `naedoko-xfs` | `internal/disk` (xfs files) | writer and verification reader |
+| `naedoko-qcow2` | `internal/disk/qcow2.go` | v2 writer and reader |
+| `naedoko-gpt` | go-diskfs `partition/gpt` usage | protective MBR and GPT writer, first-party |
+| `naedoko-fat` | `internal/esp` | FAT32 writer |
+| `naedoko-erofs` | `internal/composefs` | composefs emitter and verification reader |
+| `naedoko-oci-image` | `internal/image`, `internal/backend` | docker-save, OCI layout, tar extraction, format detection |
+| `naedoko-ostree` | `internal/ostree`, `internal/containerfs` | object store, tree walk, closure, repo synthesis |
+| `naedoko-selinux` | `internal/selinux` | `selabel_file` port |
+| `naedoko-seed` | `internal/seed` | manifest, label resolution, injection |
+| `naedoko-stage` | `internal/stage` | in-memory sysroot tree |
+| `naedoko` (bin) | `internal/cli`, `internal/pipeline`, `internal/cleanup` | CLI and pipeline wiring |
+
+Dependency rules: a format crate depends on `naedoko-block` and its own
+codec needs, nothing else from the workspace. No format crate depends on
+another format crate. Only the binary crate composes them. The EROFS
+reader reads naedoko's own output (chunk-based, uncompressed);
+compression decode stays out unless a gate needs it.
+
+Conventions shared by every crate:
+
+- Errors are `thiserror` types. No panics on data-dependent paths.
+  Clippy denies `unwrap` and `expect` outside tests.
+- Ordered collections only. `HashMap` and `HashSet` are banned in any
+  crate that affects emitted bytes, enforced by a grep gate in the style
+  of the exec-purity gate. Targeted exceptions need a recorded reason.
+- Overflow checks stay on in release builds. An image build takes
+  minutes; a wrapped integer is worse than a slower build.
+- On-disk structs use zerocopy with explicit padding fields, const size
+  assertions, and offset-pinning tests derived from the format
+  references in `docs/`.
+- Newtypes with checked arithmetic for block, inode, cluster, AG and
+  nid numbers.
+- Typestate builders. A filesystem cannot be populated before it is
+  formatted. An inode cannot exist without its creation-time xattrs, so
+  an xattr post-pass cannot exist. `finish()` consumes the builder.
+- rustdoc on all public items, since the crates are publish-ready.
+
+External dependencies, all pure Rust: zerocopy, bitflags, a crc32c
+implementation (the ported first-party crc is acceptable), sha2, flate2
+(rust backend), tar, toml, serde, serde_json, uuid, regex, hex, and a
+pure-Rust xz decoder (lzma-rs or lzma-rust, decode-only, gated by the
+fuzz targets). Development: cargo-fuzz, cargo-deny, tempfile.
+
+## Type-level guarantee program
+
+| Bug class today | Mechanism in the port |
+|---|---|
+| silent integer wrap in extent, block-group and refcount math | overflow checks in release plus checked arithmetic on newtypes |
+| wrong offset or field width in serialization | packed structs with explicit padding, const size assertions, offset-pinning tests |
+| wrong endianness (qcow2 big-endian, ext4 little-endian, GVariant little-endian with big-endian payloads) | typed LE and BE fields on every on-disk struct |
+| invalid or unhandled flag combinations | bitflags plus exhaustive match; unknown flags fail at parse |
+| invalid state sequences | typestate builders; see conventions above |
+| nondeterministic output | ordered collections plus the grep gate |
+| stack exhaustion on hostile input | recursion depth limits encoded in the parser types, like `maxGVDepth` today |
+| unsafe path handling in the tar extractor | a `SafeEntry` type that downstream code consumes; rejected path shapes fail before any downstream type sees them |
+| temp directory leaks | RAII drop guards |
+
+Concrete instances:
+
+- The qcow2 refcount fixpoint runs on checked `Cluster` arithmetic.
+- The ext4 superblock's four time fields are epoch-zero typed values;
+  the HTREE seed derivation takes a typed UUID; the VERITY bit is a
+  bitflags member that format sets by default.
+- GVariant decoding returns borrowed views tied to the input buffer;
+  depth limits are part of the decoder's type, not a runtime check
+  callers may forget.
+- The OSTree commit payload's big-endian integers are read through
+  explicit BE accessors; the little-endian container cannot be confused
+  with them.
+
+## Test and gate program
+
+### Gates that carry over
+
+| Gate today | Rust equivalent |
+|---|---|
+| `gofmt -l .`, `go vet` | `rustfmt`, `clippy -D warnings` |
+| `go test -short` / full | `cargo test --workspace`; the multi-GiB regression tests run only when `NAEDOKO_FULL_REGRESSION=1` |
+| `hack/check-exec-command.sh` | same script, greps for `std::process::Command` with the podman/docker allowlist |
+| golden SHA-256 pin | re-pinned to the Rust output after cutover |
+| oracle workflow | unchanged; in-process oracles become crate tests |
+| boot workflow | unchanged |
+| canary workflow | unchanged |
+| Windows pipeline skip | same skip |
+
+The canary interop contracts get their own tests so they are pinned
+independently of either implementation: chunk-layer caching refs are
+pre-staged, the diff-id fallback is present, seeded identity survives
+`bootc upgrade` and `bootc switch`, and the BLS entry carries
+`systemd.machine_id=`. Each is a check on emitted output, not on
+implementation internals.
+
+### External corpora
+
+- **ext4.** The go-diskfs suite already lives in `internal/ext4`; it is
+  ported again to Rust. Fixtures are language-neutral and regenerate
+  through the existing container harness. On top of it, a synthesized
+  scenario matrix in the style of the e2fsprogs regression tests: the
+  mkfs and debugfs synthesis approach is copied as a method, not their
+  GPL-licensed test images. The matrix covers block sizes 1k, 2k and 4k,
+  inode sizes 256 and 512, 64bit, flex_bg geometry, metadata_csum,
+  extent trees deeper than one level, htree directories with hash
+  collisions, xattrs in the inode body versus external blocks, hardlink
+  groups, 255-byte names, deep directories, sparse files, and fast and
+  slow symlinks. Each scenario is built by the Rust writer and validated
+  with `e2fsck -fn` plus a debugfs read-back comparison. fuse2fs is an
+  optional Linux CI validator for mount-level checks without root; it
+  never gates macOS or Windows.
+- **XFS.** No upstream offline suite exists; xfstests requires root,
+  block devices and mounts. Its scenario list informs the matrix
+  instead. The matrix builds reference images with real `mkfs.xfs`
+  across AG counts, block sizes, CRC features and inode sizes, and
+  validates the Rust output with `xfs_repair -n`, xfs_db checks and the
+  in-tree verification reader, which ports into the same crate.
+- **GVariant.** GLib's own suite (`glib/tests/gvariant.c`) is the
+  richest corpus: serialization vectors, byteswap cases, the string,
+  object-path and signature validation tables, normalization of corrupt
+  offset tables, and a randomized tree generator. The vectors are
+  ported as fixture data and the random-tree generator joins
+  `tests/fixtures/gen_golden.c`. GLib is LGPL; only test data and test
+  ideas are taken, no code.
+- **composefs and EROFS.** libcomposefs ships test assets under
+  Apache-2.0, including honggfuzz crash dumps and a should-fail set.
+  They are usable directly as fixtures with their recorded SHA-256
+  expectations. The erofs-utils scenario list (xattr layouts, xattrs
+  crossing block boundaries, chunk-based inodes, long names) is
+  replayed. `fsck.erofs` stays in the oracle workflow.
+- **qcow2.** qemu-iotests is the reference suite. Its cases test QEMU,
+  not this writer, so they do not run here; the structural invariants
+  they check inform the crate's unit tests. `qemu-img check` and convert
+  round-trips stay as oracles, as today.
+- **OCI and docker-save.** image-spec conformance fixtures plus real
+  `podman save` output.
+- **OSTree.** Upstream test repository fixtures replayed as golden
+  objects, plus the real-image gates that exist today.
+
+### Fuzzing
+
+cargo-fuzz targets for the GVariant decoder, the OSTree object parser,
+the tar extractor, the EROFS reader and the XFS verification reader.
+The corpus is seeded from the golden fixtures and the honggfuzz assets.
+A nightly CI job with a time budget. Any crash is a release blocker.
+Fuzzing replaces nothing above; it hunts what fixed corpora miss.
+
+### Cutover criteria
+
+The Rust binary becomes the released tool when all of the following
+hold:
+
+- `cargo test --workspace` green on Linux and macOS, and green on
+  Windows with the existing pipeline skip
+- the oracle workflow green on the pinned Fedora subject digest
+- the boot workflow green on every matrix cell, including the Sunday
+  variety cells
+- one canary run green against the moving `latest` tag
+- all fuzz targets clean over their corpus and budget
+- two builds of one input produce identical SHA-256, and the golden
+  hashes are re-pinned to that output
+
+## Migration mechanics
+
+- Same repository. The Cargo workspace grows under `crates/` beside the
+  Go module. The Go module keeps building and releasing until cutover.
+  At cutover the Go code, its CI steps and the Go toolchain are deleted.
+- CI: a Rust workflow grows phase by phase. From phase 4 the oracle,
+  boot and canary workflows run a Rust-binary matrix cell alongside the
+  Go cell. At cutover the Go cells are removed.
+- Go freeze: critical fixes only, each ported forward when the covering
+  crate lands.
+- Versioning: the CLI continues its version numbering. The cutover
+  ships as a minor release whose notes name the implementation change.
+  Workspace crates stay 0.x until a publish decision.
+- Licensing: new crates are Apache-2.0. `naedoko-ext4` keeps the
+  MIT-derived provenance chain; `docs/ext4-writer.md` is rewritten to
+  record the full chain, go-diskfs to Go port to Rust port.
+- Toolchain: pinned stable through `rust-toolchain.toml`, MSRV policy
+  N-2, `rustfmt` and `clippy -D warnings`, cargo-deny auditing licenses
+  and the pure-Rust rule.
+
+## Phasing
+
+1. **Scaffold.** Workspace, `naedoko-block`, CI on all three operating
+   systems, and the four Rust gates: rustfmt, clippy, exec purity,
+   ordered collections. Exit: green CI.
+2. **Pilot.** `naedoko-gvariant` with the GLib vectors and its fuzz
+   target. Exit: golden tests and fuzz clean. This phase proves the
+   toolchain, the fixture porting and the gate wiring on the cheapest
+   crate.
+3. **Worst first.** `naedoko-ext4`. Port the writer with the six
+   inlined semantics, port the go-diskfs suite, build the
+   e2fsprogs-style matrix. Exit: suite green, matrix green under
+   e2fsck and debugfs, determinism self-pin green.
+4. **Remaining formats.** qcow2, fat, gpt, erofs, then xfs. Exit: each
+   crate's corpus green; `qemu-img check` clean on composed disks.
+5. **Domain and pipeline.** oci-image, ostree, selinux, seed, stage,
+   pipeline, cli. Exit: the Rust binary builds the pinned subject, and
+   the oracle, boot and canary workflows are green against it.
+6. **Cutover.** Re-pin the goldens, flip the release workflow, delete
+   Go, update the docs (AGENTS.md commands and rules, architecture,
+   ext4 provenance).
+
+A no-go decision, if it comes, is expected in phase 3. That is why the
+riskiest crate is early.
+
+## Risks
+
+- Packed structs with padding fields are where zerocopy gets awkward.
+  Offset-pinning tests and const assertions keep it honest.
+- The pure-Rust xz decoder is younger than liblzma. Golden OSTree
+  objects and the fuzz target bound the risk. If a decode bug bites,
+  switching to xz2 is a one-crate change, accepted then as an explicit
+  purity exception.
+- XFS coverage has no upstream offline suite to lean on. The mkfs.xfs
+  matrix, the verification reader and the boot cells carry it. XFS is
+  not the default root.
+- The frozen Go window leaves non-critical bugs waiting. The phase
+  order front-loads risk so the window can close or abort early.
+- Windows release builds need the MSVC toolchain on a native runner. No
+  cross-compilation is required anywhere.
+
+## Left to the builder
+
+- Per-crate public APIs: exact typestate shapes, newtype operation
+  sets, error taxonomies.
+- The xz decoder choice between lzma-rs and lzma-rust, under the
+  decode-only and fuzzed requirement.
+- CLI argument parsing implementation, bound by flag-for-flag
+  compatibility including the `--` terminator and the exit codes.
+- The exact contents of the e2fsprogs-style and mkfs.xfs matrices,
+  seeded from the scenario lists above.
+- CI workflow file layout.
+- The implementation plan under `docs/plans/`, written once this design
+  is approved.
