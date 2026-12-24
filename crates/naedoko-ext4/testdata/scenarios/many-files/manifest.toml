@@ -1,0 +1,27 @@
+# The many-files scenario: 1200 files in the image root, enough entries
+# that `e2fsck -fD` (reindex = true) rebuilds the root as a hashed-tree
+# directory: the first block becomes a dx_root, the entries move into
+# the leaf blocks it points at, and the inode gains the INDEX flag
+# (0x1000). The reader's linear walk cannot read that shape: dotdot's
+# rec_len runs to the block end and the 8-byte dx_tail sits where the
+# walk expects the 12-byte dirent tail, so the reader walks the index
+# instead.
+#
+# The 1200 files are committed under tree/ rather than generated from a
+# manifest section: the committed source tree stays the oracle the
+# listing test reads each file back against, and the generator needs no
+# new manifest section. Each file's content carries its own number, so
+# a read-back proves the listing resolved the right name to the right
+# inode in the right leaf.
+#
+# The generator runs e2fsck with -y: the container gives it no terminal,
+# and e2fsck refuses to start without one of -p, -n or -y.
+
+[fs]
+blocks = 4096
+block_size = 4096
+inode_size = 512
+features = "64bit,flex_bg,metadata_csum,extent,has_journal,dir_index,huge_file,sparse_super,large_file,dir_nlink,extra_isize,resize_inode"
+uuid = "5e1f8a3c-9d2b-4c7e-b1a6-3f8d5c2e7b9a"
+hash_seed = "445566778899aabbccddeeff00112233"
+reindex = true

@@ -295,22 +295,29 @@ impl<'a> FileSystem<'a> {
     ///
     /// "A directory is a series of data blocks and each block contains
     /// a linear array of directory entries"
-    /// (<https://docs.kernel.org/filesystems/ext4/directory.html>):
-    /// the walk reads every data block the inode's extent map covers
-    /// and advances by each record's `rec_len` until the block ends.
-    /// The entries come back in the order the blocks hold them, dot
-    /// and dotdot included, and the checksum tail under
-    /// `metadata_csum` is never one of them: it is data, verified as
-    /// the bytes it is. An entry whose inode is zero is unused and the
-    /// listing skips it.
+    /// (<https://docs.kernel.org/filesystems/ext4/directory.html>): on
+    /// a directory without the INDEX flag, or on a filesystem without
+    /// the `dir_index` feature — together the kernel's `is_dx` — the
+    /// walk reads every data block the inode's extent map covers and
+    /// advances by each record's `rec_len` until the block ends. On an
+    /// indexed directory the first block is a `dx_root` and the walk
+    /// instead traverses the hashed tree, collecting every leaf block
+    /// it names, on however many levels of `dx_node` blocks the tree
+    /// holds. The entries come back in the order the blocks hold them,
+    /// dot and dotdot included, and the checksum tails under
+    /// `metadata_csum` are never among them: they are data, verified
+    /// as the bytes they are. An entry whose inode is zero is unused
+    /// and the listing skips it.
     ///
-    /// An inode whose `i_mode` type is not a directory (0x4000), and a
-    /// filesystem without the `filetype` feature, whose
-    /// `ext4_dir_entry` records the reader does not parse, fail with
-    /// [`Ext4Error::BadDirectory`], as do the malformed records the
-    /// block walk rejects. Under `metadata_csum` a directory block
-    /// whose tail checksum does not match fails with
-    /// [`Ext4Error::ChecksumMismatch`]. The errors of
+    /// A directory's bytes are whole filesystem blocks: a size that
+    /// ends inside a block leaves a final block whose records cannot
+    /// be walked, and the listing rejects it. An inode whose `i_mode`
+    /// type is not a directory (0x4000), and a filesystem without the
+    /// `filetype` feature, whose `ext4_dir_entry` records the reader
+    /// does not parse, fail with [`Ext4Error::BadDirectory`], as do
+    /// the malformed records and index blocks the walks reject. Under
+    /// `metadata_csum` a directory block whose tail checksum does not
+    /// match fails with [`Ext4Error::ChecksumMismatch`]. The errors of
     /// [`FileSystem::read_inode`] and [`FileSystem::read_file`] pass
     /// through, among them the device cut inside a data block.
     pub fn list_dir(&self, ino: Inode) -> Result<Vec<RawDirEntry>, Ext4Error> {
@@ -331,21 +338,31 @@ impl<'a> FileSystem<'a> {
             // A block size past the address space cannot occur: the
             // superblock validation bounds it by the device's size.
             .map_err(|_| Ext4Error::BadGeometry)?;
-        let mut entries = Vec::new();
         // A directory's bytes are whole blocks in every filesystem the
-        // reader meets; a size that ends inside a block leaves the
-        // last block partial, and its entries end where the bytes end.
-        let mut offset = 0usize;
-        while offset < content.len() {
-            let take = (content.len() - offset).min(block_size);
-            dir::parse_block(
+        // reader meets: a size that ends inside a block names a partial
+        // final block, and no walk can read its records.
+        if !content.len().is_multiple_of(block_size) {
+            return Err(Ext4Error::BadDirectory);
+        }
+        let mut entries = Vec::new();
+        if inode.flags & dir::INDEX_FLAG != 0
+            && self
+                .superblock
+                .features()
+                .compat
+                .contains(FeaturesCompat::DIR_INDEX)
+        {
+            dir::list_indexed(
                 &self.superblock,
                 ino,
                 inode.generation,
-                &content[offset..offset + take],
+                &content,
                 &mut entries,
             )?;
-            offset += take;
+        } else {
+            for block in content.chunks(block_size) {
+                dir::parse_block(&self.superblock, ino, inode.generation, block, &mut entries)?;
+            }
         }
         Ok(entries)
     }
@@ -353,13 +370,13 @@ impl<'a> FileSystem<'a> {
     /// Returns the inode that `name` names inside the directory
     /// `dir`.
     ///
-    /// The scan is linear over the directory's entries in this
-    /// reader; a hashed directory tree would narrow it to one leaf
-    /// block, but the scan stays correct for every directory the
-    /// format holds. A name no entry carries fails with
-    /// [`Ext4Error::NotFound`]; a directory the listing cannot walk
-    /// fails with the error [`FileSystem::list_dir`] reports, among
-    /// them [`Ext4Error::BadDirectory`] when `dir` names no directory.
+    /// The scan is linear over the directory's collected entries: an
+    /// indexed directory narrows nothing to one leaf, because hash
+    /// computation is a writer concern this reader does not carry. A
+    /// name no entry carries fails with [`Ext4Error::NotFound`]; a
+    /// directory the listing cannot walk fails with the error
+    /// [`FileSystem::list_dir`] reports, among them
+    /// [`Ext4Error::BadDirectory`] when `dir` names no directory.
     pub fn lookup(&self, dir: Inode, name: &[u8]) -> Result<Inode, Ext4Error> {
         for entry in self.list_dir(dir)? {
             if entry.name == name {

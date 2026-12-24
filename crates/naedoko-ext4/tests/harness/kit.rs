@@ -119,6 +119,33 @@ pub fn dir_block_checksum(
     crc32c(csum, &block[..tail_at])
 }
 
+/// The checksum an htree index block stores in its `dx_tail` under
+/// metadata_csum: crc32c over the per-inode seed, the block's bytes from
+/// its start through the `count` `dx_entry` slots in use, the tail's
+/// reserved word, and four zero bytes in place of the checksum (kernel
+/// fs/ext4/namei.c, `ext4_dx_csum`; the directory documentation sums the
+/// rule up as "calculated against the FS UUID, the htree index header
+/// (dx_root or dx_node), all of the htree indices (dx_entry) that are in
+/// use, and the tail block (dx_tail) with the dt_checksum initially set
+/// to 0", <https://docs.kernel.org/filesystems/ext4/directory.html>).
+/// `count_offset` is where the block's countlimit sits, 32 in a `dx_root`
+/// and 8 in a `dx_node`; the tail is the block's last eight bytes.
+pub fn dx_block_checksum(
+    seed: u32,
+    ino: u32,
+    generation: u32,
+    block: &[u8],
+    count_offset: usize,
+    count: usize,
+) -> u32 {
+    let csum = crc32c(seed, &ino.to_le_bytes());
+    let csum = crc32c(csum, &generation.to_le_bytes());
+    let csum = crc32c(csum, &block[..count_offset + count * 8]);
+    let tail_at = block.len() - 8;
+    let csum = crc32c(csum, &block[tail_at..tail_at + 4]);
+    crc32c(csum, &[0, 0, 0, 0])
+}
+
 /// Reads a little-endian u16 at `at`.
 pub fn le_u16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes(b[at..at + 2].try_into().unwrap())
