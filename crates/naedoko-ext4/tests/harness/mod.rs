@@ -389,7 +389,13 @@ fn validate_xattrs(raw: Vec<RawXattr>) -> Result<Vec<Xattr>, String> {
     Ok(xattrs)
 }
 
+/// Validates the `[[hardlink]]` records.
+///
+/// A group needs at least two paths, and a path belongs to one group:
+/// two groups naming one path would fix its inode's `links_count`
+/// twice, to conflicting counts.
 fn validate_hardlinks(raw: Vec<RawHardlink>) -> Result<Vec<Hardlink>, String> {
+    let mut grouped = BTreeSet::new();
     let mut hardlinks = Vec::new();
     for r in raw {
         if r.paths.len() < 2 {
@@ -402,6 +408,11 @@ fn validate_hardlinks(raw: Vec<RawHardlink>) -> Result<Vec<Hardlink>, String> {
         for path in &r.paths {
             if !seen.insert(path.clone()) {
                 return Err(format!("[[hardlink]] lists the path {path:?} twice"));
+            }
+            if !grouped.insert(path.clone()) {
+                return Err(format!(
+                    "[[hardlink]] lists the path {path:?} in two groups"
+                ));
             }
         }
         hardlinks.push(Hardlink { paths: r.paths });
@@ -958,6 +969,39 @@ paths = ["a.txt", "/link-to-a.txt"]
 "#
     );
     assert!(parse_manifest(&text).unwrap_err().contains("/"));
+}
+
+#[test]
+fn manifest_rejects_hardlink_path_in_two_groups() {
+    // A path belongs to one group: two groups naming it would fix its
+    // inode's links_count twice, to conflicting counts.
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[hardlink]]
+paths = ["/a.txt", "/link-to-a.txt"]
+
+[[hardlink]]
+paths = ["/a.txt", "/second-link.txt"]
+"#
+    );
+    assert!(parse_manifest(&text).unwrap_err().contains("two groups"));
+}
+
+#[test]
+fn manifest_parses_disjoint_hardlink_groups() {
+    let text = format!(
+        "{FS_TABLE}{}",
+        r#"[[hardlink]]
+paths = ["/a.txt", "/link-to-a.txt"]
+
+[[hardlink]]
+paths = ["/b.txt", "/link-to-b.txt"]
+"#
+    );
+    let m = parse_manifest(&text).unwrap();
+    assert_eq!(m.hardlinks.len(), 2);
+    assert_eq!(m.hardlinks[0].paths, ["/a.txt", "/link-to-a.txt"]);
+    assert_eq!(m.hardlinks[1].paths, ["/b.txt", "/link-to-b.txt"]);
 }
 
 #[test]
