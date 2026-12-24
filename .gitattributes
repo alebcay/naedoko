@@ -15,3 +15,8 @@
 *.print text eol=lf
 crates/naedoko-gvariant/testdata/golden/manifest text eol=lf
 crates/naedoko-gvariant/fuzz/corpus/** -text
+
+# The ext4 scenario fixtures are byte-precise test input: the
+# committed .img bytes and the tree/ files they were built from must
+# survive checkout unchanged on every platform.
+crates/naedoko-ext4/testdata/scenarios/** -text

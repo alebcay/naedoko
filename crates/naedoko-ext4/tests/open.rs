@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod harness;
+
 use naedoko_block::InMemory;
 use naedoko_ext4::{Ext4Error, FileSystem};
 
@@ -45,4 +47,35 @@ fn open_accepts_ext4_magic() {
     data[MAGIC_OFFSET..MAGIC_OFFSET + 2].copy_from_slice(&0xEF53u16.to_le_bytes());
     let dev = InMemory::with_data(data);
     assert!(FileSystem::open(&dev).is_ok());
+}
+
+#[test]
+fn smoke_opens_and_reports_geometry() {
+    let m = harness::load_manifest("smoke");
+    let dev = InMemory::with_data(harness::load_fixture("smoke"));
+    let fs = FileSystem::open(&dev).unwrap();
+
+    assert_eq!(fs.block_size().unwrap(), u64::from(m.fs.block_size));
+    assert_eq!(
+        u64::from(fs.inode_size().unwrap()),
+        u64::from(m.fs.inode_size)
+    );
+    assert_eq!(fs.blocks_count().unwrap(), m.fs.blocks);
+    assert!(fs.inodes_count().unwrap() > 0);
+
+    // Every feature the manifest names must be set in its superblock
+    // mask; the harness's checked table carries the bit values.
+    for f in &m.fs.features {
+        let raw = match f.mask {
+            harness::Mask::Compat => fs.feature_compat().unwrap(),
+            harness::Mask::Incompat => fs.feature_incompat().unwrap(),
+            harness::Mask::RoCompat => fs.feature_ro_compat().unwrap(),
+        };
+        assert_ne!(
+            raw & f.bit,
+            0,
+            "the smoke fixture must set the {} bit",
+            f.name
+        );
+    }
 }
