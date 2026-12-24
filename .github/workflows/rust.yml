@@ -24,6 +24,11 @@ jobs:
       # The cache step follows it so the key covers the pinned version.
       run: rustup show
 
+    - name: Install toolchain components
+      # rustup show installs the pinned toolchain without components.
+      # The fmt and clippy gates below need this pair.
+      run: rustup component add rustfmt clippy
+
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
     - name: Format
