@@ -8,18 +8,19 @@ use thiserror::Error;
 /// that names it; the reader never panics and never guesses.
 #[derive(Debug, Error)]
 pub enum Ext4Error {
-    /// The device holds no ext4 filesystem: it is shorter than a
-    /// superblock, or the magic number at superblock offset 0x38 is
-    /// not 0xEF53.
+    /// The device holds no ext4 filesystem: it holds no superblock
+    /// bytes at all (its size is 1024 bytes or less), or the magic
+    /// number at superblock offset 0x38 is not 0xEF53.
     #[error("the device holds no ext4 filesystem")]
     NotExt4,
-    /// The superblock names an incompatible feature the reader does
-    /// not support.
-    #[error("the superblock names an unsupported incompatible feature")]
+    /// The superblock names a feature the reader does not support: a
+    /// bit outside the supported set in any of the three feature
+    /// masks.
+    #[error("the superblock names an unsupported feature")]
     BadFeatureSet,
     /// The superblock describes geometry no filesystem can have: a
-    /// count of zero, an arithmetic overflow, or a table that reaches
-    /// past the end of the device.
+    /// count of zero, a size or a shift out of range, an arithmetic
+    /// overflow, or a table that reaches past the end of the device.
     #[error("the superblock describes impossible geometry")]
     BadGeometry,
     /// The image ends inside a structure the on-disk metadata claims:
