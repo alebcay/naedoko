@@ -370,6 +370,49 @@ fn rejects_bad_extra_isize() {
     ));
 }
 
+#[test]
+fn rejects_size_beyond_the_extent_format() {
+    // ee_block is a 32-bit logical block number
+    // (<https://docs.kernel.org/filesystems/ext4/ifork.html>), so a
+    // file spans at most 2^32 blocks: a size past 2^32 * block_size
+    // bytes names blocks no extent can address. Inode 3 is
+    // unallocated and its record is zero apart from its checksum, a
+    // clean scratch space; the checksum is recomputed so the size rule
+    // is what fires.
+    let data = harness::load_fixture("smoke");
+    let dev = InMemory::with_data(data.clone());
+    let fs = FileSystem::open(&dev).unwrap();
+    let table = table_start(&fs);
+    assert_eq!(fs.superblock().block_size(), 4096);
+    let base = table + 2 * SMOKE_INODE_SIZE;
+
+    // The exact boundary parses: 2^32 blocks of 4096 bytes, i_size_high
+    // 4096 and i_size_lo zero.
+    let mut bounded = data.clone();
+    put(&mut bounded, base + 0x6C, &4096u32.to_le_bytes()); // i_size_high
+    let record = bounded[base..base + SMOKE_INODE_SIZE].to_vec();
+    let calc = inode_checksum(SMOKE_SEED, 3, le_u32(&record, 0x64), &record, false);
+    put(&mut bounded, base + 0x7C, &(calc as u16).to_le_bytes()); // i_checksum_lo
+    let dev = InMemory::with_data(bounded);
+    let fs = FileSystem::open(&dev).unwrap();
+    let inode = fs.read_inode(Inode(3)).unwrap();
+    assert_eq!(inode.size, 1 << 44);
+
+    // One byte past the boundary names block 2^32: BadInode.
+    let mut past = data.clone();
+    put(&mut past, base + 0x6C, &4096u32.to_le_bytes()); // i_size_high
+    put(&mut past, base + 0x04, &1u32.to_le_bytes()); // i_size_lo
+    let record = past[base..base + SMOKE_INODE_SIZE].to_vec();
+    let calc = inode_checksum(SMOKE_SEED, 3, le_u32(&record, 0x64), &record, false);
+    put(&mut past, base + 0x7C, &(calc as u16).to_le_bytes()); // i_checksum_lo
+    let dev = InMemory::with_data(past);
+    let fs = FileSystem::open(&dev).unwrap();
+    assert!(
+        matches!(fs.read_inode(Inode(3)), Err(Ext4Error::BadInode)),
+        "a size one past 2^32 blocks must fail BadInode"
+    );
+}
+
 /// A synthetic filesystem with 256-byte inode records and metadata_csum
 /// on: 1024-byte blocks, one group of 16 inodes whose table starts at
 /// block 6, no csum_seed feature (the seed derives from the zero
