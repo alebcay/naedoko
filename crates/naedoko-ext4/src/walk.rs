@@ -65,18 +65,20 @@ impl FileSystem<'_> {
     /// [`Ext4Error::Truncated`] and malformed metadata fails with the
     /// variant that names it.
     ///
-    /// Two shapes fail on their own. A directory reached a second
+    /// The walk adds its own rejections. A directory reached a second
     /// time, either through a loop or under a second name, fails with
     /// [`Ext4Error::BadDirectory`]: the format gives a directory one
     /// parent, and e2fsck's pass 3 rejects the shape
     /// ("DIRECTORY REFERENCE COUNT"), so the walk refuses it before it
-    /// can walk a cycle forever. A name or a symlink target that is
-    /// not UTF-8 fails with the variant of the structure that holds
-    /// it ([`Ext4Error::BadDirectory`] for a name,
-    /// [`Ext4Error::BadInode`] for a target), because the entry's path
-    /// is text. An inode whose `i_mode` type names a fifo, a device or
-    /// a socket fails with [`Ext4Error::BadInode`]: the tree carries
-    /// no such kind, and the corpus and the phase-3b writer emit none.
+    /// can walk a cycle forever. A name that is not UTF-8, or that no
+    /// conformant creator can store — empty, or holding `/` or a NUL,
+    /// the separator and the terminator every VFS name is built from
+    /// (kernel fs/namei.c) — fails with [`Ext4Error::BadDirectory`],
+    /// and a symlink target that is not UTF-8 fails with
+    /// [`Ext4Error::BadInode`], because the entry's path is text. An
+    /// inode whose `i_mode` type names a fifo, a device or a socket
+    /// fails with [`Ext4Error::BadInode`]: the tree carries no such
+    /// kind, and the corpus and the phase-3b writer emit none.
     pub fn extract_tree(&self) -> Result<Vec<TreeEntry>, Ext4Error> {
         let mut out = Vec::new();
         // One work item per path: an explicit stack keeps the walk
@@ -125,10 +127,14 @@ impl FileSystem<'_> {
     /// Pushes the children of the directory `ino` at `path` onto the
     /// walk's stack, dot and dotdot excepted.
     ///
-    /// A child's name becomes one path component of its entry's path,
-    /// so a name that is not UTF-8 fails with
-    /// [`Ext4Error::BadDirectory`]. The errors of
-    /// [`FileSystem::list_dir`] pass through.
+    /// A child's name becomes one path component of its entry's path.
+    /// A name that is not UTF-8 fails with [`Ext4Error::BadDirectory`],
+    /// and so does a name no conformant creator can store: the VFS
+    /// builds every name from a NUL-terminated byte string and splits
+    /// paths at `/` before any name reaches a directory
+    /// (kernel fs/namei.c), so an empty name, or one that holds `/` or
+    /// a NUL, is a corrupt record, not a path the walk could build.
+    /// The errors of [`FileSystem::list_dir`] pass through.
     fn push_children(
         &self,
         ino: Inode,
@@ -138,6 +144,9 @@ impl FileSystem<'_> {
         for child in self.list_dir(ino)? {
             if child.name == b"." || child.name == b".." {
                 continue;
+            }
+            if child.name.is_empty() || child.name.contains(&b'/') || child.name.contains(&0) {
+                return Err(Ext4Error::BadDirectory);
             }
             let name = String::from_utf8(child.name).map_err(|_| Ext4Error::BadDirectory)?;
             // The root is the only path that ends in a separator, so
