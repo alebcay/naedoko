@@ -1,0 +1,50 @@
+name: Rust fuzz
+
+on:
+  schedule:
+    - cron: "30 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz the gvariant decoder
+    runs-on: ubuntu-latest
+    env:
+      # cargo-fuzz builds the fuzz crate with --manifest-path from the
+      # package root, so rustup resolves the workspace's stable pin in
+      # the root rust-toolchain.toml and the -Zsanitizer build fails on
+      # it. This override forces nightly, which fuzz/rust-toolchain.toml
+      # pins for builds run from inside the fuzz directory.
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install the nightly toolchain
+        run: rustup toolchain install nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Fuzz parse_type
+        working-directory: crates/naedoko-gvariant
+        run: cargo fuzz run parse_type -- -max_total_time=300
+
+      - name: Fuzz decode
+        working-directory: crates/naedoko-gvariant
+        run: cargo fuzz run decode -- -max_total_time=300
+
+      - name: Upload the crash artifacts
+        # Always upload, so a crash that fails the job above still
+        # leaves its reproducer attached to the run. The directory
+        # stays empty when the targets run clean.
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-artifacts
+          path: crates/naedoko-gvariant/fuzz/artifacts
+          if-no-files-found: warn

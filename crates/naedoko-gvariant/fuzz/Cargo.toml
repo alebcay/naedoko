@@ -1,0 +1,34 @@
+[package]
+name = "naedoko-gvariant-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.naedoko-gvariant]
+path = ".."
+
+# The fuzz crate is its own workspace: it must not join the main
+# workspace, whose members glob reaches crates/* only. This is also
+# the standard cargo-fuzz layout, and it keeps the workspace lints
+# and the workspace's stable toolchain pin away from the fuzz build.
+[workspace]
+
+[[bin]]
+name = "parse_type"
+path = "fuzz_targets/parse_type.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
