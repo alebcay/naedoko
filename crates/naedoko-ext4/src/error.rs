@@ -1,0 +1,52 @@
+//! The error taxonomy of the ext4 reader: [`Ext4Error`].
+
+use thiserror::Error;
+
+/// An error from reading an ext4 filesystem.
+///
+/// Every malformed structure the reader meets fails with the variant
+/// that names it; the reader never panics and never guesses.
+#[derive(Debug, Error)]
+pub enum Ext4Error {
+    /// The device holds no ext4 filesystem: it is shorter than a
+    /// superblock, or the magic number at superblock offset 0x38 is
+    /// not 0xEF53.
+    #[error("the device holds no ext4 filesystem")]
+    NotExt4,
+    /// The superblock names an incompatible feature the reader does
+    /// not support.
+    #[error("the superblock names an unsupported incompatible feature")]
+    BadFeatureSet,
+    /// The superblock describes geometry no filesystem can have: a
+    /// count of zero, an arithmetic overflow, or a table that reaches
+    /// past the end of the device.
+    #[error("the superblock describes impossible geometry")]
+    BadGeometry,
+    /// The image ends inside a structure the on-disk metadata claims:
+    /// a superblock, a group descriptor, an inode, an extent node or
+    /// a directory block is cut short.
+    #[error("the image ends inside a structure the metadata claims")]
+    Truncated,
+    /// A metadata checksum does not match the bytes it covers.
+    #[error("a metadata checksum does not match")]
+    ChecksumMismatch,
+    /// An inode is malformed: a size or flag combination the format
+    /// does not allow.
+    #[error("the inode is malformed")]
+    BadInode,
+    /// An extent tree is malformed: a depth beyond the format's five
+    /// levels, an extent of zero length, or an index that loops.
+    #[error("the extent tree is malformed")]
+    BadExtent,
+    /// A directory is malformed: a record shorter than the 8-byte
+    /// entry minimum, a record reaching past the end of its block, or
+    /// an entry that names an inode the filesystem does not have.
+    #[error("the directory is malformed")]
+    BadDirectory,
+    /// An extended attribute area is malformed.
+    #[error("the extended attribute area is malformed")]
+    BadXattr,
+    /// The device read failed.
+    #[error("the device read failed: {0}")]
+    Io(#[from] std::io::Error),
+}
