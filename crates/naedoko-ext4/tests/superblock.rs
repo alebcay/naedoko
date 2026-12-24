@@ -103,7 +103,7 @@ fn parses_smoke_geometry() {
     assert_eq!(sb.desc_size(), 64);
     // metadata_csum_seed stores the seed in the superblock: the value
     // read from the committed fixture.
-    assert_eq!(sb.checksum_seed(), Some(0xD0EDEE62));
+    assert_eq!(sb.checksum_seed(), 0xD0EDEE62);
     // mke2fs sizes a flex group at 2^4 = 16 block groups.
     assert_eq!(sb.log_groups_per_flex(), 4);
 }
@@ -217,7 +217,9 @@ fn offsets_match_kernel_docs() {
     assert_eq!(f.incompat.bits(), 0x2242);
 
     // s_feature_ro_compat at 0x64: METADATA_CSUM is 0x400 and VERITY
-    // is 0x8000, both read-only compatible.
+    // is 0x8000, both read-only compatible. Under metadata_csum the
+    // checksum algorithm must be crc32c: s_checksum_type at 0x175
+    // holds 1, the value mke2fs writes.
     let mut b = synthetic();
     let ro = FeaturesRoCompat::SPARSE_SUPER
         .union(FeaturesRoCompat::LARGE_FILE)
@@ -227,6 +229,7 @@ fn offsets_match_kernel_docs() {
         .union(FeaturesRoCompat::METADATA_CSUM)
         .union(FeaturesRoCompat::VERITY);
     b[0x64..0x68].copy_from_slice(&ro.bits().to_le_bytes());
+    b[0x175] = 1;
     let f = Superblock::parse(&b).unwrap().features();
     assert!(f.ro_compat.contains(FeaturesRoCompat::METADATA_CSUM));
     assert!(f.ro_compat.contains(FeaturesRoCompat::VERITY));
@@ -251,18 +254,28 @@ fn offsets_match_kernel_docs() {
     b[0x174] = 0x05;
     assert_eq!(Superblock::parse(&b).unwrap().log_groups_per_flex(), 0x05);
 
-    // s_checksum_seed at 0x270: a nonzero field is the stored seed; a
-    // zero field carries none.
+    // s_checksum_seed at 0x270: under the csum_seed feature the stored
+    // value is the seed; without it the kernel derives the seed as
+    // crc32c(~0, s_uuid) (kernel fs/ext4/super.c precomputes
+    // s_csum_seed that way, and the kernel-docs superblock page says
+    // of the field: "This value is crc32c(~0, $orig_fs_uuid)").
     let mut b = synthetic();
+    b[0x60..0x64].copy_from_slice(&FeaturesIncompat::CSUM_SEED.bits().to_le_bytes());
     b[0x270..0x274].copy_from_slice(&0xFEEDFACEu32.to_le_bytes());
-    assert_eq!(
-        Superblock::parse(&b).unwrap().checksum_seed(),
-        Some(0xFEEDFACE)
-    );
-    assert_eq!(
-        Superblock::parse(&synthetic()).unwrap().checksum_seed(),
-        None
-    );
+    assert_eq!(Superblock::parse(&b).unwrap().checksum_seed(), 0xFEEDFACE);
+
+    // Without the feature the field is ignored and the seed comes from
+    // the UUID. The smoke fixture's UUID derives 0xD0EDEE62 — the value
+    // mke2fs stored in its superblock — so the derivation is pinned
+    // against e2fsprogs' own crc32c.
+    let mut b = synthetic();
+    let uuid: [u8; 16] = [
+        0x0d, 0x5b, 0x1c, 0x82, 0x9f, 0x4a, 0x4c, 0x1e, 0x8a, 0x7b, 0x2f, 0x3d, 0x5e, 0x6f, 0x70,
+        0x81,
+    ];
+    b[0x68..0x78].copy_from_slice(&uuid);
+    b[0x270..0x274].copy_from_slice(&0xFEEDFACEu32.to_le_bytes());
+    assert_eq!(Superblock::parse(&b).unwrap().checksum_seed(), 0xD0EDEE62);
 
     // The smoke fixture: the raw bytes at every documented offset agree
     // with what the parser read from them.
@@ -288,7 +301,7 @@ fn offsets_match_kernel_docs() {
         assert_eq!(*word, le_u32(raw, 0xEC + i * 4));
     }
     assert_eq!(raw[0x174], sb.log_groups_per_flex());
-    assert_eq!(le_u32(raw, 0x270), sb.checksum_seed().unwrap());
+    assert_eq!(le_u32(raw, 0x270), sb.checksum_seed());
 }
 
 #[test]
@@ -461,4 +474,30 @@ fn rejects_short_desc_size_with_64bit() {
         FileSystem::open(&dev),
         Err(Ext4Error::BadGeometry)
     ));
+}
+
+#[test]
+fn rejects_non_crc32c_checksum_type() {
+    // s_checksum_type at 0x175: "The only valid value is 1 (crc32c)"
+    // (<https://docs.kernel.org/filesystems/ext4/super.html>). The
+    // smoke fixture stores 1, and anything else under metadata_csum
+    // names a checksum algorithm the reader cannot interpret.
+    let dev = fixture_with(0x175, &[1u8]);
+    assert!(FileSystem::open(&dev).is_ok());
+    for value in [0u8, 2, 255] {
+        let dev = fixture_with(0x175, &[value]);
+        assert!(
+            matches!(FileSystem::open(&dev), Err(Ext4Error::BadFeatureSet)),
+            "s_checksum_type {value} must fail open"
+        );
+    }
+
+    // Without metadata_csum the field names nothing and the kernel
+    // ignores it.
+    let mut data = harness::load_fixture("smoke");
+    let at = 1024 + 0x64;
+    let ro = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    data[at..at + 4].copy_from_slice(&(ro & !FeaturesRoCompat::METADATA_CSUM.bits()).to_le_bytes());
+    let dev = InMemory::with_data(data);
+    assert!(FileSystem::open(&dev).is_ok());
 }

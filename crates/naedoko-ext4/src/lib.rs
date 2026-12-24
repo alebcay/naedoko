@@ -11,11 +11,14 @@
 //! [`FeaturesCompat`], [`FeaturesIncompat`] and [`FeaturesRoCompat`],
 //! and those three consts form the single change point.
 
+mod csum;
 mod error;
+mod group;
 mod superblock;
 mod ty;
 
 pub use error::Ext4Error;
+pub use group::GroupDesc;
 pub use superblock::{Features, FeaturesCompat, FeaturesIncompat, FeaturesRoCompat, Superblock};
 pub use ty::{Block, Group, Inode};
 
@@ -43,12 +46,6 @@ const MAGIC_SIZE: usize = 2;
 /// The filesystem borrows the device it reads, and every structure it
 /// parses comes from that device.
 pub struct FileSystem<'a> {
-    // The device stays borrowed here for the structure readers that
-    // follow the superblock: group descriptors, inodes, extents and
-    // directories all read through it. No reader exists yet, so the
-    // field is dead code; the expectation below fails the build once a
-    // reader uses it, until the attribute is dropped.
-    #[expect(dead_code)]
     device: &'a dyn BlockDevice,
     superblock: Superblock,
 }
@@ -95,5 +92,58 @@ impl<'a> FileSystem<'a> {
     /// Returns the parsed superblock.
     pub fn superblock(&self) -> &Superblock {
         &self.superblock
+    }
+
+    /// Returns the number of block groups: the data blocks, from the
+    /// first data block to the end of the filesystem, divided into
+    /// groups of `s_blocks_per_group` blocks, rounded up.
+    pub fn group_count(&self) -> u32 {
+        self.superblock.group_count()
+    }
+
+    /// Reads and verifies the descriptor of `group`.
+    ///
+    /// The descriptors form "a single table that follows the
+    /// superblock in the first block group"
+    /// (<https://docs.kernel.org/filesystems/ext4/blockgroup.html>):
+    /// the block after the block that holds the superblock's first
+    /// byte, block 2 on 1024-byte blocks and block 1 on every larger
+    /// size. Without `meta_bg` — which the reader refuses at open —
+    /// that primary table covers every group, one descriptor of
+    /// `desc_size` bytes per group.
+    ///
+    /// A group number at or past [`FileSystem::group_count`] fails
+    /// with [`Ext4Error::BadGeometry`], as does a descriptor whose
+    /// bitmaps or inode table reach past the end of the filesystem. A
+    /// device that ends inside the descriptor fails with
+    /// [`Ext4Error::Truncated`], and under `metadata_csum` a checksum
+    /// that does not match the descriptor's bytes fails with
+    /// [`Ext4Error::ChecksumMismatch`]. A device read failure fails
+    /// with [`Ext4Error::Io`].
+    pub fn group_descriptor(&self, group: Group) -> Result<GroupDesc, Ext4Error> {
+        let sb = &self.superblock;
+        if group.0 >= sb.group_count() {
+            return Err(Ext4Error::BadGeometry);
+        }
+        // The superblock starts at byte 1024; the table is the next
+        // block: floor(SUPERBLOCK_OFFSET / block_size) + 1.
+        let gdt_block = SUPERBLOCK_OFFSET / sb.block_size() + 1;
+        let desc_size = u64::from(sb.desc_size());
+        let start = gdt_block
+            .checked_mul(sb.block_size())
+            .ok_or(Ext4Error::BadGeometry)?;
+        let offset = group
+            .offset_in(start, desc_size)
+            .ok_or(Ext4Error::BadGeometry)?;
+        let end = offset
+            .checked_add(desc_size)
+            .ok_or(Ext4Error::BadGeometry)?;
+        if end > self.device.size() {
+            return Err(Ext4Error::Truncated);
+        }
+        let mut bytes = [0u8; superblock::MAX_DESC_SIZE as usize];
+        self.device
+            .read_at(offset, &mut bytes[..desc_size as usize])?;
+        GroupDesc::parse(sb, group, &bytes[..desc_size as usize])
     }
 }
