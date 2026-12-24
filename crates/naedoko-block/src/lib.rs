@@ -2,9 +2,10 @@
 //!
 //! Every format crate reads and writes a disk image through a
 //! [`BlockDevice`]. [`InMemory`] stores the image in a `Vec<u8>` and
-//! backs the tests.
+//! backs the tests. [`SparseFile`] stores the image in a host file
+//! and backs the produced disk images.
 
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 /// A random-access block device.
 ///
@@ -80,6 +81,66 @@ impl BlockDevice for InMemory {
             self.data.resize(end as usize, 0);
         }
         self.data[offset as usize..end as usize].copy_from_slice(buf);
+        Ok(())
+    }
+}
+
+/// A [`BlockDevice`] that a sparse host file backs.
+///
+/// Unwritten ranges of the file are holes: they read as zero bytes
+/// and consume no disk space. A write past the end grows the file.
+pub struct SparseFile {
+    file: std::fs::File,
+    size: u64,
+}
+
+impl SparseFile {
+    /// Creates (or truncates) the file at `path` with the given size.
+    pub fn create(path: &std::path::Path, size: u64) -> io::Result<SparseFile> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        file.set_len(size)?;
+        Ok(SparseFile { file, size })
+    }
+}
+
+impl BlockDevice for SparseFile {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let end = range_end(offset, buf.len())?;
+        if end > self.size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("read of bytes {offset}..{end} lies past the end of the device"),
+            ));
+        }
+        // The file offset lives in the kernel, and std implements
+        // Read and Seek for &File, so reading needs no exclusive borrow.
+        let mut file = &self.file;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let end = range_end(offset, buf.len())?;
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(buf)?;
+        if end > self.size {
+            self.size = end;
+        }
         Ok(())
     }
 }
