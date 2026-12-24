@@ -49,7 +49,7 @@ pub enum TypeError {
 /// A `Type` owns its type string and answers layout questions about
 /// it. [`Type::parse`](Type::parse) builds it from a complete type
 /// string such as `"(a{sv}aya(say)sstayay)"`.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Type {
     raw: Box<str>,
     kind: Kind,
@@ -60,6 +60,23 @@ pub struct Type {
 }
 
 impl Type {
+    /// Parses a complete type string as [`Type::parse`] does, with
+    /// `depth` nesting levels counted above it.
+    ///
+    /// A variant's type string parses inside a value that is already
+    /// nested; passing that value's depth keeps the parser's own
+    /// depth cap honest.
+    pub(crate) fn parse_at_depth(s: &str, depth: usize) -> Result<Type, TypeError> {
+        if s.is_empty() {
+            return Err(TypeError::Empty);
+        }
+        let (ty, end) = parse_at(s, 0, depth)?;
+        if end != s.len() {
+            return Err(TypeError::Trailing);
+        }
+        Ok(ty)
+    }
+
     /// Parses a complete GVariant type string.
     ///
     /// The string must hold exactly one type. An empty string, a type
@@ -67,14 +84,7 @@ impl Type {
     /// character, an invalid dictionary key and nesting deeper than
     /// [`MAX_DEPTH`](crate::MAX_DEPTH) are all errors.
     pub fn parse(s: &str) -> Result<Type, TypeError> {
-        if s.is_empty() {
-            return Err(TypeError::Empty);
-        }
-        let (ty, end) = parse_at(s, 0, 0)?;
-        if end != s.len() {
-            return Err(TypeError::Trailing);
-        }
-        Ok(ty)
+        Type::parse_at_depth(s, 0)
     }
 
     /// Returns the type string this type was parsed from.
@@ -261,23 +271,38 @@ fn char_at(s: &str, pos: usize) -> Option<char> {
 /// Rounds `n` up to the next multiple of `a`, a power of two.
 ///
 /// Returns `None` when the rounded value does not fit in a `u64`.
-fn align_up(n: u64, a: u64) -> Option<u64> {
+pub(crate) fn align_up(n: u64, a: u64) -> Option<u64> {
     n.checked_add(a - 1).map(|v| v & !(a - 1))
+}
+
+/// Returns the byte offset and size of every member of a tuple whose
+/// members all have a fixed size, with the tuple's total size, or
+/// `None` when any member is variable-size.
+///
+/// The empty tuple has no members and a total size of one byte, the
+/// size GLib gives it so that arrays of empty tuples stay
+/// well-defined.
+pub(crate) fn fixed_member_layout(
+    members: &[Type],
+    alignment: u64,
+) -> Option<(Vec<(u64, u64)>, u64)> {
+    if members.is_empty() {
+        return Some((Vec::new(), 1));
+    }
+    let mut layout = Vec::with_capacity(members.len());
+    let mut offset = 0;
+    for member in members {
+        let size = member.fixed_size?;
+        offset = align_up(offset, member.alignment)?;
+        layout.push((offset, size));
+        offset = offset.checked_add(size)?;
+    }
+    let total = align_up(offset, alignment)?;
+    Some((layout, total))
 }
 
 /// Returns the size of a tuple whose members all have a fixed size,
 /// or `None` when any member is variable-size.
 fn tuple_size(members: &[Type], alignment: u64) -> Option<u64> {
-    if members.is_empty() {
-        // GLib sizes the empty tuple at one byte, not zero, so that
-        // arrays of empty tuples stay well-defined.
-        return Some(1);
-    }
-    let mut offset = 0;
-    for member in members {
-        let size = member.fixed_size?;
-        offset = align_up(offset, member.alignment)?;
-        offset = offset.checked_add(size)?;
-    }
-    align_up(offset, alignment)
+    fixed_member_layout(members, alignment).map(|(_, total)| total)
 }

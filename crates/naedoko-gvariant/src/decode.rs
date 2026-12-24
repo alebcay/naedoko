@@ -1,7 +1,7 @@
 //! The GVariant decoder: `DecodeError` and `decode`.
 
 use crate::MAX_DEPTH;
-use crate::ty::{Kind, Type};
+use crate::ty::{Kind, Type, TypeError, align_up};
 use crate::value::Value;
 use thiserror::Error;
 
@@ -15,39 +15,55 @@ pub enum DecodeError {
     #[error("the buffer holds more bytes than the fixed-size type needs")]
     SizeMismatch,
     /// A string, object path or signature ends without a NUL byte.
-    #[error("the string ends without a NUL byte")]
+    #[error("the string, object path or signature ends without a NUL byte")]
     MissingNul,
     /// A string, object path or signature holds invalid UTF-8.
-    #[error("the string holds invalid UTF-8")]
+    #[error("the string, object path or signature holds invalid UTF-8")]
     InvalidUtf8,
     /// The value nests deeper than [`MAX_DEPTH`](crate::MAX_DEPTH) levels.
     #[error("the value nests deeper than {} levels", MAX_DEPTH)]
     TooDeep,
+    /// A maybe value holds neither Nothing nor a whole Just: the bytes
+    /// are not 0, a fixed-size element's exact size, or a
+    /// variable-size element's bytes plus one NUL.
+    #[error("the maybe value holds an invalid number of bytes")]
+    InvalidMaybe,
+    /// The bytes do not frame a value of the type: an offset points
+    /// outside the buffer, an offset table is not a normal table, or
+    /// a variant carries no type string after a NUL.
+    #[error("the bytes do not frame a value of the type")]
+    BadFraming,
 }
 
 /// Decodes one GVariant value of type `ty` from `bytes`.
 ///
-/// The returned [`Value`] borrows its strings from `bytes`. All reads
-/// are bytewise, so `bytes` can start at any offset: OSTree packs its
-/// objects unaligned.
+/// The returned [`Value`] borrows its strings and byte arrays from
+/// `bytes`. All reads are bytewise, so `bytes` can start at any
+/// offset: OSTree packs its objects unaligned.
 ///
-/// This version decodes the basic kinds and tuples whose members all
-/// have a fixed size. Maybe, array, dict entry and variant values,
-/// and tuples with variable-size members, need framing rules this
-/// decoder does not read; every buffer of those kinds fails with
-/// [`DecodeError::Truncated`].
+/// A value nested deeper than [`MAX_DEPTH`](crate::MAX_DEPTH) fails
+/// with [`DecodeError::TooDeep`] before the recursion can exhaust
+/// the stack. The outermost value decodes at depth 0 and every
+/// nested value one level deeper, the counting the Go decoder uses.
 ///
-/// Two corners are tighter than the Go decoder in
-/// `internal/ostree/gvariant.go` that this code mirrors: a string,
-/// object path or signature must end in a NUL byte and hold valid
-/// UTF-8, and the byte count of a fixed-size value must match its
-/// type exactly.
+/// The decoder is tighter than the Go decoder in
+/// `internal/ostree/gvariant.go` that this code mirrors:
 ///
-/// A chain of nested values deeper than
-/// [`MAX_DEPTH`](crate::MAX_DEPTH) fails with [`DecodeError::TooDeep`]
-/// before the recursion can exhaust the stack. The outermost value
-/// decodes at depth 0 and every nested value one level deeper, the
-/// counting the Go decoder uses.
+/// - a string, object path or signature must end in a NUL byte and
+///   hold valid UTF-8;
+/// - a fixed-size value must hold exactly its type's size;
+/// - framing the Go decoder tolerates by returning an empty value
+///   fails with [`DecodeError::BadFraming`] instead: a partial
+///   fixed-array remainder, an offset that points past the buffer, a
+///   table that is not a normal table, and a variant with no NUL
+///   before its type string.
+///
+/// Input in the normal form, everything GLib serializes, decodes
+/// correctly. The one divergence on normal-form input is a Go bug,
+/// not a choice here: an array of variable-size elements may hold
+/// zero-length elements, such as an empty `ay` or a Nothing `m`,
+/// and the Go decoder replaces each with a bogus empty array
+/// instead of decoding it.
 pub fn decode<'a>(ty: &Type, bytes: &'a [u8]) -> Result<Value<'a>, DecodeError> {
     decode_at(ty, bytes, 0)
 }
@@ -60,12 +76,11 @@ fn decode_at<'a>(ty: &Type, bytes: &'a [u8], depth: usize) -> Result<Value<'a>, 
     }
     match ty.kind() {
         Kind::Basic => decode_basic(ty, bytes),
-        Kind::Tuple => decode_tuple(ty, bytes, depth),
-        // Maybe, array, dict entry and variant values need framing
-        // rules this decoder does not read, so no buffer can satisfy
-        // them. Failing keeps the result honest: the caller gets an
-        // error instead of a guessed value.
-        Kind::Maybe | Kind::Array | Kind::DictEntry | Kind::Variant => Err(DecodeError::Truncated),
+        Kind::Tuple => decode_tuple_members(ty, bytes, depth).map(Value::Tuple),
+        Kind::DictEntry => decode_dict_entry(ty, bytes, depth),
+        Kind::Array => decode_array(ty, bytes, depth),
+        Kind::Maybe => decode_maybe(ty, bytes, depth),
+        Kind::Variant => decode_variant(bytes, depth),
     }
 }
 
@@ -92,42 +107,383 @@ fn decode_basic<'a>(ty: &Type, bytes: &'a [u8]) -> Result<Value<'a>, DecodeError
         "o" => decode_string(bytes).map(Value::ObjectPath),
         "g" => decode_string(bytes).map(Value::Signature),
         // The parser builds every basic type from the characters
-        // matched above, so no value reaches this arm. The error keeps
-        // decode free of panics over every `Type` the parser emits.
-        _ => Err(DecodeError::Truncated),
+        // matched above, so no value reaches this arm. No bytes frame
+        // a value of a type the parser never builds.
+        _ => Err(DecodeError::BadFraming),
     }
 }
 
-/// Decodes a tuple.
+/// Decodes the members of a tuple or dictionary entry and returns
+/// them in order.
 ///
 /// A tuple whose members all have a fixed size lays them out in
-/// order, each at the next multiple of its alignment; the padding
-/// between members and at the tail stays unread. A tuple with
-/// variable-size members reads its member bounds from a tail offset
-/// table, a framing rule this decoder does not read.
-fn decode_tuple<'a>(ty: &Type, bytes: &'a [u8], depth: usize) -> Result<Value<'a>, DecodeError> {
-    let Some(size) = ty.fixed_size() else {
-        return Err(DecodeError::Truncated);
-    };
-    check_exact_size(bytes, size)?;
+/// order, each at the next multiple of its alignment, and the buffer
+/// must hold exactly the tuple's size. Every other tuple reads its
+/// member bounds from a tail offset table.
+fn decode_tuple_members<'a>(
+    ty: &Type,
+    bytes: &'a [u8],
+    depth: usize,
+) -> Result<Vec<Value<'a>>, DecodeError> {
     let members = ty.members();
-    let mut items = Vec::with_capacity(members.len());
-    let mut offset: u64 = 0;
-    for member in members {
-        let align = member.alignment();
-        let member_size = match member.fixed_size() {
-            Some(s) => s,
-            // A tuple reports a fixed size only when every member is
-            // fixed-size, so this arm cannot run.
-            None => return Err(DecodeError::Truncated),
-        };
-        offset = (offset + align - 1) & !(align - 1);
-        let start = offset as usize;
-        let end = (offset + member_size) as usize;
-        items.push(decode_at(member, &bytes[start..end], depth + 1)?);
-        offset += member_size;
+    if let Some((layout, total)) = crate::ty::fixed_member_layout(members, ty.alignment()) {
+        check_exact_size(bytes, total)?;
+        let mut items = Vec::with_capacity(members.len());
+        for ((offset, size), member) in layout.iter().zip(members) {
+            let start = *offset as usize;
+            let end = start
+                .checked_add(*size as usize)
+                .ok_or(DecodeError::BadFraming)?;
+            // The layout ends at the tuple's total size, which the
+            // exact-size check just matched to the buffer.
+            let Some(member_bytes) = bytes.get(start..end) else {
+                return Err(DecodeError::BadFraming);
+            };
+            items.push(decode_at(member, member_bytes, depth + 1)?);
+        }
+        return Ok(items);
     }
-    Ok(Value::Tuple(items))
+    decode_table_tuple(ty, bytes, depth)
+}
+
+/// Decodes a tuple or dictionary entry with at least one
+/// variable-size member.
+///
+/// The tail holds one offset slot for every variable-size member
+/// except the last, in reverse order: the slot for the k-th
+/// variable member's end sits before the slot for the (k-1)-th, and
+/// the last variable member ends where the table begins. The
+/// `(a, b, c)` constants of each member fold its alignment and the
+/// fixed members before it into the slot arithmetic, the walk in
+/// `tuple_generate_table` of GLib's `gvarianttypeinfo.c`: the member
+/// starts at `(slot + a) & b | c`.
+fn decode_table_tuple<'a>(
+    ty: &Type,
+    bytes: &'a [u8],
+    depth: usize,
+) -> Result<Vec<Value<'a>>, DecodeError> {
+    let members = ty.members();
+    let size = bytes.len();
+    let os = offset_size(size);
+    let infos = member_infos(members);
+
+    // One tail slot for every variable-size member that is not the
+    // last member.
+    let nslots = members
+        .iter()
+        .take(members.len().saturating_sub(1))
+        .filter(|m| m.fixed_size().is_none())
+        .count();
+    // The table cannot claim more slots than the buffer holds.
+    let head_end = slot_pos(size, os, nslots)?;
+
+    let mut items = Vec::with_capacity(members.len());
+    for (idx, (member, info)) in members.iter().zip(&infos).enumerate() {
+        // The member's start comes from the tail slot that holds the
+        // end of the variable member before it.
+        let mut start: u64 = 0;
+        if info.nvar > 0 {
+            start = read_offset(bytes, slot_pos(size, os, info.nvar)?, os)?;
+        }
+        start = start.wrapping_add(info.a) & info.b | info.c;
+
+        let is_last = idx + 1 == members.len();
+        let end: u64 = if is_last {
+            // The last member ends where the table begins.
+            head_end as u64
+        } else if let Some(fixed) = member.fixed_size() {
+            start.wrapping_add(fixed)
+        } else {
+            read_offset(bytes, slot_pos(size, os, info.nvar + 1)?, os)?
+        };
+
+        // An empty member (end == start) is valid: an empty string or
+        // array still frames.
+        if end < start || end > head_end as u64 {
+            return Err(DecodeError::BadFraming);
+        }
+        let Some(member_bytes) = bytes.get(start as usize..end as usize) else {
+            return Err(DecodeError::BadFraming);
+        };
+        items.push(decode_at(member, member_bytes, depth + 1)?);
+    }
+    Ok(items)
+}
+
+/// Decodes a dictionary entry: the key and the value framed like the
+/// two-member tuple it is.
+fn decode_dict_entry<'a>(
+    ty: &Type,
+    bytes: &'a [u8],
+    depth: usize,
+) -> Result<Value<'a>, DecodeError> {
+    let mut items = decode_tuple_members(ty, bytes, depth)?.into_iter();
+    // The parser builds every dictionary entry with exactly two
+    // members, so the tuple machinery returns the key and then the
+    // value.
+    match (items.next(), items.next()) {
+        (Some(key), Some(value)) => Ok(Value::DictEntry(Box::new(key), Box::new(value))),
+        _ => Err(DecodeError::BadFraming),
+    }
+}
+
+/// Decodes an array value.
+///
+/// Fixed-size elements sit back to back, a whole number of them.
+/// Variable-size elements sit in order with their end offsets in a
+/// table at the tail, in forward order, so the last table entry
+/// holds the size of the element region.
+fn decode_array<'a>(ty: &Type, bytes: &'a [u8], depth: usize) -> Result<Value<'a>, DecodeError> {
+    // The parser always pairs an array type with its element type.
+    let elem = ty.element().ok_or(DecodeError::BadFraming)?;
+
+    // 'ay' borrows the input instead of decoding a Vec of Byte.
+    if elem.as_str() == "y" {
+        return Ok(Value::Bytes(bytes));
+    }
+
+    if let Some(elem_size) = elem.fixed_size() {
+        let len = bytes.len() as u64;
+        // A partial element at the end is framing the Go decoder
+        // tolerates as an empty array; this decoder rejects it.
+        if !len.is_multiple_of(elem_size) {
+            return Err(DecodeError::BadFraming);
+        }
+        let n = (len / elem_size) as usize;
+        let mut items = Vec::with_capacity(n);
+        let mut offset: u64 = 0;
+        for _ in 0..n {
+            let start = offset as usize;
+            let end = (offset + elem_size) as usize;
+            let Some(element_bytes) = bytes.get(start..end) else {
+                return Err(DecodeError::BadFraming);
+            };
+            items.push(decode_at(elem, element_bytes, depth + 1)?);
+            offset += elem_size;
+        }
+        return Ok(Value::Array {
+            element: elem.clone(),
+            items,
+        });
+    }
+
+    // Variable-size elements.
+    if bytes.is_empty() {
+        return Ok(Value::Array {
+            element: elem.clone(),
+            items: Vec::new(),
+        });
+    }
+    let size = bytes.len();
+    let os = offset_size(size);
+    // The last table entry is also the size of the element region,
+    // which is where the table starts.
+    let last_end = read_offset(bytes, size - os, os)?;
+    if last_end > size as u64 {
+        // The Go decoder returns an empty array here; this decoder
+        // rejects the offset.
+        return Err(DecodeError::BadFraming);
+    }
+    let last_end = last_end as usize;
+    let table_size = size - last_end;
+    if !table_size.is_multiple_of(os) {
+        // The table does not hold a whole number of offsets.
+        return Err(DecodeError::BadFraming);
+    }
+    let n_offsets = table_size / os;
+    let align = elem.alignment();
+    let mut items = Vec::with_capacity(n_offsets);
+    let mut start: u64 = 0;
+    for i in 0..n_offsets {
+        let pos = last_end
+            .checked_add(i * os)
+            .ok_or(DecodeError::BadFraming)?;
+        let end = read_offset(bytes, pos, os)?;
+        // Each element runs from the aligned start to its end offset,
+        // and every end stays inside the element region. A
+        // zero-length element (end == start) is normal form: an empty
+        // 'ay' or a Nothing 'm' serializes to no bytes.
+        if end < start || end > last_end as u64 {
+            return Err(DecodeError::BadFraming);
+        }
+        let Some(element_bytes) = bytes.get(start as usize..end as usize) else {
+            return Err(DecodeError::BadFraming);
+        };
+        items.push(decode_at(elem, element_bytes, depth + 1)?);
+        start = align_up(end, align).ok_or(DecodeError::BadFraming)?;
+    }
+    Ok(Value::Array {
+        element: elem.clone(),
+        items,
+    })
+}
+
+/// Decodes a maybe value.
+///
+/// Nothing is 0 bytes. Just is the element's exact bytes when the
+/// element has a fixed size, or the element's bytes plus one NUL
+/// when it varies.
+fn decode_maybe<'a>(ty: &Type, bytes: &'a [u8], depth: usize) -> Result<Value<'a>, DecodeError> {
+    // The parser always pairs a maybe type with its element type.
+    let elem = ty.element().ok_or(DecodeError::BadFraming)?;
+    if bytes.is_empty() {
+        return Ok(Value::Maybe(None));
+    }
+    if let Some(elem_size) = elem.fixed_size() {
+        if bytes.len() as u64 != elem_size {
+            return Err(DecodeError::InvalidMaybe);
+        }
+        let child = decode_at(elem, bytes, depth + 1)?;
+        return Ok(Value::Maybe(Some(Box::new(child))));
+    }
+    // A Just of a variable-size element ends with one NUL after the
+    // child bytes.
+    let last = bytes[bytes.len() - 1];
+    if last != 0 {
+        return Err(DecodeError::InvalidMaybe);
+    }
+    let child = decode_at(elem, &bytes[..bytes.len() - 1], depth + 1)?;
+    Ok(Value::Maybe(Some(Box::new(child))))
+}
+
+/// Decodes a variant value: the child bytes, one NUL, then the
+/// child's type string.
+fn decode_variant<'a>(bytes: &'a [u8], depth: usize) -> Result<Value<'a>, DecodeError> {
+    // The type string holds no NUL, so the last NUL is always the
+    // separator and the type string is the suffix after it.
+    let Some(sep) = bytes.iter().rposition(|&b| b == 0) else {
+        // No NUL: the bytes carry no type string. The Go decoder
+        // returns an empty tuple here; this decoder rejects.
+        return Err(DecodeError::BadFraming);
+    };
+    let type_string = str::from_utf8(&bytes[sep + 1..]).map_err(|_| DecodeError::BadFraming)?;
+    let child_bytes = &bytes[..sep];
+    let child_ty = Type::parse_at_depth(type_string, depth + 1).map_err(|e| match e {
+        TypeError::TooDeep => DecodeError::TooDeep,
+        _ => DecodeError::BadFraming,
+    })?;
+    let child = decode_at(&child_ty, child_bytes, depth + 1)?;
+    Ok(Value::Variant(Box::new(child)))
+}
+
+/// The tail-table constants for one tuple member.
+struct MemberInfo {
+    /// How many variable-size members come before this member. When
+    /// the count is not 0, the member's start offset sits in tail
+    /// slot `nvar`, and, when the member is variable-size and not
+    /// the last, its end offset sits in slot `nvar + 1`. A member
+    /// with no variable member before it reads no slot: the
+    /// constants alone give its start.
+    nvar: usize,
+    /// The constant added to the slot value before the mask.
+    a: u64,
+    /// The alignment mask applied after the addition.
+    b: u64,
+    /// The bits set after the mask.
+    c: u64,
+}
+
+/// Computes the tail-table constants for every member of a tuple.
+///
+/// The walk mirrors `tuple_generate_table` and `tuple_table_append`
+/// of GLib's `gvarianttypeinfo.c`. The constants stay far below the
+/// `u64` edge for every type the parser can build; the wrapping
+/// arithmetic matches the Go decoder's `uint64` math on absurd
+/// types.
+fn member_infos(members: &[Type]) -> Vec<MemberInfo> {
+    let mut nvar = 0;
+    let mut a: u64 = 0;
+    let mut b: u64 = 0;
+    let mut c: u64 = 0;
+    let mut infos = Vec::with_capacity(members.len());
+    for member in members {
+        // d masks the member's alignment; e is its fixed size, None
+        // when it varies.
+        let d = if member.alignment() > 1 {
+            member.alignment() - 1
+        } else {
+            0
+        };
+        let e = member.fixed_size();
+
+        if d <= b {
+            c = c.wrapping_add(c.wrapping_neg() & d);
+        } else {
+            a = a.wrapping_add(c.wrapping_add(c.wrapping_neg() & b));
+            b = d;
+            c = 0;
+        }
+        a = a.wrapping_add(!b & c);
+        c &= b;
+        infos.push(MemberInfo {
+            nvar,
+            a: a.wrapping_add(b),
+            b: !b,
+            c,
+        });
+
+        // A variable member starts a new run at the next tail slot;
+        // a fixed one just grows the current run.
+        match e {
+            None => {
+                nvar += 1;
+                a = 0;
+                b = 0;
+                c = 0;
+            }
+            Some(size) => c = c.wrapping_add(size),
+        }
+    }
+    infos
+}
+
+/// Returns the width in bytes of the offsets a value of `size` bytes
+/// stores in its tail table.
+///
+/// GVariant picks the smallest width that can hold the value's own
+/// size. A zero-byte value stores no offsets.
+fn offset_size(size: usize) -> usize {
+    if size > u32::MAX as usize {
+        8
+    } else if size > u16::MAX as usize {
+        4
+    } else if size > u8::MAX as usize {
+        2
+    } else if size > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Returns the position where tail slot `slot` begins, where slot 1
+/// is the last `offset_size` bytes of the buffer, slot 2 the
+/// `offset_size` bytes before them, and so on. Slot 0 names no
+/// field: it is the empty position at the very end of the buffer.
+///
+/// Returns [`DecodeError::BadFraming`] when the slot does not fit,
+/// which is the Go decoder's check that the table cannot claim more
+/// slots than the buffer holds.
+fn slot_pos(size: usize, offset_size: usize, slot: usize) -> Result<usize, DecodeError> {
+    let before_end = offset_size
+        .checked_mul(slot)
+        .ok_or(DecodeError::BadFraming)?;
+    size.checked_sub(before_end).ok_or(DecodeError::BadFraming)
+}
+
+/// Reads a little-endian offset `width` bytes wide at `pos`.
+///
+/// Returns [`DecodeError::BadFraming`] when the full width does not
+/// sit inside the buffer.
+fn read_offset(bytes: &[u8], pos: usize, width: usize) -> Result<u64, DecodeError> {
+    let end = pos.checked_add(width).ok_or(DecodeError::BadFraming)?;
+    let Some(field) = bytes.get(pos..end) else {
+        return Err(DecodeError::BadFraming);
+    };
+    // The width comes from offset_size, so it is 0, 1, 2, 4 or 8.
+    let mut raw = [0u8; 8];
+    raw[..width].copy_from_slice(field);
+    Ok(u64::from_le_bytes(raw))
 }
 
 /// Decodes the payload of an `s`, `o` or `g` value: NUL-terminated
