@@ -32,4 +32,18 @@ if [ -n "$bad" ]; then
 	echo "the tool must stay pure Go. If a call is intentional, add the file to the allowlist in hack/check-exec-command.sh with a comment." >&2
 	exit 1
 fi
+
+# Rust scan: the crates under crates/ must not spawn processes either.
+# std::process::Command is the exec.Command of Rust. The Rust
+# allowlist starts empty; the podman/docker pull site arrives in
+# phase 5 and will be listed here with a comment then.
+rust_bad=$(grep -rnE 'std::process::Command|process::Command' --include='*.rs' crates/ \
+	|| true)
+
+if [ -n "$rust_bad" ]; then
+	echo "check-exec-command: unexpected process::Command call site(s):" >&2
+	printf '%s\n' "$rust_bad" | sed 's/^/  /' >&2
+	echo "the Rust crates must not spawn processes. If a call is intentional, add the file to the allowlist in hack/check-exec-command.sh with a comment." >&2
+	exit 1
+fi
 echo "check-exec-command: OK"
