@@ -1,0 +1,11 @@
+# The smoke scenario: the smallest tree the ext4 reader must read
+# back, on the default geometry. One file, one empty directory.
+
+[fs]
+blocks = 4096
+block_size = 4096
+inode_size = 512
+features = "64bit,flex_bg,metadata_csum,extent,has_journal,dir_index,huge_file,sparse_super,large_file,dir_nlink,extra_isize,resize_inode"
+uuid = "0d5b1c82-9f4a-4c1e-8a7b-2f3d5e6f7081"
+hash_seed = "00112233445566778899aabbccddeeff"
+reindex = false

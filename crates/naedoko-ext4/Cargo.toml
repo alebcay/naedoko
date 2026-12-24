@@ -10,3 +10,9 @@ workspace = true
 [dependencies]
 naedoko-block = { path = "../naedoko-block" }
 thiserror.workspace = true
+
+# Test-only: the scenario manifest loader parses TOML. The pure-Rust
+# gate scans normal dependencies only.
+[dev-dependencies]
+serde.workspace = true
+toml.workspace = true
