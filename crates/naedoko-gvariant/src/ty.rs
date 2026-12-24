@@ -1,0 +1,283 @@
+//! The GVariant type string parser: `Kind`, `Type` and `TypeError`.
+
+use crate::MAX_DEPTH;
+use thiserror::Error;
+
+/// The kind of a GVariant type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A one-character scalar type: `b`, `y`, `n`, `q`, `i`, `u`, `h`,
+    /// `x`, `t`, `d`, `s`, `o` or `g`.
+    Basic,
+    /// A maybe type: `m` followed by the element type.
+    Maybe,
+    /// An array type: `a` followed by the element type.
+    Array,
+    /// A tuple type: member types between `(` and `)`.
+    Tuple,
+    /// A dictionary entry type: a key and a value type between `{` and `}`.
+    DictEntry,
+    /// The variant type `v`.
+    Variant,
+}
+
+/// An error from parsing a GVariant type string.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum TypeError {
+    /// The type string is empty.
+    #[error("the type string is empty")]
+    Empty,
+    /// The type string ends before the type is complete.
+    #[error("the type string ends before the type is complete")]
+    Unterminated,
+    /// The type string holds extra characters after a complete type.
+    #[error("the type string holds extra characters after the type")]
+    Trailing,
+    /// A dictionary entry key is not a basic type character.
+    #[error("the dictionary key `{0}` is not a basic type character")]
+    BadDictKey(char),
+    /// A character that no GVariant type uses.
+    #[error("the character `{0}` is not part of any GVariant type")]
+    BadChar(char),
+    /// The type nests deeper than [`MAX_DEPTH`](crate::MAX_DEPTH) levels.
+    #[error("the type nests deeper than {} levels", MAX_DEPTH)]
+    TooDeep,
+}
+
+/// A parsed GVariant type.
+///
+/// A `Type` owns its type string and answers layout questions about
+/// it. [`Type::parse`](Type::parse) builds it from a complete type
+/// string such as `"(a{sv}aya(say)sstayay)"`.
+#[derive(Debug)]
+pub struct Type {
+    raw: Box<str>,
+    kind: Kind,
+    element: Option<Box<Type>>,
+    members: Vec<Type>,
+    alignment: u64,
+    fixed_size: Option<u64>,
+}
+
+impl Type {
+    /// Parses a complete GVariant type string.
+    ///
+    /// The string must hold exactly one type. An empty string, a type
+    /// that ends early, leftover characters after the type, an unknown
+    /// character, an invalid dictionary key and nesting deeper than
+    /// [`MAX_DEPTH`](crate::MAX_DEPTH) are all errors.
+    pub fn parse(s: &str) -> Result<Type, TypeError> {
+        if s.is_empty() {
+            return Err(TypeError::Empty);
+        }
+        let (ty, end) = parse_at(s, 0, 0)?;
+        if end != s.len() {
+            return Err(TypeError::Trailing);
+        }
+        Ok(ty)
+    }
+
+    /// Returns the type string this type was parsed from.
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    /// Returns the kind of this type.
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// Returns the alignment in bytes of this type's values.
+    ///
+    /// The alignment is a power of two between 1 and 8.
+    pub fn alignment(&self) -> u64 {
+        self.alignment
+    }
+
+    /// Returns the size in bytes shared by every value of this type, or
+    /// `None` when values of this type have different sizes.
+    ///
+    /// The empty tuple `()` is fixed-size one byte.
+    pub fn fixed_size(&self) -> Option<u64> {
+        self.fixed_size
+    }
+
+    /// Returns the element type of a maybe or array type, and `None`
+    /// for every other kind.
+    pub fn element(&self) -> Option<&Type> {
+        self.element.as_deref()
+    }
+
+    /// Returns the member types of a tuple or dictionary entry, and an
+    /// empty slice for every other kind.
+    pub fn members(&self) -> &[Type] {
+        &self.members
+    }
+
+    /// Builds a basic type from its single type character.
+    fn basic(c: char) -> Type {
+        let (alignment, fixed_size) = match c {
+            'b' | 'y' => (1, Some(1)),
+            'n' | 'q' => (2, Some(2)),
+            'i' | 'u' | 'h' => (4, Some(4)),
+            'x' | 't' | 'd' => (8, Some(8)),
+            // String-like basics have no fixed size.
+            _ => (1, None),
+        };
+        Type {
+            raw: c.to_string().into_boxed_str(),
+            kind: Kind::Basic,
+            element: None,
+            members: Vec::new(),
+            alignment,
+            fixed_size,
+        }
+    }
+
+    /// Builds the variant type.
+    fn variant() -> Type {
+        Type {
+            raw: "v".into(),
+            kind: Kind::Variant,
+            element: None,
+            members: Vec::new(),
+            alignment: 8,
+            fixed_size: None,
+        }
+    }
+
+    /// Builds a maybe or array type around its element type.
+    fn container(kind: Kind, raw: &str, element: Type) -> Type {
+        let alignment = element.alignment;
+        Type {
+            raw: raw.into(),
+            kind,
+            element: Some(Box::new(element)),
+            members: Vec::new(),
+            alignment,
+            fixed_size: None,
+        }
+    }
+
+    /// Builds a tuple or dictionary entry from its member types.
+    fn composite(kind: Kind, raw: &str, members: Vec<Type>) -> Type {
+        let alignment = members.iter().map(|m| m.alignment).max().unwrap_or(1);
+        let fixed_size = tuple_size(&members, alignment);
+        Type {
+            raw: raw.into(),
+            kind,
+            element: None,
+            members,
+            alignment,
+            fixed_size,
+        }
+    }
+}
+
+/// Parses one type at byte position `pos` and returns it with the
+/// position just past its end.
+///
+/// `depth` is the nesting level of the type being parsed; the top
+/// level starts at 0.
+fn parse_at(s: &str, pos: usize, depth: usize) -> Result<(Type, usize), TypeError> {
+    if depth > MAX_DEPTH {
+        return Err(TypeError::TooDeep);
+    }
+    let Some(c) = char_at(s, pos) else {
+        return Err(TypeError::Unterminated);
+    };
+    match c {
+        '(' => parse_tuple(s, pos, depth),
+        '{' => parse_dict_entry(s, pos, depth),
+        'a' | 'm' => {
+            let (element, end) = parse_at(s, pos + 1, depth + 1)?;
+            let kind = if c == 'a' { Kind::Array } else { Kind::Maybe };
+            Ok((Type::container(kind, &s[pos..end], element), end))
+        }
+        'v' => Ok((Type::variant(), pos + 1)),
+        'b' | 'y' | 'n' | 'q' | 'i' | 'u' | 'h' | 'x' | 't' | 'd' | 's' | 'o' | 'g' => {
+            Ok((Type::basic(c), pos + 1))
+        }
+        c => Err(TypeError::BadChar(c)),
+    }
+}
+
+/// Parses a tuple that starts at `start`, which holds `(`.
+fn parse_tuple(s: &str, start: usize, depth: usize) -> Result<(Type, usize), TypeError> {
+    let mut pos = start + 1;
+    let mut members = Vec::new();
+    loop {
+        match char_at(s, pos) {
+            None => return Err(TypeError::Unterminated),
+            Some(')') => {
+                pos += 1;
+                return Ok((Type::composite(Kind::Tuple, &s[start..pos], members), pos));
+            }
+            Some(_) => {
+                let (member, end) = parse_at(s, pos, depth + 1)?;
+                members.push(member);
+                pos = end;
+            }
+        }
+    }
+}
+
+/// Parses a dictionary entry that starts at `start`, which holds `{`.
+fn parse_dict_entry(s: &str, start: usize, depth: usize) -> Result<(Type, usize), TypeError> {
+    let mut pos = start + 1;
+    let Some(key) = char_at(s, pos) else {
+        return Err(TypeError::Unterminated);
+    };
+    // The key is exactly one basic-type character, the set GLib's
+    // dict-entry rule allows.
+    if !matches!(
+        key,
+        'b' | 'y' | 'n' | 'q' | 'i' | 'h' | 'u' | 't' | 'x' | 'd' | 's' | 'o' | 'g'
+    ) {
+        return Err(TypeError::BadDictKey(key));
+    }
+    pos += 1;
+    let (value, value_end) = parse_at(s, pos, depth + 1)?;
+    if char_at(s, value_end) != Some('}') {
+        return Err(TypeError::Unterminated);
+    }
+    let end = value_end + 1;
+    let members = vec![Type::basic(key), value];
+    Ok((
+        Type::composite(Kind::DictEntry, &s[start..end], members),
+        end,
+    ))
+}
+
+/// Returns the character at byte position `pos`, or `None` at or past
+/// the end of the string.
+///
+/// The parser keeps `pos` on character boundaries: it advances only
+/// past whole characters and successfully parsed types.
+fn char_at(s: &str, pos: usize) -> Option<char> {
+    s.get(pos..).and_then(|rest| rest.chars().next())
+}
+
+/// Rounds `n` up to the next multiple of `a`, a power of two.
+///
+/// Returns `None` when the rounded value does not fit in a `u64`.
+fn align_up(n: u64, a: u64) -> Option<u64> {
+    n.checked_add(a - 1).map(|v| v & !(a - 1))
+}
+
+/// Returns the size of a tuple whose members all have a fixed size,
+/// or `None` when any member is variable-size.
+fn tuple_size(members: &[Type], alignment: u64) -> Option<u64> {
+    if members.is_empty() {
+        // GLib sizes the empty tuple at one byte, not zero, so that
+        // arrays of empty tuples stay well-defined.
+        return Some(1);
+    }
+    let mut offset = 0;
+    for member in members {
+        let size = member.fixed_size?;
+        offset = align_up(offset, member.alignment)?;
+        offset = offset.checked_add(size)?;
+    }
+    align_up(offset, alignment)
+}

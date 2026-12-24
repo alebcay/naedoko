@@ -13,11 +13,6 @@ missing_docs = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 
-# thiserror serves the format crates, starting with naedoko-gvariant.
-# Until a crate declares it, keep the unused-dependency lint quiet.
-[workspace.lints.cargo]
-unused_workspace_dependencies = "allow"
-
 [workspace.dependencies]
 thiserror = "2"
 
