@@ -146,6 +146,26 @@ pub fn dx_block_checksum(
     crc32c(csum, &[0, 0, 0, 0])
 }
 
+/// The checksum an external xattr block stores in `h_checksum` under
+/// metadata_csum: crc32c over the seed, the block number as a
+/// little-endian u64, then the block's bytes with `h_checksum` zeroed
+/// — the bytes before it, four zero bytes in its place, and the rest
+/// of the block (kernel fs/ext4/xattr.c, `ext4_xattr_block_csum`;
+/// the attributes documentation sums the rule up as "calculated
+/// against the FS UUID, the 64-bit block number of the extended
+/// attribute block, and the entire block (header + entries)",
+/// <https://docs.kernel.org/filesystems/ext4/attributes.html>). The
+/// checksums page omits the block number from its ingredient list
+/// (<https://docs.kernel.org/filesystems/ext4/checksums.html>); the
+/// kernel and e2fsprogs both fold it in, and the committed fixtures'
+/// bytes settle the question.
+pub fn xattr_block_checksum(seed: u32, block_nr: u64, block: &[u8]) -> u32 {
+    let csum = crc32c(seed, &block_nr.to_le_bytes());
+    let csum = crc32c(csum, &block[..0x10]);
+    let csum = crc32c(csum, &[0, 0, 0, 0]);
+    crc32c(csum, &block[0x14..])
+}
+
 /// Reads a little-endian u16 at `at`.
 pub fn le_u16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes(b[at..at + 2].try_into().unwrap())
