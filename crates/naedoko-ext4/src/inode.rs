@@ -36,6 +36,11 @@ const I_CRTIME_OFFSET: usize = 0x90;
 /// The offset of `i_crtime_extra` within an inode, 0x94.
 const I_CRTIME_EXTRA_OFFSET: usize = 0x94;
 
+/// The largest number of logical blocks a file spans: `ee_block` is a
+/// 32-bit logical block number
+/// (<https://docs.kernel.org/filesystems/ext4/ifork.html>).
+const MAX_LOGICAL_BLOCKS: u64 = 1 << 32;
+
 // The base inode is a zerocopy struct for the same reason as the
 // superblock: one declaration per documented field fixes the layout at
 // compile time, and the const size assertion below proves the layout
@@ -142,9 +147,10 @@ impl InodeData {
     ///
     /// An `i_extra_isize` that is not a multiple of four or that
     /// reaches past the record fails with [`Ext4Error::BadInode`], as
-    /// the kernel refuses it. Under `metadata_csum` a checksum that
-    /// does not match the record's bytes fails with
-    /// [`Ext4Error::ChecksumMismatch`].
+    /// the kernel refuses it. A size past the 2^32 logical blocks the
+    /// extent format addresses fails with [`Ext4Error::BadInode`] as
+    /// well. Under `metadata_csum` a checksum that does not match the
+    /// record's bytes fails with [`Ext4Error::ChecksumMismatch`].
     pub(crate) fn parse(
         sb: &Superblock,
         ino: Inode,
@@ -158,6 +164,18 @@ impl InodeData {
             .get(..BASE_INODE_SIZE as usize)
             .ok_or(Ext4Error::BadInode)?;
         let raw = RawInode::read_from_bytes(base).map_err(|_| Ext4Error::BadInode)?;
+        let size = u64::from(raw.i_size_lo.get()) | (u64::from(raw.i_size_high.get()) << 32);
+        // A size past 2^32 logical blocks names blocks no block map
+        // can address: `ee_block` is 32-bit, and so is the old
+        // direct/indirect map
+        // (<https://docs.kernel.org/filesystems/ext4/ifork.html>). A
+        // block size so large that the bound does not fit a u64 passes
+        // every possible size: nothing fails.
+        if let Some(bound) = MAX_LOGICAL_BLOCKS.checked_mul(sb.block_size())
+            && size > bound
+        {
+            return Err(Ext4Error::BadInode);
+        }
 
         // The extended area begins at 0x80 with i_extra_isize. The
         // kernel refuses a value that is not a multiple of four or
@@ -205,7 +223,7 @@ impl InodeData {
             mode: raw.i_mode.get(),
             uid: u32::from(raw.i_uid.get()) | (u32::from(raw.l_i_uid_high.get()) << 16),
             gid: u32::from(raw.i_gid.get()) | (u32::from(raw.l_i_gid_high.get()) << 16),
-            size: u64::from(raw.i_size_lo.get()) | (u64::from(raw.i_size_high.get()) << 32),
+            size,
             links: u32::from(raw.i_links_count.get()),
             flags: raw.i_flags.get(),
             block_count: u64::from(raw.i_blocks_lo.get())

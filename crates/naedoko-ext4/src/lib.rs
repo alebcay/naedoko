@@ -160,13 +160,15 @@ impl<'a> FileSystem<'a> {
     /// "There is no inode 0", and a number above `s_inodes_count`
     /// names nothing: both fail with [`Ext4Error::BadInode`]. A record
     /// whose `i_extra_isize` is not a multiple of four or reaches past
-    /// the record fails with [`Ext4Error::BadInode`] as well, and
-    /// under `metadata_csum` a checksum that does not match the
-    /// record's bytes fails with [`Ext4Error::ChecksumMismatch`]. A
-    /// device that ends inside the record fails with
-    /// [`Ext4Error::Truncated`], a group the descriptor table does not
-    /// hold fails with [`Ext4Error::BadGeometry`], and a device read
-    /// failure fails with [`Ext4Error::Io`].
+    /// the record fails with [`Ext4Error::BadInode`] as well, as does
+    /// a size past the 2^32 logical blocks the extent format
+    /// addresses, and under `metadata_csum` a checksum that does not
+    /// match the record's bytes fails with
+    /// [`Ext4Error::ChecksumMismatch`]. A device that ends inside the
+    /// record fails with [`Ext4Error::Truncated`], a group the
+    /// descriptor table does not hold fails with
+    /// [`Ext4Error::BadGeometry`], and a device read failure fails
+    /// with [`Ext4Error::Io`].
     pub fn read_inode(&self, ino: Inode) -> Result<InodeData, Ext4Error> {
         let sb = &self.superblock;
         if ino.0 == 0 || u64::from(ino.0) > sb.inodes_count() {
@@ -204,9 +206,10 @@ impl<'a> FileSystem<'a> {
     ///
     /// An inode without the extents flag (0x80000) in its `i_flags`
     /// uses the old direct/indirect block map, which the reader does
-    /// not follow: it fails with [`Ext4Error::BadInode`], and a
-    /// malformed tree fails with [`Ext4Error::BadExtent`]. A device
-    /// that ends inside a block the tree claims fails with
+    /// not follow: it fails with [`Ext4Error::BadInode`], as does a
+    /// size past the 2^32 logical blocks the extent format addresses,
+    /// and a malformed tree fails with [`Ext4Error::BadExtent`]. A
+    /// device that ends inside a block the tree claims fails with
     /// [`Ext4Error::Truncated`], under `metadata_csum` a checksum that
     /// does not match the inode's record fails with
     /// [`Ext4Error::ChecksumMismatch`], and a device read failure fails
@@ -224,8 +227,12 @@ impl<'a> FileSystem<'a> {
         // the allocation never passes the image's own size.
         let block_capacity = usize::try_from(block_size).map_err(|_| Ext4Error::BadGeometry)?;
         let mut block = Vec::new();
-        let mut content =
-            Vec::with_capacity(usize::try_from(size).map_err(|_| Ext4Error::BadInode)?);
+        // The eager allocation is capped at the device's size: a
+        // sparse file can be far larger than the image, and the Vec
+        // grows on demand past the cap.
+        let mut content = Vec::with_capacity(
+            usize::try_from(size.min(self.device.size())).map_err(|_| Ext4Error::BadInode)?,
+        );
         for logical in 0..size.div_ceil(block_size) {
             // The bytes this block contributes: the whole block, or
             // the size's remainder in the last one.
