@@ -316,10 +316,12 @@ fn rejects_a_corrupt_directory_block_checksum() {
 
 #[test]
 fn rejects_a_broken_tail_marker() {
-    // The tail's file_type byte must be 0xDE and its rec_len must be
-    // 12; any other marker is a malformed directory block.
+    // The tail's file_type byte must be 0xDE, its rec_len must be 12,
+    // its inode must be zero and its name_len must be zero; any other
+    // marker is a malformed directory block.
     for (what, at, bytes) in [
-        ("file_type", BS - 5, [0u8].as_slice()),
+        ("file_type", BS - 5, [1u8].as_slice()),
+        ("name_len", BS - 6, [1u8].as_slice()),
         ("rec_len", BS - 8, [0u8, 0].as_slice()),
         ("inode", BS - 12, [1u8, 0, 0, 0].as_slice()),
     ] {
@@ -381,7 +383,7 @@ fn rejects_a_name_longer_than_its_record() {
 }
 
 #[test]
-fn rejects_dirent_inode_zero_in_listing() {
+fn skips_a_dirent_inode_zero_in_listing() {
     let data = harness::load_fixture("smoke");
     // An entry whose inode is zero is unused and the listing skips
     // it: hello.txt's dirent sits at block offset 64.
@@ -445,6 +447,41 @@ fn device_cut_inside_a_directory_block_returns_truncated() {
     let dev = InMemory::with_data(data[..second + BS].to_vec());
     let fs = FileSystem::open(&dev).unwrap();
     assert_eq!(fs.list_dir(wide).unwrap().len(), 22);
+}
+
+#[test]
+fn rejects_a_partial_final_directory_block() {
+    let mut data = harness::load_fixture("smoke");
+    let dev = InMemory::with_data(data.clone());
+    let fs = FileSystem::open(&dev).unwrap();
+    let table = kit::table_start(&fs);
+    // A directory's bytes are whole filesystem blocks: every conformant
+    // creator grows a directory one block at a time, and a size that
+    // ends inside a block leaves a final block whose records cannot be
+    // walked. i_size_lo sits at inode offset 0x04
+    // (<https://docs.kernel.org/filesystems/ext4/inodes.html>); the
+    // root is inode 2, one record into the table.
+    let record = table + kit::SMOKE_INODE_SIZE;
+    put(&mut data, record + 0x04, &(BS as u32 + 1).to_le_bytes());
+    kit::rechecksum(&mut data, table, 2);
+    let dev = InMemory::with_data(data);
+    let fs = FileSystem::open(&dev).unwrap();
+    assert!(matches!(
+        fs.list_dir(Inode(2)),
+        Err(Ext4Error::BadDirectory)
+    ));
+    // The same directory one byte smaller fails the same way: the check
+    // rejects the partial final block, not the size change itself. A
+    // size of 4095 ends inside the first block.
+    let mut data = harness::load_fixture("smoke");
+    put(&mut data, record + 0x04, &(BS as u32 - 1).to_le_bytes());
+    kit::rechecksum(&mut data, table, 2);
+    let dev = InMemory::with_data(data);
+    let fs = FileSystem::open(&dev).unwrap();
+    assert!(matches!(
+        fs.list_dir(Inode(2)),
+        Err(Ext4Error::BadDirectory)
+    ));
 }
 
 #[test]

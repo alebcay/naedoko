@@ -18,7 +18,7 @@
 #
 # The manifest's [[override]], [[xattr]] and [[hardlink]] tables hold
 # what mke2fs cannot express; debugfs applies them (sif, ea_set, ln)
-# after mke2fs runs. reindex = true runs `e2fsck -fD` to force htree
+# after mke2fs runs. reindex = true runs `e2fsck -fyD` to force htree
 # indexes. Regeneration needs podman and network access; CI never runs
 # this script, and the committed image is ground truth.
 #
@@ -593,9 +593,14 @@ done </tmp/fixups
 
 if [ "$reindex" = true ]; then
 	st=0
-	e2fsck -fD "$img" >/dev/null || st=$?
+	# -y: e2fsck answers every question yes, because the container runs
+	# it without a terminal and e2fsck refuses to start on a non-tty
+	# stdin without one of -p, -n or -y ("need terminal for interactive
+	# repairs", e2fsck unix.c). A fresh mke2fs image is clean, so -y
+	# answers nothing but the terminal check.
+	e2fsck -fyD "$img" >/dev/null || st=$?
 	# 0 is clean, 1 is errors corrected; anything else is fatal.
-	[ "$st" -le 1 ] || die "e2fsck -fD failed with status $st"
+	[ "$st" -le 1 ] || die "e2fsck -fyD failed with status $st"
 fi
 
 echo "ext4-gen: root listing of $name.img:"

@@ -43,9 +43,11 @@ pub enum Ext4Error {
     /// entry minimum, a record reaching past the end of its block, a
     /// record whose name does not fit inside it, an entry that names
     /// an inode the filesystem does not have, a checksum tail whose
-    /// marker does not match, an inode whose mode names no directory,
-    /// or a filesystem without the `filetype` feature, whose entry
-    /// format the reader does not parse.
+    /// marker does not match, a directory whose size ends inside its
+    /// last block, a hashed-tree index whose root or node is
+    /// malformed or names a block twice, an inode whose mode names no
+    /// directory, or a filesystem without the `filetype` feature,
+    /// whose entry format the reader does not parse.
     #[error("the directory is malformed")]
     BadDirectory,
     /// An extended attribute area is malformed.
