@@ -1,0 +1,49 @@
+# The hardlinks scenario: two groups of paths that share one inode
+# each, the shape git cannot represent. A hardlink adds no structure
+# of its own: each member is a dirent naming the same inode, whose
+# "i_links_count: Hard link count"
+# (<https://docs.kernel.org/filesystems/ext4/inodes.html>) holds the
+# number of names. The tree holds a.txt and b.txt; the generator's
+# debugfs `ln` fixup adds the other three names after mke2fs -d packs
+# the tree, and `sif <src> links_count <n>` sets the shared inode's
+# count, because debugfs's `ln` links the dirent without adjusting
+# i_links_count (verified in the generator's container: stat shows
+# Links: 1 after the ln).
+#
+# The first group is the plan's: three paths over a.txt, links 3. The
+# second is the smallest group the strict loader accepts: two paths
+# over b.txt, links 2.
+#
+# Every staged file also arrives with the staging container's own
+# security.selinux label, "system_u:object_r:container_file_t:s0:
+# c1022,c1023" plus a trailing NUL (50 bytes), the value debugfs
+# ea_get prints on the other fixtures. The [[xattr]] records below pin
+# that label on the two shared inodes: ea_set rewrites the value
+# whatever the staging pass baked in, so regeneration reproduces the
+# committed bytes whatever the container labels the tree with. The
+# link members see the same attributes: they are the same inode.
+
+[fs]
+blocks = 4096
+block_size = 4096
+inode_size = 512
+features = "64bit,flex_bg,metadata_csum,extent,has_journal,dir_index,huge_file,sparse_super,large_file,dir_nlink,extra_isize,resize_inode"
+uuid = "2e7b4d9f-1c8a-4f36-b5d0-9a3e7c2f8b4d"
+hash_seed = "445566778899aabbccddeeff00112233"
+reindex = false
+
+[[hardlink]]
+paths = ["/a.txt", "/link-to-a.txt", "/second-link.txt"]
+
+[[hardlink]]
+paths = ["/b.txt", "/link-to-b.txt"]
+
+[[xattr]]
+path = "/a.txt"
+name = "security.selinux"
+value_hex = "73797374656d5f753a6f626a6563745f723a636f6e7461696e65725f66696c655f743a73303a63313032322c633130323300"
+
+[[xattr]]
+path = "/b.txt"
+name = "security.selinux"
+value_hex = "73797374656d5f753a6f626a6563745f723a636f6e7461696e65725f66696c655f743a73303a63313032322c633130323300"

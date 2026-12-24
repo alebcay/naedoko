@@ -20,7 +20,10 @@
 # what mke2fs cannot express; debugfs applies them (sif, ea_set, ln)
 # after mke2fs runs. xattr values travel through a materialized value
 # file (ea_set -f), never through an argument: NUL and newline bytes
-# cannot ride an argv string. reindex = true runs `e2fsck -fyD` to
+# cannot ride an argv string. Every fixup pre-checks its paths against
+# the staged tree and dies before debugfs runs, because debugfs -R
+# exits 0 even when its request fails; stderr stays unredirected so a
+# debugfs error still prints. reindex = true runs `e2fsck -fyD` to
 # force htree indexes. Regeneration needs podman and network access;
 # CI never runs this script, and the committed image is ground truth.
 #
@@ -140,6 +143,7 @@ AWK
 cat >/tmp/fixups.awk <<'AWK'
 function fail(msg) {
 	printf "ext4-gen: manifest: %s\n", msg > "/dev/stderr"
+	failed = 1
 	exit 3
 }
 
@@ -353,6 +357,11 @@ BEGIN { kind = ""; sparse_open = 0; run_open = 0; nsruns = 0; symlink_open = 0 }
 				fail("hardlink paths must be quoted strings: " v)
 			plist[i] = substr(p, 2, length(p) - 2)
 			if (plist[i] !~ /^\//) fail("hardlink path must start with /: " plist[i])
+			# linked spans every group, so a path twice in one group or
+			# once in two groups both fail: one inode cannot carry two
+			# conflicting links_count fixups.
+			if (plist[i] in linked) fail("a [[hardlink]] path is listed twice: " plist[i])
+			linked[plist[i]] = 1
 		}
 		for (i = 2; i <= npaths; i++) printf "link\t%s\t%s\n", plist[1], plist[i]
 		printf "linkcount\t%s\t%d\n", plist[1], npaths
@@ -387,6 +396,9 @@ BEGIN { kind = ""; sparse_open = 0; run_open = 0; nsruns = 0; symlink_open = 0 }
 }
 
 END {
+	# A fail in the main body exits through here; a failed parse must
+	# not add a second message from the flushes below.
+	if (failed) exit 3
 	emit_record()
 	flush_run()
 	flush_sparse()
@@ -514,6 +526,15 @@ done </tmp/sparse-list
 mke2fs -q -t ext4 -b "$block_size" -I "$inode_size" -O "$features" -U "$uuid" \
 	-E hash_seed="$seed" -d "$staging" -F "$img" "$blocks"
 
+# The fixups below call debugfs -R once per request, with stdout
+# discarded and stderr left visible. Verified on the container's
+# debugfs 1.47.1: -R exits 0 even when the request itself fails —
+# `ln /nope /x` prints "/nope: File not found by ext2_lookup" on
+# stderr and exits 0, and failing sif and ea_set requests do the
+# same; only an unknown request exits 1. The exit status therefore
+# proves nothing, so each fixup pre-checks its paths against the
+# staged tree and dies before debugfs runs; a debugfs error still
+# prints on stderr, the only trace a failed fixup would leave.
 apply_override() {
 	path=$1
 	mode=$2
@@ -543,6 +564,7 @@ apply_xattr() {
 	path=$1
 	xname=$2
 	hex=$3
+	[ -e "$staging$path" ] || die "an [[xattr]] path is not in the tree: $path"
 	esc=$(printf '%s' "$hex" | gawk '{
 		s = tolower($0)
 		if (length(s) == 0 || length(s) % 2 != 0) { print "bad value_hex length" >"/dev/stderr"; exit 3 }
@@ -559,12 +581,28 @@ apply_xattr() {
 	debugfs -w -R "ea_set -f /tmp/xattr-value.bin $path $xname" "$img" </dev/null >/dev/null
 }
 
+# apply_link adds one hardlink member: `ln <src> <dst>` creates the
+# name dst in the image, in dst's parent directory, pointing at src's
+# inode. debugfs's `ln` does not adjust i_links_count (verified in
+# the container: stat shows Links: 1 after the ln), so apply_linkcount
+# sets the count the group's size implies. The source must be packed
+# and the destination absent: debugfs's `ln` refuses a destination
+# that already names a file, and a tree file at the destination would
+# make two inodes where the manifest declares one.
 apply_link() {
-	debugfs -w -R "ln $1 $2" "$img" </dev/null >/dev/null
+	src=$1
+	dst=$2
+	[ -e "$staging$src" ] || die "a [[hardlink]] source is not in the tree: $src"
+	[ ! -e "$staging$dst" ] || die "a [[hardlink]] member is already in the tree: $dst"
+	[ -d "$(dirname "$staging$dst")" ] || die "a [[hardlink]] member has no parent directory in the tree: $dst"
+	debugfs -w -R "ln $src $dst" "$img" </dev/null >/dev/null
 }
 
 apply_linkcount() {
-	debugfs -w -R "sif $1 links_count $2" "$img" </dev/null >/dev/null
+	src=$1
+	count=$2
+	[ -e "$staging$src" ] || die "a [[hardlink]] source is not in the tree: $src"
+	debugfs -w -R "sif $src links_count $count" "$img" </dev/null >/dev/null
 }
 
 # apply_symlink writes one slow symlink into the image after mke2fs
