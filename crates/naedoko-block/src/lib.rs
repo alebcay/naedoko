@@ -18,13 +18,17 @@ pub trait BlockDevice {
     ///
     /// The read fails when any part of the range lies past the end of
     /// the device, or when the end offset does not fit in a `u64`.
+    /// A zero-length read is a no-op: it returns `Ok(())` without
+    /// checking the offset.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
 
     /// Writes exactly `buf.len()` bytes at `offset` from `buf`.
     ///
     /// A write past the end extends the device. The gap between the old
     /// end and the written range reads as zero bytes. The write fails
-    /// when the end offset does not fit in a `u64`.
+    /// when the end offset does not fit in a `u64`. A zero-length write
+    /// is a no-op: it returns `Ok(())` without checking the offset, and
+    /// it never extends the device.
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()>;
 }
 
@@ -53,6 +57,9 @@ impl BlockDevice for InMemory {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
         let end = range_end(offset, buf.len())?;
         if end > self.size() {
             return Err(io::Error::new(
@@ -65,6 +72,9 @@ impl BlockDevice for InMemory {
     }
 
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
         let end = range_end(offset, buf.len())?;
         if end > self.size() {
             self.data.resize(end as usize, 0);
