@@ -30,8 +30,11 @@ GRUB2, e2fsck, xfs_repair, fsck.vfat, sgdisk, debugfs and qemu-img.
 - Every existing gate keeps running or has an equivalent replacement.
   The oracle, boot and canary workflows keep their scope and their
   subject image, and run against the Rust binary before cutover.
-- The ext4 and XFS writers reach readiness through ported test cases
-  plus external corpora, not through byte comparison with Go output.
+- The ext4 and XFS writers reach readiness through external corpora,
+  not through byte comparison with Go output. The ext4 writer is
+  written spec-driven from the format references and carries no
+  go-diskfs code. The XFS writer is naedoko's own code and ports
+  directly.
 
 ## Non-goals
 
@@ -65,11 +68,14 @@ GRUB2, e2fsck, xfs_repair, fsck.vfat, sgdisk, debugfs and qemu-img.
   package.
 - Registry pulls still go through `podman` or `docker`. This stays the
   only permitted subprocess, enforced by the exec-purity gate.
-- The stdout lines the workflows parse are part of the frozen CLI
-  surface: `root filesystem UUID <uuid>` and `staged deployment for
-  commit <64 hex> (kernel <kver>)`. The oracle, boot and canary
-  workflows extract the UUID, commit and kernel version from them, so
-  the Rust logging reproduces them exactly, pinned by tests.
+- The stdout lines the workflows parse are not part of the frozen CLI
+  surface. The frozen surface is the flags, parameters, exit codes and
+  behavior. The oracle, boot and canary workflows extract the root
+  filesystem UUID, the commit hash and the kernel version from the
+  build log today; their extraction steps are updated once in phase 5
+  to match the Rust CLI's output, and the gates themselves do not
+  change. The CLI may expose those three values in a machine-readable
+  form if that simplifies the extraction.
 - Tests stay memory-backed. The rule is language-neutral: tests must
   not touch the host filesystem in ways that break portability.
 - Go freezes during the migration window. Critical fixes only.
@@ -111,6 +117,24 @@ GRUB2, e2fsck, xfs_repair, fsck.vfat, sgdisk, debugfs and qemu-img.
    rewrite. Chosen: static checks automated and added to the cutover
    criteria; the live `bootc upgrade` and `bootc switch` check stays a
    manual gate, as today.
+7. **ext4 provenance.** Translate the existing Go port, which is
+   itself a port of go-diskfs's MIT-licensed subtree, or write the
+   Rust writer spec-driven from the format documentation. Translating
+   keeps a ready-made test suite but makes the crate a go-diskfs
+   derivative that must carry the upstream MIT notice; dual licensing
+   still works, since the notice is the only obligation. Spec-driven
+   needs no notice and cuts the upstream lineage, but replaces the
+   ported test suite with the corpus program as the only foundation.
+   Chosen: spec-driven, original code and original tests.
+8. **CLI surface and parser.** Freeze the workflow-parsed stdout
+   lines, or free the output and adapt the workflows once. Freezing
+   keeps the workflows untouched but pins logging wording. Free
+   output lets the Rust CLI choose its own words, and the three
+   workflows' log-extraction steps are updated once in phase 5 while
+   the gates stay as they are. Chosen: free output, workflows adapt
+   once. The parser is built on a library, clap by default, with
+   lexopt as the lightweight alternative if the dependency weight
+   matters.
 
 ## Crate architecture
 
@@ -118,7 +142,7 @@ GRUB2, e2fsck, xfs_repair, fsck.vfat, sgdisk, debugfs and qemu-img.
 |---|---|---|
 | `naedoko-block` | fresh design replacing go-diskfs `backend` | block-device trait, sparse file writer, in-memory backend |
 | `naedoko-gvariant` | `internal/ostree/gvariant.go` | type-string parser, decoder, golden fixtures |
-| `naedoko-ext4` | `internal/ext4` | writer, reader, ported upstream suite; MIT-derived |
+| `naedoko-ext4` | spec-driven from the format references and the recorded semantics in `docs/ext4-writer.md` | writer and reader, original code, corpus-tested |
 | `naedoko-xfs` | `internal/disk` (xfs files) | writer and verification reader |
 | `naedoko-qcow2` | `internal/disk/qcow2.go` | v2 writer and reader |
 | `naedoko-gpt` | go-diskfs `partition/gpt` usage | protective MBR and GPT writer, first-party |
@@ -142,7 +166,8 @@ inodes. The reader decodes LZ4 and deflate through pure-Rust crates,
 matching the coverage of the go-diskfs reader it replaces. LZO has no
 mature pure-Rust decoder: an LZO-compressed artifact fails loudly, and
 that corner is recorded as the one coverage gap. Binding minilzo later
-would be an explicit purity exception.
+would be an explicit purity exception. The reader is written from the
+EROFS format documentation; no go-diskfs reader code is translated.
 
 Conventions shared by every crate:
 
@@ -164,7 +189,8 @@ Conventions shared by every crate:
 - rustdoc on all public items, since the crates are publish-ready.
 
 External dependencies, all pure Rust: zerocopy, bitflags, a crc32c
-implementation (the ported first-party crc is acceptable), sha2, flate2
+implementation from a dual-licensed crate (the Go tree's crc package is
+go-diskfs code and is not carried over), sha2, flate2
 (rust backend, also the EROFS deflate decoder), lz4_flex (EROFS LZ4
 decode), tar, toml, serde, serde_json, uuid, regex, hex, and a
 pure-Rust xz decoder (lzma-rs or lzma-rust, decode-only, gated by the
@@ -212,6 +238,11 @@ Concrete instances:
 | canary workflow | unchanged |
 | Windows pipeline skip | same skip |
 
+One workflow detail changes: the log-parsing steps that extract the
+root filesystem UUID, the commit hash and the kernel version adapt to
+the Rust CLI's output in phase 5. The gates, matrix cells and digest
+pinning do not change.
+
 The canary interop contracts get their own tests so they are pinned
 independently of either implementation. Three are static checks on the
 emitted disk: chunk-layer caching refs are pre-staged, the diff-id
@@ -224,20 +255,23 @@ infrastructure that the rewrite does not add.
 
 ### External corpora
 
-- **ext4.** The go-diskfs suite already lives in `internal/ext4`; it is
-  ported again to Rust. Fixtures are language-neutral and regenerate
-  through the existing container harness. On top of it, a synthesized
-  scenario matrix in the style of the e2fsprogs regression tests: the
-  mkfs and debugfs synthesis approach is copied as a method, not their
-  GPL-licensed test images. The matrix covers block sizes 1k, 2k and 4k,
-  inode sizes 256 and 512, 64bit, flex_bg geometry, metadata_csum,
-  extent trees deeper than one level, htree directories with hash
-  collisions, xattrs in the inode body versus external blocks, hardlink
-  groups, 255-byte names, deep directories, sparse files, and fast and
-  slow symlinks. Each scenario is built by the Rust writer and validated
-  with `e2fsck -fn` plus a debugfs read-back comparison. fuse2fs is an
-  optional Linux CI validator for mount-level checks without root; it
-  never gates macOS or Windows.
+- **ext4.** The crate is written spec-driven, and this corpus is its
+  test foundation, because the ported go-diskfs suite is upstream code
+  and is not carried over. The corpus has two layers. Reference
+  images: `mke2fs` builds each scenario from a description tree in a
+  container, and the reader must extract that tree back. Writer
+  scenarios: the Rust writer builds the same description trees, and
+  `e2fsck -fn` plus a debugfs read-back comparison must validate the
+  result. The synthesis approach follows the e2fsprogs regression
+  method; their GPL-licensed test images are not copied. Fixtures are
+  generated by the container harness, not carried over from upstream
+  testdata. The matrix covers block sizes 1k, 2k and 4k, inode sizes
+  256 and 512, 64bit, flex_bg geometry, metadata_csum, extent trees
+  deeper than one level, htree directories with hash collisions,
+  xattrs in the inode body versus external blocks, hardlink groups,
+  255-byte names, deep directories, sparse files, and fast and slow
+  symlinks. fuse2fs is an optional Linux CI validator for mount-level
+  checks without root; it never gates macOS or Windows.
 - **XFS.** No upstream offline suite exists; xfstests requires root,
   block devices and mounts. Its scenario list informs the matrix
   instead. The matrix builds reference images with real `mkfs.xfs`
@@ -312,10 +346,14 @@ hold:
 - Versioning: the CLI continues its version numbering. The cutover
   ships as a minor release whose notes name the implementation change.
   Workspace crates stay 0.x until a publish decision.
-- Licensing: new crates are Apache-2.0. `naedoko-block` is fresh code,
-  so it carries no go-diskfs provenance. `naedoko-ext4` keeps the
-  MIT-derived provenance chain; `docs/ext4-writer.md` is rewritten to
-  record the full chain, go-diskfs to Go port to Rust port.
+- Licensing: every crate is dual-licensed Apache-2.0 OR MIT. The
+  crates contain no go-diskfs-derived code: `naedoko-block` and
+  `naedoko-gpt` are fresh designs, and `naedoko-ext4` is written
+  spec-driven from the format references, so no upstream MIT notice is
+  owed. The Go module keeps its own licenses until deletion.
+  `docs/ext4-writer.md` is rewritten to record the sources the Rust
+  crate was written from; the provenance chain of the Go port stays in
+  the git history.
 - Toolchain: pinned stable through `rust-toolchain.toml`, MSRV policy
   N-2, `rustfmt` and `clippy -D warnings`, cargo-deny auditing licenses
   and the pure-Rust rule.
@@ -329,10 +367,12 @@ hold:
    target. Exit: golden tests and fuzz clean. This phase proves the
    toolchain, the fixture porting and the gate wiring on the cheapest
    crate.
-3. **Worst first.** `naedoko-ext4`. Port the writer with the six
-   inlined semantics, port the go-diskfs suite, build the
-   e2fsprogs-style matrix. Exit: suite green, matrix green under
-   e2fsck and debugfs, determinism self-pin green.
+3. **Worst first.** `naedoko-ext4`, written spec-driven from the
+   format references with the six recorded semantics and the
+   determinism rules. Build the e2fsprogs-style corpus first, then the
+   writer against it. Exit: reference-image round-trips green, writer
+   scenarios green under e2fsck and debugfs, determinism self-pin
+   green.
 4. **Remaining formats.** qcow2, fat, gpt, erofs, then xfs. Exit: each
    crate's corpus green; `qemu-img check` clean on composed disks.
 5. **Domain and pipeline.** oci-image, ostree, selinux, seed, stage,
@@ -350,6 +390,10 @@ riskiest crate is early.
 
 - Packed structs with padding fields are where zerocopy gets awkward.
   Offset-pinning tests and const assertions keep it honest.
+- The spec-driven ext4 crate loses the ported go-diskfs suite as a
+  safety net. The corpus is built before the writer, and the mke2fs
+  reference images anchor the reader, but phase 3 carries more
+  unknowns than a translation would.
 - The pure-Rust xz decoder is younger than liblzma. Golden OSTree
   objects and the fuzz target bound the risk. If a decode bug bites,
   switching to xz2 is a one-crate change, accepted then as an explicit
@@ -368,9 +412,12 @@ riskiest crate is early.
   sets, error taxonomies.
 - The xz decoder choice between lzma-rs and lzma-rust, under the
   decode-only and fuzzed requirement.
-- CLI argument parsing implementation, bound by flag-for-flag
-  compatibility including the `--` terminator, the exit codes, and the
-  workflow-parsed stdout lines listed in the constraints.
+- CLI argument parsing, built on a library (clap by default, lexopt if
+  the dependency weight matters), bound by flag-for-flag compatibility
+  including the `--` terminator and the exit codes. Output wording is
+  free; the workflows must be able to extract the root filesystem
+  UUID, the commit hash and the kernel version from one build run,
+  through the log or a machine-readable summary.
 - The exact contents of the e2fsprogs-style and mkfs.xfs matrices,
   seeded from the scenario lists above.
 - CI workflow file layout.
