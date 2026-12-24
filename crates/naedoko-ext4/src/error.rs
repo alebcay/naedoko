@@ -40,13 +40,22 @@ pub enum Ext4Error {
     #[error("the extent tree is malformed")]
     BadExtent,
     /// A directory is malformed: a record shorter than the 8-byte
-    /// entry minimum, a record reaching past the end of its block, or
-    /// an entry that names an inode the filesystem does not have.
+    /// entry minimum, a record reaching past the end of its block, a
+    /// record whose name does not fit inside it, an entry that names
+    /// an inode the filesystem does not have, a checksum tail whose
+    /// marker does not match, an inode whose mode names no directory,
+    /// or a filesystem without the `filetype` feature, whose entry
+    /// format the reader does not parse.
     #[error("the directory is malformed")]
     BadDirectory,
     /// An extended attribute area is malformed.
     #[error("the extended attribute area is malformed")]
     BadXattr,
+    /// The directory holds no entry with the name the caller asked
+    /// for: the directory parsed and its checksums verified, but no
+    /// record carries that name.
+    #[error("the directory holds no entry with that name")]
+    NotFound,
     /// The device read failed.
     #[error("the device read failed: {0}")]
     Io(#[from] std::io::Error),

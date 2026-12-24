@@ -97,6 +97,28 @@ pub fn extent_block_checksum(
     crc32c(csum, &node[..tail_at])
 }
 
+/// The checksum a directory leaf block stores in its
+/// `ext4_dir_entry_tail` under metadata_csum
+/// (<https://docs.kernel.org/filesystems/ext4/directory.html>: "The
+/// leaf directory block checksum is calculated against the FS UUID (or
+/// the checksum seed, if that feature is enabled for the fs), the
+/// directory's inode number, the directory's inode generation number,
+/// and the entire directory entry block up to (but not including) the
+/// fake directory entry"): crc32c over the seed, the inode number and
+/// the generation as little-endian u32s, then the block's bytes up to
+/// the tail at `tail_at`.
+pub fn dir_block_checksum(
+    seed: u32,
+    ino: u32,
+    generation: u32,
+    block: &[u8],
+    tail_at: usize,
+) -> u32 {
+    let csum = crc32c(seed, &ino.to_le_bytes());
+    let csum = crc32c(csum, &generation.to_le_bytes());
+    crc32c(csum, &block[..tail_at])
+}
+
 /// Reads a little-endian u16 at `at`.
 pub fn le_u16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes(b[at..at + 2].try_into().unwrap())
