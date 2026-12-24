@@ -13,12 +13,14 @@
 
 mod csum;
 mod error;
+mod extent;
 mod group;
 mod inode;
 mod superblock;
 mod ty;
 
 pub use error::Ext4Error;
+pub use extent::ExtentMap;
 pub use group::GroupDesc;
 pub use inode::InodeData;
 pub use superblock::{Features, FeaturesCompat, FeaturesIncompat, FeaturesRoCompat, Superblock};
@@ -189,5 +191,69 @@ impl<'a> FileSystem<'a> {
         let mut record = vec![0u8; usize::from(sb.inode_size())];
         self.device.read_at(offset, &mut record)?;
         InodeData::parse(sb, ino, &record)
+    }
+
+    /// Reads the data of the inode numbered `ino`.
+    ///
+    /// The inode's extent tree maps its logical blocks to the device's
+    /// physical blocks (<https://docs.kernel.org/filesystems/ext4/ifork.html>),
+    /// and the returned bytes number exactly the inode's size: a block
+    /// inside an unwritten extent reads as zeros, and so does a block
+    /// past the last extent, a hole in a sparse file. An inode of size
+    /// zero returns no bytes.
+    ///
+    /// An inode without the extents flag (0x80000) in its `i_flags`
+    /// uses the old direct/indirect block map, which the reader does
+    /// not follow: it fails with [`Ext4Error::BadInode`], and a
+    /// malformed tree fails with [`Ext4Error::BadExtent`]. A device
+    /// that ends inside a block the tree claims fails with
+    /// [`Ext4Error::Truncated`], under `metadata_csum` a checksum that
+    /// does not match the inode's record fails with
+    /// [`Ext4Error::ChecksumMismatch`], and a device read failure fails
+    /// with [`Ext4Error::Io`].
+    pub fn read_file(&self, ino: Inode) -> Result<Vec<u8>, Ext4Error> {
+        let inode = self.read_inode(ino)?;
+        let map = ExtentMap::from_inode(&inode)?;
+        let size = inode.size;
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let block_size = self.superblock.block_size();
+        // The block buffer is allocated at the first read: the bounds
+        // check below then proves the device holds a whole block, so
+        // the allocation never passes the image's own size.
+        let block_capacity = usize::try_from(block_size).map_err(|_| Ext4Error::BadGeometry)?;
+        let mut block = Vec::new();
+        let mut content =
+            Vec::with_capacity(usize::try_from(size).map_err(|_| Ext4Error::BadInode)?);
+        for logical in 0..size.div_ceil(block_size) {
+            // The bytes this block contributes: the whole block, or
+            // the size's remainder in the last one.
+            let file_offset = logical.checked_mul(block_size).ok_or(Ext4Error::BadInode)?;
+            let take = usize::try_from((size - file_offset).min(block_size))
+                .map_err(|_| Ext4Error::BadInode)?;
+            match map.block_at(logical) {
+                Some((physical, false)) => {
+                    let offset = physical
+                        .byte_offset(block_size)
+                        .ok_or(Ext4Error::BadGeometry)?;
+                    let end = offset
+                        .checked_add(block_size)
+                        .ok_or(Ext4Error::BadGeometry)?;
+                    if end > self.device.size() {
+                        return Err(Ext4Error::Truncated);
+                    }
+                    if block.len() != block_capacity {
+                        block.resize(block_capacity, 0);
+                    }
+                    self.device.read_at(offset, &mut block)?;
+                    content.extend_from_slice(&block[..take]);
+                }
+                // A hole in a sparse file and a block inside an
+                // unwritten extent both read as zeros.
+                _ => content.resize(content.len() + take, 0),
+            }
+        }
+        Ok(content)
     }
 }
