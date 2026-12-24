@@ -261,6 +261,16 @@ Three properties keep the first-party decoder ahead:
    object would pay an alignment copy. The first-party decoder reads
    bytewise from any offset.
 
+A further argument settled after the decoder shipped: phase 5's repo
+synthesis needs a GVariant *encoder*, because repository-less bootc
+images get their commit, dirtree and dirmeta objects written by
+naedoko, byte-deterministically, with the big-endian quirk applied on
+the encode side. Neither crate provides one: the gvariant crate is
+read-only, and zgvariant is serde-round-trip-shaped, not byte-exact.
+Encoder and decoder share the framing rules, so they live in one crate
+and cross-check through round-trip and golden tests. Dropping the
+reader while keeping the writer would pay the framing cost twice.
+
 The crate stays useful as a dev-time differential oracle for the
 quirk-free object types (dirtrees, xattrs). A later plan may add it
 as a dev-dependency behind a comparison test.
