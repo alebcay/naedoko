@@ -24,13 +24,21 @@ multi-GB ext4 regression tests.
 
 ## Before you push
 
-All of these must pass. CI enforces them:
+All of these must pass. During the migration the Go gates govern the
+Go tool and the Rust gates govern the workspace under `crates/`. CI
+enforces them on every push:
 
 ```bash
 gofmt -l .                       # must print nothing
 go vet ./...
 go test ./...
-sh hack/check-exec-command.sh    # exec-purity gate
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo deny check
+sh hack/check-exec-command.sh    # exec-purity gate, Go and Rust call sites
+sh hack/check-ordered-collections.sh
+sh hack/check-pure-rust.sh
 ```
 
 ## Hard rules
