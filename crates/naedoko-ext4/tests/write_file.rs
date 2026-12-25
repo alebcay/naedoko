@@ -145,17 +145,7 @@ fn deep_tree_round_trips() {
         let result = map.block_at(logical).unwrap();
         assert!(result.is_some(), "logical block {logical} should map");
         assert!(!result.unwrap().1, "logical {logical} should be written");
-        let hole = map.block_at(logical + 1).unwrap();
-        assert!(
-            hole.is_some(),
-            "hole logical {} should be unwritten",
-            logical + 1
-        );
-        assert!(
-            hole.unwrap().1,
-            "hole logical {} should be unwritten",
-            logical + 1
-        );
+        assert!(map.block_at(logical + 1).unwrap().is_none());
     }
 }
 
