@@ -18,6 +18,7 @@ pub const MAX_CLUSTER_BITS: u32 = 22;
 pub const MAX_TOTAL_SIZE: u64 = 1 << 62;
 
 const HEADER_SIZE: u64 = 72;
+#[allow(dead_code)]
 const VERSION: u32 = 2;
 const REFCOUNTS_PER_BLOCK: u64 = 32768;
 const REFCOUNT_TABLE_ENTRY_BYTES: u64 = 8;
@@ -43,8 +44,11 @@ pub enum Qcow2Error {
         /// Bits value.
         bits: u32,
     },
-    /// Virtual size too large.
-    #[error("virtual size {size} exceeds qcow2 limit")]
+    /// Virtual size too large or zero.
+    ///
+    /// Covers the zero case (`virtual_size == 0`): Go rejects `virtualSize <= 0`
+    /// at `internal/disk/qcow2.go:91-93`, so zero maps here.
+    #[error("virtual size must be positive and at most 2^62, got {size}")]
     VirtualSizeTooLarge {
         /// Size requested.
         size: u64,
@@ -96,39 +100,39 @@ pub enum Qcow2Error {
 ///
 /// This mirrors `newQCOW2Writer` in `internal/disk/qcow2.go`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Layout {
+pub(crate) struct Layout {
     /// Virtual size in bytes.
-    pub virtual_size: u64,
+    pub(crate) virtual_size: u64,
     /// Cluster bits.
-    pub cluster_bits: u32,
+    pub(crate) cluster_bits: u32,
     /// Cluster size in bytes (1 << cluster_bits).
-    pub cluster_size: u64,
+    pub(crate) cluster_size: u64,
     /// Number of guest clusters.
-    pub clusters: u64,
+    pub(crate) clusters: u64,
     /// Size of the L1 table in entries.
-    pub l1_size: u64,
+    pub(crate) l1_size: u64,
     /// L1 table clusters.
-    pub l1_clusters: u64,
+    pub(crate) l1_clusters: u64,
     /// Offset of the L1 table.
-    pub l1_offset: u64,
+    pub(crate) l1_offset: u64,
     /// Refcount table clusters.
-    pub refcount_table_clusters: u64,
+    pub(crate) refcount_table_clusters: u64,
     /// Number of refcount blocks.
-    pub refcount_blocks: u64,
+    pub(crate) refcount_blocks: u64,
     /// Offset of the refcount table.
-    pub refcount_table_offset: u64,
+    pub(crate) refcount_table_offset: u64,
     /// Offset of the first refcount block.
-    pub refcount_block_offset: u64,
+    pub(crate) refcount_block_offset: u64,
     /// Offset of the first L2 table.
-    pub l2_offset: u64,
+    pub(crate) l2_offset: u64,
     /// Offset of the data region.
-    pub data_offset: u64,
+    pub(crate) data_offset: u64,
     /// Total file size for a fully allocated image.
-    pub total_size: u64,
+    pub(crate) total_size: u64,
     /// First data cluster index in host clusters.
-    pub data_cluster_start: u64,
+    pub(crate) data_cluster_start: u64,
     /// Header padded to cluster size.
-    pub header_pad: u64,
+    pub(crate) header_pad: u64,
 }
 
 impl Layout {
@@ -136,7 +140,8 @@ impl Layout {
     ///
     /// One place owns all header encoding; callers use this method
     /// rather than assembling bytes themselves.
-    pub fn header_bytes(&self) -> [u8; 72] {
+    #[allow(dead_code)]
+    pub(crate) fn header_bytes(&self) -> [u8; 72] {
         encode_header(self)
     }
 }
@@ -154,7 +159,7 @@ pub fn geometry(virtual_size: u64, cluster_bits: u32) -> Result<(u64, u64), Qcow
 /// in `internal/disk/qcow2.go`: header cluster, refcount table clusters,
 /// refcount block count from the cluster total, L1 size, and the
 /// host-cluster bump order.
-pub fn layout(virtual_size: u64, cluster_bits: u32) -> Result<Layout, Qcow2Error> {
+pub(crate) fn layout(virtual_size: u64, cluster_bits: u32) -> Result<Layout, Qcow2Error> {
     if !(MIN_CLUSTER_BITS..=MAX_CLUSTER_BITS).contains(&cluster_bits) {
         return Err(Qcow2Error::InvalidClusterBits { bits: cluster_bits });
     }
@@ -294,6 +299,7 @@ pub fn layout(virtual_size: u64, cluster_bits: u32) -> Result<Layout, Qcow2Error
 ///
 /// This is the single owner of all header encoding: callers do not
 /// assemble header bytes themselves.
+#[allow(dead_code)]
 fn encode_header(layout: &Layout) -> [u8; 72] {
     let mut out = [0u8; 72];
     out[0..4].copy_from_slice(&MAGIC);
