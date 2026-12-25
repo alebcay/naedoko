@@ -174,7 +174,7 @@ impl<'a> Writer<'a> {
             .blocks
             .checked_mul(u64::from(geometry.block_size))
             .ok_or(Ext4Error::BadGeometry)?;
-        if device.size() != 0 && device.size() < total_bytes {
+        if device.size() < total_bytes {
             return Err(Ext4Error::BadGeometry);
         }
 
@@ -204,8 +204,9 @@ impl<'a> Writer<'a> {
             }
             let first = u64::from(geometry.first_data_block)
                 + u64::from(g) * u64::from(geometry.blocks_per_group);
-            // Backup superblock location: first block of the group.
-            // For block sizes larger than 1024, the superblock sits at byte 1024 within that block.
+            // Backup superblock starts at byte offset group_first_block * block_size + 1024
+            // for every block size (for 1k blocks that is byte 0 of the group's second block;
+            // for 2k/4k it is byte 1024 of the group's first block).
             let sb_offset = if geometry.block_size == 1024 {
                 first
                     .checked_mul(u64::from(geometry.block_size))
@@ -439,10 +440,6 @@ fn build_gdt(params: &FormatParams, geometry: &layout::Geometry) -> Result<Vec<u
         0
     };
 
-    let inode_table_blocks = (u64::from(geometry.inodes_per_group)
-        * u64::from(geometry.inode_size))
-    .div_ceil(u64::from(geometry.block_size));
-
     for g in 0..geometry.groups {
         let offset = g as usize * desc_size;
         let desc = &mut out[offset..offset + desc_size];
@@ -484,10 +481,6 @@ fn build_gdt(params: &FormatParams, geometry: &layout::Geometry) -> Result<Vec<u
                 let csum = descriptor_checksum(checksum_seed, g, desc);
                 desc[0x1e..0x20].copy_from_slice(&(csum as u16).to_le_bytes());
             }
-            // Ensure that inode table fits within group's blocks: we have already validated in geometry,
-            // but we keep the locations as computed. The table spans inode_table_blocks; it should stay
-            // within the group's block range, but we do not enforce further here.
-            let _ = inode_table_blocks;
         } else {
             // 32-byte descriptor.
             let lo = block_bitmap as u32;

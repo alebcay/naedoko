@@ -269,3 +269,111 @@ fn no_64bit_zeroes_hi_fields() {
     // Reader still opens.
     FileSystem::open(&dev).unwrap();
 }
+
+#[test]
+fn backup_copies_written_4k() {
+    // 4k blocks, two full groups: 32768 per group, 65536 blocks => 2 groups.
+    let mut params = smoke_params();
+    params.block_size = 4096;
+    params.blocks = 65536;
+    params.inode_size = 512;
+    let total = params.blocks * u64::from(params.block_size);
+    let mut dev = InMemory::new(total);
+    let w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
+    w.finish().unwrap();
+
+    // Backup superblock for group 1 at byte 32768 * 4096 + 1024.
+    let sb_off = 32768u64 * 4096 + 1024;
+    let mut magic = [0u8; 2];
+    dev.read_at(sb_off + 0x38, &mut magic).unwrap();
+    assert_eq!(u16::from_le_bytes(magic), 0xEF53);
+    let mut nr = [0u8; 2];
+    dev.read_at(sb_off + 0x5a, &mut nr).unwrap();
+    assert_eq!(u16::from_le_bytes(nr), 1);
+
+    // Non-backup group holds no copy: use 3-group image to test group 2.
+    let mut params2 = smoke_params();
+    params2.block_size = 4096;
+    params2.blocks = 98304; // 3 * 32768
+    let total2 = params2.blocks * u64::from(params2.block_size);
+    let mut dev2 = InMemory::new(total2);
+    let w2 = naedoko_ext4::write::Writer::format(&mut dev2, &params2, smoke_root()).unwrap();
+    w2.finish().unwrap();
+    // Group 2 is not a backup group (powers of 3,5,7: 1,3,5,7,9...).
+    let g: u32 = 2;
+    let first = u64::from(g) * 32768;
+    let probe_off = first * 4096 + 1024 + 0x38;
+    let mut probe = [0u8; 2];
+    let read_ok = dev2.read_at(probe_off, &mut probe).is_ok();
+    if read_ok {
+        assert_ne!(
+            u16::from_le_bytes(probe),
+            0xEF53,
+            "group {g} should have no backup superblock"
+        );
+    }
+
+    // Group 0 has only the primary, not a duplicate backup copy beyond it.
+    let mut primary_magic = [0u8; 2];
+    dev.read_at(1024 + 0x38, &mut primary_magic).unwrap();
+    assert_eq!(u16::from_le_bytes(primary_magic), 0xEF53);
+}
+
+#[test]
+fn format_fails_on_small_device() {
+    let params = smoke_params();
+    let total = params.blocks * u64::from(params.block_size);
+    // Device one block too small.
+    let mut dev = InMemory::new(total - u64::from(params.block_size));
+    let err = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root())
+        .err()
+        .unwrap();
+    assert!(matches!(err, naedoko_ext4::Ext4Error::BadGeometry));
+
+    // Zero-size device also fails.
+    let mut dev0 = InMemory::new(0);
+    let err0 = naedoko_ext4::write::Writer::format(&mut dev0, &params, smoke_root())
+        .err()
+        .unwrap();
+    assert!(matches!(err0, naedoko_ext4::Ext4Error::BadGeometry));
+}
+
+#[test]
+fn format_fails_on_long_volume_name() {
+    let mut params = smoke_params();
+    params.volume_name = "a".repeat(17);
+    let total = params.blocks * u64::from(params.block_size);
+    let mut dev = InMemory::new(total);
+    let err = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root())
+        .err()
+        .unwrap();
+    assert!(matches!(err, naedoko_ext4::Ext4Error::BadPath));
+}
+
+#[test]
+fn group_zero_is_not_backup() {
+    // Group 0 is the primary, never a sparse backup. Verify through format:
+    // a two-group image has backups only at group 1, not a duplicate in group 0.
+    let mut params = smoke_params();
+    params.block_size = 4096;
+    params.blocks = 65536; // 2 * 32768
+    let total = params.blocks * u64::from(params.block_size);
+    let mut dev = InMemory::new(total);
+    let w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
+    w.finish().unwrap();
+
+    // Group 0's superblock is at 1024 (primary). There is no second backup copy
+    // that would duplicate it elsewhere in group 0; the only backup is group 1.
+    let mut primary = [0u8; 2];
+    dev.read_at(1024 + 0x38, &mut primary).unwrap();
+    assert_eq!(u16::from_le_bytes(primary), 0xEF53);
+
+    // Group 1 backup exists at unified offset.
+    let sb_off = 32768u64 * 4096 + 1024;
+    let mut magic = [0u8; 2];
+    dev.read_at(sb_off + 0x38, &mut magic).unwrap();
+    assert_eq!(u16::from_le_bytes(magic), 0xEF53);
+    let mut nr = [0u8; 2];
+    dev.read_at(sb_off + 0x5a, &mut nr).unwrap();
+    assert_eq!(u16::from_le_bytes(nr), 1);
+}

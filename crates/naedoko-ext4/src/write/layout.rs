@@ -88,21 +88,30 @@ impl Geometry {
         let gdt_blocks =
             (u64::from(groups) * u64::from(desc_size)).div_ceil(u64::from(block_size)) as u32;
 
-        // Validate that the device could hold the geometry: check that the last group's
-        // metadata fits within the filesystem.
+        // Validate that every group's metadata fits within that group's actual block count.
         let inode_table_blocks =
             (u64::from(inodes_per_group) * u64::from(inode_size)).div_ceil(u64::from(block_size));
         for g in 0..groups {
+            let group_start =
+                u64::from(first_data_block) + u64::from(g) * u64::from(blocks_per_group);
+            // Blocks in this group: full groups have blocks_per_group, last may be partial.
+            let blocks_in_group = if g + 1 == groups {
+                // Last group: remaining blocks from group_start to end.
+                if group_start > blocks {
+                    return Err(Ext4Error::BadGeometry);
+                }
+                blocks - group_start
+            } else {
+                if group_start >= blocks {
+                    return Err(Ext4Error::BadGeometry);
+                }
+                u64::from(blocks_per_group)
+            };
             let has_backup = is_backup_group(u64::from(g));
             let gdt_for_group = if has_backup { u64::from(gdt_blocks) } else { 0 };
             let meta_in_group =
                 if has_backup { 1 + gdt_for_group } else { 0 } + 2 + inode_table_blocks;
-            if meta_in_group > u64::from(blocks_per_group) {
-                return Err(Ext4Error::BadGeometry);
-            }
-            // Also check that group's start + blocks_per_group doesn't overflow.
-            let start = u64::from(first_data_block) + u64::from(g) * u64::from(blocks_per_group);
-            if start >= blocks && g + 1 != groups {
+            if meta_in_group > blocks_in_group {
                 return Err(Ext4Error::BadGeometry);
             }
         }
@@ -124,7 +133,10 @@ impl Geometry {
 
 /// Returns whether the block group `g` holds a superblock backup.
 pub(crate) fn is_backup_group(g: u64) -> bool {
-    if g == 0 || g == 1 {
+    if g == 0 {
+        return false;
+    }
+    if g == 1 {
         return true;
     }
     for n in [3u64, 5, 7] {
@@ -133,7 +145,6 @@ pub(crate) fn is_backup_group(g: u64) -> bool {
             if x == g {
                 return true;
             }
-            // Checked mul to avoid overflow; break on overflow.
             match x.checked_mul(n) {
                 Some(next) => x = next,
                 None => break,
@@ -141,4 +152,32 @@ pub(crate) fn is_backup_group(g: u64) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_backup_group;
+
+    #[test]
+    fn backup_group_zero_is_not_backup() {
+        assert!(!is_backup_group(0));
+    }
+
+    #[test]
+    fn backup_groups_match_sparse_super() {
+        // Powers of 3, 5, 7: 1, 3, 5, 7, 9, 25, 27, 49, ...
+        assert!(is_backup_group(1));
+        assert!(!is_backup_group(2));
+        assert!(is_backup_group(3));
+        assert!(!is_backup_group(4));
+        assert!(is_backup_group(5));
+        assert!(!is_backup_group(6));
+        assert!(is_backup_group(7));
+        assert!(!is_backup_group(2));
+        assert!(is_backup_group(9));
+        assert!(is_backup_group(25));
+        assert!(is_backup_group(27));
+        assert!(is_backup_group(49));
+        assert!(!is_backup_group(10));
+    }
 }
