@@ -185,7 +185,6 @@ impl Fat32Image {
 
     fn write_directories(&self, dst: &mut (dyn BlockDevice + '_)) -> Result<(), FatError> {
         // BFS queue mirrors Go's writeDirectories: root first, then each level.
-        use std::collections::VecDeque;
         let mut queue: VecDeque<(&Dir, u32, bool)> = VecDeque::new();
         // (dir, parent_cluster, is_root)
         queue.push_back((&self.root, 0, true));
