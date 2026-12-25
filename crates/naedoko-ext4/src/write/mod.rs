@@ -17,6 +17,7 @@ pub(crate) mod extent;
 pub(crate) mod inode;
 pub(crate) mod journal;
 pub(crate) mod layout;
+pub(crate) mod xattr;
 
 /// The parameters that describe the filesystem `format` creates.
 ///
@@ -367,8 +368,17 @@ impl<'a> Writer<'a> {
                 blocks_512: u64::from(geometry.block_size) / 512,
                 xattrs: root.xattrs.clone(),
             };
-            let record =
-                inode::build_record(&spec, crate::Inode(2), &geometry, params, checksum_seed)?;
+            let (ibody, file_acl) =
+                crate::write::xattr::prepare(&spec.xattrs, &geometry, params, &mut alloc, device)?;
+            let record = inode::build_record_with(
+                &spec,
+                crate::Inode(2),
+                &geometry,
+                params,
+                checksum_seed,
+                ibody.as_deref(),
+                file_acl,
+            )?;
             inodes.insert(crate::Inode(2), record);
         }
 
@@ -473,15 +483,32 @@ impl<'a> Writer<'a> {
         } else {
             0
         };
-        let record = crate::write::inode::build_record(
+        let (ibody, file_acl) =
+            crate::write::xattr::prepare(&spec.xattrs, &self.geometry, &self.params, &mut self.alloc, self.device)?;
+        let record = crate::write::inode::build_record_with(
             &spec,
             ino,
             &self.geometry,
             &self.params,
             checksum_seed,
+            ibody.as_deref(),
+            file_acl,
         )?;
         self.inodes.insert(ino, record);
         Ok(ino)
+    }
+
+    fn xattr_placement(
+        &mut self,
+        xattrs: &XattrList,
+    ) -> Result<(Option<Vec<u8>>, u64), Ext4Error> {
+        crate::write::xattr::prepare(
+            xattrs,
+            &self.geometry,
+            &self.params,
+            &mut self.alloc,
+            self.device,
+        )
     }
 
     /// Writes a regular file at `path` with `file` content.
@@ -656,7 +683,16 @@ impl<'a> Writer<'a> {
             blocks_512,
             xattrs: file.xattrs,
         };
-        let record = inode::build_record(&spec, ino, &self.geometry, &self.params, checksum_seed)?;
+        let (ibody, file_acl) = self.xattr_placement(&spec.xattrs)?;
+        let record = inode::build_record_with(
+            &spec,
+            ino,
+            &self.geometry,
+            &self.params,
+            checksum_seed,
+            ibody.as_deref(),
+            file_acl,
+        )?;
         self.inodes.insert(ino, record);
 
         // Register in directory structures.
@@ -739,7 +775,16 @@ impl<'a> Writer<'a> {
             blocks_512: u64::from(self.geometry.block_size) / 512,
             xattrs: dir.xattrs.clone(),
         };
-        let record = inode::build_record(&spec, ino, &self.geometry, &self.params, checksum_seed)?;
+        let (ibody, file_acl) = self.xattr_placement(&spec.xattrs)?;
+        let record = inode::build_record_with(
+            &spec,
+            ino,
+            &self.geometry,
+            &self.params,
+            checksum_seed,
+            ibody.as_deref(),
+            file_acl,
+        )?;
         self.inodes.insert(ino, record);
 
         // Register in directory structures.
@@ -808,8 +853,10 @@ impl<'a> Writer<'a> {
                 blocks_512: 0,
                 xattrs: spec.xattrs.clone(),
             };
-            let record =
-                inode::build_record(&rec, ino, &self.geometry, &self.params, checksum_seed)?;
+            let (ibody, file_acl) = self.xattr_placement(&rec.xattrs)?;
+            let record = inode::build_record_with(
+                &rec, ino, &self.geometry, &self.params, checksum_seed, ibody.as_deref(), file_acl,
+            )?;
             self.inodes.insert(ino, record);
             ino
         } else {
@@ -895,8 +942,10 @@ impl<'a> Writer<'a> {
                 blocks_512,
                 xattrs: spec.xattrs.clone(),
             };
-            let record =
-                inode::build_record(&rec, ino, &self.geometry, &self.params, checksum_seed)?;
+            let (ibody, file_acl) = self.xattr_placement(&rec.xattrs)?;
+            let record = inode::build_record_with(
+                &rec, ino, &self.geometry, &self.params, checksum_seed, ibody.as_deref(), file_acl,
+            )?;
             self.inodes.insert(ino, record);
             ino
         };

@@ -79,6 +79,22 @@ pub(crate) fn build_record(
     params: &crate::write::FormatParams,
     checksum_seed: u32,
 ) -> Result<Vec<u8>, Ext4Error> {
+    build_record_with(spec, ino, geometry, params, checksum_seed, None, 0)
+}
+
+/// Builds the record with explicit xattr placement.
+///
+/// `ibody` is the area bytes to copy at 128+32 (or None for empty) and
+/// `file_acl` the external block number.
+pub(crate) fn build_record_with(
+    spec: &NewInode,
+    ino: Inode,
+    geometry: &Geometry,
+    params: &crate::write::FormatParams,
+    checksum_seed: u32,
+    ibody: Option<&[u8]>,
+    file_acl: u64,
+) -> Result<Vec<u8>, Ext4Error> {
     let inode_size = usize::from(geometry.inode_size);
     let mut record = vec![0u8; inode_size];
 
@@ -111,11 +127,25 @@ pub(crate) fn build_record(
     // i_block at 0x28.
     record[0x28..0x64].copy_from_slice(&spec.i_block);
     // i_generation at 0x64 stays 0 (buffer already zero).
-    // i_file_acl_lo at 0x68 stays 0 (xattrs deferred to task 12).
+    // i_file_acl from xattr emission.
+    let file_acl_lo = (file_acl & 0xFFFF_FFFF) as u32;
+    record[0x68..0x6C].copy_from_slice(&file_acl_lo.to_le_bytes());
+    if params.ext64bit {
+        let file_acl_hi = ((file_acl >> 32) & 0xFFFF) as u16;
+        record[0x76..0x78].copy_from_slice(&file_acl_hi.to_le_bytes());
+    }
     // Times: i_atime 0x08, i_ctime 0x0C, i_mtime 0x10, i_dtime 0x14
     // all remain zero as the brief requires.
     // i_extra_isize at 0x80 = 32 for both inode sizes.
     record[0x80..0x82].copy_from_slice(&32u16.to_le_bytes());
+    if let Some(area) = ibody {
+        let start: usize = 128 + 32;
+        let end = start.checked_add(area.len()).ok_or(Ext4Error::BadGeometry)?;
+        if end > record.len() {
+            return Err(Ext4Error::BadGeometry);
+        }
+        record[start..end].copy_from_slice(area);
+    }
 
     // Checksum: zeroed pair when metadata_csum is off; otherwise
     // computed with the reader's rule. The record length is
