@@ -295,6 +295,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "naedoko-block",
+ "sha2",
  "tempfile",
  "thiserror",
  "zerocopy",
