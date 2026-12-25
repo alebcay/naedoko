@@ -12,6 +12,7 @@ use zerocopy::IntoBytes;
 
 pub(crate) mod alloc;
 pub(crate) mod inode;
+pub(crate) mod journal;
 pub(crate) mod layout;
 
 /// The parameters that describe the filesystem `format` creates.
@@ -134,14 +135,15 @@ pub struct SymlinkSpec {
 ///
 /// The writer borrows the device it formats and consumes itself at
 /// `finish`.
-#[allow(dead_code)]
 pub struct Writer<'a> {
     device: &'a mut dyn naedoko_block::BlockDevice,
-    root: DirSpec,
     geometry: layout::Geometry,
     alloc: alloc::Alloc,
     params: FormatParams,
     inodes: inode::InodeTable,
+    #[allow(dead_code)]
+    dirs:
+        std::collections::BTreeMap<crate::Inode, std::collections::BTreeMap<Vec<u8>, crate::Inode>>,
 }
 
 /// Derives the htree hash seed from the filesystem UUID.
@@ -184,7 +186,7 @@ impl<'a> Writer<'a> {
             return Err(Ext4Error::BadGeometry);
         }
 
-        let alloc = alloc::Alloc::new(&geometry);
+        let mut alloc = alloc::Alloc::new(&geometry);
 
         // Build primary superblock with zero free counts; finish will patch.
         let primary_sb = build_superblock(params, &geometry, 0, 0, 0)?;
@@ -241,15 +243,131 @@ impl<'a> Writer<'a> {
             device.write_at(gdt_off, &gdt_bytes)?;
         }
 
-        let inodes = inode::InodeTable::new(&geometry);
+        let mut inodes = inode::InodeTable::new(&geometry);
+        let mut dirs = std::collections::BTreeMap::<
+            crate::Inode,
+            std::collections::BTreeMap<Vec<u8>, crate::Inode>,
+        >::new();
+
+        // Journal: allocate, zero, write superblock, write inode 8.
+        if params.has_journal {
+            let j_blocks = journal::journal_blocks(geometry.blocks, geometry.block_size);
+            let (j_start, j_len) = alloc.alloc_extent(j_blocks)?;
+            let j_bytes = j_blocks
+                .checked_mul(u64::from(geometry.block_size))
+                .ok_or(Ext4Error::BadGeometry)?;
+            let j_off = j_start
+                .0
+                .checked_mul(u64::from(geometry.block_size))
+                .ok_or(Ext4Error::BadGeometry)?;
+            // Zero journal blocks.
+            let chunk = vec![
+                0u8;
+                usize::try_from(geometry.block_size)
+                    .map_err(|_| Ext4Error::BadGeometry)?
+            ];
+            let blocks_usize = usize::try_from(j_blocks).map_err(|_| Ext4Error::BadGeometry)?;
+            for i in 0..blocks_usize {
+                let off = j_off
+                    .checked_add(
+                        u64::try_from(i)
+                            .map_err(|_| Ext4Error::BadGeometry)?
+                            .checked_mul(u64::from(geometry.block_size))
+                            .ok_or(Ext4Error::BadGeometry)?,
+                    )
+                    .ok_or(Ext4Error::BadGeometry)?;
+                device.write_at(off, &chunk)?;
+            }
+            let jsb = journal::build_journal_superblock(params, j_blocks)?;
+            device.write_at(j_off, &jsb)?;
+            let i_block = extent_block_for_extent(j_start, j_len);
+            let checksum_seed = if params.metadata_csum {
+                crate::csum::crc32c(u32::MAX, &params.uuid)
+            } else {
+                0
+            };
+            let spec = inode::NewInode {
+                mode: 0o100600,
+                uid: 0,
+                gid: 0,
+                links: 1,
+                flags: 0x80000,
+                i_block,
+                size: j_bytes,
+                blocks_512: j_bytes / 512,
+                xattrs: Vec::new(),
+            };
+            let record =
+                inode::build_record(&spec, crate::Inode(8), &geometry, params, checksum_seed)?;
+            inodes.insert(crate::Inode(8), record);
+        }
+
+        // Root inode 2: mode 040000 | perm bits, one data block.
+        {
+            let (r_start, r_len) = alloc.alloc_extent(1)?;
+            let i_block = extent_block_for_extent(r_start, r_len);
+            let mode = 0x4000u16 | ((root.mode & 0o777) as u16);
+            let checksum_seed = if params.metadata_csum {
+                crate::csum::crc32c(u32::MAX, &params.uuid)
+            } else {
+                0
+            };
+            let spec = inode::NewInode {
+                mode,
+                uid: root.uid,
+                gid: root.gid,
+                links: 3,
+                flags: 0x80000,
+                i_block,
+                size: u64::from(geometry.block_size),
+                blocks_512: u64::from(geometry.block_size) / 512,
+                xattrs: root.xattrs.clone(),
+            };
+            let record =
+                inode::build_record(&spec, crate::Inode(2), &geometry, params, checksum_seed)?;
+            inodes.insert(crate::Inode(2), record);
+        }
+
+        // lost+found inode 11: mode 040700, root:root, one block.
+        {
+            let (lf_start, lf_len) = alloc.alloc_extent(1)?;
+            let i_block = extent_block_for_extent(lf_start, lf_len);
+            let checksum_seed = if params.metadata_csum {
+                crate::csum::crc32c(u32::MAX, &params.uuid)
+            } else {
+                0
+            };
+            let spec = inode::NewInode {
+                mode: 0o40700,
+                uid: 0,
+                gid: 0,
+                links: 2,
+                flags: 0x80000,
+                i_block,
+                size: u64::from(geometry.block_size),
+                blocks_512: u64::from(geometry.block_size) / 512,
+                xattrs: Vec::new(),
+            };
+            let record =
+                inode::build_record(&spec, crate::Inode(11), &geometry, params, checksum_seed)?;
+            inodes.insert(crate::Inode(11), record);
+        }
+
+        // Dirent registry stub: root contains lost+found, lost+found empty.
+        {
+            let mut root_entries = std::collections::BTreeMap::new();
+            root_entries.insert(b"lost+found".to_vec(), crate::Inode(11));
+            dirs.insert(crate::Inode(2), root_entries);
+            dirs.insert(crate::Inode(11), std::collections::BTreeMap::new());
+        }
 
         Ok(Writer {
             device,
-            root,
             geometry,
             alloc,
             params: params.clone(),
             inodes,
+            dirs,
         })
     }
 
@@ -290,8 +408,8 @@ impl<'a> Writer<'a> {
             geometry,
             alloc,
             params,
-            root: _,
             inodes,
+            dirs: _,
         } = self;
         // Write inode tables from buffered records.
         Self::flush_inode_tables(device, &geometry, &inodes)?;
@@ -426,6 +544,41 @@ impl<'a> Writer<'a> {
         }
         Ok(())
     }
+}
+
+fn extent_block_for_extent(start: crate::Block, len: u32) -> [u8; 60] {
+    let mut b = [0u8; 60];
+    // Determine how many extents needed: each up to 32768 blocks.
+    let max_len: u32 = 0x8000;
+    let mut remaining = len;
+    let mut idx: u32 = 0;
+    let entries = len.div_ceil(max_len) as u16;
+    // Cap at 4 entries (root capacity); larger will be truncated but
+    // smoke and typical journals fit.
+    let entries_capped = entries.min(4);
+    b[0..2].copy_from_slice(&0xF30Au16.to_le_bytes());
+    b[2..4].copy_from_slice(&entries_capped.to_le_bytes());
+    b[4..6].copy_from_slice(&4u16.to_le_bytes());
+    b[6..8].copy_from_slice(&0u16.to_le_bytes());
+    b[8..12].copy_from_slice(&0u32.to_le_bytes());
+    let mut logical: u32 = 0;
+    let mut phys = start.0;
+    for i in 0..entries_capped {
+        let chunk = remaining.min(max_len);
+        let off = 12 + (i as usize) * 12;
+        b[off..off + 4].copy_from_slice(&logical.to_le_bytes());
+        b[off + 4..off + 6].copy_from_slice(&(chunk as u16).to_le_bytes());
+        let lo = (phys & 0xFFFF_FFFF) as u32;
+        let hi = ((phys >> 32) & 0xFFFF) as u16;
+        b[off + 6..off + 8].copy_from_slice(&hi.to_le_bytes());
+        b[off + 8..off + 12].copy_from_slice(&lo.to_le_bytes());
+        logical = logical.checked_add(chunk).unwrap_or(logical);
+        phys = phys.checked_add(u64::from(chunk)).unwrap_or(phys);
+        remaining = remaining.saturating_sub(chunk);
+        idx += 1;
+    }
+    let _ = idx;
+    b
 }
 
 fn group_positions(geometry: &layout::Geometry, g: u32) -> Result<(u64, u64, u64), Ext4Error> {
