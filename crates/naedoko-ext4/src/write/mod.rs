@@ -10,7 +10,7 @@ use crate::extent::{EXTENTS_FLAG, NodeChecksum};
 use crate::superblock::{
     FeaturesCompat, FeaturesIncompat, FeaturesRoCompat, MIN_DESC_SIZE_64BIT, RawSuperblock,
 };
-use crate::write::inode::{EXTRA_ISIZE, NewInode};
+use crate::write::inode::{InodeRecord, NewInode};
 use crate::{Block, Ext4Error, Inode, MODE_DIR, MODE_REG, MODE_SYMLINK, XattrList};
 use zerocopy::IntoBytes;
 
@@ -335,8 +335,7 @@ impl<'a> Writer<'a> {
                 blocks_512: j_bytes / 512,
                 xattrs: Vec::new(),
             };
-            let record = inode::build_record(&spec, Inode(8), &geometry, params, checksum)?;
-            inodes.insert(Inode(8), record);
+            inodes.insert(Inode(8), InodeRecord::from_spec(&spec, None, 0));
         }
 
         // Root inode 2: mode 040000 | perm bits, one data block.
@@ -360,15 +359,7 @@ impl<'a> Writer<'a> {
             &mut alloc,
             device,
         )?;
-        let record = inode::build_record_with(
-            &root_spec,
-            Inode(2),
-            &geometry,
-            params,
-            checksum,
-            ibody.as_deref(),
-            file_acl,
-        )?;
+        let record = InodeRecord::from_spec(&root_spec, ibody, file_acl);
         inodes.insert(Inode(2), record);
 
         // lost+found inode 11: mode 040700, root:root, one block.
@@ -385,8 +376,7 @@ impl<'a> Writer<'a> {
             blocks_512: u64::from(geometry.block_size) / 512,
             xattrs: Vec::new(),
         };
-        let record = inode::build_record(&lf_spec, Inode(11), &geometry, params, checksum)?;
-        inodes.insert(Inode(11), record);
+        inodes.insert(Inode(11), InodeRecord::from_spec(&lf_spec, None, 0));
 
         // The root holds lost+found; lost+found holds nothing.
         let mut root_entries = std::collections::BTreeMap::new();
@@ -436,15 +426,7 @@ impl<'a> Writer<'a> {
             &mut self.alloc,
             self.device,
         )?;
-        let record = inode::build_record_with(
-            &spec,
-            ino,
-            &self.geometry,
-            &self.params,
-            self.checksum,
-            ibody.as_deref(),
-            file_acl,
-        )?;
+        let record = InodeRecord::from_spec(&spec, ibody, file_acl);
         self.inodes.insert(ino, record);
         Ok(ino)
     }
@@ -612,15 +594,7 @@ impl<'a> Writer<'a> {
             &mut self.alloc,
             self.device,
         )?;
-        let record = inode::build_record_with(
-            &spec,
-            ino,
-            &self.geometry,
-            &self.params,
-            self.checksum,
-            ibody.as_deref(),
-            file_acl,
-        )?;
+        let record = InodeRecord::from_spec(&spec, ibody, file_acl);
         self.inodes.insert(ino, record);
 
         // Register in the parent directory.
@@ -670,15 +644,7 @@ impl<'a> Writer<'a> {
             &mut self.alloc,
             self.device,
         )?;
-        let record = inode::build_record_with(
-            &spec,
-            ino,
-            &self.geometry,
-            &self.params,
-            self.checksum,
-            ibody.as_deref(),
-            file_acl,
-        )?;
+        let record = InodeRecord::from_spec(&spec, ibody, file_acl);
         self.inodes.insert(ino, record);
 
         // Register in the directory structures.
@@ -737,15 +703,7 @@ impl<'a> Writer<'a> {
                 &mut self.alloc,
                 self.device,
             )?;
-            let record = inode::build_record_with(
-                &rec,
-                ino,
-                &self.geometry,
-                &self.params,
-                self.checksum,
-                ibody.as_deref(),
-                file_acl,
-            )?;
+            let record = InodeRecord::from_spec(&rec, ibody, file_acl);
             self.inodes.insert(ino, record);
             ino
         } else {
@@ -821,15 +779,7 @@ impl<'a> Writer<'a> {
                 &mut self.alloc,
                 self.device,
             )?;
-            let record = inode::build_record_with(
-                &rec,
-                ino,
-                &self.geometry,
-                &self.params,
-                self.checksum,
-                ibody.as_deref(),
-                file_acl,
-            )?;
+            let record = InodeRecord::from_spec(&rec, ibody, file_acl);
             self.inodes.insert(ino, record);
             ino
         };
@@ -864,24 +814,15 @@ impl<'a> Writer<'a> {
         Ok(existing)
     }
 
-    /// Increments the link count of `ino` in the buffered inode table.
+    /// Grows the link count of `ino` in the buffered inode table.
+    ///
+    /// The record's checksum is computed at `finish`, from the final
+    /// field values.
     fn increment_links(&mut self, ino: Inode) -> Result<(), Ext4Error> {
-        let record = self.inodes.get(ino).ok_or(Ext4Error::BadGeometry)?.to_vec();
-        let links_bytes: [u8; 2] = record
-            .get(0x1A..0x1C)
+        self.inodes
+            .get_mut(ino)
             .ok_or(Ext4Error::BadGeometry)?
-            .try_into()
-            .map_err(|_| Ext4Error::BadGeometry)?;
-        let links = u16::from_le_bytes(links_bytes);
-        if links == u16::MAX {
-            return Err(Ext4Error::TooManyLinks);
-        }
-        let new_links = links.checked_add(1).ok_or(Ext4Error::TooManyLinks)?;
-        let mut new_record = record;
-        new_record[0x1A..0x1C].copy_from_slice(&new_links.to_le_bytes());
-        rechecksum(&mut new_record, ino, &self.geometry, self.checksum)?;
-        self.inodes.insert(ino, new_record);
-        Ok(())
+            .add_link()
     }
 
     /// Finishes the filesystem, flushing the buffered structures.
@@ -948,19 +889,12 @@ impl<'a> Writer<'a> {
                 .and_then(|v| v.checked_add(nodes_512))
                 .ok_or(Ext4Error::BadGeometry)?;
 
-            // Patch the inode record with the final size, blocks and
-            // i_block.
-            patch_dir_inode(
-                &mut inodes,
-                *dir_ino,
-                &geometry,
-                &params,
-                checksum,
-                tree.i_block,
-                size,
-                blocks_512,
-                blocks_data.len() > 1,
-            )?;
+            // Update the record with the final size, blocks and
+            // i_block; the checksum is computed at flush.
+            inodes
+                .get_mut(*dir_ino)
+                .ok_or(Ext4Error::BadGeometry)?
+                .finalize_directory(tree.i_block, size, blocks_512, blocks_data.len() > 1);
 
             // Write the directory data blocks.
             for (idx, block_data) in blocks_data.iter().enumerate() {
@@ -974,7 +908,7 @@ impl<'a> Writer<'a> {
         }
 
         // Write the inode tables from the buffered records.
-        Self::flush_inode_tables(device, &geometry, &inodes)?;
+        Self::flush_inode_tables(device, &geometry, &params, checksum, &inodes)?;
 
         // Write the block and inode bitmaps.
         for g in 0..geometry.groups {
@@ -1025,10 +959,12 @@ impl<'a> Writer<'a> {
     }
 
     /// Writes the buffered inode records into the per-group inode
-    /// tables.
+    /// tables, serializing each record with its checksum.
     fn flush_inode_tables(
         device: &mut dyn naedoko_block::BlockDevice,
         geometry: &layout::Geometry,
+        params: &FormatParams,
+        checksum: Option<u32>,
         inodes: &inode::InodeTable,
     ) -> Result<(), Ext4Error> {
         let inode_size = usize::from(geometry.inode_size);
@@ -1049,7 +985,7 @@ impl<'a> Writer<'a> {
                 .ok_or(Ext4Error::BadGeometry)?;
 
             // The group's table buffer: zero, then every buffered
-            // record that belongs to this group.
+            // record that belongs to this group, serialized in place.
             let mut buf = vec![0u8; table_bytes];
             for (ino_num, record) in inodes.records() {
                 let idx = ino_num.checked_sub(1).ok_or(Ext4Error::BadGeometry)?;
@@ -1064,13 +1000,8 @@ impl<'a> Writer<'a> {
                 let end = byte_off
                     .checked_add(inode_size)
                     .ok_or(Ext4Error::BadGeometry)?;
-                if end > buf.len() {
-                    return Err(Ext4Error::BadGeometry);
-                }
-                if record.len() != inode_size {
-                    return Err(Ext4Error::BadGeometry);
-                }
-                buf[byte_off..end].copy_from_slice(record);
+                let slot = buf.get_mut(byte_off..end).ok_or(Ext4Error::BadGeometry)?;
+                record.serialize(Inode(*ino_num), geometry, params, checksum, slot)?;
             }
             device.write_at(table_off, &buf)?;
         }
@@ -1513,93 +1444,4 @@ fn build_superblock(
     }
 
     Ok(raw)
-}
-
-/// Patches a buffered directory inode record with its final extent
-/// tree, size and block count, then recomputes its checksum.
-#[allow(clippy::too_many_arguments)]
-fn patch_dir_inode(
-    inodes: &mut inode::InodeTable,
-    ino: Inode,
-    geometry: &layout::Geometry,
-    params: &FormatParams,
-    checksum: Option<u32>,
-    new_i_block: [u8; 60],
-    new_size: u64,
-    new_blocks_512: u64,
-    is_indexed: bool,
-) -> Result<(), Ext4Error> {
-    let old = inodes.get(ino).ok_or(Ext4Error::BadGeometry)?.to_vec();
-    let mut new_record = old.clone();
-    // The patched count keeps the external xattr block's sectors.
-    let file_acl_lo: [u8; 4] = old
-        .get(0x68..0x6C)
-        .ok_or(Ext4Error::BadGeometry)?
-        .try_into()
-        .map_err(|_| Ext4Error::BadGeometry)?;
-    let mut file_acl = u64::from(u32::from_le_bytes(file_acl_lo));
-    if params.ext64bit {
-        let file_acl_hi: [u8; 2] = old
-            .get(0x76..0x78)
-            .ok_or(Ext4Error::BadGeometry)?
-            .try_into()
-            .map_err(|_| Ext4Error::BadGeometry)?;
-        file_acl |= u64::from(u16::from_le_bytes(file_acl_hi)) << 32;
-    }
-    let blocks_512 = if file_acl == 0 {
-        new_blocks_512
-    } else {
-        new_blocks_512
-            .checked_add(u64::from(geometry.block_size) / 512)
-            .ok_or(Ext4Error::BadGeometry)?
-    };
-    new_record[0x04..0x08].copy_from_slice(&((new_size & 0xFFFF_FFFF) as u32).to_le_bytes());
-    new_record[0x6C..0x70].copy_from_slice(&((new_size >> 32) as u32).to_le_bytes());
-    new_record[0x1C..0x20].copy_from_slice(&((blocks_512 & 0xFFFF_FFFF) as u32).to_le_bytes());
-    new_record[0x74..0x76].copy_from_slice(&(((blocks_512 >> 32) & 0xFFFF) as u16).to_le_bytes());
-    new_record[0x28..0x64].copy_from_slice(&new_i_block);
-    if is_indexed {
-        let flags_bytes: [u8; 4] = new_record
-            .get(0x20..0x24)
-            .ok_or(Ext4Error::BadGeometry)?
-            .try_into()
-            .map_err(|_| Ext4Error::BadGeometry)?;
-        let flags = u32::from_le_bytes(flags_bytes);
-        new_record[0x20..0x24].copy_from_slice(&(flags | crate::dir::INDEX_FLAG).to_le_bytes());
-    }
-    rechecksum(&mut new_record, ino, geometry, checksum)?;
-    inodes.insert(ino, new_record);
-    Ok(())
-}
-
-/// Recomputes an inode record's checksum pair in place.
-///
-/// Without metadata checksums the pair stays as it was written: zero.
-fn rechecksum(
-    record: &mut [u8],
-    ino: Inode,
-    geometry: &layout::Geometry,
-    checksum: Option<u32>,
-) -> Result<(), Ext4Error> {
-    let Some(seed) = checksum else {
-        return Ok(());
-    };
-    let has_hi = inode::inode_has_hi(EXTRA_ISIZE, usize::from(geometry.inode_size));
-    // Zero the pair before the calculation.
-    record[0x7C..0x7E].copy_from_slice(&[0, 0]);
-    if has_hi {
-        record[0x82..0x84].copy_from_slice(&[0, 0]);
-    }
-    let generation_bytes: [u8; 4] = record
-        .get(0x64..0x68)
-        .ok_or(Ext4Error::BadGeometry)?
-        .try_into()
-        .map_err(|_| Ext4Error::BadGeometry)?;
-    let generation = u32::from_le_bytes(generation_bytes);
-    let csum = crate::inode::inode_checksum(seed, ino.0, generation, record, has_hi);
-    record[0x7C..0x7E].copy_from_slice(&(csum as u16).to_le_bytes());
-    if has_hi {
-        record[0x82..0x84].copy_from_slice(&((csum >> 16) as u16).to_le_bytes());
-    }
-    Ok(())
 }

@@ -35,10 +35,171 @@ pub(crate) struct NewInode {
 /// semantics fix it at 32 for both inode sizes.
 pub(crate) const EXTRA_ISIZE: u16 = 32;
 
+/// One buffered inode: the typed fields the writer keeps until
+/// `finish` serializes them into the inode table.
+///
+/// The `blocks_512` count excludes the external xattr block's
+/// sectors; [`InodeRecord::serialize`] adds them, so the on-disk
+/// count always matches `file_acl`.
+pub(crate) struct InodeRecord {
+    mode: u16,
+    uid: u32,
+    gid: u32,
+    links: u16,
+    flags: u32,
+    i_block: [u8; 60],
+    size: u64,
+    blocks_512: u64,
+    ibody: Option<Vec<u8>>,
+    file_acl: u64,
+}
+
+impl InodeRecord {
+    /// Buffers `spec` with its xattrs already placed: `ibody` is the
+    /// inode-body area and `file_acl` the external block, zero when
+    /// there is none.
+    pub(crate) fn from_spec(spec: &NewInode, ibody: Option<Vec<u8>>, file_acl: u64) -> InodeRecord {
+        InodeRecord {
+            mode: spec.mode,
+            uid: spec.uid,
+            gid: spec.gid,
+            links: spec.links,
+            flags: spec.flags,
+            i_block: spec.i_block,
+            size: spec.size,
+            blocks_512: spec.blocks_512,
+            ibody,
+            file_acl,
+        }
+    }
+
+    /// Serializes the record for inode `ino` into `out`, a zeroed
+    /// slice of exactly `s_inode_size` bytes, with the fields at the
+    /// reader's offsets.
+    ///
+    /// Every time field and the generation stay zero: the recorded
+    /// semantics pin the inode-creation times to the epoch. Under
+    /// `metadata_csum` the checksum pair is computed with the
+    /// reader's `inode_checksum`; otherwise it stays zero.
+    pub(crate) fn serialize(
+        &self,
+        ino: Inode,
+        geometry: &Geometry,
+        params: &crate::write::FormatParams,
+        checksum: Option<u32>,
+        out: &mut [u8],
+    ) -> Result<(), Ext4Error> {
+        if out.len() != usize::from(geometry.inode_size) {
+            return Err(Ext4Error::BadGeometry);
+        }
+        // i_mode at 0x00.
+        out[0x00..0x02].copy_from_slice(&self.mode.to_le_bytes());
+        // i_uid lo at 0x02, hi at 0x78.
+        let uid_lo = (self.uid & 0xFFFF) as u16;
+        let uid_hi = ((self.uid >> 16) & 0xFFFF) as u16;
+        out[0x02..0x04].copy_from_slice(&uid_lo.to_le_bytes());
+        out[0x78..0x7A].copy_from_slice(&uid_hi.to_le_bytes());
+        // i_size_lo at 0x04, i_size_high at 0x6C.
+        let size_lo = (self.size & 0xFFFF_FFFF) as u32;
+        let size_hi = (self.size >> 32) as u32;
+        out[0x04..0x08].copy_from_slice(&size_lo.to_le_bytes());
+        out[0x6C..0x70].copy_from_slice(&size_hi.to_le_bytes());
+        // i_gid lo at 0x18, hi at 0x7A.
+        let gid_lo = (self.gid & 0xFFFF) as u16;
+        let gid_hi = ((self.gid >> 16) & 0xFFFF) as u16;
+        out[0x18..0x1A].copy_from_slice(&gid_lo.to_le_bytes());
+        out[0x7A..0x7C].copy_from_slice(&gid_hi.to_le_bytes());
+        // i_links_count at 0x1A.
+        out[0x1A..0x1C].copy_from_slice(&self.links.to_le_bytes());
+        // i_blocks_lo at 0x1C, hi at 0x74, the external xattr block's
+        // sectors included.
+        let mut blocks_512 = self.blocks_512;
+        if self.file_acl != 0 {
+            blocks_512 = blocks_512
+                .checked_add(u64::from(geometry.block_size) / 512)
+                .ok_or(Ext4Error::BadGeometry)?;
+        }
+        let blocks_lo = (blocks_512 & 0xFFFF_FFFF) as u32;
+        let blocks_hi = ((blocks_512 >> 32) & 0xFFFF) as u16;
+        out[0x1C..0x20].copy_from_slice(&blocks_lo.to_le_bytes());
+        out[0x74..0x76].copy_from_slice(&blocks_hi.to_le_bytes());
+        // i_flags at 0x20.
+        out[0x20..0x24].copy_from_slice(&self.flags.to_le_bytes());
+        // i_block at 0x28.
+        out[0x28..0x64].copy_from_slice(&self.i_block);
+        // i_generation at 0x64 stays zero: the slice already is.
+        // i_file_acl from the xattr placement.
+        let file_acl_lo = (self.file_acl & 0xFFFF_FFFF) as u32;
+        out[0x68..0x6C].copy_from_slice(&file_acl_lo.to_le_bytes());
+        if params.ext64bit {
+            let file_acl_hi = ((self.file_acl >> 32) & 0xFFFF) as u16;
+            out[0x76..0x78].copy_from_slice(&file_acl_hi.to_le_bytes());
+        }
+        // i_extra_isize at 0x80 is 32 for both inode sizes.
+        out[0x80..0x82].copy_from_slice(&EXTRA_ISIZE.to_le_bytes());
+        if let Some(area) = &self.ibody {
+            let start: usize = 128 + usize::from(EXTRA_ISIZE);
+            let end = start
+                .checked_add(area.len())
+                .ok_or(Ext4Error::BadGeometry)?;
+            if end > out.len() {
+                return Err(Ext4Error::BadGeometry);
+            }
+            out[start..end].copy_from_slice(area);
+        }
+
+        // The checksum pair: zero when checksums are off, otherwise
+        // computed with the reader's rule. The record length is
+        // inode_size, which for 256 still holds the high half because
+        // 128 + 32 >= 0x84.
+        if let Some(seed) = checksum {
+            let has_hi = inode_has_hi(EXTRA_ISIZE, out.len());
+            let csum = crate::inode::inode_checksum(seed, ino.0, 0, out, has_hi);
+            out[0x7C..0x7E].copy_from_slice(&(csum as u16).to_le_bytes());
+            if has_hi {
+                out[0x82..0x84].copy_from_slice(&((csum >> 16) as u16).to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates the record for a materialized directory: its final
+    /// extent tree, size and block count, with the INDEX flag when
+    /// its entries span more than one block.
+    pub(crate) fn finalize_directory(
+        &mut self,
+        i_block: [u8; 60],
+        size: u64,
+        blocks_512: u64,
+        is_indexed: bool,
+    ) {
+        self.i_block = i_block;
+        self.size = size;
+        self.blocks_512 = blocks_512;
+        if is_indexed {
+            self.flags |= crate::dir::INDEX_FLAG;
+        }
+    }
+
+    /// Grows the link count by one, refusing a count past 65535.
+    pub(crate) fn add_link(&mut self) -> Result<(), Ext4Error> {
+        if self.links == u16::MAX {
+            return Err(Ext4Error::TooManyLinks);
+        }
+        self.links = self.links.checked_add(1).ok_or(Ext4Error::TooManyLinks)?;
+        Ok(())
+    }
+
+    /// Returns `i_mode`: the file type and permission bits.
+    pub(crate) fn mode(&self) -> u16 {
+        self.mode
+    }
+}
+
 /// Buffered inode records: one entry per allocated inode.
 pub(crate) struct InodeTable {
-    /// Map from inode number to raw record bytes.
-    records: BTreeMap<u32, Vec<u8>>,
+    /// Map from inode number to record.
+    records: BTreeMap<u32, InodeRecord>,
 }
 
 impl InodeTable {
@@ -50,132 +211,31 @@ impl InodeTable {
     }
 
     /// Inserts a record for `ino`.
-    pub(crate) fn insert(&mut self, ino: Inode, record: Vec<u8>) {
+    pub(crate) fn insert(&mut self, ino: Inode, record: InodeRecord) {
         self.records.insert(ino.0, record);
     }
 
     /// Returns the records map.
-    pub(crate) fn records(&self) -> &BTreeMap<u32, Vec<u8>> {
+    pub(crate) fn records(&self) -> &BTreeMap<u32, InodeRecord> {
         &self.records
     }
 
-    /// Returns a record's raw bytes, if buffered.
-    pub(crate) fn get(&self, ino: Inode) -> Option<&[u8]> {
-        self.records.get(&ino.0).map(|record| record.as_slice())
-    }
-}
-
-/// Builds the raw inode record bytes for `ino` from `spec`.
-///
-/// The record is a zeroed `inode_size`-byte buffer with fields at the
-/// reader's offsets. All time fields and generation are zero;
-/// `i_extra_isize` is 32. When checksums are on the record's checksum
-/// pair is computed with the reader's `inode_checksum`; otherwise it
-/// stays zero.
-pub(crate) fn build_record(
-    spec: &NewInode,
-    ino: Inode,
-    geometry: &Geometry,
-    params: &crate::write::FormatParams,
-    checksum: Option<u32>,
-) -> Result<Vec<u8>, Ext4Error> {
-    build_record_with(spec, ino, geometry, params, checksum, None, 0)
-}
-
-/// Builds the record with explicit xattr placement.
-///
-/// `ibody` is the area bytes to copy at 128+32 (or None for empty) and
-/// `file_acl` the external block number.
-pub(crate) fn build_record_with(
-    spec: &NewInode,
-    ino: Inode,
-    geometry: &Geometry,
-    params: &crate::write::FormatParams,
-    checksum: Option<u32>,
-    ibody: Option<&[u8]>,
-    file_acl: u64,
-) -> Result<Vec<u8>, Ext4Error> {
-    let inode_size = usize::from(geometry.inode_size);
-    let mut record = vec![0u8; inode_size];
-
-    // i_mode at 0x00.
-    record[0x00..0x02].copy_from_slice(&spec.mode.to_le_bytes());
-    // i_uid lo at 0x02, hi at 0x78.
-    let uid_lo = (spec.uid & 0xFFFF) as u16;
-    let uid_hi = ((spec.uid >> 16) & 0xFFFF) as u16;
-    record[0x02..0x04].copy_from_slice(&uid_lo.to_le_bytes());
-    record[0x78..0x7A].copy_from_slice(&uid_hi.to_le_bytes());
-    // i_size_lo at 0x04, i_size_high at 0x6C.
-    let size_lo = (spec.size & 0xFFFF_FFFF) as u32;
-    let size_hi = (spec.size >> 32) as u32;
-    record[0x04..0x08].copy_from_slice(&size_lo.to_le_bytes());
-    record[0x6C..0x70].copy_from_slice(&size_hi.to_le_bytes());
-    // i_gid lo at 0x18, hi at 0x7A.
-    let gid_lo = (spec.gid & 0xFFFF) as u16;
-    let gid_hi = ((spec.gid >> 16) & 0xFFFF) as u16;
-    record[0x18..0x1A].copy_from_slice(&gid_lo.to_le_bytes());
-    record[0x7A..0x7C].copy_from_slice(&gid_hi.to_le_bytes());
-    // i_links_count at 0x1A.
-    record[0x1A..0x1C].copy_from_slice(&spec.links.to_le_bytes());
-    // i_blocks_lo at 0x1C, hi at 0x74.
-    let mut blocks_512 = spec.blocks_512;
-    if file_acl != 0 {
-        blocks_512 = blocks_512
-            .checked_add(u64::from(geometry.block_size) / 512)
-            .ok_or(Ext4Error::BadGeometry)?;
-    }
-    let blocks_lo = (blocks_512 & 0xFFFF_FFFF) as u32;
-    let blocks_hi = ((blocks_512 >> 32) & 0xFFFF) as u16;
-    record[0x1C..0x20].copy_from_slice(&blocks_lo.to_le_bytes());
-    record[0x74..0x76].copy_from_slice(&blocks_hi.to_le_bytes());
-    // i_flags at 0x20.
-    record[0x20..0x24].copy_from_slice(&spec.flags.to_le_bytes());
-    // i_block at 0x28.
-    record[0x28..0x64].copy_from_slice(&spec.i_block);
-    // i_generation at 0x64 stays zero: the buffer already is.
-    // i_file_acl from the xattr placement.
-    let file_acl_lo = (file_acl & 0xFFFF_FFFF) as u32;
-    record[0x68..0x6C].copy_from_slice(&file_acl_lo.to_le_bytes());
-    if params.ext64bit {
-        let file_acl_hi = ((file_acl >> 32) & 0xFFFF) as u16;
-        record[0x76..0x78].copy_from_slice(&file_acl_hi.to_le_bytes());
-    }
-    // The time fields stay zero: the recorded semantics pin every
-    // inode-creation time to the epoch.
-    // i_extra_isize at 0x80 is 32 for both inode sizes.
-    record[0x80..0x82].copy_from_slice(&EXTRA_ISIZE.to_le_bytes());
-    if let Some(area) = ibody {
-        let start: usize = 128 + usize::from(EXTRA_ISIZE);
-        let end = start
-            .checked_add(area.len())
-            .ok_or(Ext4Error::BadGeometry)?;
-        if end > record.len() {
-            return Err(Ext4Error::BadGeometry);
-        }
-        record[start..end].copy_from_slice(area);
+    /// Returns the record buffered for `ino`, if any.
+    pub(crate) fn get(&self, ino: Inode) -> Option<&InodeRecord> {
+        self.records.get(&ino.0)
     }
 
-    // The checksum pair: zero when checksums are off, otherwise
-    // computed with the reader's rule. The record length is
-    // inode_size, which for 256 still holds the high half because
-    // 128 + 32 >= 0x84.
-    if let Some(seed) = checksum {
-        let has_hi = inode_has_hi(EXTRA_ISIZE, inode_size);
-        let csum = crate::inode::inode_checksum(seed, ino.0, 0, &record, has_hi);
-        record[0x7C..0x7E].copy_from_slice(&(csum as u16).to_le_bytes());
-        if has_hi {
-            record[0x82..0x84].copy_from_slice(&((csum >> 16) as u16).to_le_bytes());
-        }
+    /// Returns the record buffered for `ino`, mutably, if any.
+    pub(crate) fn get_mut(&mut self, ino: Inode) -> Option<&mut InodeRecord> {
+        self.records.get_mut(&ino.0)
     }
-
-    Ok(record)
 }
 
 /// Returns whether a record of `inode_size` with `extra_isize` holds
 /// `i_checksum_hi`: the record must reach the field, and the
 /// kernel's `EXT4_FITS_IN_INODE` test must place it inside the
 /// extended area (kernel fs/ext4/ext4.h).
-pub(crate) fn inode_has_hi(extra_isize: u16, inode_size: usize) -> bool {
+fn inode_has_hi(extra_isize: u16, inode_size: usize) -> bool {
     inode_size >= crate::inode::I_CHECKSUM_HI_OFFSET + 2
         && crate::inode::fits(extra_isize, crate::inode::I_CHECKSUM_HI_OFFSET, 2)
 }
