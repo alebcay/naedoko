@@ -1,0 +1,356 @@
+//! Composed disk integration test: GPT, FAT ESP, and qcow2.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use naedoko_block::{BlockCursor, BlockDevice, SparseFile};
+use naedoko_fat::Fat32Image;
+use naedoko_gpt::{BACKUP_SECTORS, DiskLayout, ESP_SIZE_SECTORS, ESP_START_LBA, SECTOR_SIZE};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+
+const DISK_SIZE: u64 = 1024 * 1024 * 1024;
+const ESP_SIZE: u64 = 512 * 1024 * 1024;
+const ESP_OFFSET: u64 = ESP_START_LBA * SECTOR_SIZE;
+const ROOT_START_LBA: u64 = ESP_START_LBA + ESP_SIZE_SECTORS;
+const ROOT_OFFSET: u64 = ROOT_START_LBA * SECTOR_SIZE;
+const ROOT_SIZE: u64 = DISK_SIZE - ROOT_OFFSET - BACKUP_SECTORS * SECTOR_SIZE;
+
+const DISK_GUID: [u8; 16] = [
+    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
+];
+const ESP_GUID: [u8; 16] = [
+    0xaa, 0xaa, 0xaa, 0xaa, 0xbb, 0xbb, 0xcc, 0xcc, 0xdd, 0xdd, 0xee, 0xee, 0xff, 0xff, 0x00, 0x01,
+];
+const ROOT_GUID: [u8; 16] = [
+    0xbb, 0xbb, 0xbb, 0xbb, 0xcc, 0xcc, 0xdd, 0xdd, 0xee, 0xee, 0xff, 0xff, 0x00, 0x01, 0x02, 0x03,
+];
+
+const EXPECTED_QCOW2_SHA256: &str =
+    "ab7265326dc64b7500917a3cf0f08f41e608e2c583b26e1655729563419092ed";
+
+fn esp_files() -> Vec<(String, Vec<u8>)> {
+    let grub = b"GRUB-CONTENT-".repeat(70000);
+    vec![
+        ("EFI/BOOT/BOOTAA64.EFI".to_string(), vec![0xAA; 1_048_576]),
+        ("EFI/BOOT/fbaa64.efi".to_string(), vec![0xBB; 120_688]),
+        ("EFI/fedora/grubaa64.efi".to_string(), grub),
+        ("EFI/fedora/shimaa64.efi".to_string(), vec![0xCC; 912_240]),
+        ("EFI/fedora/mmaa64.efi".to_string(), vec![0xDD; 1_045_768]),
+        (
+            "EFI/fedora/grub.cfg".to_string(),
+            b"search --fs-uuid --set=root deadbeef\n".to_vec(),
+        ),
+        (
+            "EFI/fedora/BOOTAA64.CSV".to_string(),
+            b"shimaa64.efi,Fedora,,This is the boot entry for Fedora\n".to_vec(),
+        ),
+    ]
+}
+
+fn qemu_img_bin() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("NAEDOKO_QEMU_IMG") {
+        let pb = PathBuf::from(&p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(dir).join("qemu-img");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for prefix in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        let p = PathBuf::from(prefix).join("qemu-img");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn mdir_bin() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("NAEDOKO_MTOOLS_DIR") {
+        let p = PathBuf::from(&dir).join("mdir");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(dir).join("mdir");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for prefix in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        let p = PathBuf::from(prefix).join("mdir");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn sha256_file(path: &Path) -> String {
+    let mut hasher = Sha256::new();
+    let mut file = std::fs::File::open(path).unwrap();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        use std::io::Read;
+        let n = file.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+struct FileBlockDevice {
+    file: std::fs::File,
+    size: u64,
+}
+
+impl BlockDevice for FileBlockDevice {
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "overflow"))?;
+        if end > self.size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("read {offset}..{end} past size {}", self.size),
+            ));
+        }
+        let mut f = &self.file;
+        use std::io::{Read, Seek, SeekFrom};
+        f.seek(SeekFrom::Start(offset))?;
+        f.read_exact(buf)
+    }
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "overflow"))?;
+        let mut f = &self.file;
+        use std::io::{Seek, SeekFrom, Write};
+        f.seek(SeekFrom::Start(offset))?;
+        f.write_all(buf)?;
+        if end > self.size { /* fixed size */ }
+        Ok(())
+    }
+}
+
+fn build_full(dir: &Path) -> (PathBuf, PathBuf) {
+    let esp_path = dir.join("esp.img");
+    let raw_path = dir.join("raw.img");
+    let qcow2_path = dir.join("disk.qcow2");
+
+    let mut esp_img = Fat32Image::new(ESP_SIZE, ESP_START_LBA as u32).unwrap();
+    for (path, data) in esp_files() {
+        esp_img.add_file(&path, &data).unwrap();
+    }
+    let mut esp_sparse = SparseFile::create(&esp_path, ESP_SIZE).unwrap();
+    esp_img.write_into(&mut esp_sparse).unwrap();
+    drop(esp_sparse);
+
+    let mut raw_sparse = SparseFile::create(&raw_path, DISK_SIZE).unwrap();
+    let layout = DiskLayout {
+        total_bytes: DISK_SIZE,
+        disk_guid: DISK_GUID,
+        esp_guid: ESP_GUID,
+        root_guid: ROOT_GUID,
+        root_type_guid: naedoko_gpt::type_guid::LINUX_ROOT_X86_64,
+    };
+    naedoko_gpt::write_gpt(&mut raw_sparse, &layout).unwrap();
+
+    {
+        let esp_file = std::fs::File::open(&esp_path).unwrap();
+        let mut buf = vec![0u8; 4 * 1024 * 1024];
+        let mut offset = 0u64;
+        while offset < ESP_SIZE {
+            let chunk = std::cmp::min(buf.len() as u64, ESP_SIZE - offset) as usize;
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = &esp_file;
+            f.seek(SeekFrom::Start(offset)).unwrap();
+            f.read_exact(&mut buf[..chunk]).unwrap();
+            raw_sparse
+                .write_at(ESP_OFFSET + offset, &buf[..chunk])
+                .unwrap();
+            offset += chunk as u64;
+        }
+    }
+
+    {
+        let digest = Sha256::digest(b"naedoko-compose-tests-root-pattern");
+        let chunk_size: usize = 4 * 1024 * 1024;
+        let mut buf = vec![0u8; chunk_size];
+        let mut written = 0u64;
+        while written < ROOT_SIZE {
+            let want = std::cmp::min(chunk_size as u64, ROOT_SIZE - written) as usize;
+            for (i, b) in buf[..want].iter_mut().enumerate() {
+                *b = digest[(written as usize + i) % digest.len()];
+            }
+            raw_sparse
+                .write_at(ROOT_OFFSET + written, &buf[..want])
+                .unwrap();
+            written += want as u64;
+        }
+    }
+
+    // Convert without reopening: use raw_sparse as source.
+    {
+        let mut dst = SparseFile::create(&qcow2_path, 0).unwrap();
+        naedoko_qcow2::write::convert_raw(
+            &mut dst,
+            &raw_sparse,
+            DISK_SIZE,
+            naedoko_qcow2::DEFAULT_CLUSTER_BITS,
+        )
+        .unwrap();
+    }
+
+    (raw_path, qcow2_path)
+}
+
+#[test]
+fn composed_disk_is_deterministic_and_clean() {
+    let dir1 = tempfile::tempdir().unwrap();
+    let (raw_path1, qcow2_path1) = build_full(dir1.path());
+
+    {
+        let raw_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&raw_path1)
+            .unwrap();
+        let mut dev = FileBlockDevice {
+            file: raw_file,
+            size: DISK_SIZE,
+        };
+        let mut cursor = BlockCursor::new(&mut dev);
+        let gpt = gptman::GPT::find_from(&mut cursor).unwrap();
+        assert_eq!(gpt[1].starting_lba, ESP_START_LBA);
+        assert_eq!(gpt[1].ending_lba, ESP_START_LBA + ESP_SIZE_SECTORS - 1);
+        assert_eq!(
+            gpt[1].partition_type_guid,
+            naedoko_gpt::type_guid::EFI_SYSTEM_PARTITION
+        );
+        let root_start = ESP_START_LBA + ESP_SIZE_SECTORS;
+        let total_sectors = DISK_SIZE / SECTOR_SIZE;
+        let root_sectors = total_sectors - root_start - BACKUP_SECTORS;
+        assert_eq!(gpt[2].starting_lba, root_start);
+        assert_eq!(gpt[2].ending_lba, root_start + root_sectors - 1);
+        assert_eq!(
+            gpt[2].partition_type_guid,
+            naedoko_gpt::type_guid::LINUX_ROOT_X86_64
+        );
+        assert_eq!(gpt.header.primary_lba, 1);
+        assert_eq!(gpt.header.backup_lba, total_sectors - 1);
+    }
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let (_raw_path2, qcow2_path2) = build_full(dir2.path());
+    let hash1 = sha256_file(&qcow2_path1);
+    let hash2 = sha256_file(&qcow2_path2);
+    assert_eq!(hash1, hash2, "two builds diverged: {hash1} vs {hash2}");
+    assert_eq!(
+        hash1, EXPECTED_QCOW2_SHA256,
+        "pinned SHA-256 mismatch: got {hash1} want {EXPECTED_QCOW2_SHA256}"
+    );
+
+    if let Some(qemu_img) = qemu_img_bin() {
+        let out = std::process::Command::new(&qemu_img)
+            .args(["check", qcow2_path1.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let combined = format!("{stdout}{stderr}");
+        assert!(
+            out.status.success(),
+            "qemu-img check failed {} stdout: {stdout} stderr: {stderr}",
+            out.status
+        );
+        assert!(
+            combined.contains("No errors were found"),
+            "qemu-img check missing 'No errors were found': {combined}"
+        );
+
+        let back_path = dir1.path().join("back.raw");
+        let out = std::process::Command::new(&qemu_img)
+            .args([
+                "convert",
+                "-O",
+                "raw",
+                qcow2_path1.to_str().unwrap(),
+                back_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "qemu-img convert failed {} stdout: {} stderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let orig_hash = sha256_file(&raw_path1);
+        let back_hash = sha256_file(&back_path);
+        assert_eq!(
+            back_hash, orig_hash,
+            "qemu-img convert round-trip mismatch: got {back_hash} want {orig_hash}"
+        );
+    } else {
+        println!("skip: qemu-img not found; install qemu to run this oracle");
+    }
+
+    if let Some(mdir) = mdir_bin() {
+        let raw_with_offset = format!("{}@@{}", raw_path1.display(), ESP_OFFSET);
+        let out = std::process::Command::new(&mdir)
+            .args(["-b", "-s", "-i", &raw_with_offset, "::/"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "mdir failed {} stdout: {} stderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<String> = stdout
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        for (path, _) in esp_files() {
+            let upper = path.to_ascii_uppercase();
+            let want = format!("::/{upper}");
+            assert!(
+                lines.iter().any(|l| l == &want),
+                "mdir listing missing {want}: got {lines:?}"
+            );
+        }
+    } else {
+        println!("skip: mdir not found; install mtools to run this oracle");
+    }
+}
