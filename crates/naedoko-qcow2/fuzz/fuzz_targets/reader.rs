@@ -2,7 +2,8 @@
 //!
 //! Arbitrary bytes go through `Qcow2Reader::open`; if open succeeds the
 //! whole virtual range is read in 4 KiB chunks and one read past the end
-//! is attempted. The reader must not panic; errors are fine.
+//! is attempted. The reader must not panic; errors are fine. The walk is
+//! clamped to 16 MiB as a fuzz-budget bound, not a reader limit.
 
 #![no_main]
 
@@ -16,9 +17,10 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let size = reader.virtual_size();
+    let limit = size.min(16 * 1024 * 1024);
     let mut offset = 0u64;
-    while offset < size {
-        let chunk = (size - offset).min(4096) as usize;
+    while offset < limit {
+        let chunk = (limit - offset).min(4096) as usize;
         let mut buf = vec![0u8; chunk];
         let _ = reader.read_at(offset, &mut buf);
         offset += chunk as u64;
