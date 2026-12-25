@@ -301,7 +301,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
- "zerocopy",
 ]
 
 [[package]]
