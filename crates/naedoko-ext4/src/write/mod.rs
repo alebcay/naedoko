@@ -12,7 +12,7 @@ use zerocopy::IntoBytes;
 
 pub(crate) mod alloc;
 pub(crate) mod inode;
-pub mod journal;
+pub(crate) mod journal;
 pub(crate) mod layout;
 
 /// The parameters that describe the filesystem `format` creates.
