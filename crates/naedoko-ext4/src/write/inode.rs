@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 /// The spec for a fresh inode: the fields the writer stores.
 ///
 /// The mode, uid, gid, links, flags, i_block, size and blocks_512
-/// map directly to the on-disk inode. Xattrs are stored now and
-/// emitted in task 12.
-#[allow(dead_code)]
+/// map directly to the on-disk inode. The xattrs are placed by
+/// [`prepare`](crate::write::xattr) into the ibody area or an external
+/// block before the record is built.
 pub(crate) struct NewInode {
     /// `i_mode`: file type and permission bits, for example `0o100644`.
     pub(crate) mode: u16,
@@ -27,18 +27,20 @@ pub(crate) struct NewInode {
     pub(crate) size: u64,
     /// `i_blocks_lo` and `l_i_blocks_high`: 512-byte sector count.
     pub(crate) blocks_512: u64,
-    /// Creation-time extended attributes; stored now, emitted in task 12.
+    /// Creation-time extended attributes, placed at record build.
     pub(crate) xattrs: XattrList,
 }
 
+/// The `i_extra_isize` every written inode records: the recorded
+/// semantics fix it at 32 for both inode sizes.
+pub(crate) const EXTRA_ISIZE: u16 = 32;
+
 /// Buffered inode records: one entry per allocated inode.
-#[allow(dead_code)]
 pub(crate) struct InodeTable {
     /// Map from inode number to raw record bytes.
     records: BTreeMap<u32, Vec<u8>>,
 }
 
-#[allow(dead_code)]
 impl InodeTable {
     /// Creates an empty table.
     pub(crate) fn new() -> Self {
@@ -58,18 +60,16 @@ impl InodeTable {
     }
 
     /// Returns a record's raw bytes, if buffered.
-    #[allow(dead_code)]
-    pub(crate) fn get(&self, ino: Inode) -> Option<&Vec<u8>> {
-        self.records.get(&ino.0)
+    pub(crate) fn get(&self, ino: Inode) -> Option<&[u8]> {
+        self.records.get(&ino.0).map(|record| record.as_slice())
     }
 }
 
 /// Builds the raw inode record bytes for `ino` from `spec`.
-#[allow(dead_code)]
 ///
 /// The record is a zeroed `inode_size`-byte buffer with fields at the
 /// reader's offsets. All time fields and generation are zero;
-/// `i_extra_isize` is 32. When `metadata_csum` is on, the checksum
+/// `i_extra_isize` is 32. When checksums are on the record's checksum
 /// pair is computed with the reader's `inode_checksum`; otherwise it
 /// stays zero.
 pub(crate) fn build_record(
@@ -77,9 +77,9 @@ pub(crate) fn build_record(
     ino: Inode,
     geometry: &Geometry,
     params: &crate::write::FormatParams,
-    checksum_seed: u32,
+    checksum: Option<u32>,
 ) -> Result<Vec<u8>, Ext4Error> {
-    build_record_with(spec, ino, geometry, params, checksum_seed, None, 0)
+    build_record_with(spec, ino, geometry, params, checksum, None, 0)
 }
 
 /// Builds the record with explicit xattr placement.
@@ -91,7 +91,7 @@ pub(crate) fn build_record_with(
     ino: Inode,
     geometry: &Geometry,
     params: &crate::write::FormatParams,
-    checksum_seed: u32,
+    checksum: Option<u32>,
     ibody: Option<&[u8]>,
     file_acl: u64,
 ) -> Result<Vec<u8>, Ext4Error> {
@@ -132,20 +132,20 @@ pub(crate) fn build_record_with(
     record[0x20..0x24].copy_from_slice(&spec.flags.to_le_bytes());
     // i_block at 0x28.
     record[0x28..0x64].copy_from_slice(&spec.i_block);
-    // i_generation at 0x64 stays 0 (buffer already zero).
-    // i_file_acl from xattr emission.
+    // i_generation at 0x64 stays zero: the buffer already is.
+    // i_file_acl from the xattr placement.
     let file_acl_lo = (file_acl & 0xFFFF_FFFF) as u32;
     record[0x68..0x6C].copy_from_slice(&file_acl_lo.to_le_bytes());
     if params.ext64bit {
         let file_acl_hi = ((file_acl >> 32) & 0xFFFF) as u16;
         record[0x76..0x78].copy_from_slice(&file_acl_hi.to_le_bytes());
     }
-    // Times: i_atime 0x08, i_ctime 0x0C, i_mtime 0x10, i_dtime 0x14
-    // all remain zero as the brief requires.
-    // i_extra_isize at 0x80 = 32 for both inode sizes.
-    record[0x80..0x82].copy_from_slice(&32u16.to_le_bytes());
+    // The time fields stay zero: the recorded semantics pin every
+    // inode-creation time to the epoch.
+    // i_extra_isize at 0x80 is 32 for both inode sizes.
+    record[0x80..0x82].copy_from_slice(&EXTRA_ISIZE.to_le_bytes());
     if let Some(area) = ibody {
-        let start: usize = 128 + 32;
+        let start: usize = 128 + usize::from(EXTRA_ISIZE);
         let end = start
             .checked_add(area.len())
             .ok_or(Ext4Error::BadGeometry)?;
@@ -155,13 +155,13 @@ pub(crate) fn build_record_with(
         record[start..end].copy_from_slice(area);
     }
 
-    // Checksum: zeroed pair when metadata_csum is off; otherwise
+    // The checksum pair: zero when checksums are off, otherwise
     // computed with the reader's rule. The record length is
     // inode_size, which for 256 still holds the high half because
-    // 128+32 >= 0x84.
-    if params.metadata_csum {
-        let has_hi = inode_has_hi(32, inode_size);
-        let csum = crate::inode::inode_checksum(checksum_seed, ino.0, 0, &record, has_hi);
+    // 128 + 32 >= 0x84.
+    if let Some(seed) = checksum {
+        let has_hi = inode_has_hi(EXTRA_ISIZE, inode_size);
+        let csum = crate::inode::inode_checksum(seed, ino.0, 0, &record, has_hi);
         record[0x7C..0x7E].copy_from_slice(&(csum as u16).to_le_bytes());
         if has_hi {
             record[0x82..0x84].copy_from_slice(&((csum >> 16) as u16).to_le_bytes());
@@ -172,16 +172,12 @@ pub(crate) fn build_record_with(
 }
 
 /// Returns whether a record of `inode_size` with `extra_isize` holds
-/// `i_checksum_hi`: the kernel's `EXT4_FITS_IN_INODE` test.
-#[allow(dead_code)]
-fn inode_has_hi(extra_isize: u16, inode_size: usize) -> bool {
-    // The high half sits at 0x82 with size 2; it fits when
-    // 128 + extra_isize >= 0x82+2.
-    if inode_size < crate::inode::I_CHECKSUM_HI_OFFSET + 2 {
-        return false;
-    }
-    let base = crate::superblock::BASE_INODE_SIZE as usize;
-    base + usize::from(extra_isize) >= crate::inode::I_CHECKSUM_HI_OFFSET + 2
+/// `i_checksum_hi`: the record must reach the field, and the
+/// kernel's `EXT4_FITS_IN_INODE` test must place it inside the
+/// extended area (kernel fs/ext4/ext4.h).
+pub(crate) fn inode_has_hi(extra_isize: u16, inode_size: usize) -> bool {
+    inode_size >= crate::inode::I_CHECKSUM_HI_OFFSET + 2
+        && crate::inode::fits(extra_isize, crate::inode::I_CHECKSUM_HI_OFFSET, 2)
 }
 
 #[cfg(test)]

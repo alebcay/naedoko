@@ -308,7 +308,7 @@ pub(crate) fn inode_checksum(
 /// field at `at`: the kernel's `EXT4_FITS_IN_INODE` (fs/ext4/ext4.h),
 /// where a field fits when its end lies at or before `i_extra_isize`
 /// bytes past the 128-byte base structure.
-fn fits(extra_isize: u16, at: usize, size: usize) -> bool {
+pub(crate) fn fits(extra_isize: u16, at: usize, size: usize) -> bool {
     BASE_INODE_SIZE as usize + usize::from(extra_isize) >= at + size
 }
 

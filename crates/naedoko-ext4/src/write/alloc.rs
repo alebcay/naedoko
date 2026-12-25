@@ -4,14 +4,12 @@ use crate::write::layout::{self, Geometry};
 use crate::{Block, Ext4Error, Inode};
 
 /// Per-group block and inode bitmaps, first-fit cursors.
-#[allow(dead_code)]
 pub(crate) struct Alloc {
     geometry: Geometry,
     block_bitmaps: Vec<Vec<u8>>,
     inode_bitmaps: Vec<Vec<u8>>,
 }
 
-#[allow(dead_code)]
 impl Alloc {
     /// Creates the bitmaps for `geometry`, marking the metadata blocks
     /// and the reserved inodes used.
@@ -28,56 +26,58 @@ impl Alloc {
             .checked_mul(u64::from(geometry.inode_size))
             .ok_or(Ext4Error::BadGeometry)?
             .div_ceil(u64::from(geometry.block_size));
+        let inode_table_blocks =
+            u32::try_from(inode_table_blocks).map_err(|_| Ext4Error::BadGeometry)?;
 
+        // Every bitmap spans one whole block; the bits past the
+        // group's capacity stay marked used.
+        let total_bits = u64::from(geometry.block_size)
+            .checked_mul(8)
+            .ok_or(Ext4Error::BadGeometry)?;
         for g in 0..geometry.groups {
             let g_idx = g as usize;
 
-            // Capacity of this group's block bitmap: valid bits.
-            let blocks_in_group = blocks_in_group(geometry, g)?;
-
-            // Tail bits beyond capacity are marked used.
-            let total_bits = u64::from(geometry.block_size)
-                .checked_mul(8)
-                .ok_or(Ext4Error::BadGeometry)?;
-            for bit in blocks_in_group..total_bits {
+            // Tail bits beyond capacity.
+            for bit in layout::blocks_in_group(geometry, g)?..total_bits {
                 Self::set_bit(&mut block_bitmaps[g_idx], bit as u32);
             }
-
             // Inode tail beyond inodes_per_group.
-            let inode_total_bits = u64::from(geometry.block_size)
-                .checked_mul(8)
-                .ok_or(Ext4Error::BadGeometry)?;
-            for bit in u64::from(geometry.inodes_per_group)..inode_total_bits {
+            for bit in u64::from(geometry.inodes_per_group)..total_bits {
                 Self::set_bit(&mut inode_bitmaps[g_idx], bit as u32);
             }
 
-            // Per-group metadata placement.
-            let has_sb = g == 0 || layout::is_backup_group(u64::from(g));
-            let sb_gdt = if has_sb {
-                1u32.checked_add(geometry.gdt_blocks)
-                    .ok_or(Ext4Error::BadGeometry)?
-            } else {
-                0
-            };
-
-            // Superblock and GDT blocks.
-            for b in 0..sb_gdt {
+            // The group's metadata blocks, as group_layout places
+            // them: the superblock and GDT blocks before the bitmaps,
+            // then the block bitmap, the inode bitmap and the inode
+            // table.
+            let positions = layout::group_layout(geometry, g)?;
+            let first = u64::from(geometry.first_data_block)
+                .checked_add(
+                    u64::from(g)
+                        .checked_mul(u64::from(geometry.blocks_per_group))
+                        .ok_or(Ext4Error::BadGeometry)?,
+                )
+                .ok_or(Ext4Error::BadGeometry)?;
+            let bitmap_rel = u32::try_from(
+                positions
+                    .block_bitmap
+                    .0
+                    .checked_sub(first)
+                    .ok_or(Ext4Error::BadGeometry)?,
+            )
+            .map_err(|_| Ext4Error::BadGeometry)?;
+            for b in 0..bitmap_rel {
                 Self::set_bit(&mut block_bitmaps[g_idx], b);
             }
-            // Block bitmap block.
-            Self::set_bit(&mut block_bitmaps[g_idx], sb_gdt);
-            // Inode bitmap block.
+            Self::set_bit(&mut block_bitmaps[g_idx], bitmap_rel);
             Self::set_bit(
                 &mut block_bitmaps[g_idx],
-                sb_gdt.checked_add(1).ok_or(Ext4Error::BadGeometry)?,
+                bitmap_rel.checked_add(1).ok_or(Ext4Error::BadGeometry)?,
             );
-            // Inode table blocks.
-            let inode_table_blocks =
-                u32::try_from(inode_table_blocks).map_err(|_| Ext4Error::BadGeometry)?;
             for t in 0..inode_table_blocks {
                 Self::set_bit(
                     &mut block_bitmaps[g_idx],
-                    sb_gdt
+                    bitmap_rel
                         .checked_add(2)
                         .and_then(|v| v.checked_add(t))
                         .ok_or(Ext4Error::BadGeometry)?,
@@ -116,61 +116,31 @@ impl Alloc {
         (bitmap[idx] >> off) & 1 == 1
     }
 
-    /// Marks `block` used.
-    pub(crate) fn mark_block(&mut self, block: Block) {
-        if block.0 < u64::from(self.geometry.first_data_block) {
-            return;
-        }
-        let offset = match block
-            .0
-            .checked_sub(u64::from(self.geometry.first_data_block))
-        {
-            Some(v) => v,
-            None => return,
-        };
-        let group = offset / u64::from(self.geometry.blocks_per_group);
-        if group >= u64::from(self.geometry.groups) {
-            return;
-        }
-        let bit = (offset % u64::from(self.geometry.blocks_per_group)) as u32;
-        let g = group as usize;
-        Self::set_bit(&mut self.block_bitmaps[g], bit);
-    }
-
     /// Allocates `blocks` contiguous blocks, first-fit from group 0.
     pub(crate) fn alloc_extent(&mut self, blocks: u64) -> Result<(Block, u32), Ext4Error> {
         if blocks == 0 || blocks > u64::from(u32::MAX) {
             return Err(Ext4Error::NoSpace);
         }
-        let need = blocks as u32;
-        if need == 0 {
-            return Err(Ext4Error::NoSpace);
-        }
+        let need = u32::try_from(blocks).map_err(|_| Ext4Error::NoSpace)?;
 
         // Search first-fit.
         for g in 0..self.geometry.groups {
-            let blocks_in_group = blocks_in_group(&self.geometry, g)? as u32;
-
+            let capacity = u32::try_from(layout::blocks_in_group(&self.geometry, g)?)
+                .map_err(|_| Ext4Error::NoSpace)?;
             let bitmap = &self.block_bitmaps[g as usize];
-            let mut run_start: Option<u32> = None;
+            // The free run ending at `bit`; its start is derived.
             let mut run_len: u32 = 0;
-            for bit in 0..blocks_in_group {
-                let used = Self::is_set(bitmap, bit);
-                if !used {
-                    if run_start.is_none() {
-                        run_start = Some(bit);
-                    }
+            for bit in 0..capacity {
+                if Self::is_set(bitmap, bit) {
+                    run_len = 0;
+                } else {
                     run_len = run_len.checked_add(1).ok_or(Ext4Error::NoSpace)?;
                     if run_len == need {
-                        let start_bit = match run_start {
-                            Some(v) => v,
-                            None => return Err(Ext4Error::NoSpace),
-                        };
-                        // Mark the run.
-                        let g_mut = &mut self.block_bitmaps[g as usize];
+                        let start_bit = bit.checked_sub(run_len - 1).ok_or(Ext4Error::NoSpace)?;
+                        let group = &mut self.block_bitmaps[g as usize];
                         let end_bit = start_bit.checked_add(need).ok_or(Ext4Error::NoSpace)?;
                         for b in start_bit..end_bit {
-                            Self::set_bit(g_mut, b);
+                            Self::set_bit(group, b);
                         }
                         let block_nr = u64::from(self.geometry.first_data_block)
                             .checked_add(
@@ -182,9 +152,6 @@ impl Alloc {
                             .ok_or(Ext4Error::NoSpace)?;
                         return Ok((Block(block_nr), need));
                     }
-                } else {
-                    run_start = None;
-                    run_len = 0;
                 }
             }
         }
@@ -217,9 +184,10 @@ impl Alloc {
     pub(crate) fn free_blocks(&self) -> Result<u64, Ext4Error> {
         let mut total: u64 = 0;
         for g in 0..self.geometry.groups {
-            let blocks_in_group = blocks_in_group(&self.geometry, g)? as u32;
-            let used = popcount_bits(&self.block_bitmaps[g as usize], blocks_in_group);
-            let free = u64::from(blocks_in_group)
+            let capacity = u32::try_from(layout::blocks_in_group(&self.geometry, g)?)
+                .map_err(|_| Ext4Error::BadGeometry)?;
+            let used = popcount_bits(&self.block_bitmaps[g as usize], capacity);
+            let free = u64::from(capacity)
                 .checked_sub(u64::from(used))
                 .ok_or(Ext4Error::BadGeometry)?;
             total = total.checked_add(free).ok_or(Ext4Error::BadGeometry)?;
@@ -245,41 +213,18 @@ impl Alloc {
         Ok(total)
     }
 
-    /// Returns a reference to the block bitmaps.
-    pub(crate) fn block_bitmaps(&self) -> &Vec<Vec<u8>> {
+    /// Returns the block bitmaps, one per group.
+    pub(crate) fn block_bitmaps(&self) -> &[Vec<u8>] {
         &self.block_bitmaps
     }
 
-    /// Returns a reference to the inode bitmaps.
-    pub(crate) fn inode_bitmaps(&self) -> &Vec<Vec<u8>> {
+    /// Returns the inode bitmaps, one per group.
+    pub(crate) fn inode_bitmaps(&self) -> &[Vec<u8>] {
         &self.inode_bitmaps
     }
 }
 
-/// The number of usable blocks in group `g`; the last group may be
-/// short.
-///
-/// Geometry whose last group starts past the block count fails with
-/// [`Ext4Error::BadGeometry`].
-pub(crate) fn blocks_in_group(geometry: &Geometry, g: u32) -> Result<u64, Ext4Error> {
-    let is_last =
-        u64::from(g).checked_add(1).ok_or(Ext4Error::BadGeometry)? == u64::from(geometry.groups);
-    if !is_last {
-        return Ok(u64::from(geometry.blocks_per_group));
-    }
-    let start = u64::from(geometry.first_data_block)
-        .checked_add(
-            u64::from(g)
-                .checked_mul(u64::from(geometry.blocks_per_group))
-                .ok_or(Ext4Error::BadGeometry)?,
-        )
-        .ok_or(Ext4Error::BadGeometry)?;
-    geometry
-        .blocks
-        .checked_sub(start)
-        .ok_or(Ext4Error::BadGeometry)
-}
-
+/// Counts the set bits among the first `bits` of `bitmap`.
 pub(crate) fn popcount_bits(bitmap: &[u8], bits: u32) -> u32 {
     if bits == 0 {
         return 0;
@@ -349,13 +294,13 @@ mod tests {
         let mut alloc = Alloc::new(&geom).unwrap();
         let free_blocks_before = alloc.free_blocks().unwrap();
         let free_inodes_before = alloc.free_inodes().unwrap();
-        let before_bm = alloc.block_bitmaps().clone();
-        let before_im = alloc.inode_bitmaps().clone();
+        let before_bm = alloc.block_bitmaps().to_vec();
+        let before_im = alloc.inode_bitmaps().to_vec();
         let err = alloc.alloc_extent(free_blocks_before + 1).unwrap_err();
         assert!(matches!(err, crate::Ext4Error::NoSpace));
         assert_eq!(alloc.free_blocks().unwrap(), free_blocks_before);
-        assert_eq!(alloc.block_bitmaps(), &before_bm);
-        assert_eq!(alloc.inode_bitmaps(), &before_im);
+        assert_eq!(alloc.block_bitmaps(), &before_bm[..]);
+        assert_eq!(alloc.inode_bitmaps(), &before_im[..]);
         let mut alloc2 = Alloc::new(&geom).unwrap();
         let total_inodes_free = alloc2.free_inodes().unwrap();
         for _ in 0..total_inodes_free {

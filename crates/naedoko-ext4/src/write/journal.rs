@@ -59,10 +59,9 @@ pub(crate) fn build_journal_superblock(
     }
     // The checksum at 0xFC is always written: crc32c(!0, bytes
     // 0..1024 with the field zeroed, big-endian), regardless of the
-    // 0x28 incompat bit (kernel jbd2_superblock_csum).
-    let mut tmp = out.clone();
-    tmp[0xFC..0x100].fill(0);
-    let csum = crate::csum::crc32c(u32::MAX, &tmp);
+    // 0x28 incompat bit (kernel jbd2_superblock_csum). The field is
+    // still zero at this point, so the whole block covers it.
+    let csum = crate::csum::crc32c(u32::MAX, &out);
     out[0xFC..0x100].copy_from_slice(&csum.to_be_bytes());
     Ok(out)
 }

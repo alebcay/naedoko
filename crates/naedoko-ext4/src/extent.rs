@@ -122,14 +122,16 @@ struct IndexEntry {
 /// The identity a node-block checksum folds in: the superblock's
 /// checksum seed and the inode's number and generation, as the
 /// kernel's `ext4_inode_csum_seed` precomputes them at inode read
-/// (kernel fs/ext4/inode.c).
-struct NodeChecksum {
+/// (kernel fs/ext4/inode.c). The writer's extent-tree builder shares
+/// the type.
+#[derive(Clone, Copy)]
+pub(crate) struct NodeChecksum {
     /// The superblock's checksum seed.
-    seed: u32,
+    pub(crate) seed: u32,
     /// The inode number.
-    ino: u32,
+    pub(crate) ino: u32,
     /// The inode's `i_generation`.
-    generation: u32,
+    pub(crate) generation: u32,
 }
 
 /// The map from a file's logical blocks to the device's physical
@@ -522,8 +524,7 @@ impl<'a> ExtentMap<'a> {
             return Err(Ext4Error::BadExtent);
         };
         let provided = u32::from_le_bytes(tail_bytes.try_into().map_err(|_| Ext4Error::BadExtent)?);
-        let mut seed = csum::crc32c(checksum.seed, &checksum.ino.to_le_bytes());
-        seed = csum::crc32c(seed, &checksum.generation.to_le_bytes());
+        let seed = csum::inode_checksum_seed(checksum.seed, checksum.ino, checksum.generation);
         if csum::crc32c(seed, covered) != provided {
             return Err(Ext4Error::ChecksumMismatch);
         }

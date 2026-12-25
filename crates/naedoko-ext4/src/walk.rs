@@ -1,12 +1,10 @@
 //! The tree walk: [`TreeKind`], [`TreeEntry`] and
 //! [`FileSystem::extract_tree`].
 
-use crate::{Ext4Error, FileSystem, Inode, MODE_DIR, MODE_SYMLINK, MODE_TYPE_MASK, XattrList};
+use crate::{
+    Ext4Error, FileSystem, Inode, MODE_DIR, MODE_REG, MODE_SYMLINK, MODE_TYPE_MASK, XattrList,
+};
 use std::collections::BTreeSet;
-
-/// The `i_mode` type of a regular file: S_IFREG, 0x8000
-/// (<https://docs.kernel.org/filesystems/ext4/inodes.html>).
-const MODE_REG: u16 = 0x8000;
 
 /// What one extracted path holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
