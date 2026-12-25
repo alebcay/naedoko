@@ -4,7 +4,8 @@ use crate::Ext4Error;
 use crate::write::FormatParams;
 
 /// The geometry the writer computes from the format parameters.
-pub(crate) struct Geometry {
+#[derive(Clone)]
+pub struct Geometry {
     /// The block-group count.
     pub groups: u32,
     /// The blocks per group.
@@ -29,7 +30,7 @@ pub(crate) struct Geometry {
 
 impl Geometry {
     /// Computes the geometry from the parameters.
-    pub(crate) fn compute(params: &FormatParams) -> Result<Geometry, Ext4Error> {
+    pub fn compute(params: &FormatParams) -> Result<Geometry, Ext4Error> {
         params.validate()?;
 
         // Volume name length check: max 16 bytes.
@@ -107,10 +108,9 @@ impl Geometry {
                 }
                 u64::from(blocks_per_group)
             };
-            let has_backup = is_backup_group(u64::from(g));
-            let gdt_for_group = if has_backup { u64::from(gdt_blocks) } else { 0 };
-            let meta_in_group =
-                if has_backup { 1 + gdt_for_group } else { 0 } + 2 + inode_table_blocks;
+            let has_sb = g == 0 || is_backup_group(u64::from(g));
+            let gdt_for_group = if has_sb { u64::from(gdt_blocks) } else { 0 };
+            let meta_in_group = if has_sb { 1 + gdt_for_group } else { 0 } + 2 + inode_table_blocks;
             if meta_in_group > blocks_in_group {
                 return Err(Ext4Error::BadGeometry);
             }
@@ -132,7 +132,7 @@ impl Geometry {
 }
 
 /// Returns whether the block group `g` holds a superblock backup.
-pub(crate) fn is_backup_group(g: u64) -> bool {
+pub fn is_backup_group(g: u64) -> bool {
     if g == 0 {
         return false;
     }
