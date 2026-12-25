@@ -979,6 +979,7 @@ impl<'a> Writer<'a> {
         } else {
             0
         };
+        let hash_seed = hash_seed(&params.uuid);
         // Collect sorted directory inodes to avoid borrowing issues.
         let dir_inos: Vec<crate::Inode> = dirs.keys().copied().collect();
         for dir_ino in dir_inos {
@@ -992,6 +993,7 @@ impl<'a> Writer<'a> {
                 geometry.block_size,
                 params.metadata_csum,
                 checksum_seed,
+                &hash_seed,
             )?;
             let needed = blocks_data.len() as u64;
             let mut blocks = dir_blocks.get(&dir_ino).cloned().unwrap_or_default();
@@ -1038,6 +1040,7 @@ impl<'a> Writer<'a> {
                 .ok_or(Ext4Error::BadGeometry)?;
 
             // Patch inode record with new size, blocks and i_block.
+            let is_indexed = blocks_data.len() > 1;
             patch_dir_inode(
                 &mut inodes,
                 dir_ino,
@@ -1047,6 +1050,7 @@ impl<'a> Writer<'a> {
                 i_block,
                 size,
                 blocks_512,
+                is_indexed,
             )?;
 
             // Write directory data blocks.
@@ -1693,6 +1697,7 @@ fn patch_dir_inode(
     new_i_block: [u8; 60],
     new_size: u64,
     new_blocks_512: u64,
+    is_indexed: bool,
 ) -> Result<(), Ext4Error> {
     let old = inodes.get(ino).ok_or(Ext4Error::BadGeometry)?.clone();
     let mut new_record = old.clone();
@@ -1702,6 +1707,16 @@ fn patch_dir_inode(
     new_record[0x74..0x76]
         .copy_from_slice(&(((new_blocks_512 >> 32) & 0xFFFF) as u16).to_le_bytes());
     new_record[0x28..0x64].copy_from_slice(&new_i_block);
+    if is_indexed {
+        let flags_bytes: [u8; 4] = new_record
+            .get(0x20..0x24)
+            .ok_or(Ext4Error::BadGeometry)?
+            .try_into()
+            .map_err(|_| Ext4Error::BadGeometry)?;
+        let flags = u32::from_le_bytes(flags_bytes);
+        let new_flags = flags | crate::dir::INDEX_FLAG;
+        new_record[0x20..0x24].copy_from_slice(&new_flags.to_le_bytes());
+    }
     let inode_size = usize::from(geometry.inode_size);
     let has_hi = inode_has_hi(32, inode_size);
     if params.metadata_csum {

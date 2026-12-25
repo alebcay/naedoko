@@ -39,12 +39,12 @@ pub(crate) const INDEX_FLAG: u32 = 0x1000;
 
 /// The size of a `dx_entry`: a 32-bit hash and a 32-bit block
 /// (<https://docs.kernel.org/filesystems/ext4/directory.html>).
-const DX_ENTRY_SIZE: usize = 8;
+pub(crate) const DX_ENTRY_SIZE: usize = 8;
 
 /// The size of a `dx_tail`: a 32-bit reserved word and a 32-bit
 /// checksum
 /// (<https://docs.kernel.org/filesystems/ext4/directory.html>).
-const DX_TAIL_SIZE: usize = 8;
+pub(crate) const DX_TAIL_SIZE: usize = 8;
 
 /// The `dx_root_info.info_length` the format defines: "Length of the
 /// tree information, 0x8"
@@ -60,13 +60,13 @@ pub(crate) const DX_DOT_REC_LEN: u16 = 12;
 /// The offset of the `dx_root_info` within a `dx_root`: the 12-byte dot
 /// record plus the 12-byte dotdot record
 /// (<https://docs.kernel.org/filesystems/ext4/directory.html>).
-const DX_ROOT_INFO_OFFSET: usize = 24;
+pub(crate) const DX_ROOT_INFO_OFFSET: usize = 24;
 
 /// The offset of the countlimit within a `dx_root`: the 8-byte
 /// `dx_root_info` ends here, and "the first dx_entry" overlays it, its
 /// hash field holding `limit` and `count`
 /// (<https://docs.kernel.org/filesystems/ext4/directory.html>).
-const DX_ROOT_COUNTLIMIT_OFFSET: usize = 32;
+pub(crate) const DX_ROOT_COUNTLIMIT_OFFSET: usize = 32;
 
 /// The offset of the countlimit within a `dx_node`: right after the
 /// 8-byte fake dirent. The kernel's `struct dx_node` lays the entries
@@ -75,7 +75,7 @@ const DX_ROOT_COUNTLIMIT_OFFSET: usize = 32;
 /// documentation's dx_node table places the entries two bytes further
 /// on, at 0x12; the kernel and every image the ecosystem writes are the
 /// authority.
-const DX_NODE_COUNTLIMIT_OFFSET: usize = 8;
+pub(crate) const DX_NODE_COUNTLIMIT_OFFSET: usize = 8;
 
 /// The most `indirect_levels` a supported filesystem holds. The kernel
 /// refuses `indirect_levels >= EXT4_HTREE_LEVEL_COMPAT` (2) unless the
@@ -84,7 +84,7 @@ const DX_NODE_COUNTLIMIT_OFFSET: usize = 8;
 /// level of interior nodes is the deepest tree it can meet. The
 /// directory documentation's "cannot be larger than 2" is looser than
 /// the kernel; the kernel governs.
-const MAX_INDIRECT_LEVELS: u8 = 1;
+pub(crate) const MAX_INDIRECT_LEVELS: u8 = 1;
 
 // The dirent, the tail and the index-block structures are zerocopy
 // structs for the same reason as the superblock: one declaration per
