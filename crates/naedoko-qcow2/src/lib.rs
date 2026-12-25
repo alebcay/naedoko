@@ -25,7 +25,6 @@ pub const MAX_TOTAL_SIZE: u64 = 1 << 62;
 
 const HEADER_SIZE: u64 = 72;
 const VERSION: u32 = 2;
-const REFCOUNTS_PER_BLOCK: u64 = 32768;
 const REFCOUNT_TABLE_ENTRY_BYTES: u64 = 8;
 
 /// Errors from qcow2 operations.
@@ -184,6 +183,9 @@ pub(crate) fn layout(virtual_size: u64, cluster_bits: u32) -> Result<Layout, Qco
 
     let l2_entries_per_cluster = cluster_size / 8;
 
+    // A refcount block is one cluster of two-byte entries.
+    let refcounts_per_block = cluster_size / 2;
+
     let l1_size = div_ceil(clusters, l2_entries_per_cluster)
         .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
 
@@ -214,9 +216,9 @@ pub(crate) fn layout(virtual_size: u64, cluster_bits: u32) -> Result<Layout, Qco
             .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
 
         let need_blocks = total
-            .checked_add(REFCOUNTS_PER_BLOCK - 1)
+            .checked_add(refcounts_per_block - 1)
             .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?
-            / REFCOUNTS_PER_BLOCK;
+            / refcounts_per_block;
 
         let b = need_blocks
             .checked_mul(REFCOUNT_TABLE_ENTRY_BYTES)
