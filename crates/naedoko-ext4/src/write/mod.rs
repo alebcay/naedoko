@@ -12,6 +12,7 @@ use zerocopy::IntoBytes;
 
 pub(crate) mod alloc;
 pub(crate) mod dir;
+pub(crate) mod dirhash;
 pub(crate) mod extent;
 pub(crate) mod inode;
 pub(crate) mod journal;
