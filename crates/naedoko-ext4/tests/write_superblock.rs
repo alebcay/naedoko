@@ -183,7 +183,7 @@ fn checksum_seed_matches_rule() {
     let stored = le_u32(&raw, 0x3fc);
     let mut copy = raw;
     copy[0x3fc..0x400].copy_from_slice(&[0, 0, 0, 0]);
-    let calc = kit::crc32c(expected_seed, &copy[..0x3fc]);
+    let calc = kit::crc32c(u32::MAX, &copy[..0x3fc]);
     assert_eq!(stored, calc);
 }
 

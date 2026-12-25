@@ -150,7 +150,8 @@ fn metadata_blocks_marked_and_counted() {
         {
             let seed = crc32c(u32::MAX, &params.uuid);
             let block_csum = crc32c(seed, &bm_bytes);
-            let inode_csum = crc32c(seed, &ibm_bytes);
+            let inode_len = (inodes_per_group as usize).div_ceil(8);
+            let inode_csum = crc32c(seed, &ibm_bytes[..inode_len]);
             let gdt_block = 1024 / block_size + 1;
             let gdt_off = gdt_block * block_size + u64::from(g) * 64;
             let mut desc_raw = [0u8; 64];
@@ -193,11 +194,10 @@ fn metadata_blocks_marked_and_counted() {
     );
 
     if params.metadata_csum {
-        let seed = crc32c(u32::MAX, &params.uuid);
         let stored = le_u32(&raw_sb, 0x3fc);
         let mut copy = raw_sb;
         copy[0x3fc..0x400].copy_from_slice(&[0, 0, 0, 0]);
-        let calc = crc32c(seed, &copy[..0x3fc]);
+        let calc = crc32c(u32::MAX, &copy[..0x3fc]);
         assert_eq!(stored, calc, "superblock checksum");
     }
 }

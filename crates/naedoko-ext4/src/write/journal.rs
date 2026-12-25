@@ -44,8 +44,8 @@ pub(crate) fn build_journal_superblock(
     out[0x0C..0x10].copy_from_slice(&params.block_size.to_be_bytes());
     let maxlen = u32::try_from(journal_block_count).map_err(|_| Ext4Error::BadGeometry)?;
     out[0x10..0x14].copy_from_slice(&maxlen.to_be_bytes());
-    out[0x14..0x18].copy_from_slice(&0u32.to_be_bytes());
-    out[0x18..0x1C].copy_from_slice(&0u32.to_be_bytes());
+    out[0x14..0x18].copy_from_slice(&1u32.to_be_bytes());
+    out[0x18..0x1C].copy_from_slice(&1u32.to_be_bytes());
     out[0x1C..0x20].copy_from_slice(&0u32.to_be_bytes());
     out[0x20..0x24].copy_from_slice(&0u32.to_be_bytes());
     out[0x24..0x28].copy_from_slice(&0u32.to_be_bytes());
@@ -54,10 +54,15 @@ pub(crate) fn build_journal_superblock(
     out[0x2C..0x30].copy_from_slice(&0u32.to_be_bytes());
     out[0x30..0x40].copy_from_slice(&params.uuid);
     out[0x40..0x44].copy_from_slice(&1u32.to_be_bytes());
-    // The checksum at 0xFC is always written: crc32c(!0, bytes 0..0x3FC
-    // with the field zeroed, big-endian), regardless of the 0x28
-    // incompat bit.
-    let csum = crate::csum::crc32c(u32::MAX, &out[..0x3FC]);
+    if params.metadata_csum {
+        out[0x50] = 4; // JBD2_CRC32C_CHKSUM
+    }
+    // The checksum at 0xFC is always written: crc32c(!0, bytes
+    // 0..1024 with the field zeroed, big-endian), regardless of the
+    // 0x28 incompat bit (kernel jbd2_superblock_csum).
+    let mut tmp = out.clone();
+    tmp[0xFC..0x100].fill(0);
+    let csum = crate::csum::crc32c(u32::MAX, &tmp);
     out[0xFC..0x100].copy_from_slice(&csum.to_be_bytes());
     Ok(out)
 }
@@ -132,8 +137,13 @@ mod tests {
             let stored = u32::from_be_bytes(jsb[0xFC..0x100].try_into().unwrap());
             let mut copy = jsb.clone();
             copy[0xFC..0x100].copy_from_slice(&[0, 0, 0, 0]);
-            let calc = crate::csum::crc32c(u32::MAX, &copy[..0x3FC]);
+            let calc = crate::csum::crc32c(u32::MAX, &copy);
             assert_eq!(stored, calc);
+            if metadata_csum {
+                assert_eq!(jsb[0x50], 4);
+            } else {
+                assert_eq!(jsb[0x50], 0);
+            }
         }
     }
 }

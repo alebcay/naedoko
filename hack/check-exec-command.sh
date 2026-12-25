@@ -34,10 +34,16 @@ if [ -n "$bad" ]; then
 fi
 
 # Rust scan: the crates under crates/ must not spawn processes either.
-# std::process::Command is the exec.Command of Rust. The Rust
-# allowlist starts empty; the podman/docker pull site arrives in
-# phase 5 and will be listed here with a comment then.
+# std::process::Command is the exec.Command of Rust.
+# Rust allowlist. The Rust writer's external oracles: e2fsck -fn and
+# debugfs rdump validate writer-built images where the tools exist,
+# LookPath-free, skipped without the e2fsprogs tools; the crates
+# themselves stay pure.
+# crates/naedoko-ext4/tests/tools.rs: the Rust writer's external
+# oracles (e2fsck -fn, debugfs rdump), LookPath-free, skipped without
+# the e2fsprogs tools; the crate itself stays pure.
 rust_bad=$(grep -rnE 'std::process::Command|process::Command' --include='*.rs' crates/ \
+	| grep -v -e '^crates/naedoko-ext4/tests/tools\.rs:' \
 	|| true)
 
 if [ -n "$rust_bad" ]; then
