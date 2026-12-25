@@ -1,8 +1,8 @@
 //! Xattr emission: ibody area and external block.
 
+use crate::write::FormatParams;
 use crate::write::alloc::Alloc;
 use crate::write::layout::Geometry;
-use crate::write::FormatParams;
 use crate::xattr::{BLOCK_HEADER_SIZE, ENTRY_SIZE, H_CHECKSUM_OFFSET, XATTR_MAGIC};
 use crate::{Ext4Error, XattrList};
 use naedoko_block::BlockDevice;
@@ -32,23 +32,16 @@ fn split_name(name: &[u8]) -> Result<(u8, Vec<u8>), Ext4Error> {
     }
     let mut best_index: u8 = 0;
     let mut best_len: usize = 0;
-    // Iterate all possible indices; name_prefix returns Some for valid ones.
     for idx in 0u8..=255 {
-        if let Some(prefix) = crate::xattr::name_prefix(idx) {
-            if name.starts_with(prefix) && prefix.len() > best_len {
-                best_len = prefix.len();
-                best_index = idx;
-            } else if prefix.is_empty() && best_len == 0 {
-                // Ensure empty prefix considered when no longer match yet.
-                // Already handled via > check, but empty is fallback.
-                best_index = 0;
-            }
+        if let Some(prefix) = crate::xattr::name_prefix(idx)
+            && name.starts_with(prefix)
+            && prefix.len() > best_len
+        {
+            best_len = prefix.len();
+            best_index = idx;
         }
     }
-    let suffix = name
-        .get(best_len..)
-        .ok_or(Ext4Error::BadPath)?
-        .to_vec();
+    let suffix = name.get(best_len..).ok_or(Ext4Error::BadPath)?.to_vec();
     if suffix.len() > 255 {
         return Err(Ext4Error::BadPath);
     }
@@ -78,7 +71,9 @@ fn needed_bytes(header: usize, sorted: &[Sorted]) -> Result<usize, Ext4Error> {
         let entry_len = ENTRY_SIZE
             .checked_add(s.suffix.len())
             .ok_or(Ext4Error::BadPath)?;
-        let aligned = (entry_len.checked_add(3).ok_or(Ext4Error::BadPath)?) & !3;
+        let aligned = entry_len
+            .checked_next_multiple_of(4)
+            .ok_or(Ext4Error::BadPath)?;
         total = total.checked_add(aligned).ok_or(Ext4Error::BadPath)?;
     }
     total = total.checked_add(4).ok_or(Ext4Error::BadPath)?;
@@ -89,9 +84,8 @@ fn needed_bytes(header: usize, sorted: &[Sorted]) -> Result<usize, Ext4Error> {
         let padded = s
             .value
             .len()
-            .checked_add(3)
-            .ok_or(Ext4Error::BadPath)?
-            & !3;
+            .checked_next_multiple_of(4)
+            .ok_or(Ext4Error::BadPath)?;
         total = total.checked_add(padded).ok_or(Ext4Error::BadPath)?;
     }
     Ok(total)
@@ -122,7 +116,11 @@ fn build_area(
         if s.value.is_empty() {
             offs.push(0);
         } else {
-            let padded = s.value.len().checked_add(3).ok_or(Ext4Error::BadPath)? & !3;
+            let padded = s
+                .value
+                .len()
+                .checked_next_multiple_of(4)
+                .ok_or(Ext4Error::BadPath)?;
             cursor = cursor.checked_sub(padded).ok_or(Ext4Error::BadPath)?;
             offs.push(cursor);
         }
@@ -141,7 +139,9 @@ fn build_area(
         let entry_len = ENTRY_SIZE
             .checked_add(s.suffix.len())
             .ok_or(Ext4Error::BadPath)?;
-        let aligned = (entry_len.checked_add(3).ok_or(Ext4Error::BadPath)?) & !3;
+        let aligned = entry_len
+            .checked_next_multiple_of(4)
+            .ok_or(Ext4Error::BadPath)?;
         if cur.checked_add(aligned).ok_or(Ext4Error::BadPath)? > area.len() {
             return Err(Ext4Error::BadPath);
         }
@@ -151,8 +151,7 @@ fn build_area(
         }
         area[cur] = s.suffix.len() as u8;
         area[cur + 1] = s.index;
-        area[cur + 2..cur + 4]
-            .copy_from_slice(&value_off.to_le_bytes());
+        area[cur + 2..cur + 4].copy_from_slice(&value_off.to_le_bytes());
         area[cur + 4..cur + 8].copy_from_slice(&0u32.to_le_bytes());
         area[cur + 8..cur + 12].copy_from_slice(&(s.value.len() as u32).to_le_bytes());
         area[cur + 12..cur + 16].copy_from_slice(&0u32.to_le_bytes());
@@ -225,6 +224,30 @@ fn needed_or_empty(header: usize, slice: &[Sorted]) -> Result<usize, Ext4Error> 
     } else {
         needed_bytes(header, slice)
     }
+}
+
+/// Checks that `xattrs` can fit in the inode body plus one external block.
+///
+/// The check mirrors `prepare` without allocating, so a failing call
+/// leaves the bitmaps untouched.
+pub(crate) fn check_fits(xattrs: &XattrList, geometry: &Geometry) -> Result<(), Ext4Error> {
+    if xattrs.is_empty() {
+        return Ok(());
+    }
+    let sorted = sorted_entries(xattrs)?;
+    let inode_size = usize::from(geometry.inode_size);
+    let ibody_size = inode_size
+        .checked_sub(IBODY_START)
+        .ok_or(Ext4Error::BadGeometry)?;
+    let block_size = usize::try_from(geometry.block_size).map_err(|_| Ext4Error::BadGeometry)?;
+    for n in (0..=sorted.len()).rev() {
+        let p_need = needed_or_empty(IBODY_HEADER, &sorted[..n])?;
+        let s_need = needed_or_empty(BLOCK_HEADER_SIZE, &sorted[n..])?;
+        if p_need <= ibody_size && s_need <= block_size {
+            return Ok(());
+        }
+    }
+    Err(Ext4Error::BadPath)
 }
 
 /// Prepares xattrs for an inode: returns ibody bytes if inline and file_acl block number.

@@ -327,6 +327,7 @@ impl<'a> Writer<'a> {
             inodes.insert(crate::Inode(8), record);
         }
 
+        crate::write::xattr::check_fits(&root.xattrs, &geometry)?;
         // Root inode 2: mode 040000 | perm bits, one data block.
         let r_start: crate::Block;
         {
@@ -477,14 +478,20 @@ impl<'a> Writer<'a> {
         &mut self,
         spec: crate::write::inode::NewInode,
     ) -> Result<crate::Inode, Ext4Error> {
+        crate::write::xattr::check_fits(&spec.xattrs, &self.geometry)?;
         let ino = self.alloc.alloc_inode()?;
         let checksum_seed = if self.params.metadata_csum {
             crate::csum::crc32c(u32::MAX, &self.params.uuid)
         } else {
             0
         };
-        let (ibody, file_acl) =
-            crate::write::xattr::prepare(&spec.xattrs, &self.geometry, &self.params, &mut self.alloc, self.device)?;
+        let (ibody, file_acl) = crate::write::xattr::prepare(
+            &spec.xattrs,
+            &self.geometry,
+            &self.params,
+            &mut self.alloc,
+            self.device,
+        )?;
         let record = crate::write::inode::build_record_with(
             &spec,
             ino,
@@ -498,10 +505,7 @@ impl<'a> Writer<'a> {
         Ok(ino)
     }
 
-    fn xattr_placement(
-        &mut self,
-        xattrs: &XattrList,
-    ) -> Result<(Option<Vec<u8>>, u64), Ext4Error> {
+    fn xattr_placement(&mut self, xattrs: &XattrList) -> Result<(Option<Vec<u8>>, u64), Ext4Error> {
         crate::write::xattr::prepare(
             xattrs,
             &self.geometry,
@@ -536,6 +540,7 @@ impl<'a> Writer<'a> {
         if !self.dirs.contains_key(&parent_ino) {
             return Err(Ext4Error::BadPath);
         }
+        crate::write::xattr::check_fits(&file.xattrs, &self.geometry)?;
 
         // Validate runs are ordered and non-overlapping (before clipping).
         let mut prev_end: Option<u64> = None;
@@ -725,6 +730,7 @@ impl<'a> Writer<'a> {
         if !self.dirs.contains_key(&parent_ino) {
             return Err(Ext4Error::BadPath);
         }
+        crate::write::xattr::check_fits(&dir.xattrs, &self.geometry)?;
 
         // Allocate inode first for deterministic checksum identity.
         let ino = self.alloc.alloc_inode()?;
@@ -831,6 +837,7 @@ impl<'a> Writer<'a> {
         if target_bytes.contains(&0) {
             return Err(Ext4Error::BadPath);
         }
+        crate::write::xattr::check_fits(&spec.xattrs, &self.geometry)?;
         let ino = if target_bytes.len() < crate::FAST_SYMLINK_LIMIT as usize {
             let mut i_block = [0u8; 60];
             i_block[..target_bytes.len()].copy_from_slice(target_bytes);
@@ -855,7 +862,13 @@ impl<'a> Writer<'a> {
             };
             let (ibody, file_acl) = self.xattr_placement(&rec.xattrs)?;
             let record = inode::build_record_with(
-                &rec, ino, &self.geometry, &self.params, checksum_seed, ibody.as_deref(), file_acl,
+                &rec,
+                ino,
+                &self.geometry,
+                &self.params,
+                checksum_seed,
+                ibody.as_deref(),
+                file_acl,
             )?;
             self.inodes.insert(ino, record);
             ino
@@ -944,7 +957,13 @@ impl<'a> Writer<'a> {
             };
             let (ibody, file_acl) = self.xattr_placement(&rec.xattrs)?;
             let record = inode::build_record_with(
-                &rec, ino, &self.geometry, &self.params, checksum_seed, ibody.as_deref(), file_acl,
+                &rec,
+                ino,
+                &self.geometry,
+                &self.params,
+                checksum_seed,
+                ibody.as_deref(),
+                file_acl,
             )?;
             self.inodes.insert(ino, record);
             ino
