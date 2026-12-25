@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   fuzz:
-    name: Fuzz the gvariant decoder
+    name: Fuzz the Rust targets
     runs-on: ubuntu-latest
     env:
       # cargo-fuzz builds the fuzz crate with --manifest-path from the
