@@ -3,6 +3,8 @@
 /// 8.3 name folding and validation.
 pub mod names;
 
+mod emit;
+
 use std::collections::BTreeMap;
 
 use thiserror::Error;
@@ -55,9 +57,8 @@ pub enum FatError {
 
 /// The FAT32 image builder.
 #[derive(Debug)]
-// TODO(task 7): remove allow(dead_code) once write_into consumes the image model.
-#[allow(dead_code)]
 pub struct Fat32Image {
+    #[expect(dead_code)]
     size_bytes: u64,
     hidden_sectors: u32,
     total_sectors: u32,
@@ -66,22 +67,22 @@ pub struct Fat32Image {
     fat_sectors: u32,
     max_clusters: u32,
     root: Dir,
+    fat: BTreeMap<u32, u32>,
+    next_cluster: u32,
 }
 
 #[derive(Debug)]
-// TODO(task 7): remove allow(dead_code) once the directory tree is emitted.
-#[allow(dead_code)]
 struct Dir {
     name: String,
+    cluster: u32,
     files: BTreeMap<String, File>,
     children: BTreeMap<String, Dir>,
 }
 
 #[derive(Debug)]
-// TODO(task 7): remove allow(dead_code) once file emission uses this type.
-#[allow(dead_code)]
 struct File {
     name: String,
+    cluster: u32,
     data: Vec<u8>,
 }
 
@@ -153,9 +154,12 @@ impl Fat32Image {
             max_clusters,
             root: Dir {
                 name: String::new(),
+                cluster: 0,
                 files: BTreeMap::new(),
                 children: BTreeMap::new(),
             },
+            fat: BTreeMap::new(),
+            next_cluster: 2,
         })
     }
 
@@ -202,6 +206,7 @@ impl Fat32Image {
                 }
                 let file = File {
                     name: name.clone(),
+                    cluster: 0,
                     data: data.to_vec(),
                 };
                 dir.files.insert(name, file);
@@ -209,6 +214,7 @@ impl Fat32Image {
             }
             dir = dir.children.entry(name.clone()).or_insert_with(|| Dir {
                 name: name.clone(),
+                cluster: 0,
                 files: BTreeMap::new(),
                 children: BTreeMap::new(),
             });
