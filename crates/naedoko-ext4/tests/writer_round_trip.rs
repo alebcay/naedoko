@@ -41,11 +41,7 @@ fn writer_params(
             .features_off
             .iter()
             .any(|f| f.name == "has_journal");
-    let inodes = (writable.entries.len() as u32)
-        .checked_add(64)
-        .unwrap()
-        .checked_add(2)
-        .unwrap();
+    let inodes = (writable.entries.len() as u32).checked_add(64).unwrap();
     FormatParams {
         uuid: manifest.fs.uuid,
         blocks: manifest.fs.blocks,
