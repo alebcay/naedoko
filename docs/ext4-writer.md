@@ -165,6 +165,12 @@ fixtures with `testdata/buildimg-nodocker.sh` (podman or docker; no
 privileged mount). The upstream docker variant of the generator was
 deleted with this change; `buildimg-nodocker.sh` is the generator.
 
+## The Rust writer
+
+`crates/naedoko-ext4` is a second implementation of the same format. It is spec-driven: the format reference is the kernel documentation at <https://docs.kernel.org/filesystems/ext4/> plus the six semantics recorded in this document. It is not a translation of `internal/ext4` or go-diskfs. One exception is the directory hash, whose algorithm the kernel docs do not spell out: the Rust writer reads those facts from `internal/ext4/dirhash.go` and `internal/ext4/md/md4.go`, both MIT-licensed.
+
+The two writers share the same oracle. Every scenario and variant round-trips through the Rust writer and the Rust reader. Where the tools exist, `e2fsck -fn` and `debugfs` validate the same images. Determinism is pinned by SHA-256: the smoke scenario's digest is recorded in `crates/naedoko-ext4/tests/write_determinism.rs` and two builds of any input are byte-identical.
+
 ## License notice for `internal/ext4`
 
 The following is the `LICENSE` file of `github.com/diskfs/go-diskfs`
