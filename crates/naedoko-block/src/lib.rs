@@ -5,6 +5,11 @@
 //! backs the tests. [`SparseFile`] stores the image in a host file
 //! and backs the produced disk images.
 
+/// Seekable cursor over a [`BlockDevice`].
+pub mod cursor;
+
+pub use cursor::BlockCursor;
+
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 /// A random-access block device.
