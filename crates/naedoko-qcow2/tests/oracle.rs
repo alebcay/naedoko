@@ -8,10 +8,10 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 fn qemu_img() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("NAEDOKO_QEMU_IMG") {
-        let pb = PathBuf::from(&p);
-        if pb.is_file() {
-            return Some(pb);
+    if let Ok(dir) = std::env::var("NAEDOKO_QEMU_IMG_DIR") {
+        let p = PathBuf::from(dir).join("qemu-img");
+        if p.is_file() {
+            return Some(p);
         }
     }
     if let Ok(path_var) = std::env::var("PATH") {
