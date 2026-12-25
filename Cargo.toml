@@ -16,6 +16,8 @@ expect_used = "deny"
 [workspace.dependencies]
 bitflags = "2"
 crc = "3"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+gptman = { version = "3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 tempfile = "3"
