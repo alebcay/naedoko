@@ -150,11 +150,13 @@ impl BlockDevice for FileBlockDevice {
         let end = offset
             .checked_add(buf.len() as u64)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "overflow"))?;
+        // Fixed-size device: clamp the write to the device bounds so a
+        // past-the-end write cannot extend the file.
+        let writable = end.min(self.size).saturating_sub(offset) as usize;
         let mut f = &self.file;
         use std::io::{Seek, SeekFrom, Write};
         f.seek(SeekFrom::Start(offset))?;
-        f.write_all(buf)?;
-        if end > self.size { /* fixed size */ }
+        f.write_all(&buf[..writable])?;
         Ok(())
     }
 }
