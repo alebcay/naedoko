@@ -11,6 +11,7 @@ workspace = true
 bitflags.workspace = true
 crc.workspace = true
 naedoko-block = { path = "../naedoko-block" }
+sha2.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 zerocopy.workspace = true

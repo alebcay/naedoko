@@ -58,6 +58,22 @@ pub enum Ext4Error {
     /// record carries that name.
     #[error("the directory holds no entry with that name")]
     NotFound,
+    /// The filesystem has no space left: no block, inode, bucket
+    /// or extent level left.
+    #[error("the filesystem has no space left")]
+    NoSpace,
+    /// The path is malformed: it is not absolute, is empty or `.` or
+    /// `..`, holds an empty component, a NUL or a slash inside a name,
+    /// a name over 255 bytes, or names a path that already exists.
+    #[error("the path is malformed")]
+    BadPath,
+    /// The link target is a directory.
+    #[error("the link target is a directory")]
+    IsADirectory,
+    /// The inode has too many hard links: its link count is above
+    /// 65535.
+    #[error("the inode has too many hard links")]
+    TooManyLinks,
     /// The device read failed.
     #[error("the device read failed: {0}")]
     Io(#[from] std::io::Error),

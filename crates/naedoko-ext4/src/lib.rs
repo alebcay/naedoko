@@ -22,6 +22,8 @@ mod ty;
 mod walk;
 mod xattr;
 
+pub mod write;
+
 pub use dir::RawDirEntry;
 pub use error::Ext4Error;
 pub use extent::ExtentMap;
