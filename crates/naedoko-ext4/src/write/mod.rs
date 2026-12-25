@@ -1353,7 +1353,7 @@ fn build_superblock(
         s_def_resgid: U16::new(0),
         s_first_ino: U32::new(11),
         s_inode_size: U16::new(geometry.inode_size),
-        s_block_group_nr: U16::new(group_nr as u16),
+        s_block_group_nr: U16::new(u16::try_from(group_nr).map_err(|_| Ext4Error::BadGeometry)?),
         s_feature_compat: U32::new(compat.bits()),
         s_feature_incompat: U32::new(incompat.bits()),
         s_feature_ro_compat: U32::new(ro_compat.bits()),
@@ -1444,4 +1444,54 @@ fn build_superblock(
     }
 
     Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    fn minimal_params() -> FormatParams {
+        FormatParams {
+            uuid: [0u8; 16],
+            blocks: 1 << 31,
+            block_size: 4096,
+            inode_size: 512,
+            inodes: None,
+            volume_name: String::new(),
+            ext64bit: true,
+            metadata_csum: true,
+            has_journal: false,
+        }
+    }
+
+    /// A geometry with more groups than `s_block_group_nr` holds,
+    /// built by hand: `Geometry::compute` cannot produce it inside a
+    /// test device.
+    fn wide_geometry() -> layout::Geometry {
+        layout::Geometry {
+            groups: 65536,
+            blocks_per_group: 32768,
+            inodes_per_group: 8192,
+            block_size: 4096,
+            inode_size: 512,
+            blocks: 1 << 31,
+            total_inodes: 65536 * 8192,
+            first_data_block: 0,
+            desc_size: 64,
+            gdt_blocks: 1024,
+        }
+    }
+
+    #[test]
+    fn superblock_group_number_must_fit_the_field() {
+        let params = minimal_params();
+        let geometry = wide_geometry();
+        // The field is 16-bit: a group number past 65535 fails instead
+        // of wrapping into another group's backup.
+        let err = build_superblock(&params, &geometry, 65536, 0, 0, None).unwrap_err();
+        assert!(matches!(err, Ext4Error::BadGeometry));
+        let sb = build_superblock(&params, &geometry, 65535, 0, 0, None).unwrap();
+        assert_eq!(sb.s_block_group_nr.get(), 65535);
+    }
 }
