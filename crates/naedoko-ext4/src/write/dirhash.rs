@@ -1,7 +1,5 @@
 //! The half-MD4 directory hash used for htree directories.
 
-#![allow(dead_code)]
-
 // The kernel docs do not spell out the directory hash algorithm. The
 // constants and rules here are read as facts from the MIT-licensed
 // `internal/ext4/dirhash.go` and `internal/ext4/md/md4.go`. The Rust
