@@ -113,18 +113,68 @@ fn smoke_tree_lists() {
     names.sort();
     assert_eq!(names, expected);
 
-    // Check file types: directories 0, regular 1 per brief (fixture uses 2, but writer uses 0)
+    // Check file types: directories 2, regular 1, symlink 7 (ext4 filetype values)
     for e in &filtered {
         if e.name == b"lost+found" || e.name == b"empty-dir" {
             assert_eq!(
                 e.kind,
-                0,
-                "directory file_type should be 0 for {:?}",
+                2,
+                "directory file_type should be 2 for {:?}",
                 String::from_utf8_lossy(&e.name)
             );
         } else if e.name == b"hello.txt" {
             assert_eq!(e.kind, 1, "regular file_type should be 1");
         }
+    }
+    // Dot and dotdot must also carry 2
+    for e in &entries {
+        if e.name == b"." || e.name == b".." {
+            assert_eq!(e.kind, 2, "dot entries must have file_type 2");
+        }
+    }
+
+    // Raw first-principles check: read the root's first data block and verify the file_type byte.
+    {
+        let root_inode = fs.read_inode(Inode(2)).unwrap();
+        let map = naedoko_ext4::ExtentMap::from_inode(&fs, Inode(2), &root_inode).unwrap();
+        let (blk, _) = map.block_at(0).unwrap().unwrap();
+        let off = blk.0 * u64::from(params.block_size);
+        let mut block = vec![0u8; params.block_size as usize];
+        dev.read_at(off, &mut block).unwrap();
+        let tail_at = block.len() - 12;
+        let mut offset = 0usize;
+        let mut seen: std::collections::HashMap<Vec<u8>, u8> = std::collections::HashMap::new();
+        while offset < tail_at {
+            let rec_len = u16::from_le_bytes(block[offset + 4..offset + 6].try_into().unwrap()) as usize;
+            let name_len = block[offset + 6] as usize;
+            let file_type = block[offset + 7];
+            if rec_len < 8 || offset + rec_len > tail_at {
+                panic!("bad rec_len at {offset}");
+            }
+            let name = block[offset + 8..offset + 8 + name_len].to_vec();
+            let ino = u32::from_le_bytes(block[offset..offset + 4].try_into().unwrap());
+            if ino != 0 {
+                seen.insert(name, file_type);
+            }
+            offset += rec_len;
+        }
+        assert_eq!(seen.get(&b".".to_vec()), Some(&2), ". file_type must be 2");
+        assert_eq!(seen.get(&b"..".to_vec()), Some(&2), ".. file_type must be 2");
+        assert_eq!(
+            seen.get(&b"lost+found".to_vec()),
+            Some(&2),
+            "lost+found file_type must be 2"
+        );
+        assert_eq!(
+            seen.get(&b"empty-dir".to_vec()),
+            Some(&2),
+            "empty-dir file_type must be 2"
+        );
+        assert_eq!(
+            seen.get(&b"hello.txt".to_vec()),
+            Some(&1),
+            "hello.txt file_type must be 1"
+        );
     }
 
     // read_file works

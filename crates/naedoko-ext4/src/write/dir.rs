@@ -26,11 +26,11 @@ fn base_rec_len(name_len: usize) -> Result<usize, Ext4Error> {
 
 /// Returns the file-type code for a child inode's mode.
 ///
-/// The mapping follows the brief: 0 directory, 1 regular, 7
-/// symlink. The mode's type bits name the file kind.
+/// The mapping follows the ext4 filetype values: 1 regular, 2
+/// directory, 7 symlink. The mode's type bits name the file kind.
 fn file_type_for_mode(mode: u16) -> u8 {
     match mode & 0xF000 {
-        0x4000 => 0,
+        0x4000 => 2,
         0x8000 => 1,
         0xA000 => 7,
         _ => 0,
@@ -76,14 +76,14 @@ pub(crate) fn build_blocks(
     entries.push(Entry {
         name: b".".to_vec(),
         ino: dir_ino.0,
-        file_type: 0,
+        file_type: 2,
         base_len: base_rec_len(1)?,
     });
     // Dotdot.
     entries.push(Entry {
         name: b"..".to_vec(),
         ino: parent_ino.0,
-        file_type: 0,
+        file_type: 2,
         base_len: base_rec_len(2)?,
     });
 
