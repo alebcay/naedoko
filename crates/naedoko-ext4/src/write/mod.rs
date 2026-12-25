@@ -976,6 +976,44 @@ impl<'a> Writer<'a> {
         Ok(ino)
     }
 
+    /// Creates a hard link at `path` that names `existing`.
+    ///
+    /// The path is validated like a file path and the parent must be a
+    /// directory. The inode must be one the writer issued and must not
+    /// be a directory, otherwise it fails with `IsADirectory`. A path
+    /// that already exists fails with `BadPath`, as does an unknown
+    /// inode. The inode's `i_links_count` grows by one and the checksum
+    /// is recomputed at `finish`; a count above 65535 fails with
+    /// `TooManyLinks`.
+    pub fn link(&mut self, existing: crate::Inode, path: &str) -> Result<crate::Inode, Ext4Error> {
+        validate_path(path)?;
+        if self.paths.contains(path) {
+            return Err(Ext4Error::BadPath);
+        }
+        if self.inodes.get(existing).is_none() {
+            return Err(Ext4Error::BadPath);
+        }
+        let parent = parent_path(path)?;
+        let parent_ino = self
+            .path_to_inode
+            .get(&parent)
+            .copied()
+            .ok_or(Ext4Error::BadPath)?;
+        if !self.dirs.contains_key(&parent_ino) {
+            return Err(Ext4Error::BadPath);
+        }
+        if self.dirs.contains_key(&existing) {
+            return Err(Ext4Error::IsADirectory);
+        }
+        let name = file_name(path)?;
+        self.increment_links(existing)?;
+        let parent_map = self.dirs.get_mut(&parent_ino).ok_or(Ext4Error::BadPath)?;
+        parent_map.insert(name, existing);
+        self.paths.insert(path.to_string());
+        self.path_to_inode.insert(path.to_string(), existing);
+        Ok(existing)
+    }
+
     /// Increments the link count of `ino` in the buffered inode table.
     fn increment_links(&mut self, ino: crate::Inode) -> Result<(), Ext4Error> {
         let record = self.inodes.get(ino).ok_or(Ext4Error::BadGeometry)?.clone();
