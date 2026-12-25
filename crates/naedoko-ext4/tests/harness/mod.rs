@@ -5,6 +5,7 @@
 pub mod expected;
 pub mod kit;
 pub mod truncation;
+pub mod writer_input;
 
 use serde::Deserialize;
 use std::collections::BTreeSet;
