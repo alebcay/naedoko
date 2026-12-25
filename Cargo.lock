@@ -270,6 +270,7 @@ name = "naedoko-fat"
 version = "0.1.0"
 dependencies = [
  "naedoko-block",
+ "tempfile",
  "thiserror",
 ]
 
