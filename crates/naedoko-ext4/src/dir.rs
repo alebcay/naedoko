@@ -14,22 +14,22 @@ use zerocopy::byteorder::little_endian::{U16, U32};
 /// (<https://docs.kernel.org/filesystems/ext4/directory.html>). A
 /// record shorter than its own header holds no entry, and the walk
 /// rejects it.
-const DIRENT_HEADER_SIZE: usize = 8;
+pub(crate) const DIRENT_HEADER_SIZE: usize = 8;
 
 /// The file-type code the checksum tail carries: 0xDE, "File type,
 /// which must be 0xDE"
 /// (<https://docs.kernel.org/filesystems/ext4/directory.html>).
-const TAIL_FILE_TYPE: u8 = 0xDE;
+pub(crate) const TAIL_FILE_TYPE: u8 = 0xDE;
 
 /// The size of the checksum tail, `struct ext4_dir_entry_tail`: four
 /// reserved bytes, a 16-bit `rec_len`, an 8-bit name length, an 8-bit
 /// file type and a 32-bit checksum
 /// (<https://docs.kernel.org/filesystems/ext4/directory.html>).
-const TAIL_SIZE: usize = 12;
+pub(crate) const TAIL_SIZE: usize = 12;
 
 /// The `rec_len` the checksum tail must carry: 12, the tail's own
 /// size (<https://docs.kernel.org/filesystems/ext4/directory.html>).
-const TAIL_REC_LEN: u16 = 12;
+pub(crate) const TAIL_REC_LEN: u16 = 12;
 
 /// The INDEX flag in `i_flags`, 0x1000, "hash-indexed directory"
 /// (<https://docs.kernel.org/filesystems/ext4/inodes.html>): set on a
@@ -55,7 +55,7 @@ const DX_INFO_LENGTH: u8 = 8;
 /// The `dx_root.dot.rec_len`: 12, "Length of this record"
 /// (<https://docs.kernel.org/filesystems/ext4/directory.html>). The dot
 /// record is 12 bytes, so the fake dotdot record starts right after it.
-const DX_DOT_REC_LEN: u16 = 12;
+pub(crate) const DX_DOT_REC_LEN: u16 = 12;
 
 /// The offset of the `dx_root_info` within a `dx_root`: the 12-byte dot
 /// record plus the 12-byte dotdot record
