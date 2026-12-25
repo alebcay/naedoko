@@ -140,7 +140,9 @@ pub(crate) fn build_record_with(
     record[0x80..0x82].copy_from_slice(&32u16.to_le_bytes());
     if let Some(area) = ibody {
         let start: usize = 128 + 32;
-        let end = start.checked_add(area.len()).ok_or(Ext4Error::BadGeometry)?;
+        let end = start
+            .checked_add(area.len())
+            .ok_or(Ext4Error::BadGeometry)?;
         if end > record.len() {
             return Err(Ext4Error::BadGeometry);
         }

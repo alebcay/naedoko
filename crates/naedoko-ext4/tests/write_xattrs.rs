@@ -27,7 +27,8 @@ fn params_from_manifest() -> FormatParams {
 fn smoke_params() -> FormatParams {
     FormatParams {
         uuid: [
-            0x0d, 0x5b, 0x1c, 0x82, 0x9f, 0x4a, 0x4c, 0x1e, 0x8a, 0x7b, 0x2f, 0x3d, 0x5e, 0x6f, 0x70, 0x81,
+            0x0d, 0x5b, 0x1c, 0x82, 0x9f, 0x4a, 0x4c, 0x1e, 0x8a, 0x7b, 0x2f, 0x3d, 0x5e, 0x6f,
+            0x70, 0x81,
         ],
         blocks: 4096,
         block_size: 4096,
@@ -81,7 +82,10 @@ fn small_list_stays_ibody() {
 
     let fs = FileSystem::open(&dev).unwrap();
     let list = fs.xattrs(ino).unwrap();
-    assert_eq!(list, vec![(b"security.selinux".to_vec(), SELINUX_LABEL.to_vec())]);
+    assert_eq!(
+        list,
+        vec![(b"security.selinux".to_vec(), SELINUX_LABEL.to_vec())]
+    );
     let data = fs.read_inode(ino).unwrap();
     assert_eq!(data.file_acl, 0);
 }
@@ -277,4 +281,52 @@ fn names_use_prefix_indices() {
     assert_eq!(rec[e2 + 1], 4, "trusted prefix index");
     let e3 = e2 + 20; // trusted entry len 20
     assert_eq!(rec[e3 + 1], 1, "user prefix index");
+}
+
+#[test]
+fn oversized_xattrs_fail_badpath_without_leak() {
+    let params = smoke_params();
+    let block_size = params.block_size as usize;
+    let total = params.blocks * u64::from(params.block_size);
+    let huge_value = vec![0xAB; block_size];
+    let mut dev_fail = InMemory::new(total);
+    let mut w = naedoko_ext4::write::Writer::format(&mut dev_fail, &params, smoke_root()).unwrap();
+    let file = FileSpec {
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        xattrs: vec![(b"user.overflow".to_vec(), huge_value)],
+        content: FileContent {
+            size: 0,
+            runs: vec![],
+        },
+    };
+    let err = w.write_file("/oversized.txt", file).unwrap_err();
+    assert!(
+        matches!(err, naedoko_ext4::Ext4Error::BadPath),
+        "oversized list should fail BadPath, got {err:?}"
+    );
+    // No block leaked: finish still produces a valid image with exact accounting.
+    w.finish().unwrap();
+    let fs_fail = FileSystem::open(&dev_fail).unwrap();
+    let mut dev_clean = InMemory::new(total);
+    let w2 = naedoko_ext4::write::Writer::format(&mut dev_clean, &params, smoke_root()).unwrap();
+    w2.finish().unwrap();
+    let fs_clean = FileSystem::open(&dev_clean).unwrap();
+    let gd_fail = fs_fail.group_descriptor(naedoko_ext4::Group(0)).unwrap();
+    let gd_clean = fs_clean.group_descriptor(naedoko_ext4::Group(0)).unwrap();
+    assert_eq!(
+        gd_fail.free_blocks(),
+        gd_clean.free_blocks(),
+        "block accounting leaked"
+    );
+    assert_eq!(
+        gd_fail.free_inodes(),
+        gd_clean.free_inodes(),
+        "inode accounting leaked"
+    );
+    assert!(matches!(
+        fs_fail.lookup(Inode(2), b"oversized.txt"),
+        Err(naedoko_ext4::Ext4Error::NotFound)
+    ));
 }
