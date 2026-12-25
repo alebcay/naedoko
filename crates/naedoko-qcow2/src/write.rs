@@ -9,8 +9,9 @@ const OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
 
 /// Converts a raw disk image into a sparse qcow2 v2 image. Reads
 /// `virtual_size` bytes from `src` cluster by cluster; zero clusters
-/// stay unallocated (L2 entry and refcount zero). Streams: memory use
-/// is one cluster plus the tables.
+/// stay unallocated (L2 entry and refcount zero). Memory use: a
+/// cluster-sized read buffer, a second cluster-sized zero buffer,
+/// O(clusters) allocation-tracking state, and the tables.
 pub fn convert_raw<S: BlockDevice + ?Sized, D: BlockDevice + ?Sized>(
     dst: &mut D,
     src: &S,
