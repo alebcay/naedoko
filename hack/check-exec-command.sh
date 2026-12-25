@@ -42,8 +42,11 @@ fi
 # crates/naedoko-ext4/tests/tools.rs: the Rust writer's external
 # oracles (e2fsck -fn, debugfs rdump), LookPath-free, skipped without
 # the e2fsprogs tools; the crate itself stays pure.
+# crates/naedoko-qcow2/tests/oracle.rs: qemu-img check/info/convert
+# oracle, skip-if-absent; the crate itself stays pure.
 rust_bad=$(grep -rnE 'std::process::Command|process::Command' --include='*.rs' crates/ \
 	| grep -v -e '^crates/naedoko-ext4/tests/tools\.rs:' \
+	          -e '^crates/naedoko-qcow2/tests/oracle\.rs:' \
 	|| true)
 
 if [ -n "$rust_bad" ]; then
