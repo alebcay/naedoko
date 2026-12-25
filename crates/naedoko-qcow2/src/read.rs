@@ -239,7 +239,8 @@ impl<B: BlockDevice> Qcow2Reader<B> {
         }
         if e & COMPRESSED_FLAG != 0 {
             let mut cluster_buf = vec![0u8; self.cluster_size as usize];
-            self.decompress_cluster(&mut cluster_buf, e, cluster_index)?;
+            self.decompress_cluster(&mut cluster_buf, e, cluster_index)
+                .map_err(qcow2_error_to_io)?;
             let start = in_cluster as usize;
             let end = start + seg.len();
             seg.copy_from_slice(&cluster_buf[start..end]);
@@ -266,7 +267,12 @@ impl<B: BlockDevice> Qcow2Reader<B> {
         Ok(())
     }
 
-    fn decompress_cluster(&self, dst: &mut [u8], e: u64, cluster_index: u64) -> io::Result<()> {
+    fn decompress_cluster(
+        &self,
+        dst: &mut [u8],
+        e: u64,
+        cluster_index: u64,
+    ) -> Result<(), Qcow2Error> {
         let (offset, end) = compressed_span(e, self.cluster_bits).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -277,7 +283,8 @@ impl<B: BlockDevice> Qcow2Reader<B> {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("compressed cluster {cluster_index} out of bounds"),
-            ));
+            )
+            .into());
         }
         let span_len = (end - offset) as usize;
         let mut compressed = vec![0u8; span_len];
@@ -288,13 +295,22 @@ impl<B: BlockDevice> Qcow2Reader<B> {
             )
         })?;
         let mut decoder = flate2::read::DeflateDecoder::new(&compressed[..]);
-        decoder.read_exact(dst).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("decompress cluster {cluster_index}: corrupt"),
-            )
-        })?;
+        decoder
+            .read_exact(dst)
+            .map_err(|_| Qcow2Error::CompressedClusterCorrupt {
+                cluster: cluster_index,
+            })?;
         Ok(())
+    }
+}
+
+/// Carries a read-path `Qcow2Error` through the `io::Error` the
+/// `BlockDevice` trait returns: `Io` passes through unchanged, other
+/// variants ride inside an `InvalidData` error.
+fn qcow2_error_to_io(err: Qcow2Error) -> io::Error {
+    match err {
+        Qcow2Error::Io(e) => e,
+        other => io::Error::new(io::ErrorKind::InvalidData, other),
     }
 }
 
@@ -545,6 +561,48 @@ mod tests {
         let mut buf2 = vec![0xA5u8; cluster_size as usize];
         reader.read_at(0, &mut buf2).unwrap();
         assert_eq!(buf2, raw[..cluster_size as usize]);
+    }
+
+    #[test]
+    fn corrupt_compressed_cluster_reports_pinned_variant() {
+        let cluster_size = 1u64 << DEFAULT_CLUSTER_BITS;
+        let virtual_size = cluster_size;
+        let mut raw = vec![0u8; virtual_size as usize];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let src = InMemory::with_data(raw);
+        let mut qcow2 = InMemory::new(0);
+        crate::write::convert_raw(&mut qcow2, &src, virtual_size, DEFAULT_CLUSTER_BITS).unwrap();
+        let lay = crate::layout(virtual_size, DEFAULT_CLUSTER_BITS).unwrap();
+
+        // Overwrite the stored cluster with bytes that no deflate stream
+        // can start with.
+        let garbage = vec![0xFFu8; cluster_size as usize];
+        qcow2.write_at(lay.data_offset, &garbage).unwrap();
+
+        let x = 62 - (DEFAULT_CLUSTER_BITS - 8);
+        let sectors = (garbage.len() as u64).div_ceil(512);
+        let mask = 1u64.checked_shl(x).unwrap().checked_sub(1).unwrap();
+        let entry = (lay.data_offset & mask)
+            | (sectors - 1).checked_shl(x).unwrap()
+            | 1u64.checked_shl(62).unwrap();
+        qcow2.write_at(lay.l2_offset, &entry.to_be_bytes()).unwrap();
+
+        let reader = Qcow2Reader::open(qcow2).unwrap();
+        let mut buf = vec![0u8; cluster_size as usize];
+        let err = reader.read_at(0, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let inner = err.into_inner().expect("custom error payload");
+        match inner
+            .downcast_ref::<crate::Qcow2Error>()
+            .expect("Qcow2Error payload")
+        {
+            crate::Qcow2Error::CompressedClusterCorrupt { cluster } => {
+                assert_eq!(*cluster, 0);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]
