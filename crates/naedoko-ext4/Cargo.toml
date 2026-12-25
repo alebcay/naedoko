@@ -20,4 +20,5 @@ zerocopy.workspace = true
 # gate scans normal dependencies only.
 [dev-dependencies]
 serde.workspace = true
+tempfile.workspace = true
 toml.workspace = true

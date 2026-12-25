@@ -190,6 +190,32 @@ fn build_ibody(sorted: &[Sorted], area_size: usize) -> Result<Vec<u8>, Ext4Error
     build_area(sorted, area_size, 4, 4, &header)
 }
 
+/// Computes the hash of an xattr entry as e2fsprogs does:
+/// `hash = (hash << 5) ^ (hash >> 27) ^ byte` for name bytes, then for
+/// value in little-endian 32-bit chunks with shift 16.
+fn xattr_entry_hash(name: &[u8], value: &[u8]) -> u32 {
+    const NAME_SHIFT: u32 = 5;
+    const VALUE_SHIFT: u32 = 16;
+    let mut hash: u32 = 0;
+    for &b in name {
+        hash = (hash << NAME_SHIFT) ^ (hash >> (32 - NAME_SHIFT)) ^ u32::from(b);
+    }
+    if !value.is_empty() {
+        let chunks = value.len().div_ceil(4);
+        for i in 0..chunks {
+            let mut chunk: u32 = 0;
+            for j in 0..4 {
+                let idx = i * 4 + j;
+                if idx < value.len() {
+                    chunk |= u32::from(value[idx]) << (j * 8);
+                }
+            }
+            hash = (hash << VALUE_SHIFT) ^ (hash >> (32 - VALUE_SHIFT)) ^ chunk;
+        }
+    }
+    hash
+}
+
 /// Builds the external block for `sorted`.
 ///
 /// The block header is magic, refcount 1, blocks 1, hash 0, reserved
@@ -208,6 +234,21 @@ fn build_block(
     header[12..16].copy_from_slice(&0u32.to_le_bytes());
     // h_checksum at 16..20 stays 0 for now
     let mut block = build_area(sorted, block_size, 0, BLOCK_HEADER_SIZE, &header)?;
+    // Fill e_hash for external block entries.
+    let mut cur = BLOCK_HEADER_SIZE;
+    for s in sorted {
+        let h = xattr_entry_hash(&s.suffix, &s.value);
+        block[cur + 12..cur + 16].copy_from_slice(&h.to_le_bytes());
+        let entry_len = ENTRY_SIZE + s.suffix.len();
+        let aligned = entry_len.next_multiple_of(4);
+        cur += aligned;
+        if cur >= block.len() {
+            break;
+        }
+        if block[cur] == 0 && block[cur + 1] == 0 {
+            break;
+        }
+    }
     if metadata_csum {
         let mut csum = crate::csum::crc32c(seed, &block_nr.to_le_bytes());
         csum = crate::csum::crc32c(csum, &block[..H_CHECKSUM_OFFSET]);

@@ -1573,11 +1573,11 @@ fn build_superblock(
         s_checksum: U32::new(0),
     };
 
-    // Compute s_checksum if needed: crc32c(checksum_seed, sb[0..0x3FC]).
+    // Compute s_checksum if needed: crc32c(~0, sb[0..0x3FC]).
     if params.metadata_csum {
         let mut bytes = [0u8; 1024];
         bytes.copy_from_slice(raw.as_bytes());
-        let csum = crate::csum::crc32c(checksum_seed, &bytes[..0x3FC]);
+        let csum = crate::csum::crc32c(u32::MAX, &bytes[..0x3FC]);
         raw.s_checksum = U32::new(csum);
     }
 
@@ -1729,7 +1729,8 @@ fn build_gdt_with_alloc(
             0
         };
         let inode_csum = if params.metadata_csum {
-            crate::csum::crc32c(checksum_seed, inode_bitmap_bytes)
+            let len = (geometry.inodes_per_group as usize).div_ceil(8);
+            crate::csum::crc32c(checksum_seed, &inode_bitmap_bytes[..len])
         } else {
             0
         };

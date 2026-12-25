@@ -121,8 +121,8 @@ fn journal_superblock_bytes() {
             1024,
             "s_maxlen for metadata_csum={metadata_csum}"
         );
-        assert_eq!(be_u32(&jsb, 0x14), 0, "s_first");
-        assert_eq!(be_u32(&jsb, 0x18), 0, "s_sequence");
+        assert_eq!(be_u32(&jsb, 0x14), 1, "s_first");
+        assert_eq!(be_u32(&jsb, 0x18), 1, "s_sequence");
         assert_eq!(be_u32(&jsb, 0x1C), 0, "s_start");
         assert_eq!(be_u32(&jsb, 0x20), 0, "s_errno");
         assert_eq!(be_u32(&jsb, 0x24), 0, "compat");
@@ -135,13 +135,18 @@ fn journal_superblock_bytes() {
         assert_eq!(be_u32(&jsb, 0x2C), 0, "ro_compat");
         assert_eq!(&jsb[0x30..0x40], &params.uuid, "uuid");
         assert_eq!(be_u32(&jsb, 0x40), 1, "s_nr_users");
-        // The checksum at 0xFC is always written: crc32c(!0, bytes 0..0x3FC
-        // with the field zeroed, big-endian), regardless of the 0x28
-        // incompat bit.
+        if metadata_csum {
+            assert_eq!(jsb[0x50], 4, "checksum type for metadata_csum");
+        } else {
+            assert_eq!(jsb[0x50], 0, "checksum type without metadata_csum");
+        }
+        // The checksum at 0xFC is always written: crc32c(!0, bytes
+        // 0..1024 with the field zeroed, big-endian), regardless of the
+        // 0x28 incompat bit (kernel jbd2_superblock_csum).
         let stored = be_u32(&jsb, 0xFC);
         let mut copy = jsb.clone();
         copy[0xFC..0x100].copy_from_slice(&[0, 0, 0, 0]);
-        let calc = crc32c(u32::MAX, &copy[..0x3FC]);
+        let calc = crc32c(u32::MAX, &copy);
         assert_eq!(
             stored, calc,
             "checksum for metadata_csum={metadata_csum}: stored {stored:08x} calc {calc:08x}"

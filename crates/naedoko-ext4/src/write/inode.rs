@@ -118,8 +118,14 @@ pub(crate) fn build_record_with(
     // i_links_count at 0x1A.
     record[0x1A..0x1C].copy_from_slice(&spec.links.to_le_bytes());
     // i_blocks_lo at 0x1C, hi at 0x74.
-    let blocks_lo = (spec.blocks_512 & 0xFFFF_FFFF) as u32;
-    let blocks_hi = ((spec.blocks_512 >> 32) & 0xFFFF) as u16;
+    let mut blocks_512 = spec.blocks_512;
+    if file_acl != 0 {
+        blocks_512 = blocks_512
+            .checked_add(u64::from(geometry.block_size) / 512)
+            .ok_or(Ext4Error::BadGeometry)?;
+    }
+    let blocks_lo = (blocks_512 & 0xFFFF_FFFF) as u32;
+    let blocks_hi = ((blocks_512 >> 32) & 0xFFFF) as u16;
     record[0x1C..0x20].copy_from_slice(&blocks_lo.to_le_bytes());
     record[0x74..0x76].copy_from_slice(&blocks_hi.to_le_bytes());
     // i_flags at 0x20.
