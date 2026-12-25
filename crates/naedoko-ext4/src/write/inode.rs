@@ -41,7 +41,7 @@ pub(crate) struct InodeTable {
 #[allow(dead_code)]
 impl InodeTable {
     /// Creates an empty table.
-    pub(crate) fn new(_geometry: &Geometry) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             records: BTreeMap::new(),
         }

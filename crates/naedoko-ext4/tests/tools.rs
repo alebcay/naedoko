@@ -178,8 +178,7 @@ fn dump_bytes(dev: &InMemory) -> Vec<u8> {
     buf
 }
 
-fn assert_e2fsck(scenario: &str) {
-    let dev = build_image(scenario);
+fn e2fsck_image(dev: &InMemory, label: &str) {
     let e2fsck = match tool_path("e2fsck") {
         Some(p) => p,
         None => {
@@ -188,8 +187,7 @@ fn assert_e2fsck(scenario: &str) {
         }
     };
     let mut tmp = tempfile::NamedTempFile::new().unwrap();
-    let bytes = dump_bytes(&dev);
-    std::io::Write::write_all(&mut tmp, &bytes).unwrap();
+    std::io::Write::write_all(&mut tmp, &dump_bytes(dev)).unwrap();
     tmp.flush().unwrap();
     let path = tmp.path().to_path_buf();
 
@@ -208,7 +206,7 @@ fn assert_e2fsck(scenario: &str) {
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
         panic!(
-            "e2fsck -fn {scenario} failed {} stdout: {stdout} stderr: {stderr}",
+            "e2fsck -fn {label} failed {} stdout: {stdout} stderr: {stderr}",
             out.status
         );
     }
@@ -216,6 +214,10 @@ fn assert_e2fsck(scenario: &str) {
     // the output in the failure message only, so a passing run stays
     // quiet.
     let _ = (stdout, stderr);
+}
+
+fn assert_e2fsck(scenario: &str) {
+    e2fsck_image(&build_image(scenario), scenario);
 }
 
 fn debugfs_symlink_target(debugfs: &Path, image: &Path, path: &str) -> String {
@@ -451,6 +453,65 @@ fn e2fsck_accepts_no_metacsum() {
     assert_e2fsck("no-metacsum");
 }
 
+/// Builds a synthetic image holding one file whose sixteen runs force
+/// the extent tree to depth 1, so its index block joins `i_blocks`.
+fn build_fragmented_image() -> (InMemory, Inode, Vec<u8>) {
+    let params = FormatParams {
+        uuid: [
+            0x0d, 0x5b, 0x1c, 0x82, 0x9f, 0x4a, 0x4c, 0x1e, 0x8a, 0x7b, 0x2f, 0x3d, 0x5e, 0x6f,
+            0x70, 0x81,
+        ],
+        blocks: 4096,
+        block_size: 4096,
+        inode_size: 512,
+        inodes: None,
+        volume_name: String::new(),
+        ext64bit: true,
+        metadata_csum: true,
+        has_journal: true,
+    };
+    let total = params.blocks * u64::from(params.block_size);
+    let mut dev = InMemory::new(total);
+    let root = DirSpec {
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        xattrs: Vec::new(),
+    };
+    let mut writer = naedoko_ext4::write::Writer::format(&mut dev, &params, root).unwrap();
+
+    // One run every other logical block, sixteen in all: past the
+    // root's four extent entries, so the tree grows an index level.
+    let block_size = u64::from(params.block_size);
+    let mut runs = Vec::new();
+    let mut expected = vec![0u8; (32 * block_size) as usize];
+    for i in 0..16u64 {
+        let offset = i * block_size * 2;
+        let data = vec![b'A' + u8::try_from(i).unwrap(); 100];
+        expected[offset as usize..offset as usize + 100].copy_from_slice(&data);
+        runs.push((offset, data));
+    }
+    let file = FileSpec {
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        xattrs: Vec::new(),
+        content: FileContent {
+            size: 32 * block_size,
+            runs,
+        },
+    };
+    let ino = writer.write_file("/fragmented.bin", file).unwrap();
+    writer.finish().unwrap();
+    (dev, ino, expected)
+}
+
+#[test]
+fn e2fsck_accepts_fragmented_file() {
+    let (dev, _, _) = build_fragmented_image();
+    e2fsck_image(&dev, "fragmented");
+}
+
 #[test]
 fn debugfs_reads_back_smoke() {
     assert_debugfs("smoke");
@@ -509,6 +570,48 @@ fn debugfs_reads_back_no_64bit() {
 #[test]
 fn debugfs_reads_back_no_metacsum() {
     assert_debugfs("no-metacsum");
+}
+
+#[test]
+fn debugfs_reads_back_fragmented_file() {
+    let (dev, ino, expected) = build_fragmented_image();
+
+    // The reader round-trips the file and counts the index block.
+    let fs = FileSystem::open(&dev).unwrap();
+    assert_eq!(fs.read_file(ino).unwrap(), expected);
+    let inode = fs.read_inode(ino).unwrap();
+    assert_eq!(inode.block_count, 17 * 8);
+
+    let debugfs_bin = match tool_path("debugfs") {
+        Some(p) => p,
+        None => {
+            println!("skip: debugfs not found; install e2fsprogs to run this test");
+            return;
+        }
+    };
+    let mut img_tmp = tempfile::NamedTempFile::new().unwrap();
+    std::io::Write::write_all(&mut img_tmp, &dump_bytes(&dev)).unwrap();
+    img_tmp.flush().unwrap();
+    let img_path = img_tmp.path().to_path_buf();
+
+    let dump_tmp = tempfile::NamedTempFile::new().unwrap();
+    let dump_path = dump_tmp.path().to_path_buf();
+    let out = std::process::Command::new(&debugfs_bin)
+        .args([
+            "-R",
+            &format!("dump /fragmented.bin {}", dump_path.display()),
+            img_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "debugfs dump /fragmented.bin failed {} stdout {} stderr {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read(&dump_path).unwrap(), expected);
 }
 
 use std::io::Write;

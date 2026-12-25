@@ -520,3 +520,7 @@ Expected: all green. Phase 3b exit: every scenario and variant round-trips throu
 git add docs crates/naedoko-ext4
 git commit -m "test(ext4): pin writer determinism and close phase 3b"
 ```
+
+## Corrections recorded after execution
+
+2026-12-25: the final review wave corrected several facts this plan had pinned, and the code is the authority. The jbd2 superblock carries block type 4 (`JBD2_SUPERBLOCK_V2`, not 2) with `s_first` and `s_sequence` 1. `s_log_groups_per_flex` stores the logarithm of the flex-group count, so the value is 4, not 16, and `s_checksum_type` is 1 only when metadata_csum is on. `i_gid` sits at 0x18 with its high half at 0x7A, next to `i_uid`'s high half at 0x78, not at 0x16. Directory dirents carry file_type 2 for `.`, `..` and directory children. Fast symlinks hold targets strictly below 60 bytes. Sparse holes are implicit gaps between runs, so `block_at` reports no mapping for them rather than an unwritten extent. Xattrs are placed ibody first and only the suffix that does not fit moves to the external block, not the whole list. The superblock checksum is seeded from `!0` directly, not from `s_checksum_seed`.

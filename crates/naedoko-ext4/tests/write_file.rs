@@ -139,6 +139,8 @@ fn deep_tree_round_trips() {
 
     // Verify extent map is depth 1 and walks with checksums
     let inode = fs.read_inode(ino).unwrap();
+    // i_blocks counts the 12 data blocks plus the extent index block.
+    assert_eq!(inode.block_count, 13 * u64::from(params.block_size) / 512);
     let map = ExtentMap::from_inode(&fs, ino, &inode).unwrap();
     for i in 0..12u64 {
         let logical = i * 2;
@@ -147,6 +149,32 @@ fn deep_tree_round_trips() {
         assert!(!result.unwrap().1, "logical {logical} should be written");
         assert!(map.block_at(logical + 1).unwrap().is_none());
     }
+}
+
+#[test]
+fn setuid_mode_round_trips() {
+    let params = smoke_params();
+    let total = params.blocks * u64::from(params.block_size);
+    let mut dev = InMemory::new(total);
+    let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
+
+    let file = FileSpec {
+        mode: 0o4755,
+        uid: 0,
+        gid: 0,
+        xattrs: Vec::new(),
+        content: FileContent {
+            size: 6,
+            runs: vec![(0, b"setuid".to_vec())],
+        },
+    };
+    let ino = w.write_file("/setuid.bin", file).unwrap();
+    w.finish().unwrap();
+
+    let fs = FileSystem::open(&dev).unwrap();
+    let inode = fs.read_inode(ino).unwrap();
+    // The setuid bit survives the write: mode 0104755.
+    assert_eq!(inode.mode, 0o104755);
 }
 
 #[test]

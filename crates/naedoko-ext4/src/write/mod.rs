@@ -73,11 +73,12 @@ impl FormatParams {
 
 /// The spec for a directory entry.
 ///
-/// The `mode` carries permission bits only, for example `0o755`; the
-/// writer ORs in the type bits. `xattrs` are the creation-time
-/// extended attributes.
+/// The `mode` carries the permission bits plus setuid, setgid and
+/// sticky, for example `0o755`; the writer ORs in the type bits.
+/// `xattrs` are the creation-time extended attributes.
 pub struct DirSpec {
-    /// The permission bits, without file type bits.
+    /// The permission bits with setuid, setgid and sticky, without
+    /// file type bits.
     pub mode: u32,
     /// The owner user id.
     pub uid: u32,
@@ -100,11 +101,13 @@ pub struct FileContent {
 
 /// The spec for a regular file entry.
 ///
-/// The `mode` carries permission bits only, for example `0o644`; the
-/// writer ORs in the type bits. `xattrs` are the creation-time
-/// extended attributes and `content` is the file's data.
+/// The `mode` carries the permission bits plus setuid, setgid and
+/// sticky, for example `0o644`; the writer ORs in the type bits.
+/// `xattrs` are the creation-time extended attributes and `content`
+/// is the file's data.
 pub struct FileSpec {
-    /// The permission bits, without file type bits.
+    /// The permission bits with setuid, setgid and sticky, without
+    /// file type bits.
     pub mode: u32,
     /// The owner user id.
     pub uid: u32,
@@ -118,11 +121,13 @@ pub struct FileSpec {
 
 /// The spec for a symlink entry.
 ///
-/// The `mode` carries permission bits only, for example `0o777`; the
-/// writer ORs in the type bits. `xattrs` are the creation-time
-/// extended attributes and `target` is the symlink target.
+/// The `mode` carries the permission bits plus setuid, setgid and
+/// sticky, for example `0o777`; the writer ORs in the type bits.
+/// `xattrs` are the creation-time extended attributes and `target`
+/// is the symlink target.
 pub struct SymlinkSpec {
-    /// The permission bits, without file type bits.
+    /// The permission bits with setuid, setgid and sticky, without
+    /// file type bits.
     pub mode: u32,
     /// The owner user id.
     pub uid: u32,
@@ -193,7 +198,9 @@ impl<'a> Writer<'a> {
             return Err(Ext4Error::BadGeometry);
         }
 
-        let mut alloc = alloc::Alloc::new(&geometry);
+        // A bad root xattr list fails before the first device write.
+        crate::write::xattr::check_fits(&root.xattrs, &geometry)?;
+        let mut alloc = alloc::Alloc::new(&geometry)?;
 
         // Build primary superblock with zero free counts; finish will patch.
         let primary_sb = build_superblock(params, &geometry, 0, 0, 0)?;
@@ -226,9 +233,9 @@ impl<'a> Writer<'a> {
                         .ok_or(Ext4Error::BadGeometry)?,
                 )
                 .ok_or(Ext4Error::BadGeometry)?;
-            // Backup superblock starts at byte offset group_first_block * block_size + 1024
-            // for every block size (for 1k blocks that is byte 0 of the group's second block;
-            // for 2k/4k it is byte 1024 of the group's first block).
+            // Backup superblock: with 1k blocks it starts at the group's
+            // first block; with 2k/4k blocks it starts at byte 1024 of the
+            // group's first block.
             let sb_offset = if geometry.block_size == 1024 {
                 first
                     .checked_mul(u64::from(geometry.block_size))
@@ -250,7 +257,7 @@ impl<'a> Writer<'a> {
             device.write_at(gdt_off, &gdt_bytes)?;
         }
 
-        let mut inodes = inode::InodeTable::new(&geometry);
+        let mut inodes = inode::InodeTable::new();
         let mut dirs = std::collections::BTreeMap::<
             crate::Inode,
             std::collections::BTreeMap<Vec<u8>, crate::Inode>,
@@ -327,7 +334,6 @@ impl<'a> Writer<'a> {
             inodes.insert(crate::Inode(8), record);
         }
 
-        crate::write::xattr::check_fits(&root.xattrs, &geometry)?;
         // Root inode 2: mode 040000 | perm bits, one data block.
         let r_start: crate::Block;
         {
@@ -352,7 +358,7 @@ impl<'a> Writer<'a> {
                 device.write_at(off, data)?;
             }
             let i_block = tree.i_block;
-            let mode = 0x4000u16 | ((root.mode & 0o777) as u16);
+            let mode = 0x4000u16 | ((root.mode & 0o7777) as u16);
             let checksum_seed = if params.metadata_csum {
                 crate::csum::crc32c(u32::MAX, &params.uuid)
             } else {
@@ -667,11 +673,17 @@ impl<'a> Writer<'a> {
             self.device.write_at(off, data)?;
         }
         let i_block = tree.i_block;
-        let blocks_512 = total_data_blocks
+        // i_blocks counts the data blocks and the extent tree's index blocks.
+        let nodes_512 = u64::try_from(tree.nodes.len())
+            .map_err(|_| Ext4Error::BadGeometry)?
             .checked_mul(block_size / 512)
             .ok_or(Ext4Error::BadGeometry)?;
+        let blocks_512 = total_data_blocks
+            .checked_mul(block_size / 512)
+            .and_then(|v| v.checked_add(nodes_512))
+            .ok_or(Ext4Error::BadGeometry)?;
 
-        let mode = 0o100000u16 | ((file.mode & 0o777) as u16);
+        let mode = 0o100000u16 | ((file.mode & 0o7777) as u16);
         let checksum_seed = if self.params.metadata_csum {
             crate::csum::crc32c(u32::MAX, &self.params.uuid)
         } else {
@@ -769,7 +781,7 @@ impl<'a> Writer<'a> {
         } else {
             0
         };
-        let mode = 0x4000u16 | ((dir.mode & 0o777) as u16);
+        let mode = 0x4000u16 | ((dir.mode & 0o7777) as u16);
         let spec = inode::NewInode {
             mode,
             uid: dir.uid,
@@ -848,7 +860,7 @@ impl<'a> Writer<'a> {
             } else {
                 0
             };
-            let mode = 0xA000u16 | ((spec.mode & 0o777) as u16);
+            let mode = 0xA000u16 | ((spec.mode & 0o7777) as u16);
             let rec = inode::NewInode {
                 mode,
                 uid: spec.uid,
@@ -884,10 +896,10 @@ impl<'a> Writer<'a> {
             }
             let blocks_u32 = u32::try_from(blocks_needed).map_err(|_| Ext4Error::BadGeometry)?;
             // Validate before allocating so no blocks are stranded on later failure.
-            if self.alloc.free_inodes() == 0 {
+            if self.alloc.free_inodes()? == 0 {
                 return Err(Ext4Error::NoSpace);
             }
-            if blocks_needed > self.alloc.free_blocks() {
+            if blocks_needed > self.alloc.free_blocks()? {
                 return Err(Ext4Error::NoSpace);
             }
             // Allocate data blocks.
@@ -935,15 +947,20 @@ impl<'a> Writer<'a> {
                 self.device.write_at(off, data)?;
             }
             let i_block = tree.i_block;
+            let nodes_512 = u64::try_from(tree.nodes.len())
+                .map_err(|_| Ext4Error::BadGeometry)?
+                .checked_mul(block_size / 512)
+                .ok_or(Ext4Error::BadGeometry)?;
             let blocks_512 = blocks_needed
                 .checked_mul(block_size / 512)
+                .and_then(|v| v.checked_add(nodes_512))
                 .ok_or(Ext4Error::BadGeometry)?;
             let checksum_seed = if self.params.metadata_csum {
                 crate::csum::crc32c(u32::MAX, &self.params.uuid)
             } else {
                 0
             };
-            let mode = 0xA000u16 | ((spec.mode & 0o777) as u16);
+            let mode = 0xA000u16 | ((spec.mode & 0o7777) as u16);
             let rec = inode::NewInode {
                 mode,
                 uid: spec.uid,
@@ -982,9 +999,8 @@ impl<'a> Writer<'a> {
     /// directory. The inode must be one the writer issued and must not
     /// be a directory, otherwise it fails with `IsADirectory`. A path
     /// that already exists fails with `BadPath`, as does an unknown
-    /// inode. The inode's `i_links_count` grows by one and the checksum
-    /// is recomputed at `finish`; a count above 65535 fails with
-    /// `TooManyLinks`.
+    /// inode. The inode's `i_links_count` grows by one and its checksum
+    /// is recomputed; a count above 65535 fails with `TooManyLinks`.
     pub fn link(&mut self, existing: crate::Inode, path: &str) -> Result<crate::Inode, Ext4Error> {
         validate_path(path)?;
         if self.paths.contains(path) {
@@ -1141,8 +1157,14 @@ impl<'a> Writer<'a> {
             let size = needed
                 .checked_mul(u64::from(geometry.block_size))
                 .ok_or(Ext4Error::BadGeometry)?;
+            // i_blocks counts the data blocks and the extent tree's index blocks.
+            let nodes_512 = u64::try_from(tree.nodes.len())
+                .map_err(|_| Ext4Error::BadGeometry)?
+                .checked_mul(u64::from(geometry.block_size) / 512)
+                .ok_or(Ext4Error::BadGeometry)?;
             let blocks_512 = needed
                 .checked_mul(u64::from(geometry.block_size) / 512)
+                .and_then(|v| v.checked_add(nodes_512))
                 .ok_or(Ext4Error::BadGeometry)?;
 
             // Patch inode record with new size, blocks and i_block.
@@ -1168,9 +1190,6 @@ impl<'a> Writer<'a> {
                     .ok_or(Ext4Error::BadGeometry)?;
                 device.write_at(off, block_data)?;
             }
-
-            // Ensure parent_of entry exists for next iterations (already).
-            let _ = parent_of.get(&dir_ino);
         }
 
         // Write inode tables from buffered records.
@@ -1219,8 +1238,9 @@ impl<'a> Writer<'a> {
         }
 
         // Write superblocks with correct free counts.
-        let free_blocks = alloc.free_blocks();
-        let free_inodes = u32::try_from(alloc.free_inodes()).map_err(|_| Ext4Error::BadGeometry)?;
+        let free_blocks = alloc.free_blocks()?;
+        let free_inodes =
+            u32::try_from(alloc.free_inodes()?).map_err(|_| Ext4Error::BadGeometry)?;
         let primary_sb = build_superblock(&params, &geometry, 0, free_blocks, free_inodes)?;
         device.write_at(1024, primary_sb.as_bytes())?;
 
@@ -1336,7 +1356,7 @@ fn validate_path(path: &str) -> Result<(), Ext4Error> {
         if comp.len() > 255 {
             return Err(Ext4Error::BadPath);
         }
-        if comp.contains('\0') || comp.contains('/') {
+        if comp.contains('\0') {
             return Err(Ext4Error::BadPath);
         }
     }
@@ -1691,13 +1711,8 @@ fn build_gdt_with_alloc(
         let (block_bitmap, inode_bitmap, inode_table) = group_positions(geometry, g)?;
 
         // Counts.
-        let blocks_in_group = if g + 1 == geometry.groups {
-            let start = u64::from(geometry.first_data_block)
-                + u64::from(g) * u64::from(geometry.blocks_per_group);
-            geometry.blocks.saturating_sub(start)
-        } else {
-            u64::from(geometry.blocks_per_group)
-        } as u32;
+        let blocks_in_group = u32::try_from(alloc::blocks_in_group(geometry, g)?)
+            .map_err(|_| Ext4Error::BadGeometry)?;
 
         let block_bitmap_bytes = &alloc.block_bitmaps()[g as usize];
         let inode_bitmap_bytes = &alloc.inode_bitmaps()[g as usize];
@@ -1808,11 +1823,32 @@ fn patch_dir_inode(
 ) -> Result<(), Ext4Error> {
     let old = inodes.get(ino).ok_or(Ext4Error::BadGeometry)?.clone();
     let mut new_record = old.clone();
+    // The patched count keeps the external xattr block's sectors.
+    let file_acl_lo: [u8; 4] = old
+        .get(0x68..0x6C)
+        .ok_or(Ext4Error::BadGeometry)?
+        .try_into()
+        .map_err(|_| Ext4Error::BadGeometry)?;
+    let mut file_acl = u64::from(u32::from_le_bytes(file_acl_lo));
+    if params.ext64bit {
+        let file_acl_hi: [u8; 2] = old
+            .get(0x76..0x78)
+            .ok_or(Ext4Error::BadGeometry)?
+            .try_into()
+            .map_err(|_| Ext4Error::BadGeometry)?;
+        file_acl |= u64::from(u16::from_le_bytes(file_acl_hi)) << 32;
+    }
+    let blocks_512 = if file_acl == 0 {
+        new_blocks_512
+    } else {
+        new_blocks_512
+            .checked_add(u64::from(geometry.block_size) / 512)
+            .ok_or(Ext4Error::BadGeometry)?
+    };
     new_record[0x04..0x08].copy_from_slice(&((new_size & 0xFFFF_FFFF) as u32).to_le_bytes());
     new_record[0x6C..0x70].copy_from_slice(&((new_size >> 32) as u32).to_le_bytes());
-    new_record[0x1C..0x20].copy_from_slice(&((new_blocks_512 & 0xFFFF_FFFF) as u32).to_le_bytes());
-    new_record[0x74..0x76]
-        .copy_from_slice(&(((new_blocks_512 >> 32) & 0xFFFF) as u16).to_le_bytes());
+    new_record[0x1C..0x20].copy_from_slice(&((blocks_512 & 0xFFFF_FFFF) as u32).to_le_bytes());
+    new_record[0x74..0x76].copy_from_slice(&(((blocks_512 >> 32) & 0xFFFF) as u16).to_le_bytes());
     new_record[0x28..0x64].copy_from_slice(&new_i_block);
     if is_indexed {
         let flags_bytes: [u8; 4] = new_record

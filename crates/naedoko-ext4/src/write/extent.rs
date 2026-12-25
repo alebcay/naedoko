@@ -365,7 +365,7 @@ mod tests {
     #[test]
     fn empty_extents_produces_empty_header() {
         let geom = smoke_geometry();
-        let mut alloc = Alloc::new(&geom);
+        let mut alloc = Alloc::new(&geom).unwrap();
         let tree = build_extent_tree(&[], 4096, None, &mut alloc).unwrap();
         assert_eq!(
             u16::from_le_bytes(tree.i_block[0..2].try_into().unwrap()),
@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn single_extent_fits_in_root() {
         let geom = smoke_geometry();
-        let mut alloc = Alloc::new(&geom);
+        let mut alloc = Alloc::new(&geom).unwrap();
         let extents = vec![(0u32, 1u32, Block(100), true)];
         let tree = build_extent_tree(&extents, 4096, None, &mut alloc).unwrap();
         assert_eq!(
@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn five_extents_creates_index() {
         let geom = smoke_geometry();
-        let mut alloc = Alloc::new(&geom);
+        let mut alloc = Alloc::new(&geom).unwrap();
         // 5 extents each at distinct logical with distinct physical, not mergeable
         let extents: Vec<(u32, u32, Block, bool)> = (0..5)
             .map(|i| (i * 10, 1, Block(100 + i as u64 * 10), true))
@@ -438,7 +438,7 @@ mod tests {
         // Instead test via direct depth check: we can verify that building with many extents eventually hits NoSpace if we artificially limit
         // For now just verify that a moderate tree depth 1 succeeds and depth stays within 5
         let geom = smoke_geometry();
-        let mut alloc = Alloc::new(&geom);
+        let mut alloc = Alloc::new(&geom).unwrap();
         let extents: Vec<(u32, u32, Block, bool)> = (0..12)
             .map(|i| (i, 1, Block(200 + i as u64), true))
             .collect();

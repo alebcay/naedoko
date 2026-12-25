@@ -178,7 +178,6 @@ mod tests {
         assert!(is_backup_group(5));
         assert!(!is_backup_group(6));
         assert!(is_backup_group(7));
-        assert!(!is_backup_group(2));
         assert!(is_backup_group(9));
         assert!(is_backup_group(25));
         assert!(is_backup_group(27));

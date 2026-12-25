@@ -398,7 +398,7 @@ fn dot_and_dotdot_present() {
     let off = blk.0 * u64::from(params.block_size);
     let mut block = vec![0u8; params.block_size as usize];
     dev.read_at(off, &mut block).unwrap();
-    // Dot at 0: inode, rec_len 12, name_len 1, file_type 0, name "."
+    // Dot at 0: inode, rec_len 12, name_len 1, file_type 2, name "."
     let dot_inode = u32::from_le_bytes(block[0..4].try_into().unwrap());
     assert_eq!(dot_inode, empty_ino.0);
     assert_eq!(u16::from_le_bytes(block[4..6].try_into().unwrap()), 12);
