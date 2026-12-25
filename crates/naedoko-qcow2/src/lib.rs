@@ -1,5 +1,8 @@
 //! The qcow2 writer and reader.
 
+/// The qcow2 writer.
+pub mod write;
+
 use thiserror::Error;
 
 /// Magic bytes at the start of every qcow2 file.
@@ -18,7 +21,6 @@ pub const MAX_CLUSTER_BITS: u32 = 22;
 pub const MAX_TOTAL_SIZE: u64 = 1 << 62;
 
 const HEADER_SIZE: u64 = 72;
-#[allow(dead_code)]
 const VERSION: u32 = 2;
 const REFCOUNTS_PER_BLOCK: u64 = 32768;
 const REFCOUNT_TABLE_ENTRY_BYTES: u64 = 8;
@@ -140,7 +142,6 @@ impl Layout {
     ///
     /// One place owns all header encoding; callers use this method
     /// rather than assembling bytes themselves.
-    #[allow(dead_code)]
     pub(crate) fn header_bytes(&self) -> [u8; 72] {
         encode_header(self)
     }
@@ -299,7 +300,6 @@ pub(crate) fn layout(virtual_size: u64, cluster_bits: u32) -> Result<Layout, Qco
 ///
 /// This is the single owner of all header encoding: callers do not
 /// assemble header bytes themselves.
-#[allow(dead_code)]
 fn encode_header(layout: &Layout) -> [u8; 72] {
     let mut out = [0u8; 72];
     out[0..4].copy_from_slice(&MAGIC);
