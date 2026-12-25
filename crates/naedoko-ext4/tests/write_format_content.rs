@@ -103,7 +103,7 @@ fn journal_superblock_bytes() {
         );
         assert_eq!(
             be_u32(&jsb, 0x04),
-            2,
+            4,
             "blocktype for metadata_csum={metadata_csum}"
         );
         assert_eq!(
@@ -157,6 +157,38 @@ fn journal_superblock_bytes() {
             // uses !0 seed. We'll just check stored matches calc regardless.
         }
     }
+
+    // Pin against the committed mke2fs fixture: its journal superblock
+    // carries JBD2_SUPERBLOCK_V2 (4) per the kernel jbd2 block-type enum,
+    // and the writer's policy fields where they match: s_blocksize is the
+    // filesystem block size, s_maxlen is the journal block count,
+    // s_sequence (header) 0, s_nr_users 1, UUID is the filesystem UUID.
+    // The fixture's feature incompat is 0 while the writer sets 0x10 with
+    // metadata_csum; that difference is intentional and not asserted here.
+    let fixture_bytes = harness::load_fixture("smoke");
+    let fixture_dev = InMemory::with_data(fixture_bytes);
+    let fixture_fs = FileSystem::open(&fixture_dev).unwrap();
+    let fixture_inode = fixture_fs.read_inode(Inode(8)).unwrap();
+    let fixture_map = ExtentMap::from_inode(&fixture_fs, Inode(8), &fixture_inode).unwrap();
+    let (fixture_first, _) = fixture_map.block_at(0).unwrap().unwrap();
+    let fixture_off = fixture_first.0 * fixture_fs.superblock().block_size();
+    let mut fixture_jsb = vec![0u8; 1024];
+    fixture_dev.read_at(fixture_off, &mut fixture_jsb).unwrap();
+    assert_eq!(be_u32(&fixture_jsb, 0x00), 0xC03B3998, "fixture magic");
+    assert_eq!(be_u32(&fixture_jsb, 0x04), 4, "fixture blocktype");
+    assert_eq!(be_u32(&fixture_jsb, 0x08), 0, "fixture s_sequence");
+    assert_eq!(
+        be_u32(&fixture_jsb, 0x0C),
+        u32::try_from(fixture_fs.superblock().block_size()).unwrap(),
+        "fixture s_blocksize"
+    );
+    assert_eq!(be_u32(&fixture_jsb, 0x10), 1024, "fixture s_maxlen");
+    assert_eq!(be_u32(&fixture_jsb, 0x40), 1, "fixture s_nr_users");
+    assert_eq!(
+        &fixture_jsb[0x30..0x40],
+        fixture_fs.superblock().uuid().as_bytes(),
+        "fixture UUID"
+    );
 }
 
 #[test]
