@@ -44,9 +44,12 @@ fi
 # the e2fsprogs tools; the crate itself stays pure.
 # crates/naedoko-qcow2/tests/oracle.rs: qemu-img check/info/convert
 # oracle, skip-if-absent; the crate itself stays pure.
+# crates/naedoko-fat/tests/oracle.rs: mtools mdir/mcopy and
+# fsck_msdos/fsck.vfat oracle, skip-if-absent; the crate itself stays pure.
 rust_bad=$(grep -rnE 'std::process::Command|process::Command' --include='*.rs' crates/ \
 	| grep -v -e '^crates/naedoko-ext4/tests/tools\.rs:' \
 	          -e '^crates/naedoko-qcow2/tests/oracle\.rs:' \
+	          -e '^crates/naedoko-fat/tests/oracle\.rs:' \
 	|| true)
 
 if [ -n "$rust_bad" ]; then

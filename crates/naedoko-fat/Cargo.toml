@@ -10,3 +10,6 @@ workspace = true
 [dependencies]
 naedoko-block = { path = "../naedoko-block" }
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
