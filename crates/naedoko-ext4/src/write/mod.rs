@@ -593,6 +593,34 @@ impl<'a> Writer<'a> {
             }
         }
 
+        // Build the full extent list with holes as unwritten extents.
+        let total_blocks = if file.content.size == 0 {
+            0
+        } else {
+            file.content.size.div_ceil(block_size)
+        };
+        let total_blocks_u32 = u32::try_from(total_blocks).map_err(|_| Ext4Error::BadGeometry)?;
+        let mut all_extents: Vec<(u32, u32, crate::Block, bool)> = Vec::new();
+        let mut next_logical: u32 = 0;
+        for (log_start, log_len, phys, _) in &allocated_extents {
+            if *log_start > next_logical {
+                let hole_len = log_start
+                    .checked_sub(next_logical)
+                    .ok_or(Ext4Error::BadGeometry)?;
+                all_extents.push((next_logical, hole_len, crate::Block(0), false));
+            }
+            all_extents.push((*log_start, *log_len, *phys, true));
+            next_logical = log_start
+                .checked_add(*log_len)
+                .ok_or(Ext4Error::BadGeometry)?;
+        }
+        if total_blocks_u32 > next_logical {
+            let hole_len = total_blocks_u32
+                .checked_sub(next_logical)
+                .ok_or(Ext4Error::BadGeometry)?;
+            all_extents.push((next_logical, hole_len, crate::Block(0), false));
+        }
+
         // Allocate inode early for checksum identity.
         let ino = self.alloc.alloc_inode()?;
         let checksum = if self.params.metadata_csum {
@@ -605,7 +633,7 @@ impl<'a> Writer<'a> {
             None
         };
         let tree = extent::build_extent_tree(
-            &allocated_extents,
+            &all_extents,
             self.geometry.block_size,
             checksum,
             &mut self.alloc,
@@ -856,44 +884,6 @@ fn file_name(path: &str) -> Result<Vec<u8>, Ext4Error> {
         return Err(Ext4Error::BadPath);
     }
     Ok(name.as_bytes().to_vec())
-}
-
-#[allow(dead_code)]
-fn extent_block_for_extent(start: crate::Block, len: u32) -> Result<[u8; 60], Ext4Error> {
-    const MAX_LEN: u32 = 0x8000;
-    if len == 0 {
-        return Err(Ext4Error::BadGeometry);
-    }
-    let entries = len.div_ceil(MAX_LEN);
-    if entries > 4 {
-        return Err(Ext4Error::NoSpace);
-    }
-    let entries_u16 = u16::try_from(entries).map_err(|_| Ext4Error::NoSpace)?;
-    let mut b = [0u8; 60];
-    b[0..2].copy_from_slice(&0xF30Au16.to_le_bytes());
-    b[2..4].copy_from_slice(&entries_u16.to_le_bytes());
-    b[4..6].copy_from_slice(&4u16.to_le_bytes());
-    b[6..8].copy_from_slice(&0u16.to_le_bytes());
-    b[8..12].copy_from_slice(&0u32.to_le_bytes());
-    let mut logical: u32 = 0;
-    let mut phys = start.0;
-    let mut remaining = len;
-    for i in 0..entries_u16 {
-        let chunk = remaining.min(MAX_LEN);
-        let off = 12 + usize::from(i) * 12;
-        b[off..off + 4].copy_from_slice(&logical.to_le_bytes());
-        b[off + 4..off + 6].copy_from_slice(&(chunk as u16).to_le_bytes());
-        let lo = (phys & 0xFFFF_FFFF) as u32;
-        let hi = ((phys >> 32) & 0xFFFF) as u16;
-        b[off + 6..off + 8].copy_from_slice(&hi.to_le_bytes());
-        b[off + 8..off + 12].copy_from_slice(&lo.to_le_bytes());
-        logical = logical.checked_add(chunk).ok_or(Ext4Error::BadGeometry)?;
-        phys = phys
-            .checked_add(u64::from(chunk))
-            .ok_or(Ext4Error::BadGeometry)?;
-        remaining = remaining.checked_sub(chunk).ok_or(Ext4Error::BadGeometry)?;
-    }
-    Ok(b)
 }
 
 fn group_positions(geometry: &layout::Geometry, g: u32) -> Result<(u64, u64, u64), Ext4Error> {
@@ -1316,30 +1306,4 @@ fn descriptor_checksum(seed: u32, group: u32, desc: &[u8]) -> u32 {
     let csum = crate::csum::crc32c(csum, &desc[..0x1E]);
     let csum = crate::csum::crc32c(csum, &[0, 0]);
     crate::csum::crc32c(csum, &desc[0x20..])
-}
-
-#[cfg(test)]
-mod extent_tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::*;
-
-    #[test]
-    fn too_many_extents_fails_with_no_space() {
-        let start = crate::Block(100);
-        let len = 5 * 0x8000;
-        let err = extent_block_for_extent(start, len).unwrap_err();
-        assert!(matches!(err, crate::Ext4Error::NoSpace));
-        let ok = extent_block_for_extent(start, 4 * 0x8000).unwrap();
-        assert_eq!(u16::from_le_bytes(ok[2..4].try_into().unwrap()), 4);
-        let err2 = extent_block_for_extent(start, 4 * 0x8000 + 1).unwrap_err();
-        assert!(matches!(err2, crate::Ext4Error::NoSpace));
-    }
-
-    #[test]
-    fn phys_overflow_is_bad_geometry() {
-        let start = crate::Block(u64::MAX - 10);
-        let len = 20;
-        let err = extent_block_for_extent(start, len).unwrap_err();
-        assert!(matches!(err, crate::Ext4Error::BadGeometry));
-    }
 }
