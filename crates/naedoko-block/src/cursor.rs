@@ -18,7 +18,7 @@ use crate::BlockDevice;
 /// reads and writes past the end are bounded by the device size.
 pub struct BlockCursor<'a, D: BlockDevice + ?Sized = dyn BlockDevice> {
     /// The borrowed device.
-    pub dev: &'a mut D,
+    pub(crate) dev: &'a mut D,
     pos: u64,
 }
 
