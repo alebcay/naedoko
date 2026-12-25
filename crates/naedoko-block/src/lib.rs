@@ -44,7 +44,7 @@ pub struct InMemory {
 }
 
 impl InMemory {
-    /// Creates a device of `size` zero bytes.
+    /// Creates a device of `size` bytes.
     pub fn new(size: u64) -> InMemory {
         InMemory {
             data: vec![0; size as usize],
