@@ -99,9 +99,12 @@ pub(crate) fn build_extent_tree(
             if *prev_written == written && prev_end_log == cur_logical && prev_end_phys == cur_block
             {
                 // Merge as much as possible into previous.
-                let space = INIT_MAX_LEN
-                    .checked_sub(*prev_len)
-                    .ok_or(Ext4Error::BadGeometry)?;
+                let max = if *prev_written {
+                    INIT_MAX_LEN
+                } else {
+                    INIT_MAX_LEN - 1
+                };
+                let space = max.checked_sub(*prev_len).ok_or(Ext4Error::BadGeometry)?;
                 if space > 0 {
                     let take = core::cmp::min(remaining, space);
                     *prev_len = prev_len.checked_add(take).ok_or(Ext4Error::BadGeometry)?;
@@ -116,12 +119,17 @@ pub(crate) fn build_extent_tree(
                         continue;
                     }
                 }
-                // If previous is now full (32768) or no space, fall through to push remaining as new extents.
+                // If previous is now full or no space, fall through to push remaining as new extents.
             }
         }
-        // Push remaining as one or more extents capped at 32768.
+        // Push remaining as one or more extents capped at 32768 (32767 for unwritten).
         while remaining > 0 {
-            let chunk = core::cmp::min(remaining, INIT_MAX_LEN);
+            let max = if written {
+                INIT_MAX_LEN
+            } else {
+                INIT_MAX_LEN - 1
+            };
+            let chunk = core::cmp::min(remaining, max);
             merged.push((cur_logical, chunk, Block(cur_block), written));
             cur_logical = cur_logical
                 .checked_add(chunk)
