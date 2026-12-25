@@ -1,5 +1,7 @@
 //! FAT32 allocation and emission.
 
+use std::collections::VecDeque;
+
 use naedoko_block::BlockDevice;
 
 use crate::{Dir, Fat32Image, FatError, File};
@@ -41,14 +43,12 @@ impl Fat32Image {
                 "cluster below 2",
             ))
         })?) * u64::from(self.sectors_per_cluster);
-        data_start
-            .checked_add(offset_clusters)
-            .ok_or_else(|| {
-                FatError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "cluster sector overflow",
-                ))
-            })
+        data_start.checked_add(offset_clusters).ok_or_else(|| {
+            FatError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cluster sector overflow",
+            ))
+        })
     }
 
     fn cluster_offset(&self, cluster: u32) -> Result<u64, FatError> {
@@ -66,9 +66,8 @@ impl Fat32Image {
         // BFS over directories so parents get lower cluster numbers.
         // Collect directory paths in BFS order, then assign.
         let mut bfs_paths: Vec<Vec<String>> = Vec::new();
-        let mut queue: Vec<Vec<String>> = vec![Vec::new()]; // root = empty path
-        while let Some(path) = queue.first().cloned() {
-            queue.remove(0);
+        let mut queue: VecDeque<Vec<String>> = VecDeque::from([Vec::new()]); // root = empty path
+        while let Some(path) = queue.pop_front() {
             bfs_paths.push(path.clone());
             // Find dir at path to enqueue its children.
             let dir = dir_ref(&self.root, &path).ok_or_else(|| {
@@ -77,7 +76,7 @@ impl Fat32Image {
             for child_name in dir.children.keys() {
                 let mut child_path = path.clone();
                 child_path.push(child_name.clone());
-                queue.push(child_path);
+                queue.push_back(child_path);
             }
         }
 
@@ -85,23 +84,20 @@ impl Fat32Image {
             let used = self
                 .next_cluster
                 .checked_sub(FAT_CLUSTER0)
-                .ok_or_else(|| {
-                    FatError::Io(std::io::Error::other("next_cluster underflow"))
-                })?;
+                .ok_or_else(|| FatError::Io(std::io::Error::other("next_cluster underflow")))?;
             if used >= self.max_clusters {
                 let needed_clusters = used.checked_add(1).ok_or_else(|| {
                     FatError::Io(std::io::Error::other("needed clusters overflow"))
                 })?;
                 let needed_bytes = u64::from(needed_clusters)
                     .checked_mul(bpc)
-                    .ok_or_else(|| {
-                        FatError::Io(std::io::Error::other("needed bytes overflow"))
-                    })?;
-                let available_bytes = u64::from(self.max_clusters)
-                    .checked_mul(bpc)
-                    .ok_or_else(|| {
-                        FatError::Io(std::io::Error::other("available bytes overflow"))
-                    })?;
+                    .ok_or_else(|| FatError::Io(std::io::Error::other("needed bytes overflow")))?;
+                let available_bytes =
+                    u64::from(self.max_clusters)
+                        .checked_mul(bpc)
+                        .ok_or_else(|| {
+                            FatError::Io(std::io::Error::other("available bytes overflow"))
+                        })?;
                 return Err(FatError::CapacityExceeded {
                     needed_bytes,
                     available_bytes,
@@ -114,9 +110,10 @@ impl Fat32Image {
             })?;
             dir_mut.cluster = cluster;
             self.fat.insert(cluster, FAT_EOC);
-            self.next_cluster = self.next_cluster.checked_add(1).ok_or_else(|| {
-                FatError::Io(std::io::Error::other("next_cluster overflow"))
-            })?;
+            self.next_cluster = self
+                .next_cluster
+                .checked_add(1)
+                .ok_or_else(|| FatError::Io(std::io::Error::other("next_cluster overflow")))?;
         }
 
         // File data clusters in path order (sorted).
@@ -126,9 +123,8 @@ impl Fat32Image {
 
         for path in &file_paths {
             let file_len = {
-                let f = file_ref(&self.root, path).ok_or_else(|| {
-                    FatError::Io(std::io::Error::other("file not found"))
-                })?;
+                let f = file_ref(&self.root, path)
+                    .ok_or_else(|| FatError::Io(std::io::Error::other("file not found")))?;
                 f.data.len() as u64
             };
             let count_u64 = if file_len == 0 {
@@ -143,42 +139,45 @@ impl Fat32Image {
                 // Should not happen because div_ceil with non-zero gives >=1, zero case gives 1.
                 continue;
             }
-            let used = self.next_cluster.checked_sub(FAT_CLUSTER0).ok_or_else(|| {
-                FatError::Io(std::io::Error::other("next_cluster underflow"))
-            })?;
-            let needed = used.checked_add(count).ok_or_else(|| {
-                FatError::Io(std::io::Error::other("needed overflow"))
-            })?;
+            let used = self
+                .next_cluster
+                .checked_sub(FAT_CLUSTER0)
+                .ok_or_else(|| FatError::Io(std::io::Error::other("next_cluster underflow")))?;
+            let needed = used
+                .checked_add(count)
+                .ok_or_else(|| FatError::Io(std::io::Error::other("needed overflow")))?;
             if needed > self.max_clusters {
-                let needed_bytes = u64::from(needed).checked_mul(bpc).ok_or_else(|| {
-                    FatError::Io(std::io::Error::other("needed bytes overflow"))
-                })?;
-                let available_bytes = u64::from(self.max_clusters).checked_mul(bpc).ok_or_else(|| {
-                    FatError::Io(std::io::Error::other("available bytes overflow"))
-                })?;
+                let needed_bytes = u64::from(needed)
+                    .checked_mul(bpc)
+                    .ok_or_else(|| FatError::Io(std::io::Error::other("needed bytes overflow")))?;
+                let available_bytes =
+                    u64::from(self.max_clusters)
+                        .checked_mul(bpc)
+                        .ok_or_else(|| {
+                            FatError::Io(std::io::Error::other("available bytes overflow"))
+                        })?;
                 return Err(FatError::CapacityExceeded {
                     needed_bytes,
                     available_bytes,
                 });
             }
             let start = self.next_cluster;
-            let fmut = file_mut(&mut self.root, path).ok_or_else(|| {
-                FatError::Io(std::io::Error::other("file mut not found"))
-            })?;
+            let fmut = file_mut(&mut self.root, path)
+                .ok_or_else(|| FatError::Io(std::io::Error::other("file mut not found")))?;
             fmut.cluster = start;
             for i in 0..count {
                 let cl = self.next_cluster;
                 let next = if i == count - 1 {
                     FAT_EOC
                 } else {
-                    cl.checked_add(1).ok_or_else(|| {
-                        FatError::Io(std::io::Error::other("fat next overflow"))
-                    })?
+                    cl.checked_add(1)
+                        .ok_or_else(|| FatError::Io(std::io::Error::other("fat next overflow")))?
                 };
                 self.fat.insert(cl, next);
-                self.next_cluster = self.next_cluster.checked_add(1).ok_or_else(|| {
-                    FatError::Io(std::io::Error::other("next_cluster overflow"))
-                })?;
+                self.next_cluster = self
+                    .next_cluster
+                    .checked_add(1)
+                    .ok_or_else(|| FatError::Io(std::io::Error::other("next_cluster overflow")))?;
             }
         }
         Ok(())
@@ -240,10 +239,6 @@ impl Fat32Image {
         collect_file_paths(&self.root, String::new(), &mut file_paths);
         file_paths.sort();
         let bpc = self.bytes_per_cluster();
-        let bpc_u32 = u32::try_from(bpc).map_err(|_| {
-            FatError::Io(std::io::Error::other("bpc overflow u32"))
-        })?;
-        let _ = bpc_u32;
         for path in &file_paths {
             let file = file_ref(&self.root, path).ok_or_else(|| {
                 FatError::Io(std::io::Error::other("file ref missing in write_file_data"))
@@ -265,6 +260,11 @@ impl Fat32Image {
         Ok(())
     }
 
+    /// Writes `data` into `cluster`, zero-padding to the cluster size.
+    ///
+    /// Every directory must fit in a single cluster; this matches the Go
+    /// anchor's ESP use case where directories contain only a few entries
+    /// and avoids multi-cluster directory chains.
     fn write_cluster(
         &self,
         dst: &mut (dyn BlockDevice + '_),
@@ -274,10 +274,10 @@ impl Fat32Image {
         let off = self.cluster_offset(cluster)?;
         let bpc = self.bytes_per_cluster() as usize;
         if data.len() > bpc {
-            return Err(FatError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("cluster overflow: {} > {}", data.len(), bpc),
-            )));
+            return Err(FatError::CapacityExceeded {
+                needed_bytes: data.len() as u64,
+                available_bytes: bpc as u64,
+            });
         }
         let mut buf = vec![0u8; bpc];
         buf[..data.len()].copy_from_slice(data);
@@ -293,20 +293,19 @@ impl Fat32Image {
         for (cluster, next) in &self.fat {
             let off = (*cluster as usize)
                 .checked_mul(4)
-                .ok_or_else(|| {
-                    FatError::Io(std::io::Error::other("fat offset overflow"))
-                })?;
+                .ok_or_else(|| FatError::Io(std::io::Error::other("fat offset overflow")))?;
             if off + 4 > fat_bytes.len() {
-                return Err(FatError::Io(std::io::Error::other("fat entry beyond fat size")));
+                return Err(FatError::Io(std::io::Error::other(
+                    "fat entry beyond fat size",
+                )));
             }
             fat_bytes[off..off + 4].copy_from_slice(&next.to_le_bytes());
         }
         for copy_idx in 0u32..2 {
-            let off = (u64::from(self.reserved_sectors) + u64::from(copy_idx) * u64::from(self.fat_sectors))
-                .checked_mul(512)
-                .ok_or_else(|| {
-                    FatError::Io(std::io::Error::other("fat copy offset overflow"))
-                })?;
+            let off = (u64::from(self.reserved_sectors)
+                + u64::from(copy_idx) * u64::from(self.fat_sectors))
+            .checked_mul(512)
+            .ok_or_else(|| FatError::Io(std::io::Error::other("fat copy offset overflow")))?;
             dst.write_at(off, &fat_bytes).map_err(FatError::Io)?;
         }
         Ok(())
@@ -351,8 +350,23 @@ impl Fat32Image {
         let mut fsinfo = [0u8; 512];
         fsinfo[0..4].copy_from_slice(&0x41615252u32.to_le_bytes());
         fsinfo[484..488].copy_from_slice(&0x61417272u32.to_le_bytes());
-        let used = self.next_cluster.saturating_sub(FAT_CLUSTER0);
-        let free = self.max_clusters.saturating_sub(used);
+        let bpc = self.bytes_per_cluster();
+        let used = self.next_cluster.checked_sub(FAT_CLUSTER0).ok_or_else(|| {
+            let available_bytes = u64::from(self.max_clusters).saturating_mul(bpc);
+            let needed_bytes = available_bytes.saturating_add(bpc);
+            FatError::CapacityExceeded {
+                needed_bytes,
+                available_bytes,
+            }
+        })?;
+        let free = self.max_clusters.checked_sub(used).ok_or_else(|| {
+            let available_bytes = u64::from(self.max_clusters).saturating_mul(bpc);
+            let needed_bytes = u64::from(used).saturating_mul(bpc);
+            FatError::CapacityExceeded {
+                needed_bytes,
+                available_bytes,
+            }
+        })?;
         fsinfo[488..492].copy_from_slice(&free.to_le_bytes());
         fsinfo[492..496].copy_from_slice(&self.next_cluster.to_le_bytes());
         fsinfo[508..512].copy_from_slice(&0xAA550000u32.to_le_bytes());
@@ -515,13 +529,15 @@ mod tests {
         }
 
         fn fat_entry(&self, cluster: u32) -> u32 {
-            let off = u32::from(self.bpb.reserved) * u32::from(self.bpb.bytes_per_sector) + cluster * 4;
+            let off =
+                u32::from(self.bpb.reserved) * u32::from(self.bpb.bytes_per_sector) + cluster * 4;
             let off = off as usize;
             u32::from_le_bytes(self.data[off..off + 4].try_into().unwrap()) & 0x0FFFFFFF
         }
 
         fn cluster_offset(&self, cluster: u32) -> usize {
-            let data_start = u32::from(self.bpb.reserved) + u32::from(self.bpb.num_fats) * self.bpb.fat_size;
+            let data_start =
+                u32::from(self.bpb.reserved) + u32::from(self.bpb.num_fats) * self.bpb.fat_size;
             let off = (data_start + (cluster - 2) * u32::from(self.bpb.sectors_per_cluster))
                 * u32::from(self.bpb.bytes_per_sector);
             off as usize
@@ -542,10 +558,7 @@ mod tests {
         }
 
         fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
-            let parts: Vec<String> = path
-                .split('/')
-                .map(|p| p.to_ascii_uppercase())
-                .collect();
+            let parts: Vec<String> = path.split('/').map(|p| p.to_ascii_uppercase()).collect();
             let mut cluster = self.bpb.root_cluster;
             for (i, part) in parts.iter().enumerate() {
                 let dir_data = self.read_cluster_chain(cluster);
@@ -609,7 +622,14 @@ mod tests {
             let cluster = (cluster_hi << 16) | cluster_lo;
             let size = u32::from_le_bytes([chunk[28], chunk[29], chunk[30], chunk[31]]);
             let is_dir = attr & 0x10 != 0;
-            out.insert(name, DirEntry { cluster, size, is_dir });
+            out.insert(
+                name,
+                DirEntry {
+                    cluster,
+                    size,
+                    is_dir,
+                },
+            );
         }
         out
     }
@@ -653,7 +673,9 @@ mod tests {
         let data = read_device(&dev);
         let reader = Fat32Reader::new(data);
         for (path, want) in &files {
-            let got = reader.read_file(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+            let got = reader
+                .read_file(path)
+                .unwrap_or_else(|e| panic!("read {path}: {e}"));
             assert_eq!(
                 got.len(),
                 want.len(),
@@ -722,7 +744,8 @@ mod tests {
     fn over_capacity_fails_cleanly() {
         let size = 512u64 * 1024;
         let mut img = Fat32Image::new(size, 0).unwrap();
-        img.add_file("EFI/BOOT/BIG.BIN", &vec![0x01; 600_000]).unwrap();
+        img.add_file("EFI/BOOT/BIG.BIN", &vec![0x01; 600_000])
+            .unwrap();
         let mut dev = InMemory::new(size);
         let err = img.write_into(&mut dev).unwrap_err();
         match err {
@@ -740,6 +763,11 @@ mod tests {
             }
             other => panic!("expected CapacityExceeded, got {other:?}"),
         }
+        let data = read_device(&dev);
+        assert!(
+            data.iter().all(|&b| b == 0),
+            "device must stay all zeros after capacity failure"
+        );
     }
 
     #[test]
@@ -769,11 +797,26 @@ mod tests {
             let lst_acc = u16::from_le_bytes([chunk[18], chunk[19]]);
             let wrt_time = u16::from_le_bytes([chunk[22], chunk[23]]);
             let wrt_date = u16::from_le_bytes([chunk[24], chunk[25]]);
-            assert_eq!(crt_time, 0, "creation time must be zero, got {crt_time:#x} attr {attr:#x}");
-            assert_eq!(crt_date, 0x0021, "creation date must be 0x0021, got {crt_date:#x}");
-            assert_eq!(lst_acc, 0x0021, "last access date must be 0x0021, got {lst_acc:#x}");
-            assert_eq!(wrt_time, 0, "modification time must be zero, got {wrt_time:#x}");
-            assert_eq!(wrt_date, 0x0021, "modification date must be 0x0021, got {wrt_date:#x}");
+            assert_eq!(
+                crt_time, 0,
+                "creation time must be zero, got {crt_time:#x} attr {attr:#x}"
+            );
+            assert_eq!(
+                crt_date, 0x0021,
+                "creation date must be 0x0021, got {crt_date:#x}"
+            );
+            assert_eq!(
+                lst_acc, 0x0021,
+                "last access date must be 0x0021, got {lst_acc:#x}"
+            );
+            assert_eq!(
+                wrt_time, 0,
+                "modification time must be zero, got {wrt_time:#x}"
+            );
+            assert_eq!(
+                wrt_date, 0x0021,
+                "modification date must be 0x0021, got {wrt_date:#x}"
+            );
         }
 
         // Also check a file entry inside EFI/BOOT

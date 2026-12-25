@@ -58,8 +58,6 @@ pub enum FatError {
 /// The FAT32 image builder.
 #[derive(Debug)]
 pub struct Fat32Image {
-    #[expect(dead_code)]
-    size_bytes: u64,
     hidden_sectors: u32,
     total_sectors: u32,
     sectors_per_cluster: u32,
@@ -145,7 +143,6 @@ impl Fat32Image {
         let max_clusters = max_clusters_opt.ok_or(FatError::InvalidGeometry { size_bytes })?;
 
         Ok(Self {
-            size_bytes,
             hidden_sectors,
             total_sectors,
             sectors_per_cluster: SECTORS_PER_CLUSTER,
@@ -334,7 +331,7 @@ mod tests {
     #[test]
     fn accepts_valid_geometry() {
         let img = Fat32Image::new(512 * 1024 * 1024, 2048).unwrap();
-        assert!(img.size_bytes == 512 * 1024 * 1024);
+        assert_eq!(img.total_sectors, 512 * 1024 * 1024 / 512);
     }
 
     #[test]
