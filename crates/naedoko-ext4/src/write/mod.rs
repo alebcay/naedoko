@@ -11,6 +11,7 @@ use crate::XattrList;
 use zerocopy::IntoBytes;
 
 pub(crate) mod alloc;
+pub mod inode;
 pub(crate) mod layout;
 
 /// The parameters that describe the filesystem `format` creates.
@@ -140,6 +141,7 @@ pub struct Writer<'a> {
     geometry: layout::Geometry,
     alloc: alloc::Alloc,
     params: FormatParams,
+    inodes: inode::InodeTable,
 }
 
 /// Derives the htree hash seed from the filesystem UUID.
@@ -239,13 +241,45 @@ impl<'a> Writer<'a> {
             device.write_at(gdt_off, &gdt_bytes)?;
         }
 
+        let inodes = inode::InodeTable::new(&geometry);
+
         Ok(Writer {
             device,
             root,
             geometry,
             alloc,
             params: params.clone(),
+            inodes,
         })
+    }
+
+    /// Writes an inode record from `spec`, allocating an inode number.
+    ///
+    /// The record is a zeroed `inode_size`-byte buffer with fields at
+    /// the reader's offsets; times and generation are zero,
+    /// `i_extra_isize` is 32, and the checksum pair uses the reader's
+    /// `inode_checksum`. The record stays buffered until `finish` writes
+    /// the inode tables. Allocation uses `alloc_inode` and the free
+    /// counts stay consistent.
+    pub fn write_inode(
+        &mut self,
+        spec: crate::write::inode::NewInode,
+    ) -> Result<crate::Inode, Ext4Error> {
+        let ino = self.alloc.alloc_inode()?;
+        let checksum_seed = if self.params.metadata_csum {
+            crate::csum::crc32c(u32::MAX, &self.params.uuid)
+        } else {
+            0
+        };
+        let record = crate::write::inode::build_record(
+            &spec,
+            ino,
+            &self.geometry,
+            &self.params,
+            checksum_seed,
+        )?;
+        self.inodes.insert(ino, record);
+        Ok(ino)
     }
 
     /// Finishes the filesystem, flushing the buffered structures.
@@ -256,7 +290,11 @@ impl<'a> Writer<'a> {
             alloc,
             params,
             root: _,
+            inodes,
         } = self;
+        // Write inode tables from buffered records.
+        Self::flush_inode_tables(device, &geometry, &inodes)?;
+
         // Write block and inode bitmaps.
         for g in 0..geometry.groups {
             let (bm_block, ibm_block, _) = group_positions(&geometry, g)?;
@@ -333,6 +371,58 @@ impl<'a> Writer<'a> {
             device.write_at(sb_offset, sb.as_bytes())?;
         }
 
+        Ok(())
+    }
+
+    fn flush_inode_tables(
+        device: &mut dyn naedoko_block::BlockDevice,
+        geometry: &layout::Geometry,
+        inodes: &inode::InodeTable,
+    ) -> Result<(), Ext4Error> {
+        // Build per-group buffers and write them.
+        let inode_size = usize::from(geometry.inode_size);
+        // Number of table blocks per group.
+        let table_blocks = (u64::from(geometry.inodes_per_group)
+            .checked_mul(u64::from(geometry.inode_size))
+            .ok_or(Ext4Error::BadGeometry)?)
+        .div_ceil(u64::from(geometry.block_size));
+        let table_bytes = table_blocks
+            .checked_mul(u64::from(geometry.block_size))
+            .ok_or(Ext4Error::BadGeometry)? as usize;
+
+        for g in 0..geometry.groups {
+            let (_, _, table_start) = group_positions(geometry, g)?;
+            let table_off = table_start
+                .checked_mul(u64::from(geometry.block_size))
+                .ok_or(Ext4Error::BadGeometry)?;
+
+            // Build group's table buffer: zero, then copy each buffered record
+            // that belongs to this group.
+            let mut buf = vec![0u8; table_bytes];
+            for (ino_num, record) in inodes.records() {
+                let idx = ino_num.checked_sub(1).ok_or(Ext4Error::BadGeometry)?;
+                let grp = idx / geometry.inodes_per_group;
+                if grp != g {
+                    continue;
+                }
+                let within = idx % geometry.inodes_per_group;
+                let byte_off = (within as usize)
+                    .checked_mul(inode_size)
+                    .ok_or(Ext4Error::BadGeometry)?;
+                let end = byte_off
+                    .checked_add(inode_size)
+                    .ok_or(Ext4Error::BadGeometry)?;
+                if end > buf.len() {
+                    return Err(Ext4Error::BadGeometry);
+                }
+                // Record already sized correctly.
+                if record.len() != inode_size {
+                    return Err(Ext4Error::BadGeometry);
+                }
+                buf[byte_off..end].copy_from_slice(record);
+            }
+            device.write_at(table_off, &buf)?;
+        }
         Ok(())
     }
 }

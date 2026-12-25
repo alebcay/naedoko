@@ -9,17 +9,17 @@ use zerocopy::byteorder::little_endian::{U16, U32};
 /// The offset of `i_extra_isize` within an inode: the extended fields
 /// begin right past the 128-byte base structure
 /// (<https://docs.kernel.org/filesystems/ext4/inodes.html>).
-const I_EXTRA_ISIZE_OFFSET: usize = 0x80;
+pub(crate) const I_EXTRA_ISIZE_OFFSET: usize = 0x80;
 
 /// The offset of `i_checksum_lo` within an inode: the `i_osd2` Linux
 /// layout puts it at 0x7C
 /// (<https://docs.kernel.org/filesystems/ext4/inodes.html>).
-const I_CHECKSUM_LO_OFFSET: usize = 0x7C;
+pub(crate) const I_CHECKSUM_LO_OFFSET: usize = 0x7C;
 
 /// The offset of `i_checksum_hi` within an inode, the second extended
 /// field at 0x82
 /// (<https://docs.kernel.org/filesystems/ext4/inodes.html>).
-const I_CHECKSUM_HI_OFFSET: usize = 0x82;
+pub(crate) const I_CHECKSUM_HI_OFFSET: usize = 0x82;
 
 /// The offset of `i_ctime_extra` within an inode, 0x84.
 const I_CTIME_EXTRA_OFFSET: usize = 0x84;
@@ -276,7 +276,13 @@ impl InodeData {
 /// little-endian u32s — the uuid folded in through the seed — then the
 /// record's bytes with `i_checksum_lo` zeroed, and `i_checksum_hi`
 /// zeroed too when `has_hi` says the extended area holds it.
-fn inode_checksum(seed: u32, ino: u32, generation: u32, record: &[u8], has_hi: bool) -> u32 {
+pub(crate) fn inode_checksum(
+    seed: u32,
+    ino: u32,
+    generation: u32,
+    record: &[u8],
+    has_hi: bool,
+) -> u32 {
     let csum = csum::crc32c(seed, &ino.to_le_bytes());
     let csum = csum::crc32c(csum, &generation.to_le_bytes());
     let csum = csum::crc32c(csum, &record[..I_CHECKSUM_LO_OFFSET]);
