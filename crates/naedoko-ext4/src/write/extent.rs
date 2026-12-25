@@ -62,7 +62,11 @@ pub(crate) fn build_extent_tree(
         let end = u64::from(*logical)
             .checked_add(u64::from(*len))
             .ok_or(Ext4Error::BadGeometry)?;
-        if end > u64::from(u32::MAX) + 1 {
+        // The reader rejects an extent whose logical end passes
+        // u32::MAX, so the writer emits none: an extent may end at
+        // the last logical block the format addresses and not past it
+        // (crate extent.rs, the reader's rule).
+        if end > u64::from(u32::MAX) {
             return Err(Ext4Error::BadGeometry);
         }
         if let Some(pe) = prev_end
@@ -423,5 +427,22 @@ mod tests {
             .collect();
         let tree = build_extent_tree(&extents, 4096, None, &mut alloc).unwrap();
         assert!(root_depth(&tree) <= 5);
+    }
+
+    #[test]
+    fn extent_past_the_logical_end_is_rejected() {
+        // The reader rejects an extent whose logical end passes
+        // u32::MAX, so the writer must not emit one: the last extent
+        // ends at logical block u32::MAX - 1.
+        let geom = smoke_geometry();
+        let mut alloc = Alloc::new(&geom).unwrap();
+        let last = vec![(u32::MAX - 1, 1u32, Block(100), true)];
+        let tree = build_extent_tree(&last, 4096, None, &mut alloc).unwrap();
+        assert_eq!(root_entries(&tree), 1);
+        let over = vec![(u32::MAX, 1u32, Block(100), true)];
+        assert!(matches!(
+            build_extent_tree(&over, 4096, None, &mut alloc),
+            Err(Ext4Error::BadGeometry)
+        ));
     }
 }
