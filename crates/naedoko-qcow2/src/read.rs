@@ -26,6 +26,13 @@ impl<B: BlockDevice> Qcow2Reader<B> {
     /// Validates the header and the L1 table against the device size.
     ///
     /// L2 entries load on demand; nothing is preallocated per cluster.
+    ///
+    /// The reader accepts only the exact layout naedoko's writer emits.
+    /// The header's L1 size and offset and its refcount table placement
+    /// must match the layout recomputed from the virtual size and the
+    /// cluster bits. A file with a different but in-bounds placement
+    /// fails with [`Qcow2Error::L1TableOutOfRange`] or
+    /// [`Qcow2Error::RefcountTableOutOfRange`].
     pub fn open(src: B) -> Result<Self, Qcow2Error> {
         let file_size = src.size();
         if file_size < HEADER_SIZE {
