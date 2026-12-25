@@ -76,12 +76,13 @@ pub fn convert_raw<S: BlockDevice + ?Sized, D: BlockDevice + ?Sized>(
     }
 
     // 3. Write refcount blocks. Metadata clusters and non-zero data clusters get refcount 1.
+    let refcounts_per_block = cluster_size / 2;
     let total_clusters = lay.total_size / cluster_size;
     for block_index in 0..lay.refcount_blocks {
         let mut block = vec![0u8; cluster_size as usize];
-        for idx in 0..32768u64 {
+        for idx in 0..refcounts_per_block {
             let cluster_index = block_index
-                .checked_mul(32768)
+                .checked_mul(refcounts_per_block)
                 .and_then(|v| v.checked_add(idx))
                 .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
             if cluster_index >= total_clusters {
@@ -426,6 +427,70 @@ mod tests {
         assert_eq!(dst.size(), expected_min);
         // Still far smaller than the virtual size.
         assert!(dst.size() < virtual_size);
+    }
+
+    #[test]
+    fn refcount_layout_at_cluster_bits_9() {
+        let cluster_bits = 9;
+        let cluster_size = 1u64 << cluster_bits;
+        let virtual_size = 300 * cluster_size;
+        let mut raw = vec![0u8; virtual_size as usize];
+        let data_clusters = [0u64, 7, 200, 299];
+        for &c in &data_clusters {
+            raw[(c * cluster_size) as usize..((c + 1) * cluster_size) as usize].fill(0x9C);
+        }
+        let src = InMemory::with_data(raw.clone());
+        let mut dst = InMemory::new(0);
+        convert_raw(&mut dst, &src, virtual_size, cluster_bits).unwrap();
+        let lay = layout(virtual_size, cluster_bits).unwrap();
+
+        // A 512-byte refcount block holds 256 entries, so the 310 host
+        // clusters need two blocks.
+        let refcounts_per_block = cluster_size / 2;
+        assert_eq!(refcounts_per_block, 256);
+        assert_eq!(lay.refcount_blocks, 2);
+        assert_eq!(lay.refcount_table_clusters, 1);
+        assert_eq!(dst.size(), lay.total_size);
+
+        // Refcount table: two live block offsets, the rest zero.
+        let table_entries = cluster_size / 8;
+        for i in 0..table_entries {
+            let entry = be_u64_at(&dst, lay.refcount_table_offset + i * 8);
+            let want = if i < lay.refcount_blocks {
+                lay.refcount_block_offset + i * cluster_size
+            } else {
+                0
+            };
+            assert_eq!(entry, want, "refcount table entry {i}");
+        }
+
+        // Refcount blocks: metadata clusters and the data clusters carry 1,
+        // holes carry 0.
+        let total_clusters = lay.total_size / cluster_size;
+        for host in 0..total_clusters {
+            let b = host / refcounts_per_block;
+            let idx = host % refcounts_per_block;
+            let off = lay.refcount_block_offset + b * cluster_size + idx * 2;
+            let count = be_u16_at(&dst, off);
+            let expected = if host < lay.data_cluster_start {
+                1
+            } else {
+                let guest = host - lay.data_cluster_start;
+                if guest < lay.clusters && data_clusters.contains(&guest) {
+                    1
+                } else {
+                    0
+                }
+            };
+            assert_eq!(count, expected, "refcount for host cluster {host}");
+        }
+
+        // Read back through the reader.
+        let reader = crate::read::Qcow2Reader::open(dst).unwrap();
+        assert_eq!(reader.virtual_size(), virtual_size);
+        let mut out = vec![0u8; virtual_size as usize];
+        reader.read_at(0, &mut out).unwrap();
+        assert_eq!(out, raw);
     }
 
     #[test]
