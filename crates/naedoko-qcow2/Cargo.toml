@@ -12,3 +12,6 @@ flate2.workspace = true
 naedoko-block = { path = "../naedoko-block" }
 thiserror.workspace = true
 zerocopy.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
