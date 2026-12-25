@@ -22,8 +22,9 @@ pub(crate) fn journal_blocks(blocks: u64, block_size: u32) -> u64 {
 /// Builds the 1024-byte jbd2 superblock for `params` and
 /// `journal_block_count`.
 ///
-/// Big-endian fields: magic 0xC03B3998 at 0x00, block type 2 at 0x04,
-/// sequence 0 at 0x08, `s_blocksize` at 0x0C, `s_maxlen` at 0x10,
+/// Big-endian fields: magic 0xC03B3998 at 0x00, block type 4 at 0x04
+/// (kernel jbd2 block-type enum `JBD2_SUPERBLOCK_V2`; the smoke fixture
+/// confirms), sequence 0 at 0x08, `s_blocksize` at 0x0C, `s_maxlen` at 0x10,
 /// `s_first`/`s_start`/`s_errno` zero, compat 0 at 0x24, incompat at
 /// 0x28 = 0x10 when metadata_csum else 0, ro_compat 0, UUID at 0x30,
 /// `s_nr_users` 1 at 0x40, checksum at 0xFC = crc32c(!0, bytes
@@ -34,7 +35,7 @@ pub(crate) fn build_journal_superblock(
 ) -> Result<Vec<u8>, Ext4Error> {
     let mut out = vec![0u8; 1024];
     out[0x00..0x04].copy_from_slice(&0xC03B3998u32.to_be_bytes());
-    out[0x04..0x08].copy_from_slice(&2u32.to_be_bytes());
+    out[0x04..0x08].copy_from_slice(&4u32.to_be_bytes());
     out[0x08..0x0C].copy_from_slice(&0u32.to_be_bytes());
     out[0x0C..0x10].copy_from_slice(&params.block_size.to_be_bytes());
     let maxlen = u32::try_from(journal_block_count).map_err(|_| Ext4Error::BadGeometry)?;
@@ -105,7 +106,7 @@ mod tests {
                 u32::from_be_bytes(jsb[0x00..0x04].try_into().unwrap()),
                 0xC03B3998
             );
-            assert_eq!(u32::from_be_bytes(jsb[0x04..0x08].try_into().unwrap()), 2);
+            assert_eq!(u32::from_be_bytes(jsb[0x04..0x08].try_into().unwrap()), 4);
             assert_eq!(u32::from_be_bytes(jsb[0x08..0x0C].try_into().unwrap()), 0);
             assert_eq!(
                 u32::from_be_bytes(jsb[0x0C..0x10].try_into().unwrap()),
