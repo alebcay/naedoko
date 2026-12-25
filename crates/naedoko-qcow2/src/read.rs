@@ -130,7 +130,14 @@ impl<B: BlockDevice> Qcow2Reader<B> {
         }
 
         // Read L1 table.
-        let mut l1_raw = vec![0u8; l1_bytes as usize];
+        let mut l1_raw = Vec::new();
+        l1_raw.try_reserve(l1_bytes as usize).map_err(|e| {
+            Qcow2Error::Io(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!("l1 table allocation failed: {e}"),
+            ))
+        })?;
+        l1_raw.resize(l1_bytes as usize, 0);
         // Empty L1 (should not happen for valid lay, but guard).
         if !l1_raw.is_empty() {
             src.read_at(l1_offset, &mut l1_raw)
@@ -343,6 +350,10 @@ impl<B: BlockDevice> BlockDevice for Qcow2Reader<B> {
 ///
 /// Returns the byte offset of the deflate stream and the end of the
 /// sector-granular span. Mirrors `compressedSpan` in `internal/disk/qcow2.go`.
+///
+/// The span is capped at `(cluster_size / 512 + 1)` sectors of 512 bytes,
+/// so at most `cluster_bits = 22` gives about 8 MiB per compressed-cluster
+/// read, and the span is additionally bounded by the file size check.
 fn compressed_span(entry: u64, cluster_bits: u32) -> Option<(u64, u64)> {
     let x = 62u32.checked_sub(cluster_bits.checked_sub(8)?)?;
     let x_u64 = x as u64;
@@ -502,9 +513,13 @@ mod tests {
         qcow2.write_at(lay.data_offset, &compressed).unwrap();
 
         let x = 62 - (DEFAULT_CLUSTER_BITS - 8);
+        debug_assert!(x < 64);
         let sectors = (compressed.len() as u64 + 511) / 512;
         let sectors = if sectors == 0 { 1 } else { sectors };
-        let entry = (lay.data_offset & ((1u64 << x) - 1)) | ((sectors - 1) << x) | (1u64 << 62);
+        let mask = 1u64.checked_shl(x).unwrap().checked_sub(1).unwrap();
+        let entry = (lay.data_offset & mask)
+            | (sectors - 1).checked_shl(x).unwrap()
+            | 1u64.checked_shl(62).unwrap();
         let be = entry.to_be_bytes();
         qcow2.write_at(lay.l2_offset, &be).unwrap();
 
@@ -617,7 +632,13 @@ mod tests {
         let mut data = vec![0u8; file_size as usize];
         data[0..72].copy_from_slice(&header);
         let dev = InMemory::with_data(data);
-        let res = Qcow2Reader::open(dev);
-        assert!(res.is_err(), "hostile header should be rejected");
+        let err = match Qcow2Reader::open(dev) {
+            Ok(_) => panic!("expected error"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, crate::Qcow2Error::L1TableOutOfRange { .. }),
+            "expected L1TableOutOfRange, got {err:?}"
+        );
     }
 }
