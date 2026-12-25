@@ -66,7 +66,7 @@ const MODE_SYMLINK: u16 = 0xA000;
 /// bytes long" (<https://docs.kernel.org/filesystems/ext4/ifork.html>),
 /// so a size below 60 names a target inside the 60-byte `i_block` and
 /// a size of 60 or more names one in the data blocks.
-const FAST_SYMLINK_LIMIT: u64 = 60;
+pub(crate) const FAST_SYMLINK_LIMIT: u64 = 60;
 
 /// The byte offset of the superblock: the first 1024 bytes of the
 /// device are reserved for boot sectors and partition tables, and the

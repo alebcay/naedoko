@@ -253,3 +253,75 @@ fn symlinks_scenario_round_trips() {
         expected_target.as_bytes()
     );
 }
+
+#[test]
+fn symlink_rejects_bad_paths() {
+    let params = smoke_params();
+    let total = params.blocks * u64::from(params.block_size);
+    let mut dev = InMemory::new(total);
+    let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
+
+    // Valid symlink to set up duplicate case.
+    let spec = |target: String| SymlinkSpec {
+        mode: 0o777,
+        uid: 0,
+        gid: 0,
+        xattrs: Vec::new(),
+        target,
+    };
+    w.symlink("/ok", spec("target".to_string())).unwrap();
+
+    // Duplicate path.
+    let err = w.symlink("/ok", spec("other".to_string())).unwrap_err();
+    assert!(matches!(err, naedoko_ext4::Ext4Error::BadPath));
+
+    // Missing parent.
+    let err = w
+        .symlink("/nope/link", spec("target".to_string()))
+        .unwrap_err();
+    assert!(matches!(err, naedoko_ext4::Ext4Error::BadPath));
+
+    // NUL target.
+    let mut nul = String::from("a");
+    nul.push('\0');
+    nul.push('b');
+    let err = w.symlink("/nul", spec(nul)).unwrap_err();
+    assert!(matches!(err, naedoko_ext4::Ext4Error::BadPath));
+
+    // Empty target.
+    let err = w.symlink("/empty", spec(String::new())).unwrap_err();
+    assert!(matches!(err, naedoko_ext4::Ext4Error::BadPath));
+}
+
+#[test]
+fn multi_block_slow_symlink_round_trip() {
+    let params = smoke_params();
+    let total = params.blocks * u64::from(params.block_size);
+    let mut dev = InMemory::new(total);
+    let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
+
+    // About 5000 bytes on 4k blocks: blocks_needed >1, sector count exercised.
+    let target = repeated("x", 5000);
+    let spec = SymlinkSpec {
+        mode: 0o777,
+        uid: 1000,
+        gid: 1000,
+        xattrs: Vec::new(),
+        target: target.clone(),
+    };
+    let ino = w.symlink("/big", spec).unwrap();
+    w.finish().unwrap();
+
+    let fs = FileSystem::open(&dev).unwrap();
+    let inode = fs.read_inode(ino).unwrap();
+    assert_eq!(inode.size, 5000);
+    assert_eq!(inode.flags & 0x80000, 0x80000);
+    // 5000 bytes on 4k blocks => 2 blocks => 2*8 sectors.
+    assert_eq!(inode.block_count, 16);
+    assert_eq!(fs.read_symlink(ino).unwrap(), target.as_bytes());
+
+    // File type 7 in parent.
+    let entries = fs.list_dir(Inode(2)).unwrap();
+    let e = entries.iter().find(|e| e.name == b"big").unwrap();
+    assert_eq!(e.kind, 7);
+}

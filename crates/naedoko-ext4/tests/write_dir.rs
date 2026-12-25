@@ -145,7 +145,8 @@ fn smoke_tree_lists() {
         let mut offset = 0usize;
         let mut seen: std::collections::HashMap<Vec<u8>, u8> = std::collections::HashMap::new();
         while offset < tail_at {
-            let rec_len = u16::from_le_bytes(block[offset + 4..offset + 6].try_into().unwrap()) as usize;
+            let rec_len =
+                u16::from_le_bytes(block[offset + 4..offset + 6].try_into().unwrap()) as usize;
             let name_len = block[offset + 6] as usize;
             let file_type = block[offset + 7];
             if rec_len < 8 || offset + rec_len > tail_at {
@@ -158,20 +159,24 @@ fn smoke_tree_lists() {
             }
             offset += rec_len;
         }
-        assert_eq!(seen.get(&b".".to_vec()), Some(&2), ". file_type must be 2");
-        assert_eq!(seen.get(&b"..".to_vec()), Some(&2), ".. file_type must be 2");
+        assert_eq!(seen.get(b".".as_slice()), Some(&2), ". file_type must be 2");
         assert_eq!(
-            seen.get(&b"lost+found".to_vec()),
+            seen.get(b"..".as_slice()),
+            Some(&2),
+            ".. file_type must be 2"
+        );
+        assert_eq!(
+            seen.get(b"lost+found".as_slice()),
             Some(&2),
             "lost+found file_type must be 2"
         );
         assert_eq!(
-            seen.get(&b"empty-dir".to_vec()),
+            seen.get(b"empty-dir".as_slice()),
             Some(&2),
             "empty-dir file_type must be 2"
         );
         assert_eq!(
-            seen.get(&b"hello.txt".to_vec()),
+            seen.get(b"hello.txt".as_slice()),
             Some(&1),
             "hello.txt file_type must be 1"
         );
