@@ -9,7 +9,7 @@ use crate::write::FormatParams;
 /// Returns the journal block count for `blocks` filesystem blocks of
 /// `block_size` bytes: `max(1024, min(102400, blocks/32))` blocks of
 /// `block_size`, clamped to [4 MiB, 128 MiB] then recomputed.
-pub fn journal_blocks(blocks: u64, block_size: u32) -> Result<u64, Ext4Error> {
+pub(crate) fn journal_blocks(blocks: u64, block_size: u32) -> Result<u64, Ext4Error> {
     let raw = blocks / 32;
     let clamped = raw.clamp(1024, 102400);
     let size = clamped

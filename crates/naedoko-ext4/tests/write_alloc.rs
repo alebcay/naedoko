@@ -7,7 +7,7 @@ mod harness;
 use harness::kit::{crc32c, descriptor_checksum, le_u16, le_u32, popcount_bits};
 use naedoko_block::{BlockDevice, InMemory};
 use naedoko_ext4::write::{DirSpec, FormatParams};
-use naedoko_ext4::{FileSystem, Group};
+use naedoko_ext4::{FileSystem, Group, Inode};
 
 fn smoke_params() -> FormatParams {
     FormatParams {
@@ -111,8 +111,8 @@ fn metadata_blocks_marked_and_counted() {
         let has_sb = g == 0 || is_backup_group(u64::from(g));
         let sb_gdt = if has_sb { 1 + gdt_blocks } else { 0 };
         let journal = if params.has_journal {
-            naedoko_ext4::write::journal::journal_blocks(params.blocks, params.block_size).unwrap()
-                as u32
+            let journal_size = fs.read_inode(Inode(8)).unwrap().size;
+            (journal_size / block_size) as u32
         } else {
             0
         };
@@ -295,8 +295,8 @@ fn metadata_blocks_marked_and_counted_multi_group() {
         let has_sb = g == 0 || is_backup_group(u64::from(g));
         let sb_gdt = if has_sb { 1 + gdt_blocks } else { 0 };
         let journal = if params.has_journal {
-            naedoko_ext4::write::journal::journal_blocks(params.blocks, params.block_size).unwrap()
-                as u32
+            let journal_size = fs.read_inode(Inode(8)).unwrap().size;
+            (journal_size / block_size) as u32
         } else {
             0
         };
