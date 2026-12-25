@@ -9,14 +9,17 @@ use crate::write::FormatParams;
 /// Returns the journal block count for `blocks` filesystem blocks of
 /// `block_size` bytes: `max(1024, min(102400, blocks/32))` blocks of
 /// `block_size`, clamped to [4 MiB, 128 MiB] then recomputed.
-pub(crate) fn journal_blocks(blocks: u64, block_size: u32) -> u64 {
+pub fn journal_blocks(blocks: u64, block_size: u32) -> Result<u64, Ext4Error> {
     let raw = blocks / 32;
     let clamped = raw.clamp(1024, 102400);
-    let size = clamped.saturating_mul(u64::from(block_size));
+    let size = clamped
+        .checked_mul(u64::from(block_size))
+        .ok_or(Ext4Error::BadGeometry)?;
     const MIN: u64 = 4 * 1024 * 1024;
     const MAX: u64 = 128 * 1024 * 1024;
     let size = size.clamp(MIN, MAX);
-    size / u64::from(block_size)
+    size.checked_div(u64::from(block_size))
+        .ok_or(Ext4Error::BadGeometry)
 }
 
 /// Builds the 1024-byte jbd2 superblock for `params` and
@@ -27,8 +30,9 @@ pub(crate) fn journal_blocks(blocks: u64, block_size: u32) -> u64 {
 /// confirms), sequence 0 at 0x08, `s_blocksize` at 0x0C, `s_maxlen` at 0x10,
 /// `s_first`/`s_start`/`s_errno` zero, compat 0 at 0x24, incompat at
 /// 0x28 = 0x10 when metadata_csum else 0, ro_compat 0, UUID at 0x30,
-/// `s_nr_users` 1 at 0x40, checksum at 0xFC = crc32c(!0, bytes
-/// 0..0x3FC with the field zeroed), big-endian.
+/// `s_nr_users` 1 at 0x40, checksum at 0xFC (crc32c(!0, bytes 0..0x3FC
+/// with the field zeroed, big-endian) always written regardless of the
+/// 0x28 incompat bit).
 pub(crate) fn build_journal_superblock(
     params: &FormatParams,
     journal_block_count: u64,
@@ -50,7 +54,9 @@ pub(crate) fn build_journal_superblock(
     out[0x2C..0x30].copy_from_slice(&0u32.to_be_bytes());
     out[0x30..0x40].copy_from_slice(&params.uuid);
     out[0x40..0x44].copy_from_slice(&1u32.to_be_bytes());
-    // checksum field at 0xFC is zero for calculation, then filled
+    // The checksum at 0xFC is always written: crc32c(!0, bytes 0..0x3FC
+    // with the field zeroed, big-endian), regardless of the 0x28
+    // incompat bit.
     let csum = crate::csum::crc32c(u32::MAX, &out[..0x3FC]);
     out[0xFC..0x100].copy_from_slice(&csum.to_be_bytes());
     Ok(out)
@@ -80,19 +86,19 @@ mod tests {
 
     #[test]
     fn smoke_journal_size_is_4mib() {
-        assert_eq!(journal_blocks(4096, 4096), 1024);
+        assert_eq!(journal_blocks(4096, 4096).unwrap(), 1024);
     }
 
     #[test]
     fn journal_size_clamps() {
         // Very small filesystem still gets 4 MiB minimum
-        let small = journal_blocks(1, 4096);
+        let small = journal_blocks(1, 4096).unwrap();
         assert_eq!(small * u64::from(4096u32), 4 * 1024 * 1024);
         // Very large filesystem caps at 128 MiB
-        let large = journal_blocks(10_000_000, 4096);
+        let large = journal_blocks(10_000_000, 4096).unwrap();
         assert_eq!(large * u64::from(4096u32), 128 * 1024 * 1024);
         // 1k block size scaling
-        let one_k = journal_blocks(4096, 1024);
+        let one_k = journal_blocks(4096, 1024).unwrap();
         assert!(one_k * 1024 >= 4 * 1024 * 1024);
     }
 

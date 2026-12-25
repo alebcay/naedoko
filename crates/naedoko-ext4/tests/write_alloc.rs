@@ -111,11 +111,8 @@ fn metadata_blocks_marked_and_counted() {
         let has_sb = g == 0 || is_backup_group(u64::from(g));
         let sb_gdt = if has_sb { 1 + gdt_blocks } else { 0 };
         let journal = if params.has_journal {
-            let raw = params.blocks / 32;
-            let clamped = raw.clamp(1024, 102400);
-            let size = clamped * u64::from(params.block_size);
-            let size = size.clamp(4 * 1024 * 1024, 128 * 1024 * 1024);
-            (size / u64::from(params.block_size)) as u32
+            naedoko_ext4::write::journal::journal_blocks(params.blocks, params.block_size).unwrap()
+                as u32
         } else {
             0
         };
@@ -298,11 +295,8 @@ fn metadata_blocks_marked_and_counted_multi_group() {
         let has_sb = g == 0 || is_backup_group(u64::from(g));
         let sb_gdt = if has_sb { 1 + gdt_blocks } else { 0 };
         let journal = if params.has_journal {
-            let raw = params.blocks / 32;
-            let clamped = raw.clamp(1024, 102400);
-            let size = clamped * u64::from(params.block_size);
-            let size = size.clamp(4 * 1024 * 1024, 128 * 1024 * 1024);
-            (size / u64::from(params.block_size)) as u32
+            naedoko_ext4::write::journal::journal_blocks(params.blocks, params.block_size).unwrap()
+                as u32
         } else {
             0
         };

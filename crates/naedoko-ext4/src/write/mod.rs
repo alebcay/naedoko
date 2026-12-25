@@ -12,7 +12,7 @@ use zerocopy::IntoBytes;
 
 pub(crate) mod alloc;
 pub(crate) mod inode;
-pub(crate) mod journal;
+pub mod journal;
 pub(crate) mod layout;
 
 /// The parameters that describe the filesystem `format` creates.
@@ -251,7 +251,7 @@ impl<'a> Writer<'a> {
 
         // Journal: allocate, zero, write superblock, write inode 8.
         if params.has_journal {
-            let j_blocks = journal::journal_blocks(geometry.blocks, geometry.block_size);
+            let j_blocks = journal::journal_blocks(geometry.blocks, geometry.block_size)?;
             let (j_start, j_len) = alloc.alloc_extent(j_blocks)?;
             let j_bytes = j_blocks
                 .checked_mul(u64::from(geometry.block_size))
@@ -280,7 +280,7 @@ impl<'a> Writer<'a> {
             }
             let jsb = journal::build_journal_superblock(params, j_blocks)?;
             device.write_at(j_off, &jsb)?;
-            let i_block = extent_block_for_extent(j_start, j_len);
+            let i_block = extent_block_for_extent(j_start, j_len)?;
             let checksum_seed = if params.metadata_csum {
                 crate::csum::crc32c(u32::MAX, &params.uuid)
             } else {
@@ -305,7 +305,7 @@ impl<'a> Writer<'a> {
         // Root inode 2: mode 040000 | perm bits, one data block.
         {
             let (r_start, r_len) = alloc.alloc_extent(1)?;
-            let i_block = extent_block_for_extent(r_start, r_len);
+            let i_block = extent_block_for_extent(r_start, r_len)?;
             let mode = 0x4000u16 | ((root.mode & 0o777) as u16);
             let checksum_seed = if params.metadata_csum {
                 crate::csum::crc32c(u32::MAX, &params.uuid)
@@ -331,7 +331,7 @@ impl<'a> Writer<'a> {
         // lost+found inode 11: mode 040700, root:root, one block.
         {
             let (lf_start, lf_len) = alloc.alloc_extent(1)?;
-            let i_block = extent_block_for_extent(lf_start, lf_len);
+            let i_block = extent_block_for_extent(lf_start, lf_len)?;
             let checksum_seed = if params.metadata_csum {
                 crate::csum::crc32c(u32::MAX, &params.uuid)
             } else {
@@ -546,39 +546,41 @@ impl<'a> Writer<'a> {
     }
 }
 
-fn extent_block_for_extent(start: crate::Block, len: u32) -> [u8; 60] {
+fn extent_block_for_extent(start: crate::Block, len: u32) -> Result<[u8; 60], Ext4Error> {
+    const MAX_LEN: u32 = 0x8000;
+    if len == 0 {
+        return Err(Ext4Error::BadGeometry);
+    }
+    let entries = len.div_ceil(MAX_LEN);
+    if entries > 4 {
+        return Err(Ext4Error::NoSpace);
+    }
+    let entries_u16 = u16::try_from(entries).map_err(|_| Ext4Error::NoSpace)?;
     let mut b = [0u8; 60];
-    // Determine how many extents needed: each up to 32768 blocks.
-    let max_len: u32 = 0x8000;
-    let mut remaining = len;
-    let mut idx: u32 = 0;
-    let entries = len.div_ceil(max_len) as u16;
-    // Cap at 4 entries (root capacity); larger will be truncated but
-    // smoke and typical journals fit.
-    let entries_capped = entries.min(4);
     b[0..2].copy_from_slice(&0xF30Au16.to_le_bytes());
-    b[2..4].copy_from_slice(&entries_capped.to_le_bytes());
+    b[2..4].copy_from_slice(&entries_u16.to_le_bytes());
     b[4..6].copy_from_slice(&4u16.to_le_bytes());
     b[6..8].copy_from_slice(&0u16.to_le_bytes());
     b[8..12].copy_from_slice(&0u32.to_le_bytes());
     let mut logical: u32 = 0;
     let mut phys = start.0;
-    for i in 0..entries_capped {
-        let chunk = remaining.min(max_len);
-        let off = 12 + (i as usize) * 12;
+    let mut remaining = len;
+    for i in 0..entries_u16 {
+        let chunk = remaining.min(MAX_LEN);
+        let off = 12 + usize::from(i) * 12;
         b[off..off + 4].copy_from_slice(&logical.to_le_bytes());
         b[off + 4..off + 6].copy_from_slice(&(chunk as u16).to_le_bytes());
         let lo = (phys & 0xFFFF_FFFF) as u32;
         let hi = ((phys >> 32) & 0xFFFF) as u16;
         b[off + 6..off + 8].copy_from_slice(&hi.to_le_bytes());
         b[off + 8..off + 12].copy_from_slice(&lo.to_le_bytes());
-        logical = logical.checked_add(chunk).unwrap_or(logical);
-        phys = phys.checked_add(u64::from(chunk)).unwrap_or(phys);
-        remaining = remaining.saturating_sub(chunk);
-        idx += 1;
+        logical = logical.checked_add(chunk).ok_or(Ext4Error::BadGeometry)?;
+        phys = phys
+            .checked_add(u64::from(chunk))
+            .ok_or(Ext4Error::BadGeometry)?;
+        remaining = remaining.checked_sub(chunk).ok_or(Ext4Error::BadGeometry)?;
     }
-    let _ = idx;
-    b
+    Ok(b)
 }
 
 fn group_positions(geometry: &layout::Geometry, g: u32) -> Result<(u64, u64, u64), Ext4Error> {
@@ -1001,4 +1003,30 @@ fn descriptor_checksum(seed: u32, group: u32, desc: &[u8]) -> u32 {
     let csum = crate::csum::crc32c(csum, &desc[..0x1E]);
     let csum = crate::csum::crc32c(csum, &[0, 0]);
     crate::csum::crc32c(csum, &desc[0x20..])
+}
+
+#[cfg(test)]
+mod extent_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn too_many_extents_fails_with_no_space() {
+        let start = crate::Block(100);
+        let len = 5 * 0x8000;
+        let err = extent_block_for_extent(start, len).unwrap_err();
+        assert!(matches!(err, crate::Ext4Error::NoSpace));
+        let ok = extent_block_for_extent(start, 4 * 0x8000).unwrap();
+        assert_eq!(u16::from_le_bytes(ok[2..4].try_into().unwrap()), 4);
+        let err2 = extent_block_for_extent(start, 4 * 0x8000 + 1).unwrap_err();
+        assert!(matches!(err2, crate::Ext4Error::NoSpace));
+    }
+
+    #[test]
+    fn phys_overflow_is_bad_geometry() {
+        let start = crate::Block(u64::MAX - 10);
+        let len = 20;
+        let err = extent_block_for_extent(start, len).unwrap_err();
+        assert!(matches!(err, crate::Ext4Error::BadGeometry));
+    }
 }
