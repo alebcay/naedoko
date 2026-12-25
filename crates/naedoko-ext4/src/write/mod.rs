@@ -757,6 +757,155 @@ impl<'a> Writer<'a> {
         Ok(ino)
     }
 
+    /// Creates a symlink at `path` with `spec` target.
+    ///
+    /// The path is validated like a file path and the parent must be a
+    /// directory. A target of at most 60 bytes sits raw in `i_block`
+    /// with no extents and no data blocks; a longer target is file
+    /// content through the extent path, one extent, `i_size` equal to
+    /// the target length. The parent dirent's file type is 7.
+    pub fn symlink(&mut self, path: &str, spec: SymlinkSpec) -> Result<crate::Inode, Ext4Error> {
+        validate_path(path)?;
+        if self.paths.contains(path) {
+            return Err(Ext4Error::BadPath);
+        }
+        let parent = parent_path(path)?;
+        let parent_ino = self
+            .path_to_inode
+            .get(&parent)
+            .copied()
+            .ok_or(Ext4Error::BadPath)?;
+        if !self.dirs.contains_key(&parent_ino) {
+            return Err(Ext4Error::BadPath);
+        }
+        let target_bytes = spec.target.as_bytes();
+        if target_bytes.is_empty() {
+            return Err(Ext4Error::BadPath);
+        }
+        if target_bytes.contains(&0) {
+            return Err(Ext4Error::BadPath);
+        }
+        // FAST_SYMLINK_LIMIT is 60: less than 60 bytes is fast.
+        const FAST_LIMIT: usize = 60;
+        if target_bytes.len() < FAST_LIMIT {
+            let mut i_block = [0u8; 60];
+            i_block[..target_bytes.len()].copy_from_slice(target_bytes);
+            let size = target_bytes.len() as u64;
+            let ino = self.alloc.alloc_inode()?;
+            let checksum_seed = if self.params.metadata_csum {
+                crate::csum::crc32c(u32::MAX, &self.params.uuid)
+            } else {
+                0
+            };
+            let mode = 0xA000u16 | ((spec.mode & 0o777) as u16);
+            let rec = inode::NewInode {
+                mode,
+                uid: spec.uid,
+                gid: spec.gid,
+                links: 1,
+                flags: 0,
+                i_block,
+                size,
+                blocks_512: 0,
+                xattrs: spec.xattrs.clone(),
+            };
+            let record =
+                inode::build_record(&rec, ino, &self.geometry, &self.params, checksum_seed)?;
+            self.inodes.insert(ino, record);
+            let name = file_name(path)?;
+            let parent_map = self.dirs.get_mut(&parent_ino).ok_or(Ext4Error::BadPath)?;
+            parent_map.insert(name.clone(), ino);
+            self.paths.insert(path.to_string());
+            self.path_to_inode.insert(path.to_string(), ino);
+            Ok(ino)
+        } else {
+            let block_size = u64::from(self.geometry.block_size);
+            let target_len = target_bytes.len() as u64;
+            let blocks_needed = target_len
+                .checked_add(block_size.checked_sub(1).ok_or(Ext4Error::BadGeometry)?)
+                .ok_or(Ext4Error::BadGeometry)?
+                / block_size;
+            if blocks_needed == 0 {
+                return Err(Ext4Error::BadGeometry);
+            }
+            let blocks_u32 = u32::try_from(blocks_needed).map_err(|_| Ext4Error::BadGeometry)?;
+            // Allocate data blocks.
+            let (phys_start, phys_len) = self.alloc.alloc_extent(blocks_needed)?;
+            if phys_len as u64 != blocks_needed {
+                return Err(Ext4Error::BadGeometry);
+            }
+            // Write data blocks.
+            for idx in 0..blocks_needed {
+                let start = idx.checked_mul(block_size).ok_or(Ext4Error::BadGeometry)? as usize;
+                let end = core::cmp::min(start + block_size as usize, target_bytes.len());
+                let mut buf = vec![0u8; block_size as usize];
+                if start < target_bytes.len() {
+                    buf[..end - start].copy_from_slice(&target_bytes[start..end]);
+                }
+                let phys = phys_start
+                    .0
+                    .checked_add(idx)
+                    .ok_or(Ext4Error::BadGeometry)?;
+                let off = phys.checked_mul(block_size).ok_or(Ext4Error::BadGeometry)?;
+                self.device.write_at(off, &buf)?;
+            }
+            // Allocate inode for checksum identity.
+            let ino = self.alloc.alloc_inode()?;
+            let checksum = if self.params.metadata_csum {
+                Some((
+                    crate::csum::crc32c(u32::MAX, &self.params.uuid),
+                    ino.0,
+                    0u32,
+                ))
+            } else {
+                None
+            };
+            let tree = extent::build_extent_tree(
+                &[(0, blocks_u32, phys_start, true)],
+                self.geometry.block_size,
+                checksum,
+                &mut self.alloc,
+            )?;
+            for (blk, data) in &tree.nodes {
+                let off = blk
+                    .0
+                    .checked_mul(block_size)
+                    .ok_or(Ext4Error::BadGeometry)?;
+                self.device.write_at(off, data)?;
+            }
+            let i_block = tree.i_block;
+            let blocks_512 = blocks_needed
+                .checked_mul(block_size / 512)
+                .ok_or(Ext4Error::BadGeometry)?;
+            let checksum_seed = if self.params.metadata_csum {
+                crate::csum::crc32c(u32::MAX, &self.params.uuid)
+            } else {
+                0
+            };
+            let mode = 0xA000u16 | ((spec.mode & 0o777) as u16);
+            let rec = inode::NewInode {
+                mode,
+                uid: spec.uid,
+                gid: spec.gid,
+                links: 1,
+                flags: 0x80000,
+                i_block,
+                size: target_len,
+                blocks_512,
+                xattrs: spec.xattrs.clone(),
+            };
+            let record =
+                inode::build_record(&rec, ino, &self.geometry, &self.params, checksum_seed)?;
+            self.inodes.insert(ino, record);
+            let name = file_name(path)?;
+            let parent_map = self.dirs.get_mut(&parent_ino).ok_or(Ext4Error::BadPath)?;
+            parent_map.insert(name.clone(), ino);
+            self.paths.insert(path.to_string());
+            self.path_to_inode.insert(path.to_string(), ino);
+            Ok(ino)
+        }
+    }
+
     /// Increments the link count of `ino` in the buffered inode table.
     fn increment_links(&mut self, ino: crate::Inode) -> Result<(), Ext4Error> {
         let record = self.inodes.get(ino).ok_or(Ext4Error::BadGeometry)?.clone();
