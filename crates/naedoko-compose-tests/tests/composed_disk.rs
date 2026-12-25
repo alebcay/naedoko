@@ -48,10 +48,10 @@ fn esp_files() -> Vec<(String, Vec<u8>)> {
 }
 
 fn qemu_img_bin() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("NAEDOKO_QEMU_IMG") {
-        let pb = PathBuf::from(&p);
-        if pb.is_file() {
-            return Some(pb);
+    if let Ok(dir) = std::env::var("NAEDOKO_QEMU_IMG_DIR") {
+        let p = PathBuf::from(dir).join("qemu-img");
+        if p.is_file() {
+            return Some(p);
         }
     }
     if let Ok(path_var) = std::env::var("PATH") {
