@@ -11,6 +11,7 @@ use crate::XattrList;
 use zerocopy::IntoBytes;
 
 pub(crate) mod alloc;
+pub(crate) mod extent;
 pub(crate) mod inode;
 pub(crate) mod journal;
 pub(crate) mod layout;
@@ -144,6 +145,8 @@ pub struct Writer<'a> {
     #[allow(dead_code)]
     dirs:
         std::collections::BTreeMap<crate::Inode, std::collections::BTreeMap<Vec<u8>, crate::Inode>>,
+    paths: std::collections::BTreeSet<String>,
+    path_to_inode: std::collections::BTreeMap<String, crate::Inode>,
 }
 
 /// Derives the htree hash seed from the filesystem UUID.
@@ -280,7 +283,25 @@ impl<'a> Writer<'a> {
             }
             let jsb = journal::build_journal_superblock(params, j_blocks)?;
             device.write_at(j_off, &jsb)?;
-            let i_block = extent_block_for_extent(j_start, j_len)?;
+            let checksum = if params.metadata_csum {
+                Some((crate::csum::crc32c(u32::MAX, &params.uuid), 8u32, 0u32))
+            } else {
+                None
+            };
+            let tree = extent::build_extent_tree(
+                &[(0, j_len, j_start, true)],
+                geometry.block_size,
+                checksum,
+                &mut alloc,
+            )?;
+            for (blk, data) in &tree.nodes {
+                let off = blk
+                    .0
+                    .checked_mul(u64::from(geometry.block_size))
+                    .ok_or(Ext4Error::BadGeometry)?;
+                device.write_at(off, data)?;
+            }
+            let i_block = tree.i_block;
             let checksum_seed = if params.metadata_csum {
                 crate::csum::crc32c(u32::MAX, &params.uuid)
             } else {
@@ -305,7 +326,25 @@ impl<'a> Writer<'a> {
         // Root inode 2: mode 040000 | perm bits, one data block.
         {
             let (r_start, r_len) = alloc.alloc_extent(1)?;
-            let i_block = extent_block_for_extent(r_start, r_len)?;
+            let checksum = if params.metadata_csum {
+                Some((crate::csum::crc32c(u32::MAX, &params.uuid), 2u32, 0u32))
+            } else {
+                None
+            };
+            let tree = extent::build_extent_tree(
+                &[(0, r_len, r_start, true)],
+                geometry.block_size,
+                checksum,
+                &mut alloc,
+            )?;
+            for (blk, data) in &tree.nodes {
+                let off = blk
+                    .0
+                    .checked_mul(u64::from(geometry.block_size))
+                    .ok_or(Ext4Error::BadGeometry)?;
+                device.write_at(off, data)?;
+            }
+            let i_block = tree.i_block;
             let mode = 0x4000u16 | ((root.mode & 0o777) as u16);
             let checksum_seed = if params.metadata_csum {
                 crate::csum::crc32c(u32::MAX, &params.uuid)
@@ -331,7 +370,25 @@ impl<'a> Writer<'a> {
         // lost+found inode 11: mode 040700, root:root, one block.
         {
             let (lf_start, lf_len) = alloc.alloc_extent(1)?;
-            let i_block = extent_block_for_extent(lf_start, lf_len)?;
+            let checksum = if params.metadata_csum {
+                Some((crate::csum::crc32c(u32::MAX, &params.uuid), 11u32, 0u32))
+            } else {
+                None
+            };
+            let tree = extent::build_extent_tree(
+                &[(0, lf_len, lf_start, true)],
+                geometry.block_size,
+                checksum,
+                &mut alloc,
+            )?;
+            for (blk, data) in &tree.nodes {
+                let off = blk
+                    .0
+                    .checked_mul(u64::from(geometry.block_size))
+                    .ok_or(Ext4Error::BadGeometry)?;
+                device.write_at(off, data)?;
+            }
+            let i_block = tree.i_block;
             let checksum_seed = if params.metadata_csum {
                 crate::csum::crc32c(u32::MAX, &params.uuid)
             } else {
@@ -361,6 +418,13 @@ impl<'a> Writer<'a> {
             dirs.insert(crate::Inode(11), std::collections::BTreeMap::new());
         }
 
+        let mut paths = std::collections::BTreeSet::new();
+        let mut path_to_inode = std::collections::BTreeMap::new();
+        paths.insert("/".to_string());
+        paths.insert("/lost+found".to_string());
+        path_to_inode.insert("/".to_string(), crate::Inode(2));
+        path_to_inode.insert("/lost+found".to_string(), crate::Inode(11));
+
         Ok(Writer {
             device,
             geometry,
@@ -368,6 +432,8 @@ impl<'a> Writer<'a> {
             params: params.clone(),
             inodes,
             dirs,
+            paths,
+            path_to_inode,
         })
     }
 
@@ -401,6 +467,191 @@ impl<'a> Writer<'a> {
         Ok(ino)
     }
 
+    /// Writes a regular file at `path` with `file` content.
+    ///
+    /// The path must be absolute, with no empty components, no `.` or `..`,
+    /// no NUL or `/` inside names, and names at most 255 bytes. Duplicate
+    /// paths fail with `BadPath`. Runs are clipped to `FileContent.size`,
+    /// must be ordered and non-overlapping else `BadPath`. Each run's
+    /// blocks are allocated with `alloc_extent` and written at
+    /// `write_file` time with zero-padded tail; `i_size` is `size` and
+    /// `i_blocks` counts 512-byte sectors of allocated data blocks. An
+    /// empty file writes the empty extent header in `i_block`.
+    pub fn write_file(&mut self, path: &str, file: FileSpec) -> Result<crate::Inode, Ext4Error> {
+        validate_path(path)?;
+        if self.paths.contains(path) {
+            return Err(Ext4Error::BadPath);
+        }
+        // Check parent exists.
+        let parent = parent_path(path)?;
+        let parent_ino = self
+            .path_to_inode
+            .get(&parent)
+            .copied()
+            .ok_or(Ext4Error::BadPath)?;
+        if !self.dirs.contains_key(&parent_ino) {
+            return Err(Ext4Error::BadPath);
+        }
+
+        // Validate runs are ordered and non-overlapping (before clipping).
+        let mut prev_end: Option<u64> = None;
+        for (off, data) in &file.content.runs {
+            let end = off
+                .checked_add(data.len() as u64)
+                .ok_or(Ext4Error::BadPath)?;
+            if let Some(pe) = prev_end
+                && *off < pe
+            {
+                return Err(Ext4Error::BadPath);
+            }
+            prev_end = Some(match prev_end {
+                Some(pe) => pe.max(end),
+                None => end,
+            });
+        }
+
+        // Clip runs to size.
+        let mut clipped: Vec<(u64, Vec<u8>)> = Vec::new();
+        for (off, data) in file.content.runs {
+            if off >= file.content.size {
+                continue;
+            }
+            let avail = file
+                .content
+                .size
+                .checked_sub(off)
+                .ok_or(Ext4Error::BadGeometry)?;
+            let take = core::cmp::min(data.len() as u64, avail) as usize;
+            clipped.push((off, data[..take].to_vec()));
+        }
+
+        let block_size = u64::from(self.geometry.block_size);
+
+        // Build logical block buffers for blocks that have data.
+        let mut block_buffers: std::collections::BTreeMap<u32, Vec<u8>> =
+            std::collections::BTreeMap::new();
+        for (off, data) in &clipped {
+            let mut data_offset = 0usize;
+            let mut cur_off = *off;
+            while data_offset < data.len() {
+                let logical =
+                    u32::try_from(cur_off / block_size).map_err(|_| Ext4Error::BadGeometry)?;
+                let intra = (cur_off % block_size) as usize;
+                let block_remaining = block_size as usize - intra;
+                let to_copy = core::cmp::min(data.len() - data_offset, block_remaining);
+                let buf = block_buffers
+                    .entry(logical)
+                    .or_insert_with(|| vec![0u8; block_size as usize]);
+                buf[intra..intra + to_copy]
+                    .copy_from_slice(&data[data_offset..data_offset + to_copy]);
+                data_offset += to_copy;
+                cur_off = cur_off
+                    .checked_add(to_copy as u64)
+                    .ok_or(Ext4Error::BadGeometry)?;
+            }
+        }
+
+        // Group contiguous logical blocks that have data into extents to allocate.
+        let mut extents_to_alloc: Vec<(u32, u32)> = Vec::new();
+        let keys: Vec<u32> = block_buffers.keys().copied().collect();
+        let mut i = 0;
+        while i < keys.len() {
+            let start = keys[i];
+            let mut len: u32 = 1;
+            while (i + (len as usize) < keys.len()) && keys[i + (len as usize)] == start + len {
+                len = len.checked_add(1).ok_or(Ext4Error::BadGeometry)?;
+            }
+            extents_to_alloc.push((start, len));
+            i += len as usize;
+        }
+
+        // Allocate data blocks and build mapping.
+        let mut allocated_extents: Vec<(u32, u32, crate::Block, bool)> = Vec::new();
+        let mut total_data_blocks: u64 = 0;
+        for (log_start, log_len) in extents_to_alloc {
+            let (phys_start, phys_len) = self.alloc.alloc_extent(u64::from(log_len))?;
+            if phys_len != log_len {
+                return Err(Ext4Error::BadGeometry);
+            }
+            allocated_extents.push((log_start, log_len, phys_start, true));
+            total_data_blocks = total_data_blocks
+                .checked_add(u64::from(log_len))
+                .ok_or(Ext4Error::BadGeometry)?;
+            // Write data for each logical block in this extent.
+            for offset in 0..log_len {
+                let logical = log_start
+                    .checked_add(offset)
+                    .ok_or(Ext4Error::BadGeometry)?;
+                if let Some(buf) = block_buffers.get(&logical) {
+                    let phys = phys_start
+                        .0
+                        .checked_add(u64::from(offset))
+                        .ok_or(Ext4Error::BadGeometry)?;
+                    let dev_off = phys.checked_mul(block_size).ok_or(Ext4Error::BadGeometry)?;
+                    self.device.write_at(dev_off, buf)?;
+                }
+            }
+        }
+
+        // Allocate inode early for checksum identity.
+        let ino = self.alloc.alloc_inode()?;
+        let checksum = if self.params.metadata_csum {
+            Some((
+                crate::csum::crc32c(u32::MAX, &self.params.uuid),
+                ino.0,
+                0u32,
+            ))
+        } else {
+            None
+        };
+        let tree = extent::build_extent_tree(
+            &allocated_extents,
+            self.geometry.block_size,
+            checksum,
+            &mut self.alloc,
+        )?;
+        for (blk, data) in &tree.nodes {
+            let off = blk
+                .0
+                .checked_mul(block_size)
+                .ok_or(Ext4Error::BadGeometry)?;
+            self.device.write_at(off, data)?;
+        }
+        let i_block = tree.i_block;
+        let blocks_512 = total_data_blocks
+            .checked_mul(block_size / 512)
+            .ok_or(Ext4Error::BadGeometry)?;
+
+        let mode = 0o100000u16 | ((file.mode & 0o777) as u16);
+        let checksum_seed = if self.params.metadata_csum {
+            crate::csum::crc32c(u32::MAX, &self.params.uuid)
+        } else {
+            0
+        };
+        let spec = inode::NewInode {
+            mode,
+            uid: file.uid,
+            gid: file.gid,
+            links: 1,
+            flags: 0x80000,
+            i_block,
+            size: file.content.size,
+            blocks_512,
+            xattrs: file.xattrs,
+        };
+        let record = inode::build_record(&spec, ino, &self.geometry, &self.params, checksum_seed)?;
+        self.inodes.insert(ino, record);
+
+        // Register in directory structures.
+        let name = file_name(path)?;
+        let parent_map = self.dirs.get_mut(&parent_ino).ok_or(Ext4Error::BadPath)?;
+        parent_map.insert(name.clone(), ino);
+        self.paths.insert(path.to_string());
+        self.path_to_inode.insert(path.to_string(), ino);
+
+        Ok(ino)
+    }
+
     /// Finishes the filesystem, flushing the buffered structures.
     pub fn finish(self) -> Result<(), Ext4Error> {
         let Self {
@@ -410,6 +661,8 @@ impl<'a> Writer<'a> {
             params,
             inodes,
             dirs: _,
+            paths: _,
+            path_to_inode: _,
         } = self;
         // Write inode tables from buffered records.
         Self::flush_inode_tables(device, &geometry, &inodes)?;
@@ -546,6 +799,66 @@ impl<'a> Writer<'a> {
     }
 }
 
+fn validate_path(path: &str) -> Result<(), Ext4Error> {
+    if !path.starts_with('/') {
+        return Err(Ext4Error::BadPath);
+    }
+    if path.contains('\0') {
+        return Err(Ext4Error::BadPath);
+    }
+    // Split by '/', first element empty for leading slash.
+    let parts: Vec<&str> = path.split('/').collect();
+    // Check for absolute and no empty components.
+    // For "/" parts = ["", ""], second is empty -> BadPath unless path=="/"
+    // But "/" is root and should not be used for write_file; still validate as BadPath for our use?
+    // We treat "/" as having no file name -> BadPath in caller (duplicate or empty name).
+    // Here we just validate components.
+    for (idx, comp) in parts.iter().enumerate() {
+        if idx == 0 {
+            // First empty before leading slash, skip.
+            continue;
+        }
+        if comp.is_empty() {
+            return Err(Ext4Error::BadPath);
+        }
+        if *comp == "." || *comp == ".." {
+            return Err(Ext4Error::BadPath);
+        }
+        if comp.len() > 255 {
+            return Err(Ext4Error::BadPath);
+        }
+        if comp.contains('\0') || comp.contains('/') {
+            return Err(Ext4Error::BadPath);
+        }
+    }
+    Ok(())
+}
+
+fn parent_path(path: &str) -> Result<String, Ext4Error> {
+    // path already validated.
+    let last_slash = path.rfind('/').ok_or(Ext4Error::BadPath)?;
+    if last_slash == 0 {
+        return Ok("/".to_string());
+    }
+    Ok(path[..last_slash].to_string())
+}
+
+fn file_name(path: &str) -> Result<Vec<u8>, Ext4Error> {
+    let last_slash = path.rfind('/').ok_or(Ext4Error::BadPath)?;
+    let name = &path[last_slash + 1..];
+    if name.is_empty() {
+        return Err(Ext4Error::BadPath);
+    }
+    if name.len() > 255 {
+        return Err(Ext4Error::BadPath);
+    }
+    if name.contains('\0') || name.contains('/') {
+        return Err(Ext4Error::BadPath);
+    }
+    Ok(name.as_bytes().to_vec())
+}
+
+#[allow(dead_code)]
 fn extent_block_for_extent(start: crate::Block, len: u32) -> Result<[u8; 60], Ext4Error> {
     const MAX_LEN: u32 = 0x8000;
     if len == 0 {
