@@ -46,10 +46,13 @@ fi
 # oracle, skip-if-absent; the crate itself stays pure.
 # crates/naedoko-fat/tests/oracle.rs: mtools mdir/mcopy and
 # fsck_msdos/fsck.vfat oracle, skip-if-absent; the crate itself stays pure.
+# crates/naedoko-compose-tests/tests/composed_disk.rs: qemu-img
+# check/convert and mdir oracle, skip-if-absent; the crate itself stays pure.
 rust_bad=$(grep -rnE 'std::process::Command|process::Command' --include='*.rs' crates/ \
 	| grep -v -e '^crates/naedoko-ext4/tests/tools\.rs:' \
 	          -e '^crates/naedoko-qcow2/tests/oracle\.rs:' \
 	          -e '^crates/naedoko-fat/tests/oracle\.rs:' \
+	          -e '^crates/naedoko-compose-tests/tests/composed_disk\.rs:' \
 	|| true)
 
 if [ -n "$rust_bad" ]; then

@@ -242,10 +242,12 @@ dependencies = [
 name = "naedoko-compose-tests"
 version = "0.1.0"
 dependencies = [
+ "gptman",
  "naedoko-block",
  "naedoko-fat",
  "naedoko-gpt",
  "naedoko-qcow2",
+ "sha2",
  "tempfile",
 ]
 

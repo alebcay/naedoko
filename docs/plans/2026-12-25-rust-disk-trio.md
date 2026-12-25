@@ -508,3 +508,11 @@ Expected: unchanged, green (this plan touches no Go code).
 git add crates/naedoko-compose-tests hack/check-exec-command.sh docs/plans/2026-12-25-rust-disk-trio.md
 git commit -m "test(compose): pin composed-disk determinism and qemu-img checks"
 ```
+
+## Corrections recorded after execution
+
+- Task 3 and task 8 Files blocks omitted the Cargo.toml and Cargo.lock companions that wiring the tempfile dev-dependency requires. Manifest and lock companions belong to the task that needs them. Fixed by 996fc40 and carried in 0183acb.
+- Task 5 fuzz-harness wording "read the whole virtual range" is amended: the walk is clamped to 16 MiB as a fuzz-budget bound, plus one past-end read at the true virtual size. Fixed in b7640f7.
+- Task 5 Files block omitted the sha2 dev-dependency the oracle needs for its SHA-256 compares.
+- The local toolchain moved to clippy 1.100 during execution, surfacing manual_div_ceil (fixed by 6fd3677) and for_kv_map (fixed by 4799b70) in mid-flight commits. The CI toolchain pin should expect drift between gate runs.
+- Task 9 BlockCursor signature became generic with a default parameter (BlockCursor<'a, D: BlockDevice + ?Sized = dyn BlockDevice>) to keep write_gpt's ?Sized bound without unsafe. The plan Interfaces text showed the simpler signature.
