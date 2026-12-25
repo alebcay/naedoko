@@ -166,6 +166,27 @@ pub fn xattr_block_checksum(seed: u32, block_nr: u64, block: &[u8]) -> u32 {
     crc32c(csum, &block[0x14..])
 }
 
+/// Counts the set bits among the first `bits` of `bitmap`.
+///
+/// Bits beyond `bits` are ignored; a bitmap shorter than the counted
+/// range counts only the bytes it holds.
+pub fn popcount_bits(bitmap: &[u8], bits: u32) -> u32 {
+    if bits == 0 {
+        return 0;
+    }
+    let full = (bits / 8) as usize;
+    let rem = (bits % 8) as u8;
+    let mut count: u32 = 0;
+    for b in &bitmap[..full] {
+        count += b.count_ones();
+    }
+    if rem > 0 && full < bitmap.len() {
+        let mask = (1u8 << rem) - 1;
+        count += (bitmap[full] & mask).count_ones();
+    }
+    count
+}
+
 /// Reads a little-endian u16 at `at`.
 pub fn le_u16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes(b[at..at + 2].try_into().unwrap())

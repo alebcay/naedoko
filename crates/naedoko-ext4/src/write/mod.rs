@@ -10,8 +10,8 @@ use crate::Ext4Error;
 use crate::XattrList;
 use zerocopy::IntoBytes;
 
-pub mod alloc;
-pub mod layout;
+pub(crate) mod alloc;
+pub(crate) mod layout;
 
 /// The parameters that describe the filesystem `format` creates.
 ///
@@ -209,7 +209,12 @@ impl<'a> Writer<'a> {
                 continue;
             }
             let first = u64::from(geometry.first_data_block)
-                + u64::from(g) * u64::from(geometry.blocks_per_group);
+                .checked_add(
+                    u64::from(g)
+                        .checked_mul(u64::from(geometry.blocks_per_group))
+                        .ok_or(Ext4Error::BadGeometry)?,
+                )
+                .ok_or(Ext4Error::BadGeometry)?;
             // Backup superblock starts at byte offset group_first_block * block_size + 1024
             // for every block size (for 1k blocks that is byte 0 of the group's second block;
             // for 2k/4k it is byte 1024 of the group's first block).
@@ -227,8 +232,9 @@ impl<'a> Writer<'a> {
             device.write_at(sb_offset, backup_sb.as_bytes())?;
 
             // Backup GDT follows the superblock's block.
-            let gdt_off = (first + 1)
-                .checked_mul(u64::from(geometry.block_size))
+            let gdt_off = first
+                .checked_add(1)
+                .and_then(|v| v.checked_mul(u64::from(geometry.block_size)))
                 .ok_or(Ext4Error::BadGeometry)?;
             device.write_at(gdt_off, &gdt_bytes)?;
         }
@@ -253,7 +259,7 @@ impl<'a> Writer<'a> {
         } = self;
         // Write block and inode bitmaps.
         for g in 0..geometry.groups {
-            let (bm_block, ibm_block, _) = group_positions(&geometry, g);
+            let (bm_block, ibm_block, _) = group_positions(&geometry, g)?;
             let bm_off = bm_block
                 .checked_mul(u64::from(geometry.block_size))
                 .ok_or(Ext4Error::BadGeometry)?;
@@ -280,16 +286,22 @@ impl<'a> Writer<'a> {
                 continue;
             }
             let first = u64::from(geometry.first_data_block)
-                + u64::from(g) * u64::from(geometry.blocks_per_group);
-            let gdt_off = (first + 1)
-                .checked_mul(u64::from(geometry.block_size))
+                .checked_add(
+                    u64::from(g)
+                        .checked_mul(u64::from(geometry.blocks_per_group))
+                        .ok_or(Ext4Error::BadGeometry)?,
+                )
+                .ok_or(Ext4Error::BadGeometry)?;
+            let gdt_off = first
+                .checked_add(1)
+                .and_then(|v| v.checked_mul(u64::from(geometry.block_size)))
                 .ok_or(Ext4Error::BadGeometry)?;
             device.write_at(gdt_off, &gdt_bytes)?;
         }
 
         // Write superblocks with correct free counts.
         let free_blocks = alloc.free_blocks();
-        let free_inodes = alloc.free_inodes() as u32;
+        let free_inodes = u32::try_from(alloc.free_inodes()).map_err(|_| Ext4Error::BadGeometry)?;
         let primary_sb = build_superblock(&params, &geometry, 0, free_blocks, free_inodes)?;
         device.write_at(1024, primary_sb.as_bytes())?;
 
@@ -301,7 +313,12 @@ impl<'a> Writer<'a> {
                 continue;
             }
             let first = u64::from(geometry.first_data_block)
-                + u64::from(g) * u64::from(geometry.blocks_per_group);
+                .checked_add(
+                    u64::from(g)
+                        .checked_mul(u64::from(geometry.blocks_per_group))
+                        .ok_or(Ext4Error::BadGeometry)?,
+                )
+                .ok_or(Ext4Error::BadGeometry)?;
             let sb_offset = if geometry.block_size == 1024 {
                 first
                     .checked_mul(u64::from(geometry.block_size))
@@ -320,16 +337,25 @@ impl<'a> Writer<'a> {
     }
 }
 
-fn group_positions(geometry: &layout::Geometry, g: u32) -> (u64, u64, u64) {
-    let first =
-        u64::from(geometry.first_data_block) + u64::from(g) * u64::from(geometry.blocks_per_group);
+fn group_positions(geometry: &layout::Geometry, g: u32) -> Result<(u64, u64, u64), Ext4Error> {
+    let first = u64::from(geometry.first_data_block)
+        .checked_add(
+            u64::from(g)
+                .checked_mul(u64::from(geometry.blocks_per_group))
+                .ok_or(Ext4Error::BadGeometry)?,
+        )
+        .ok_or(Ext4Error::BadGeometry)?;
     let has_sb = g == 0 || layout::is_backup_group(u64::from(g));
     let gdt_blocks = u64::from(geometry.gdt_blocks);
-    let meta = if has_sb { 1 + gdt_blocks } else { 0 };
-    let bm = first + meta;
-    let ibm = bm + 1;
-    let it = ibm + 1;
-    (bm, ibm, it)
+    let meta = if has_sb {
+        1u64.checked_add(gdt_blocks).ok_or(Ext4Error::BadGeometry)?
+    } else {
+        0
+    };
+    let bm = first.checked_add(meta).ok_or(Ext4Error::BadGeometry)?;
+    let ibm = bm.checked_add(1).ok_or(Ext4Error::BadGeometry)?;
+    let it = ibm.checked_add(1).ok_or(Ext4Error::BadGeometry)?;
+    Ok((bm, ibm, it))
 }
 
 fn build_superblock(
@@ -380,9 +406,15 @@ fn build_superblock(
     let blocks = geometry.blocks;
     let blocks_lo = blocks as u32;
     let blocks_hi = (blocks >> 32) as u32;
+    if !params.ext64bit && (blocks_hi != 0) {
+        return Err(Ext4Error::BadGeometry);
+    }
 
     let free_lo = free_blocks as u32;
     let free_hi = (free_blocks >> 32) as u32;
+    if !params.ext64bit && (free_hi != 0) {
+        return Err(Ext4Error::BadGeometry);
+    }
 
     let checksum_seed = if params.metadata_csum {
         crate::csum::crc32c(u32::MAX, &params.uuid)
@@ -537,14 +569,25 @@ fn build_gdt(params: &FormatParams, geometry: &layout::Geometry) -> Result<Vec<u
         let desc = &mut out[offset..offset + desc_size];
 
         let first_block_of_group = u64::from(geometry.first_data_block)
-            + u64::from(g) * u64::from(geometry.blocks_per_group);
+            .checked_add(
+                u64::from(g)
+                    .checked_mul(u64::from(geometry.blocks_per_group))
+                    .ok_or(Ext4Error::BadGeometry)?,
+            )
+            .ok_or(Ext4Error::BadGeometry)?;
         let has_sb = g == 0 || layout::is_backup_group(u64::from(g));
         let gdt_blocks = u64::from(geometry.gdt_blocks);
-        let meta_blocks = if has_sb { 1 + gdt_blocks } else { 0 };
+        let meta_blocks = if has_sb {
+            1u64.checked_add(gdt_blocks).ok_or(Ext4Error::BadGeometry)?
+        } else {
+            0
+        };
 
-        let block_bitmap = first_block_of_group + meta_blocks;
-        let inode_bitmap = block_bitmap + 1;
-        let inode_table = inode_bitmap + 1;
+        let block_bitmap = first_block_of_group
+            .checked_add(meta_blocks)
+            .ok_or(Ext4Error::BadGeometry)?;
+        let inode_bitmap = block_bitmap.checked_add(1).ok_or(Ext4Error::BadGeometry)?;
+        let inode_table = inode_bitmap.checked_add(1).ok_or(Ext4Error::BadGeometry)?;
 
         // Encode locations.
         if geometry.desc_size == 64 {
@@ -607,17 +650,11 @@ fn build_gdt_with_alloc(
         0
     };
 
-    let inode_table_blocks = (u64::from(geometry.inodes_per_group)
-        * u64::from(geometry.inode_size)
-        + u64::from(geometry.block_size)
-        - 1)
-        / u64::from(geometry.block_size);
-
     for g in 0..geometry.groups {
         let offset = g as usize * desc_size;
         let desc = &mut out[offset..offset + desc_size];
 
-        let (block_bitmap, inode_bitmap, inode_table) = group_positions(geometry, g);
+        let (block_bitmap, inode_bitmap, inode_table) = group_positions(geometry, g)?;
 
         // Counts.
         let blocks_in_group = if g + 1 == geometry.groups {
@@ -631,11 +668,11 @@ fn build_gdt_with_alloc(
         let block_bitmap_bytes = &alloc.block_bitmaps()[g as usize];
         let inode_bitmap_bytes = &alloc.inode_bitmaps()[g as usize];
 
-        let used_blocks = popcount_bits(block_bitmap_bytes, blocks_in_group);
+        let used_blocks = alloc::popcount_bits(block_bitmap_bytes, blocks_in_group);
         let free_blocks = blocks_in_group
             .checked_sub(used_blocks)
             .ok_or(Ext4Error::BadGeometry)?;
-        let used_inodes = popcount_bits(inode_bitmap_bytes, geometry.inodes_per_group);
+        let used_inodes = alloc::popcount_bits(inode_bitmap_bytes, geometry.inodes_per_group);
         let free_inodes = geometry
             .inodes_per_group
             .checked_sub(used_inodes)
@@ -693,8 +730,6 @@ fn build_gdt_with_alloc(
                 let csum = descriptor_checksum(checksum_seed, g, desc);
                 desc[0x1e..0x20].copy_from_slice(&(csum as u16).to_le_bytes());
             }
-            // Ensure inode table block count is within validation: geometry already validated.
-            let _ = inode_table_blocks;
         } else {
             let lo = block_bitmap as u32;
             desc[0x0..0x4].copy_from_slice(&lo.to_le_bytes());
@@ -715,23 +750,6 @@ fn build_gdt_with_alloc(
     }
 
     Ok(out)
-}
-
-fn popcount_bits(bitmap: &[u8], bits: u32) -> u32 {
-    if bits == 0 {
-        return 0;
-    }
-    let full = (bits / 8) as usize;
-    let rem = (bits % 8) as u8;
-    let mut count: u32 = 0;
-    for b in &bitmap[..full] {
-        count += b.count_ones();
-    }
-    if rem > 0 && full < bitmap.len() {
-        let mask = (1u8 << rem) - 1;
-        count += (bitmap[full] & mask).count_ones();
-    }
-    count
 }
 
 fn descriptor_checksum(seed: u32, group: u32, desc: &[u8]) -> u32 {

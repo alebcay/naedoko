@@ -5,32 +5,32 @@ use crate::write::FormatParams;
 
 /// The geometry the writer computes from the format parameters.
 #[derive(Clone)]
-pub struct Geometry {
+pub(crate) struct Geometry {
     /// The block-group count.
-    pub groups: u32,
+    pub(crate) groups: u32,
     /// The blocks per group.
-    pub blocks_per_group: u32,
+    pub(crate) blocks_per_group: u32,
     /// The inodes per group.
-    pub inodes_per_group: u32,
+    pub(crate) inodes_per_group: u32,
     /// The block size in bytes.
-    pub block_size: u32,
+    pub(crate) block_size: u32,
     /// The inode size in bytes.
-    pub inode_size: u16,
+    pub(crate) inode_size: u16,
     /// The total block count.
-    pub blocks: u64,
+    pub(crate) blocks: u64,
     /// The total inode count.
-    pub total_inodes: u32,
+    pub(crate) total_inodes: u32,
     /// The first data block.
-    pub first_data_block: u32,
+    pub(crate) first_data_block: u32,
     /// The group-descriptor size.
-    pub desc_size: u16,
+    pub(crate) desc_size: u16,
     /// The GDT block count.
-    pub gdt_blocks: u32,
+    pub(crate) gdt_blocks: u32,
 }
 
 impl Geometry {
     /// Computes the geometry from the parameters.
-    pub fn compute(params: &FormatParams) -> Result<Geometry, Ext4Error> {
+    pub(crate) fn compute(params: &FormatParams) -> Result<Geometry, Ext4Error> {
         params.validate()?;
 
         // Volume name length check: max 16 bytes.
@@ -85,6 +85,11 @@ impl Geometry {
             .checked_mul(groups)
             .ok_or(Ext4Error::BadGeometry)?;
 
+        // When 64bit is off, block counts must fit 32-bit fields.
+        if !params.ext64bit && blocks > u64::from(u32::MAX) {
+            return Err(Ext4Error::BadGeometry);
+        }
+
         let desc_size = if params.ext64bit { 64 } else { 32 };
         let gdt_blocks =
             (u64::from(groups) * u64::from(desc_size)).div_ceil(u64::from(block_size)) as u32;
@@ -132,7 +137,7 @@ impl Geometry {
 }
 
 /// Returns whether the block group `g` holds a superblock backup.
-pub fn is_backup_group(g: u64) -> bool {
+pub(crate) fn is_backup_group(g: u64) -> bool {
     if g == 0 {
         return false;
     }
