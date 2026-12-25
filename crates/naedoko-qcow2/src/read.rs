@@ -514,7 +514,7 @@ mod tests {
 
         let x = 62 - (DEFAULT_CLUSTER_BITS - 8);
         debug_assert!(x < 64);
-        let sectors = (compressed.len() as u64 + 511) / 512;
+        let sectors = (compressed.len() as u64).div_ceil(512);
         let sectors = if sectors == 0 { 1 } else { sectors };
         let mask = 1u64.checked_shl(x).unwrap().checked_sub(1).unwrap();
         let entry = (lay.data_offset & mask)
