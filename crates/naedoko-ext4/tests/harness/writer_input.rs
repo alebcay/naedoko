@@ -1,7 +1,7 @@
 //! The writer-side derivation: the tree the writer builds from a
 //! scenario manifest, mirroring the expected oracle.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use super::expected::SELINUX_LABEL;
 use super::{Manifest, Sparse, SparseContent};
@@ -76,11 +76,12 @@ pub fn writable_tree(manifest: &Manifest, name: &str) -> WritableTree {
             .cloned()
             .unwrap_or_else(|| vec![record.path.clone()]);
         for path in &paths {
-            if let Some(draft) = drafts.get_mut(path) {
-                draft.mode = (draft.mode & !0o777) | record.mode;
-                draft.uid = record.uid;
-                draft.gid = record.gid;
-            }
+            let draft = drafts
+                .get_mut(path)
+                .unwrap_or_else(|| panic!("the override names no staged path: {path}"));
+            draft.mode = (draft.mode & !0o777) | record.mode;
+            draft.uid = record.uid;
+            draft.gid = record.gid;
         }
     }
 
@@ -318,6 +319,8 @@ fn expected_xattrs(
     group_of: &BTreeMap<String, Vec<String>>,
 ) -> XattrList {
     let mut list: XattrList = Vec::new();
+    // lost+found never appears in writer drafts, so this matches
+    // expected.rs without an explicit LOST_FOUND exclusion.
     let is_symlink = manifest.symlinks.iter().any(|s| s.path == path);
     if !is_symlink {
         list.push((b"security.selinux".to_vec(), SELINUX_LABEL.to_vec()));
