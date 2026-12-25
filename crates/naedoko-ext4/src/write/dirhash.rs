@@ -50,16 +50,14 @@ pub(crate) fn hash_words(name: &[u8], out: &mut [u32], unsigned: bool) {
     pad |= pad.wrapping_shl(8);
     pad |= pad.wrapping_shl(16);
 
-    let limit = match out.len().checked_mul(4) {
-        Some(v) => v,
-        None => usize::MAX,
-    };
-    let trunc = core::cmp::min(name.len(), limit);
-    let mut remaining = &name[..trunc];
+    // The words cover at most out.len() * 4 of the name's bytes; the
+    // padding covers the rest.
+    let limit = out.len().saturating_mul(4);
+    let mut remaining = &name[..name.len().min(limit)];
 
     for slot in out.iter_mut() {
         let mut word = pad;
-        let n = core::cmp::min(remaining.len(), 4);
+        let n = remaining.len().min(4);
         if n == 4 {
             word = 0;
         }
@@ -68,11 +66,7 @@ pub(crate) fn hash_words(name: &[u8], out: &mut [u32], unsigned: bool) {
             word = word.wrapping_shl(8).wrapping_add(hb);
         }
         *slot = word;
-        if n <= remaining.len() {
-            remaining = &remaining[n..];
-        } else {
-            remaining = &[];
-        }
+        remaining = &remaining[n..];
     }
 }
 
@@ -97,50 +91,37 @@ fn h(x: u32, y: u32, z: u32) -> u32 {
     x ^ y ^ z
 }
 
-#[allow(clippy::type_complexity)]
 fn half_md4_transform(state: &mut [u32; 4], input: &[u32; 8]) {
     let (mut a, mut b, mut c, mut d) = (state[0], state[1], state[2], state[3]);
 
-    // Round descriptors: function, constant, indices, rotations.
-    // These values are facts from the MD4 compression function.
-    type Round = (fn(u32, u32, u32) -> u32, u32, [usize; 8], [u32; 4]);
+    // One round: the mixing function, its constant, the input words
+    // per quad, the rotations per quad. These values are facts from
+    // the MD4 compression function.
+    type Round = (fn(u32, u32, u32) -> u32, u32, [[usize; 4]; 2], [u32; 4]);
     let rounds: [Round; 3] = [
-        (f, 0, [0, 1, 2, 3, 4, 5, 6, 7], [3, 7, 11, 19]),
-        (g, 0x5a827999, [1, 3, 5, 7, 0, 2, 4, 6], [3, 5, 9, 13]),
-        (h, 0x6ed9eba1, [3, 7, 2, 6, 1, 5, 0, 4], [3, 9, 11, 15]),
+        (f, 0, [[0, 1, 2, 3], [4, 5, 6, 7]], [3, 7, 11, 19]),
+        (g, 0x5a827999, [[1, 3, 5, 7], [0, 2, 4, 6]], [3, 5, 9, 13]),
+        (h, 0x6ed9eba1, [[3, 7, 2, 6], [1, 5, 0, 4]], [3, 9, 11, 15]),
     ];
 
-    for (func, constant, indices, rots) in rounds {
-        for (i, &idx) in indices.iter().enumerate() {
-            let word = input[idx].wrapping_add(constant);
-            let rot = rots[i % 4];
-            match i % 4 {
-                0 => {
-                    a = a
-                        .wrapping_add(func(b, c, d))
-                        .wrapping_add(word)
-                        .rotate_left(rot);
-                }
-                1 => {
-                    d = d
-                        .wrapping_add(func(a, b, c))
-                        .wrapping_add(word)
-                        .rotate_left(rot);
-                }
-                2 => {
-                    c = c
-                        .wrapping_add(func(d, a, b))
-                        .wrapping_add(word)
-                        .rotate_left(rot);
-                }
-                3 => {
-                    b = b
-                        .wrapping_add(func(c, d, a))
-                        .wrapping_add(word)
-                        .rotate_left(rot);
-                }
-                _ => unreachable!(),
-            }
+    for (func, constant, quads, rots) in rounds {
+        for quad in quads {
+            a = a
+                .wrapping_add(func(b, c, d))
+                .wrapping_add(input[quad[0]].wrapping_add(constant))
+                .rotate_left(rots[0]);
+            d = d
+                .wrapping_add(func(a, b, c))
+                .wrapping_add(input[quad[1]].wrapping_add(constant))
+                .rotate_left(rots[1]);
+            c = c
+                .wrapping_add(func(d, a, b))
+                .wrapping_add(input[quad[2]].wrapping_add(constant))
+                .rotate_left(rots[2]);
+            b = b
+                .wrapping_add(func(c, d, a))
+                .wrapping_add(input[quad[3]].wrapping_add(constant))
+                .rotate_left(rots[3]);
         }
     }
 

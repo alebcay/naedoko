@@ -57,6 +57,10 @@ const MODE_TYPE_MASK: u16 = 0xF000;
 /// (<https://docs.kernel.org/filesystems/ext4/inodes.html>).
 const MODE_DIR: u16 = 0x4000;
 
+/// The `i_mode` type of a regular file: S_IFREG, 0x8000
+/// (<https://docs.kernel.org/filesystems/ext4/inodes.html>).
+const MODE_REG: u16 = 0x8000;
+
 /// The `i_mode` type of a symlink: S_IFLNK, 0xA000
 /// (<https://docs.kernel.org/filesystems/ext4/inodes.html>).
 const MODE_SYMLINK: u16 = 0xA000;

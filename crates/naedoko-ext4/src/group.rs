@@ -249,7 +249,7 @@ struct DescFields {
 /// little-endian bytes, the descriptor bytes before `bg_checksum`,
 /// two zero bytes in place of `bg_checksum`, then the rest of the
 /// descriptor. The stored field is the low 16 bits of the result.
-fn descriptor_checksum(seed: u32, group: u32, desc: &[u8]) -> u32 {
+pub(crate) fn descriptor_checksum(seed: u32, group: u32, desc: &[u8]) -> u32 {
     let csum = csum::crc32c(seed, &group.to_le_bytes());
     let csum = csum::crc32c(csum, &desc[..BG_CHECKSUM_OFFSET]);
     let csum = csum::crc32c(csum, &[0, 0]);

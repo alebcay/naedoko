@@ -45,7 +45,9 @@ const BLOCK_COUNT: u32 = 1;
 /// (<https://docs.kernel.org/filesystems/ext4/attributes.html>,
 /// Attribute Name Indices). The full name is the prefix plus the
 /// stored name bytes, the rule the kernel's list applies to every
-/// handler (kernel fs/ext4/xattr.c, `xattr_list_entries`).
+/// handler (kernel fs/ext4/xattr.c, `xattr_list_entries`). The table
+/// is the single authority: the reader looks names up in it and the
+/// writer splits names against it.
 ///
 /// An index outside the table names a prefix no reader can
 /// reconstruct: the listing refuses the area with
@@ -53,18 +55,24 @@ const BLOCK_COUNT: u32 = 1;
 /// kernel's own list skips such entries, because its handler map
 /// holds none (kernel fs/ext4/xattr.c, `ext4_xattr_handler`); this
 /// reader refuses instead of silently dropping data.
+pub(crate) const PREFIXES: [(u8, &[u8]); 8] = [
+    (0, b""),
+    (1, b"user."),
+    (2, b"system.posix_acl_access"),
+    (3, b"system.posix_acl_default"),
+    (4, b"trusted."),
+    (6, b"security."),
+    (7, b"system."),
+    (8, b"system.richacl"),
+];
+
+/// Returns the prefix the name index `index` names, or `None` for an
+/// index outside [`PREFIXES`].
 pub(crate) fn name_prefix(index: u8) -> Option<&'static [u8]> {
-    Some(match index {
-        0 => b"",
-        1 => b"user.",
-        2 => b"system.posix_acl_access",
-        3 => b"system.posix_acl_default",
-        4 => b"trusted.",
-        6 => b"security.",
-        7 => b"system.",
-        8 => b"system.richacl",
-        _ => return None,
-    })
+    PREFIXES
+        .iter()
+        .find(|(idx, _)| *idx == index)
+        .map(|(_, prefix)| *prefix)
 }
 
 // The entry and the block header are zerocopy structs for the same

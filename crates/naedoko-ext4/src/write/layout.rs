@@ -1,7 +1,7 @@
 //! The geometry: block groups, inodes and per-group metadata placement.
 
-use crate::Ext4Error;
 use crate::write::FormatParams;
+use crate::{Block, Ext4Error};
 
 /// The geometry the writer computes from the format parameters.
 #[derive(Clone)]
@@ -94,34 +94,7 @@ impl Geometry {
         let gdt_blocks =
             (u64::from(groups) * u64::from(desc_size)).div_ceil(u64::from(block_size)) as u32;
 
-        // Validate that every group's metadata fits within that group's actual block count.
-        let inode_table_blocks =
-            (u64::from(inodes_per_group) * u64::from(inode_size)).div_ceil(u64::from(block_size));
-        for g in 0..groups {
-            let group_start =
-                u64::from(first_data_block) + u64::from(g) * u64::from(blocks_per_group);
-            // Blocks in this group: full groups have blocks_per_group, last may be partial.
-            let blocks_in_group = if g + 1 == groups {
-                // Last group: remaining blocks from group_start to end.
-                if group_start > blocks {
-                    return Err(Ext4Error::BadGeometry);
-                }
-                blocks - group_start
-            } else {
-                if group_start >= blocks {
-                    return Err(Ext4Error::BadGeometry);
-                }
-                u64::from(blocks_per_group)
-            };
-            let has_sb = g == 0 || is_backup_group(u64::from(g));
-            let gdt_for_group = if has_sb { u64::from(gdt_blocks) } else { 0 };
-            let meta_in_group = if has_sb { 1 + gdt_for_group } else { 0 } + 2 + inode_table_blocks;
-            if meta_in_group > blocks_in_group {
-                return Err(Ext4Error::BadGeometry);
-            }
-        }
-
-        Ok(Geometry {
+        let geometry = Geometry {
             groups,
             blocks_per_group,
             inodes_per_group,
@@ -132,8 +105,97 @@ impl Geometry {
             first_data_block,
             desc_size,
             gdt_blocks,
-        })
+        };
+
+        // Every group must hold its own metadata: the superblock and
+        // GDT blocks when it holds a backup, the two bitmaps and the
+        // inode table.
+        let inode_table_blocks =
+            (u64::from(inodes_per_group) * u64::from(inode_size)).div_ceil(u64::from(block_size));
+        for g in 0..groups {
+            let has_sb = g == 0 || is_backup_group(u64::from(g));
+            let meta = if has_sb {
+                1u64.checked_add(u64::from(gdt_blocks))
+                    .ok_or(Ext4Error::BadGeometry)?
+            } else {
+                0
+            }
+            .checked_add(2)
+            .ok_or(Ext4Error::BadGeometry)?
+            .checked_add(inode_table_blocks)
+            .ok_or(Ext4Error::BadGeometry)?;
+            if meta > blocks_in_group(&geometry, g)? {
+                return Err(Ext4Error::BadGeometry);
+            }
+        }
+
+        Ok(geometry)
     }
+}
+
+/// The number of usable blocks in group `g`; the last group may be
+/// short.
+///
+/// Geometry whose last group starts past the block count fails with
+/// [`Ext4Error::BadGeometry`].
+pub(crate) fn blocks_in_group(geometry: &Geometry, g: u32) -> Result<u64, Ext4Error> {
+    let is_last =
+        u64::from(g).checked_add(1).ok_or(Ext4Error::BadGeometry)? == u64::from(geometry.groups);
+    if !is_last {
+        return Ok(u64::from(geometry.blocks_per_group));
+    }
+    let start = u64::from(geometry.first_data_block)
+        .checked_add(
+            u64::from(g)
+                .checked_mul(u64::from(geometry.blocks_per_group))
+                .ok_or(Ext4Error::BadGeometry)?,
+        )
+        .ok_or(Ext4Error::BadGeometry)?;
+    geometry
+        .blocks
+        .checked_sub(start)
+        .ok_or(Ext4Error::BadGeometry)
+}
+
+/// The per-group metadata placement: the block numbers of the two
+/// bitmaps and the inode table.
+pub(crate) struct GroupLayout {
+    /// The group's data block bitmap.
+    pub(crate) block_bitmap: Block,
+    /// The group's inode bitmap.
+    pub(crate) inode_bitmap: Block,
+    /// The first block of the group's inode table.
+    pub(crate) inode_table: Block,
+}
+
+/// Returns the metadata placement of group `g`.
+///
+/// Within the group: the superblock and GDT blocks when it holds a
+/// backup, then the block bitmap, the inode bitmap and the inode
+/// table.
+pub(crate) fn group_layout(geometry: &Geometry, g: u32) -> Result<GroupLayout, Ext4Error> {
+    let first = u64::from(geometry.first_data_block)
+        .checked_add(
+            u64::from(g)
+                .checked_mul(u64::from(geometry.blocks_per_group))
+                .ok_or(Ext4Error::BadGeometry)?,
+        )
+        .ok_or(Ext4Error::BadGeometry)?;
+    let has_sb = g == 0 || is_backup_group(u64::from(g));
+    let meta = if has_sb {
+        1u64.checked_add(u64::from(geometry.gdt_blocks))
+            .ok_or(Ext4Error::BadGeometry)?
+    } else {
+        0
+    };
+    let block_bitmap = first.checked_add(meta).ok_or(Ext4Error::BadGeometry)?;
+    let inode_bitmap = block_bitmap.checked_add(1).ok_or(Ext4Error::BadGeometry)?;
+    let inode_table = inode_bitmap.checked_add(1).ok_or(Ext4Error::BadGeometry)?;
+    Ok(GroupLayout {
+        block_bitmap: Block(block_bitmap),
+        inode_bitmap: Block(inode_bitmap),
+        inode_table: Block(inode_table),
+    })
 }
 
 /// Returns whether the block group `g` holds a superblock backup.

@@ -318,8 +318,7 @@ fn verify_tail(
     {
         return Err(Ext4Error::BadDirectory);
     }
-    let mut seed = csum::crc32c(sb.checksum_seed(), &ino.0.to_le_bytes());
-    seed = csum::crc32c(seed, &generation.to_le_bytes());
+    let seed = csum::inode_checksum_seed(sb.checksum_seed(), ino.0, generation);
     if csum::crc32c(seed, &block[..tail_at]) != raw.det_checksum.get() {
         return Err(Ext4Error::ChecksumMismatch);
     }
@@ -593,8 +592,7 @@ impl Htree<'_> {
         let Some(covered) = bytes.get(..covered_end) else {
             return Err(Ext4Error::BadDirectory);
         };
-        let mut seed = csum::crc32c(self.sb.checksum_seed(), &self.ino.0.to_le_bytes());
-        seed = csum::crc32c(seed, &self.generation.to_le_bytes());
+        let seed = csum::inode_checksum_seed(self.sb.checksum_seed(), self.ino.0, self.generation);
         let mut csum = csum::crc32c(seed, covered);
         csum = csum::crc32c(csum, &tail.dt_reserved.get().to_le_bytes());
         csum = csum::crc32c(csum, &[0, 0, 0, 0]);

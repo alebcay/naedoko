@@ -21,3 +21,12 @@ pub(crate) fn crc32c(seed: u32, data: &[u8]) -> u32 {
     digest.update(data);
     digest.finalize() ^ u32::MAX
 }
+
+/// Returns the per-inode seed the node, dirent and xattr checksums
+/// continue from: the kernel's `ext4_inode_csum_seed`, the checksum
+/// seed folded with the inode number and the inode's generation as
+/// little-endian u32s (kernel fs/ext4/inode.c).
+pub(crate) fn inode_checksum_seed(seed: u32, ino: u32, generation: u32) -> u32 {
+    let csum = crc32c(seed, &ino.to_le_bytes());
+    crc32c(csum, &generation.to_le_bytes())
+}
