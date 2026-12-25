@@ -1,4 +1,4 @@
-//! Sparse file handling: hole extents, unwritten reporting and i_blocks accounting.
+//! Sparse file handling: implicit holes, i_size, i_blocks and extent count.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -128,7 +128,7 @@ fn sparse_scenario_round_trips() {
     let inode = fs.read_inode(ino).unwrap();
     assert_eq!(inode.size, 4194304);
 
-    // i_blocks covers only the run blocks plus metadata, not the hole.
+    // i_blocks covers only the run blocks, not the hole.
     let block_size = u64::from(params.block_size);
     let run_blocks = (12288u64.div_ceil(block_size)) + (4096u64.div_ceil(block_size));
     let expected_blocks_512 = run_blocks * (block_size / 512);
@@ -142,9 +142,32 @@ fn sparse_scenario_round_trips() {
     assert_eq!(content.len() as u64, 4194304);
     assert_eq!(content, expected);
 
-    // block_at reports hole blocks as unwritten.
+    // Extent count matches the runs: 2 extents.
+    assert_eq!(
+        u16::from_le_bytes(inode.block[2..4].try_into().unwrap()),
+        2,
+        "extent count must match runs"
+    );
+    assert_eq!(
+        u16::from_le_bytes(inode.block[6..8].try_into().unwrap()),
+        0,
+        "sparse file fits in root depth 0"
+    );
+
+    // First and last runs start at nonzero distinct physical blocks.
     let map = ExtentMap::from_inode(&fs, ino, &inode).unwrap();
-    // Blocks 0,1,2 are data; 3..1022 are holes; 1023 is data.
+    let first = map.block_at(0).unwrap().expect("first run should map");
+    assert!(!first.1, "first run should be written");
+    assert!(first.0.0 != 0, "first run physical must be nonzero");
+    let last = map.block_at(1023).unwrap().expect("last run should map");
+    assert!(!last.1, "last run should be written");
+    assert!(last.0.0 != 0, "last run physical must be nonzero");
+    assert_ne!(
+        first.0, last.0,
+        "first and last runs must be distinct physical blocks"
+    );
+
+    // Holes are implicit gaps: block_at returns None.
     for logical in 0..3u64 {
         let entry = map.block_at(logical).unwrap();
         assert!(entry.is_some(), "logical {logical} should map");
@@ -153,12 +176,8 @@ fn sparse_scenario_round_trips() {
     for logical in 3..1023u64 {
         let entry = map.block_at(logical).unwrap();
         assert!(
-            entry.is_some(),
-            "hole logical {logical} should be unwritten, not implicit"
-        );
-        assert!(
-            entry.unwrap().1,
-            "hole logical {logical} should be unwritten"
+            entry.is_none(),
+            "hole logical {logical} should be implicit gap"
         );
     }
     let entry = map.block_at(1023).unwrap();
@@ -206,16 +225,15 @@ fn leading_and_trailing_holes() {
     assert!(content[2 * block_size as usize..].iter().all(|&b| b == 0));
 
     let map = ExtentMap::from_inode(&fs, ino, &inode).unwrap();
-    let hole_leading = map.block_at(0).unwrap();
-    assert!(hole_leading.is_some());
-    assert!(hole_leading.unwrap().1, "leading hole should be unwritten");
+    assert!(
+        map.block_at(0).unwrap().is_none(),
+        "leading hole should be implicit"
+    );
     let data_block = map.block_at(1).unwrap();
     assert!(data_block.is_some());
     assert!(!data_block.unwrap().1);
-    let hole_trailing = map.block_at(2).unwrap();
-    assert!(hole_trailing.is_some());
     assert!(
-        hole_trailing.unwrap().1,
-        "trailing hole should be unwritten"
+        map.block_at(2).unwrap().is_none(),
+        "trailing hole should be implicit"
     );
 }

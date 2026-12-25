@@ -593,34 +593,6 @@ impl<'a> Writer<'a> {
             }
         }
 
-        // Build the full extent list with holes as unwritten extents.
-        let total_blocks = if file.content.size == 0 {
-            0
-        } else {
-            file.content.size.div_ceil(block_size)
-        };
-        let total_blocks_u32 = u32::try_from(total_blocks).map_err(|_| Ext4Error::BadGeometry)?;
-        let mut all_extents: Vec<(u32, u32, crate::Block, bool)> = Vec::new();
-        let mut next_logical: u32 = 0;
-        for (log_start, log_len, phys, _) in &allocated_extents {
-            if *log_start > next_logical {
-                let hole_len = log_start
-                    .checked_sub(next_logical)
-                    .ok_or(Ext4Error::BadGeometry)?;
-                all_extents.push((next_logical, hole_len, crate::Block(0), false));
-            }
-            all_extents.push((*log_start, *log_len, *phys, true));
-            next_logical = log_start
-                .checked_add(*log_len)
-                .ok_or(Ext4Error::BadGeometry)?;
-        }
-        if total_blocks_u32 > next_logical {
-            let hole_len = total_blocks_u32
-                .checked_sub(next_logical)
-                .ok_or(Ext4Error::BadGeometry)?;
-            all_extents.push((next_logical, hole_len, crate::Block(0), false));
-        }
-
         // Allocate inode early for checksum identity.
         let ino = self.alloc.alloc_inode()?;
         let checksum = if self.params.metadata_csum {
@@ -633,7 +605,7 @@ impl<'a> Writer<'a> {
             None
         };
         let tree = extent::build_extent_tree(
-            &all_extents,
+            &allocated_extents,
             self.geometry.block_size,
             checksum,
             &mut self.alloc,
