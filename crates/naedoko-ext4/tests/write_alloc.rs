@@ -110,7 +110,17 @@ fn metadata_blocks_marked_and_counted() {
 
         let has_sb = g == 0 || is_backup_group(u64::from(g));
         let sb_gdt = if has_sb { 1 + gdt_blocks } else { 0 };
-        let expected_used_blocks = sb_gdt + 2 + inode_table_blocks;
+        let journal = if params.has_journal {
+            let raw = params.blocks / 32;
+            let clamped = raw.clamp(1024, 102400);
+            let size = clamped * u64::from(params.block_size);
+            let size = size.clamp(4 * 1024 * 1024, 128 * 1024 * 1024);
+            (size / u64::from(params.block_size)) as u32
+        } else {
+            0
+        };
+        let extra_blocks = if g == 0 { journal + 2 } else { 0 };
+        let expected_used_blocks = sb_gdt + 2 + inode_table_blocks + extra_blocks;
         assert_eq!(
             used_blocks, expected_used_blocks,
             "group {g} block bitmap popcount should equal metadata blocks"
@@ -287,7 +297,17 @@ fn metadata_blocks_marked_and_counted_multi_group() {
         let used_blocks = popcount_bits(&bm_bytes, blocks_in_group);
         let has_sb = g == 0 || is_backup_group(u64::from(g));
         let sb_gdt = if has_sb { 1 + gdt_blocks } else { 0 };
-        let expected_used_blocks = sb_gdt + 2 + inode_table_blocks;
+        let journal = if params.has_journal {
+            let raw = params.blocks / 32;
+            let clamped = raw.clamp(1024, 102400);
+            let size = clamped * u64::from(params.block_size);
+            let size = size.clamp(4 * 1024 * 1024, 128 * 1024 * 1024);
+            (size / u64::from(params.block_size)) as u32
+        } else {
+            0
+        };
+        let extra_blocks = if g == 0 { journal + 2 } else { 0 };
+        let expected_used_blocks = sb_gdt + 2 + inode_table_blocks + extra_blocks;
         assert_eq!(
             used_blocks, expected_used_blocks,
             "group {g} block bitmap popcount should equal metadata blocks"
