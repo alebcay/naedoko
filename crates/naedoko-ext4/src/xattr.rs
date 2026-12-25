@@ -13,26 +13,26 @@ use zerocopy::byteorder::little_endian::{U16, U32};
 /// 4-byte `ext4_xattr_ibody_header` and the 32-byte
 /// `ext4_xattr_header`
 /// (<https://docs.kernel.org/filesystems/ext4/attributes.html>).
-const XATTR_MAGIC: u32 = 0xEA02_0000;
+pub(crate) const XATTR_MAGIC: u32 = 0xEA02_0000;
 
 /// The size of the fixed part of an `ext4_xattr_entry`: the four
 /// fields through `e_hash`, with the inline name at 0x10
 /// (<https://docs.kernel.org/filesystems/ext4/attributes.html>).
-const ENTRY_SIZE: usize = 16;
+pub(crate) const ENTRY_SIZE: usize = 16;
 
 /// The size of an external block's `ext4_xattr_header`: five 32-bit
 /// fields and three reserved ones
 /// (<https://docs.kernel.org/filesystems/ext4/attributes.html>).
-const BLOCK_HEADER_SIZE: usize = 32;
+pub(crate) const BLOCK_HEADER_SIZE: usize = 32;
 
 /// The offset of `h_checksum` within an external block's header
 /// (<https://docs.kernel.org/filesystems/ext4/attributes.html>).
-const H_CHECKSUM_OFFSET: usize = 0x10;
+pub(crate) const H_CHECKSUM_OFFSET: usize = 0x10;
 
 /// The room an ibody area needs before anything can live in it: the
 /// 4-byte ibody header plus the 4-byte end-of-entries marker, the
 /// kernel's `EXT4_INODE_HAS_XATTR_SPACE` pad (kernel fs/ext4/xattr.h).
-const MIN_IBODY_SIZE: usize = 8;
+pub(crate) const MIN_IBODY_SIZE: usize = 8;
 
 /// The `h_blocks` an external block must carry: one block is all the
 /// format allows — "it is not possible for this block to contain a
@@ -53,7 +53,7 @@ const BLOCK_COUNT: u32 = 1;
 /// kernel's own list skips such entries, because its handler map
 /// holds none (kernel fs/ext4/xattr.c, `ext4_xattr_handler`); this
 /// reader refuses instead of silently dropping data.
-fn name_prefix(index: u8) -> Option<&'static [u8]> {
+pub(crate) fn name_prefix(index: u8) -> Option<&'static [u8]> {
     Some(match index {
         0 => b"",
         1 => b"user.",
