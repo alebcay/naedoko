@@ -147,7 +147,7 @@ fn oracle_mtools_and_fsck() {
             .map(|l| l.trim().to_string())
             .filter(|l| !l.is_empty())
             .collect();
-        for (upper_path, _) in &expected_data {
+        for upper_path in expected_data.keys() {
             let want = format!("::/{upper_path}");
             assert!(
                 lines.iter().any(|l| l == &want),
