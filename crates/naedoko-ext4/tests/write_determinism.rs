@@ -24,6 +24,9 @@ const SCENARIOS: [&str; 12] = [
     "no-metacsum",
 ];
 
+// The smoke scenario's writer-built image digest, first pinned when
+// phase 3b closed; re-pin it only when the writer's bytes change for a
+// recorded reason.
 const SMOKE_WRITER_SHA256: &str =
     "8ad90107b539e3207201be7f0ce40acb74264a0fa8b28ff37bb9eaae00ddb207";
 
