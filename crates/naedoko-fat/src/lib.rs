@@ -1,5 +1,6 @@
 //! The FAT32 writer.
 
+/// 8.3 name folding and validation.
 pub mod names;
 
 use std::collections::BTreeMap;
@@ -54,6 +55,7 @@ pub enum FatError {
 
 /// The FAT32 image builder.
 #[derive(Debug)]
+// TODO(task 7): remove allow(dead_code) once write_into consumes the image model.
 #[allow(dead_code)]
 pub struct Fat32Image {
     size_bytes: u64,
@@ -67,6 +69,7 @@ pub struct Fat32Image {
 }
 
 #[derive(Debug)]
+// TODO(task 7): remove allow(dead_code) once the directory tree is emitted.
 #[allow(dead_code)]
 struct Dir {
     name: String,
@@ -75,6 +78,7 @@ struct Dir {
 }
 
 #[derive(Debug)]
+// TODO(task 7): remove allow(dead_code) once file emission uses this type.
 #[allow(dead_code)]
 struct File {
     name: String,
@@ -85,6 +89,13 @@ const SECTORS_PER_CLUSTER: u32 = 8;
 const RESERVED_SECTORS: u32 = 32;
 const FAT32_MAX_FILE_SIZE: u64 = 0xFFFFFFF0;
 const MIN_SIZE_BYTES: u64 = 512 * 1024;
+
+fn check_file_size(len: u64) -> Result<(), FatError> {
+    if len > FAT32_MAX_FILE_SIZE {
+        return Err(FatError::FileTooLarge { size: len });
+    }
+    Ok(())
+}
 
 impl Fat32Image {
     /// Creates a new FAT32 image.
@@ -154,11 +165,7 @@ impl Fat32Image {
     /// Validated eagerly: path shape, 8.3-ability, case-insensitive
     /// uniqueness, the u32 size-field limit.
     pub fn add_file(&mut self, path: &str, data: &[u8]) -> Result<&mut Self, FatError> {
-        if (data.len() as u64) > FAT32_MAX_FILE_SIZE {
-            return Err(FatError::FileTooLarge {
-                size: data.len() as u64,
-            });
-        }
+        check_file_size(data.len() as u64)?;
         if path.is_empty() {
             return Err(FatError::BadPath {
                 path: path.to_owned(),
@@ -183,7 +190,6 @@ impl Fat32Image {
             }
         }
 
-        // Walk the directory tree.
         let mut dir = &mut self.root;
         for (i, part) in parts.iter().enumerate() {
             let name = crate::names::to83(part)?;
@@ -201,27 +207,11 @@ impl Fat32Image {
                 dir.files.insert(name, file);
                 return Ok(self);
             }
-            // Intermediate directory: create if missing.
-            if !dir.children.contains_key(&name) {
-                let new_dir = Dir {
-                    name: name.clone(),
-                    files: BTreeMap::new(),
-                    children: BTreeMap::new(),
-                };
-                dir.children.insert(name.clone(), new_dir);
-            }
-            // Move into child.
-            // Use a raw pointer dance to satisfy the borrow checker without cloning.
-            let next = dir
-                .children
-                .get_mut(&name)
-                .ok_or_else(|| FatError::BadPath {
-                    path: path.to_owned(),
-                })? as *mut Dir;
-            // SAFETY: exclusive &mut to self; we convert &mut to *mut to extend lifetime.
-            unsafe {
-                dir = &mut *next;
-            }
+            dir = dir.children.entry(name.clone()).or_insert_with(|| Dir {
+                name: name.clone(),
+                files: BTreeMap::new(),
+                children: BTreeMap::new(),
+            });
         }
         Err(FatError::BadPath {
             path: path.to_owned(),
@@ -253,15 +243,10 @@ mod tests {
 
     #[test]
     fn rejects_file_beyond_size_field() {
-        let mut img = Fat32Image::new(512 * 1024, 0).unwrap();
-        // Use unsafe to create a slice with huge len without allocation.
-        let fake_len = 0xFFFFFFF1usize;
-        let fake_data = unsafe {
-            std::slice::from_raw_parts(std::ptr::NonNull::<u8>::dangling().as_ptr(), fake_len)
-        };
-        let err = img.add_file("EFI/BOOT/BIG.BIN", fake_data).unwrap_err();
+        check_file_size(FAT32_MAX_FILE_SIZE).unwrap();
+        let err = check_file_size(FAT32_MAX_FILE_SIZE + 1).unwrap_err();
         assert!(
-            matches!(err, FatError::FileTooLarge { size } if size == 0xFFFFFFF1),
+            matches!(err, FatError::FileTooLarge { size } if size == FAT32_MAX_FILE_SIZE + 1),
             "got {err:?}"
         );
     }
