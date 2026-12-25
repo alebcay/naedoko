@@ -73,16 +73,6 @@ fn file_type_for_mode(mode: u16) -> u8 {
     }
 }
 
-/// Reads the i_mode at 0x00 from a buffered inode record.
-fn mode_from_record(record: &[u8]) -> Result<u16, Ext4Error> {
-    let bytes: [u8; 2] = record
-        .get(0x00..0x02)
-        .ok_or(Ext4Error::BadGeometry)?
-        .try_into()
-        .map_err(|_| Ext4Error::BadGeometry)?;
-    Ok(u16::from_le_bytes(bytes))
-}
-
 /// Collects the children into entries with their file types and base
 /// lengths, in the bytewise name order of `children`.
 fn child_entries<'a>(
@@ -91,7 +81,7 @@ fn child_entries<'a>(
 ) -> Result<Vec<Entry<'a>>, Ext4Error> {
     let mut out = Vec::with_capacity(children.len());
     for (name, ino) in children {
-        let mode = mode_from_record(inodes.get(*ino).ok_or(Ext4Error::BadGeometry)?)?;
+        let mode = inodes.get(*ino).ok_or(Ext4Error::BadGeometry)?.mode();
         out.push(Entry {
             name,
             ino: ino.0,
