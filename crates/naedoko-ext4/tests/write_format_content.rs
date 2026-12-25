@@ -135,27 +135,17 @@ fn journal_superblock_bytes() {
         assert_eq!(be_u32(&jsb, 0x2C), 0, "ro_compat");
         assert_eq!(&jsb[0x30..0x40], &params.uuid, "uuid");
         assert_eq!(be_u32(&jsb, 0x40), 1, "s_nr_users");
-        // Checksum at 0xFC
+        // The checksum at 0xFC is always written: crc32c(!0, bytes 0..0x3FC
+        // with the field zeroed, big-endian), regardless of the 0x28
+        // incompat bit.
         let stored = be_u32(&jsb, 0xFC);
         let mut copy = jsb.clone();
         copy[0xFC..0x100].copy_from_slice(&[0, 0, 0, 0]);
-        // Brief pins checksum as crc32c(!0, bytes 0..0x3FC with field zeroed)
-        // The jbd2 superblock is 1024 bytes but checksum covers 0..0x3FC (1020)
-        // with the field zeroed; we replicate that.
         let calc = crc32c(u32::MAX, &copy[..0x3FC]);
         assert_eq!(
             stored, calc,
             "checksum for metadata_csum={metadata_csum}: stored {stored:08x} calc {calc:08x}"
         );
-        // Also verify that bytes beyond 0xFC up to 0x100 are as expected (checksum field)
-        // and that other bytes are zero except pinned fields
-        if !metadata_csum {
-            // Without checksum, the checksum field should still be crc32c(!0, ...)
-            // The brief says s_checksum still equals crc32c(!0, ...) even when
-            // metadata_csum is off? No, it says feature incompat 0 when
-            // metadata_csum off else 0x10. But checksum calculation likely still
-            // uses !0 seed. We'll just check stored matches calc regardless.
-        }
     }
 
     // Pin against the committed mke2fs fixture: its journal superblock
@@ -222,11 +212,47 @@ fn root_and_lost_found_records() {
     assert_eq!(lf.ctime, 0);
     assert_eq!(lf.mtime, 0);
     assert_eq!(lf.crtime, 0);
-    // Extent map for lost+found should cover one block
-    let map = ExtentMap::from_inode(&fs, Inode(11), &lf).unwrap();
-    let (blk, _) = map.block_at(0).unwrap().unwrap();
-    assert!(blk.0 >= params.blocks || blk.0 > 0); // just check it exists
-    assert!(map.block_at(1).unwrap().is_none());
+    // Extent maps for root and lost+found should each cover one block,
+    // be distinct, lie outside the journal run, and fall inside the
+    // filesystem's data range.
+    let lf_map = ExtentMap::from_inode(&fs, Inode(11), &lf).unwrap();
+    let (lf_blk, _) = lf_map.block_at(0).unwrap().unwrap();
+    assert!(lf_map.block_at(1).unwrap().is_none());
+    let root_map = ExtentMap::from_inode(&fs, Inode(2), &root).unwrap();
+    let (root_blk, _) = root_map.block_at(0).unwrap().unwrap();
+    assert!(root_map.block_at(1).unwrap().is_none());
+    assert_ne!(
+        root_blk, lf_blk,
+        "root and lost+found blocks must be distinct"
+    );
+    let first = u64::from(fs.superblock().first_data_block());
+    let total_blocks = fs.superblock().blocks_count();
+    assert!(
+        root_blk.0 >= first && root_blk.0 < total_blocks,
+        "root block {} outside data range [{}, {})",
+        root_blk.0,
+        first,
+        total_blocks
+    );
+    assert!(
+        lf_blk.0 >= first && lf_blk.0 < total_blocks,
+        "lost+found block {} outside data range [{}, {})",
+        lf_blk.0,
+        first,
+        total_blocks
+    );
+    let journal_inode = fs.read_inode(Inode(8)).unwrap();
+    let journal_map = ExtentMap::from_inode(&fs, Inode(8), &journal_inode).unwrap();
+    let journal_blocks = journal_inode.size / u64::from(params.block_size);
+    for logical in 0..journal_blocks {
+        if let Some((jblk, _)) = journal_map.block_at(logical).unwrap() {
+            assert_ne!(jblk, root_blk, "root block must lie outside journal run");
+            assert_ne!(
+                jblk, lf_blk,
+                "lost+found block must lie outside journal run"
+            );
+        }
+    }
 }
 
 #[test]
