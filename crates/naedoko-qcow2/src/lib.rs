@@ -3,6 +3,9 @@
 /// The qcow2 writer.
 pub mod write;
 
+/// The qcow2 reader.
+pub mod read;
+
 use thiserror::Error;
 
 /// Magic bytes at the start of every qcow2 file.
