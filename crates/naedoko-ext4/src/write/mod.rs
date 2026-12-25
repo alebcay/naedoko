@@ -11,7 +11,7 @@ use crate::XattrList;
 use zerocopy::IntoBytes;
 
 pub(crate) mod alloc;
-pub mod inode;
+pub(crate) mod inode;
 pub(crate) mod layout;
 
 /// The parameters that describe the filesystem `format` creates.
@@ -261,7 +261,8 @@ impl<'a> Writer<'a> {
     /// `inode_checksum`. The record stays buffered until `finish` writes
     /// the inode tables. Allocation uses `alloc_inode` and the free
     /// counts stay consistent.
-    pub fn write_inode(
+    #[allow(dead_code)]
+    pub(crate) fn write_inode(
         &mut self,
         spec: crate::write::inode::NewInode,
     ) -> Result<crate::Inode, Ext4Error> {
