@@ -11,6 +11,7 @@ use crate::XattrList;
 use zerocopy::IntoBytes;
 
 pub(crate) mod alloc;
+pub(crate) mod dir;
 pub(crate) mod extent;
 pub(crate) mod inode;
 pub(crate) mod journal;
@@ -142,9 +143,10 @@ pub struct Writer<'a> {
     alloc: alloc::Alloc,
     params: FormatParams,
     inodes: inode::InodeTable,
-    #[allow(dead_code)]
     dirs:
         std::collections::BTreeMap<crate::Inode, std::collections::BTreeMap<Vec<u8>, crate::Inode>>,
+    parent_of: std::collections::BTreeMap<crate::Inode, crate::Inode>,
+    dir_blocks: std::collections::BTreeMap<crate::Inode, Vec<crate::Block>>,
     paths: std::collections::BTreeSet<String>,
     path_to_inode: std::collections::BTreeMap<String, crate::Inode>,
 }
@@ -324,15 +326,17 @@ impl<'a> Writer<'a> {
         }
 
         // Root inode 2: mode 040000 | perm bits, one data block.
+        let r_start: crate::Block;
         {
-            let (r_start, r_len) = alloc.alloc_extent(1)?;
+            let (start, len) = alloc.alloc_extent(1)?;
+            r_start = start;
             let checksum = if params.metadata_csum {
                 Some((crate::csum::crc32c(u32::MAX, &params.uuid), 2u32, 0u32))
             } else {
                 None
             };
             let tree = extent::build_extent_tree(
-                &[(0, r_len, r_start, true)],
+                &[(0, len, start, true)],
                 geometry.block_size,
                 checksum,
                 &mut alloc,
@@ -368,15 +372,17 @@ impl<'a> Writer<'a> {
         }
 
         // lost+found inode 11: mode 040700, root:root, one block.
+        let lf_start: crate::Block;
         {
-            let (lf_start, lf_len) = alloc.alloc_extent(1)?;
+            let (start, len) = alloc.alloc_extent(1)?;
+            lf_start = start;
             let checksum = if params.metadata_csum {
                 Some((crate::csum::crc32c(u32::MAX, &params.uuid), 11u32, 0u32))
             } else {
                 None
             };
             let tree = extent::build_extent_tree(
-                &[(0, lf_len, lf_start, true)],
+                &[(0, len, start, true)],
                 geometry.block_size,
                 checksum,
                 &mut alloc,
@@ -418,6 +424,14 @@ impl<'a> Writer<'a> {
             dirs.insert(crate::Inode(11), std::collections::BTreeMap::new());
         }
 
+        let mut parent_of = std::collections::BTreeMap::new();
+        parent_of.insert(crate::Inode(2), crate::Inode(2));
+        parent_of.insert(crate::Inode(11), crate::Inode(2));
+
+        let mut dir_blocks = std::collections::BTreeMap::new();
+        dir_blocks.insert(crate::Inode(2), vec![r_start]);
+        dir_blocks.insert(crate::Inode(11), vec![lf_start]);
+
         let mut paths = std::collections::BTreeSet::new();
         let mut path_to_inode = std::collections::BTreeMap::new();
         paths.insert("/".to_string());
@@ -432,6 +446,8 @@ impl<'a> Writer<'a> {
             params: params.clone(),
             inodes,
             dirs,
+            parent_of,
+            dir_blocks,
             paths,
             path_to_inode,
         })
@@ -652,18 +668,250 @@ impl<'a> Writer<'a> {
         Ok(ino)
     }
 
+    /// Creates a directory at `path` with `dir` metadata.
+    ///
+    /// The path is validated like a file path and the parent must be a
+    /// directory. The directory starts empty with link count 2 and one
+    /// data block; the parent's link count grows by one for the child's
+    /// `..` entry.
+    pub fn mkdir(&mut self, path: &str, dir: DirSpec) -> Result<crate::Inode, Ext4Error> {
+        validate_path(path)?;
+        if self.paths.contains(path) {
+            return Err(Ext4Error::BadPath);
+        }
+        let parent = parent_path(path)?;
+        let parent_ino = self
+            .path_to_inode
+            .get(&parent)
+            .copied()
+            .ok_or(Ext4Error::BadPath)?;
+        if !self.dirs.contains_key(&parent_ino) {
+            return Err(Ext4Error::BadPath);
+        }
+
+        // Allocate inode first for deterministic checksum identity.
+        let ino = self.alloc.alloc_inode()?;
+
+        // Allocate one data block for the new directory.
+        let (blk_start, blk_len) = self.alloc.alloc_extent(1)?;
+        if blk_len != 1 {
+            return Err(Ext4Error::BadGeometry);
+        }
+
+        let checksum = if self.params.metadata_csum {
+            Some((
+                crate::csum::crc32c(u32::MAX, &self.params.uuid),
+                ino.0,
+                0u32,
+            ))
+        } else {
+            None
+        };
+        let tree = extent::build_extent_tree(
+            &[(0, blk_len, blk_start, true)],
+            self.geometry.block_size,
+            checksum,
+            &mut self.alloc,
+        )?;
+        for (blk, data) in &tree.nodes {
+            let off = blk
+                .0
+                .checked_mul(u64::from(self.geometry.block_size))
+                .ok_or(Ext4Error::BadGeometry)?;
+            self.device.write_at(off, data)?;
+        }
+        let i_block = tree.i_block;
+        let checksum_seed = if self.params.metadata_csum {
+            crate::csum::crc32c(u32::MAX, &self.params.uuid)
+        } else {
+            0
+        };
+        let mode = 0x4000u16 | ((dir.mode & 0o777) as u16);
+        let spec = inode::NewInode {
+            mode,
+            uid: dir.uid,
+            gid: dir.gid,
+            links: 2,
+            flags: 0x80000,
+            i_block,
+            size: u64::from(self.geometry.block_size),
+            blocks_512: u64::from(self.geometry.block_size) / 512,
+            xattrs: dir.xattrs.clone(),
+        };
+        let record = inode::build_record(&spec, ino, &self.geometry, &self.params, checksum_seed)?;
+        self.inodes.insert(ino, record);
+
+        // Register in directory structures.
+        let name = file_name(path)?;
+        let parent_map = self.dirs.get_mut(&parent_ino).ok_or(Ext4Error::BadPath)?;
+        parent_map.insert(name.clone(), ino);
+        self.dirs.insert(ino, std::collections::BTreeMap::new());
+        self.parent_of.insert(ino, parent_ino);
+        self.dir_blocks.insert(ino, vec![blk_start]);
+        self.paths.insert(path.to_string());
+        self.path_to_inode.insert(path.to_string(), ino);
+
+        // Increment parent link count.
+        self.increment_links(parent_ino)?;
+
+        Ok(ino)
+    }
+
+    /// Increments the link count of `ino` in the buffered inode table.
+    fn increment_links(&mut self, ino: crate::Inode) -> Result<(), Ext4Error> {
+        let record = self.inodes.get(ino).ok_or(Ext4Error::BadGeometry)?.clone();
+        let links_bytes: [u8; 2] = record
+            .get(0x1A..0x1C)
+            .ok_or(Ext4Error::BadGeometry)?
+            .try_into()
+            .map_err(|_| Ext4Error::BadGeometry)?;
+        let links = u16::from_le_bytes(links_bytes);
+        if links == u16::MAX {
+            return Err(Ext4Error::TooManyLinks);
+        }
+        let new_links = links.checked_add(1).ok_or(Ext4Error::TooManyLinks)?;
+        let mut new_record = record.clone();
+        new_record[0x1A..0x1C].copy_from_slice(&new_links.to_le_bytes());
+
+        // Recompute checksum.
+        let checksum_seed = if self.params.metadata_csum {
+            crate::csum::crc32c(u32::MAX, &self.params.uuid)
+        } else {
+            0
+        };
+        if self.params.metadata_csum {
+            let inode_size = usize::from(self.geometry.inode_size);
+            let has_hi = inode_has_hi(32, inode_size);
+            // Zero checksum fields before calculation.
+            new_record[0x7C..0x7E].copy_from_slice(&[0, 0]);
+            if has_hi {
+                new_record[0x82..0x84].copy_from_slice(&[0, 0]);
+            }
+            let generation_bytes: [u8; 4] = new_record
+                .get(0x64..0x68)
+                .ok_or(Ext4Error::BadGeometry)?
+                .try_into()
+                .map_err(|_| Ext4Error::BadGeometry)?;
+            let generation = u32::from_le_bytes(generation_bytes);
+            let csum =
+                crate::inode::inode_checksum(checksum_seed, ino.0, generation, &new_record, has_hi);
+            new_record[0x7C..0x7E].copy_from_slice(&(csum as u16).to_le_bytes());
+            if has_hi {
+                new_record[0x82..0x84].copy_from_slice(&((csum >> 16) as u16).to_le_bytes());
+            }
+        }
+        self.inodes.insert(ino, new_record);
+        Ok(())
+    }
+
     /// Finishes the filesystem, flushing the buffered structures.
     pub fn finish(self) -> Result<(), Ext4Error> {
         let Self {
             device,
             geometry,
-            alloc,
+            mut alloc,
             params,
-            inodes,
-            dirs: _,
+            mut inodes,
+            dirs,
+            parent_of,
+            mut dir_blocks,
             paths: _,
             path_to_inode: _,
         } = self;
+
+        // Materialize every buffered directory: lay out its blocks,
+        // allocate any extra blocks, build its extent tree and patch
+        // its inode record. The `dirs` map is already sorted by inode
+        // number, which is deterministic.
+        let checksum_seed = if params.metadata_csum {
+            crate::csum::crc32c(u32::MAX, &params.uuid)
+        } else {
+            0
+        };
+        // Collect sorted directory inodes to avoid borrowing issues.
+        let dir_inos: Vec<crate::Inode> = dirs.keys().copied().collect();
+        for dir_ino in dir_inos {
+            let children = dirs.get(&dir_ino).cloned().unwrap_or_default();
+            let parent_ino = parent_of.get(&dir_ino).copied().unwrap_or(dir_ino);
+            let blocks_data = dir::build_blocks(
+                dir_ino,
+                parent_ino,
+                &children,
+                &inodes,
+                geometry.block_size,
+                params.metadata_csum,
+                checksum_seed,
+            )?;
+            let needed = blocks_data.len() as u64;
+            let mut blocks = dir_blocks.get(&dir_ino).cloned().unwrap_or_default();
+            if needed > blocks.len() as u64 {
+                let extra = needed
+                    .checked_sub(blocks.len() as u64)
+                    .ok_or(Ext4Error::BadGeometry)?;
+                for _ in 0..extra {
+                    let (blk, len) = alloc.alloc_extent(1)?;
+                    if len != 1 {
+                        return Err(Ext4Error::BadGeometry);
+                    }
+                    blocks.push(blk);
+                }
+                dir_blocks.insert(dir_ino, blocks.clone());
+            }
+            // Build extent list for this directory.
+            let mut extents: Vec<(u32, u32, crate::Block, bool)> = Vec::new();
+            for (idx, _) in blocks_data.iter().enumerate() {
+                let logical = u32::try_from(idx).map_err(|_| Ext4Error::BadGeometry)?;
+                let phys = blocks.get(idx).copied().ok_or(Ext4Error::BadGeometry)?;
+                extents.push((logical, 1, phys, true));
+            }
+            let checksum = if params.metadata_csum {
+                Some((checksum_seed, dir_ino.0, 0u32))
+            } else {
+                None
+            };
+            let tree =
+                extent::build_extent_tree(&extents, geometry.block_size, checksum, &mut alloc)?;
+            for (blk, data) in &tree.nodes {
+                let off = blk
+                    .0
+                    .checked_mul(u64::from(geometry.block_size))
+                    .ok_or(Ext4Error::BadGeometry)?;
+                device.write_at(off, data)?;
+            }
+            let i_block = tree.i_block;
+            let size = needed
+                .checked_mul(u64::from(geometry.block_size))
+                .ok_or(Ext4Error::BadGeometry)?;
+            let blocks_512 = needed
+                .checked_mul(u64::from(geometry.block_size) / 512)
+                .ok_or(Ext4Error::BadGeometry)?;
+
+            // Patch inode record with new size, blocks and i_block.
+            patch_dir_inode(
+                &mut inodes,
+                dir_ino,
+                &geometry,
+                &params,
+                checksum_seed,
+                i_block,
+                size,
+                blocks_512,
+            )?;
+
+            // Write directory data blocks.
+            for (idx, block_data) in blocks_data.iter().enumerate() {
+                let phys = blocks.get(idx).copied().ok_or(Ext4Error::BadGeometry)?;
+                let off = phys
+                    .0
+                    .checked_mul(u64::from(geometry.block_size))
+                    .ok_or(Ext4Error::BadGeometry)?;
+                device.write_at(off, block_data)?;
+            }
+
+            // Ensure parent_of entry exists for next iterations (already).
+            let _ = parent_of.get(&dir_ino);
+        }
+
         // Write inode tables from buffered records.
         Self::flush_inode_tables(device, &geometry, &inodes)?;
 
@@ -681,7 +929,7 @@ impl<'a> Writer<'a> {
         }
 
         // Build GDT with free counts and bitmap checksums.
-        let gdt_bytes = build_gdt_with_alloc(&params, &geometry, &alloc)?;
+        let gdt_bytes = build_gdt_with_alloc(&params, &geometry, &alloc, &dirs)?;
 
         // Primary GDT.
         let gdt_block = 1024u64 / u64::from(geometry.block_size) + 1;
@@ -1161,6 +1409,10 @@ fn build_gdt_with_alloc(
     params: &FormatParams,
     geometry: &layout::Geometry,
     alloc: &alloc::Alloc,
+    dirs: &std::collections::BTreeMap<
+        crate::Inode,
+        std::collections::BTreeMap<Vec<u8>, crate::Inode>,
+    >,
 ) -> Result<Vec<u8>, Ext4Error> {
     let desc_size = usize::from(geometry.desc_size);
     let mut out = vec![0u8; geometry.groups as usize * desc_size];
@@ -1199,8 +1451,15 @@ fn build_gdt_with_alloc(
             .checked_sub(used_inodes)
             .ok_or(Ext4Error::BadGeometry)?;
 
-        // used_dirs: root (2) and lost+found (11) are directories in group 0.
-        let used_dirs: u32 = if g == 0 { 2 } else { 0 };
+        // used_dirs: count of directory inodes in this group.
+        let mut used_dirs: u32 = 0;
+        for dir_ino in dirs.keys() {
+            let idx = dir_ino.0.checked_sub(1).ok_or(Ext4Error::BadGeometry)?;
+            let grp = idx / geometry.inodes_per_group;
+            if grp == g {
+                used_dirs = used_dirs.checked_add(1).ok_or(Ext4Error::BadGeometry)?;
+            }
+        }
 
         // Bitmap checksums.
         let block_csum = if params.metadata_csum {
@@ -1271,6 +1530,57 @@ fn build_gdt_with_alloc(
     }
 
     Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn patch_dir_inode(
+    inodes: &mut inode::InodeTable,
+    ino: crate::Inode,
+    geometry: &layout::Geometry,
+    params: &FormatParams,
+    checksum_seed: u32,
+    new_i_block: [u8; 60],
+    new_size: u64,
+    new_blocks_512: u64,
+) -> Result<(), Ext4Error> {
+    let old = inodes.get(ino).ok_or(Ext4Error::BadGeometry)?.clone();
+    let mut new_record = old.clone();
+    new_record[0x04..0x08].copy_from_slice(&((new_size & 0xFFFF_FFFF) as u32).to_le_bytes());
+    new_record[0x6C..0x70].copy_from_slice(&((new_size >> 32) as u32).to_le_bytes());
+    new_record[0x1C..0x20].copy_from_slice(&((new_blocks_512 & 0xFFFF_FFFF) as u32).to_le_bytes());
+    new_record[0x74..0x76]
+        .copy_from_slice(&(((new_blocks_512 >> 32) & 0xFFFF) as u16).to_le_bytes());
+    new_record[0x28..0x64].copy_from_slice(&new_i_block);
+    let inode_size = usize::from(geometry.inode_size);
+    let has_hi = inode_has_hi(32, inode_size);
+    if params.metadata_csum {
+        new_record[0x7C..0x7E].copy_from_slice(&[0, 0]);
+        if has_hi {
+            new_record[0x82..0x84].copy_from_slice(&[0, 0]);
+        }
+        let generation_bytes: [u8; 4] = new_record
+            .get(0x64..0x68)
+            .ok_or(Ext4Error::BadGeometry)?
+            .try_into()
+            .map_err(|_| Ext4Error::BadGeometry)?;
+        let generation = u32::from_le_bytes(generation_bytes);
+        let csum =
+            crate::inode::inode_checksum(checksum_seed, ino.0, generation, &new_record, has_hi);
+        new_record[0x7C..0x7E].copy_from_slice(&(csum as u16).to_le_bytes());
+        if has_hi {
+            new_record[0x82..0x84].copy_from_slice(&((csum >> 16) as u16).to_le_bytes());
+        }
+    }
+    inodes.insert(ino, new_record);
+    Ok(())
+}
+
+fn inode_has_hi(extra_isize: u16, inode_size: usize) -> bool {
+    if inode_size < crate::inode::I_CHECKSUM_HI_OFFSET + 2 {
+        return false;
+    }
+    let base = crate::superblock::BASE_INODE_SIZE as usize;
+    base + usize::from(extra_isize) >= crate::inode::I_CHECKSUM_HI_OFFSET + 2
 }
 
 fn descriptor_checksum(seed: u32, group: u32, desc: &[u8]) -> u32 {
