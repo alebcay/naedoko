@@ -760,7 +760,7 @@ impl<'a> Writer<'a> {
     /// Creates a symlink at `path` with `spec` target.
     ///
     /// The path is validated like a file path and the parent must be a
-    /// directory. A target of at most 60 bytes sits raw in `i_block`
+    /// directory. A target of less than 60 bytes (`crate::FAST_SYMLINK_LIMIT`) sits raw in `i_block`
     /// with no extents and no data blocks; a longer target is file
     /// content through the extent path, one extent, `i_size` equal to
     /// the target length. The parent dirent's file type is 7.
@@ -785,9 +785,7 @@ impl<'a> Writer<'a> {
         if target_bytes.contains(&0) {
             return Err(Ext4Error::BadPath);
         }
-        // FAST_SYMLINK_LIMIT is 60: less than 60 bytes is fast.
-        const FAST_LIMIT: usize = 60;
-        if target_bytes.len() < FAST_LIMIT {
+        let ino = if target_bytes.len() < crate::FAST_SYMLINK_LIMIT as usize {
             let mut i_block = [0u8; 60];
             i_block[..target_bytes.len()].copy_from_slice(target_bytes);
             let size = target_bytes.len() as u64;
@@ -812,12 +810,7 @@ impl<'a> Writer<'a> {
             let record =
                 inode::build_record(&rec, ino, &self.geometry, &self.params, checksum_seed)?;
             self.inodes.insert(ino, record);
-            let name = file_name(path)?;
-            let parent_map = self.dirs.get_mut(&parent_ino).ok_or(Ext4Error::BadPath)?;
-            parent_map.insert(name.clone(), ino);
-            self.paths.insert(path.to_string());
-            self.path_to_inode.insert(path.to_string(), ino);
-            Ok(ino)
+            ino
         } else {
             let block_size = u64::from(self.geometry.block_size);
             let target_len = target_bytes.len() as u64;
@@ -829,6 +822,13 @@ impl<'a> Writer<'a> {
                 return Err(Ext4Error::BadGeometry);
             }
             let blocks_u32 = u32::try_from(blocks_needed).map_err(|_| Ext4Error::BadGeometry)?;
+            // Validate before allocating so no blocks are stranded on later failure.
+            if self.alloc.free_inodes() == 0 {
+                return Err(Ext4Error::NoSpace);
+            }
+            if blocks_needed > self.alloc.free_blocks() {
+                return Err(Ext4Error::NoSpace);
+            }
             // Allocate data blocks.
             let (phys_start, phys_len) = self.alloc.alloc_extent(blocks_needed)?;
             if phys_len as u64 != blocks_needed {
@@ -897,13 +897,14 @@ impl<'a> Writer<'a> {
             let record =
                 inode::build_record(&rec, ino, &self.geometry, &self.params, checksum_seed)?;
             self.inodes.insert(ino, record);
-            let name = file_name(path)?;
-            let parent_map = self.dirs.get_mut(&parent_ino).ok_or(Ext4Error::BadPath)?;
-            parent_map.insert(name.clone(), ino);
-            self.paths.insert(path.to_string());
-            self.path_to_inode.insert(path.to_string(), ino);
-            Ok(ino)
-        }
+            ino
+        };
+        let name = file_name(path)?;
+        let parent_map = self.dirs.get_mut(&parent_ino).ok_or(Ext4Error::BadPath)?;
+        parent_map.insert(name.clone(), ino);
+        self.paths.insert(path.to_string());
+        self.path_to_inode.insert(path.to_string(), ino);
+        Ok(ino)
     }
 
     /// Increments the link count of `ino` in the buffered inode table.
