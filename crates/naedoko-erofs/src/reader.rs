@@ -17,7 +17,8 @@
 //! features the reader does not decode fail with
 //! `UnsupportedCompressedLayout` (no silent mis-decode).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use crate::format::{
     BLOCK_SIZE, COMPACT_INODE_SIZE, COMPOSEFS_MAGIC, EXTENDED_INODE_SIZE, SUPERBLOCK_OFFSET,
@@ -1407,6 +1408,27 @@ fn walk_header(image: &[u8]) -> Result<SuperblockInfo, ErofsError> {
 
 /// The walk body over a validated header and a budget limit
 /// (`BuildTree` composefs.go:63-118 plus `walkDir`).
+/// One link of the shared ancestor chain: the parent directory's nid plus
+/// the rest of the chain. Immutable and reference-counted, so every pending
+/// walk task shares the prefix it was reached through.
+struct AncestorLink {
+    nid: u64,
+    parent: Option<Rc<AncestorLink>>,
+}
+
+/// Reports whether `nid` occurs in the ancestor chain. The chain is at most
+/// `MAX_WALK_DEPTH` links, so this stays bounded on hostile images.
+fn chain_contains(ancestors: &Option<Rc<AncestorLink>>, nid: u64) -> bool {
+    let mut cur = ancestors;
+    while let Some(link) = cur {
+        if link.nid == nid {
+            return true;
+        }
+        cur = &link.parent;
+    }
+    false
+}
+
 fn walk_body(
     image: &[u8],
     sb: &SuperblockInfo,
@@ -1449,7 +1471,7 @@ fn walk_body(
         nid: u64,
         parent_nid: u64,
         depth: u32,
-        ancestors: BTreeSet<u64>,
+        ancestors: Option<Rc<AncestorLink>>,
     }
     let root_abs = if prefix == "/" {
         "/".to_string()
@@ -1462,12 +1484,8 @@ fn walk_body(
         nid: root_nid,
         parent_nid: root_nid,
         depth: 0,
-        ancestors: BTreeSet::new(),
+        ancestors: None,
     }];
-
-    // Track visited dirs to avoid re-walking same nid via different paths? For DAG diamond case,
-    // we intentionally walk each path separately, so we don't deduplicate by nid.
-    // But for cycle detection we track ancestors.
 
     while let Some(task) = stack.pop() {
         let Task {
@@ -1476,7 +1494,7 @@ fn walk_body(
             nid,
             parent_nid,
             depth,
-            mut ancestors,
+            ancestors,
         } = task;
 
         if depth > MAX_WALK_DEPTH {
@@ -1484,7 +1502,7 @@ fn walk_body(
                 depth: MAX_WALK_DEPTH,
             });
         }
-        if ancestors.contains(&nid) {
+        if chain_contains(&ancestors, nid) {
             return Err(ErofsError::DirentCycle {
                 path: abs_path.clone(),
             });
@@ -1596,7 +1614,13 @@ fn walk_body(
             });
         }
 
-        ancestors.insert(nid);
+        // Children descend through this directory, so their ancestor chain
+        // gains one shared link allocated here, then cloned by reference per
+        // edge.
+        let child_link = Rc::new(AncestorLink {
+            nid,
+            parent: ancestors,
+        });
         // Process children (excluding . and ..)
         for (e_nid, _e_ftype, e_name) in entries {
             if e_name == "." || e_name == ".." {
@@ -1668,19 +1692,15 @@ fn walk_body(
                             object_hash: None,
                         },
                     );
-                    // Push task for child dir with updated ancestors
-                    // The per-edge ancestor-set clone allocates one BTreeSet
-                    // per directory edge; acceptable because the budget caps
-                    // the walked edges.
-                    let mut child_ancestors = ancestors.clone();
-                    child_ancestors.insert(nid);
+                    // Push task for child dir; the ancestor chain is shared,
+                    // so each edge costs one reference count.
                     stack.push(Task {
                         rel_path: child_rel,
                         abs_path: child_abs,
                         nid: e_nid,
                         parent_nid: nid,
                         depth: depth + 1,
-                        ancestors: child_ancestors,
+                        ancestors: Some(Rc::clone(&child_link)),
                     });
                 }
                 0xa000 => {
