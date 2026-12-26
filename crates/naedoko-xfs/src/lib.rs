@@ -1,9 +1,10 @@
-//! XFS v5 format foundation.
+//! The naedoko-xfs crate: the deterministic bare-filesystem XFS v5
+//! writer.
 //!
-//! This crate owns the on-disk types from the first-party Go writer
+//! The on-disk types come from the first-party Go writer
 //! (`internal/disk/xfs_format.go`, `xfs_ag.go`, `xfs_inode.go`) and
-//! the kernel XFS headers, the error taxonomy and the constants that
-//! the later writer and verification reader share.
+//! the kernel XFS headers. The entry point is [`write_image`]; the
+//! verification reader lands with the later tasks.
 
 pub mod ag;
 pub mod dir;
@@ -11,11 +12,13 @@ pub mod format;
 pub mod inode;
 pub mod plan;
 pub mod spec;
+pub mod write;
 
 pub use format::{
     Agf, Agfl, Agi, BLOCK_SIZE, BLOCK_SIZE_BITS, BtreeHeader, DIR_ADDR_SHIFT, Dinode, INODE_SIZE,
     INODES_PER_BLOCK, INODES_PER_CHUNK, LOG_BLOCKS, Superblock, crc32c,
 };
+pub use write::write_image;
 
 use thiserror::Error;
 

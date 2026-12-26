@@ -1,16 +1,28 @@
-//! Planner: BFS inode assignment, hardlink aliasing, validation and the bump allocator.
+//! Planner: BFS inode assignment, hardlink aliasing, validation, the
+//! bump allocator and the one allocation pass.
 //!
-//! Ports `internal/disk/xfs.go:104-287` (planning, BFS, hardlinks) and
+//! Ports `internal/disk/xfs.go:104-287` (planning, BFS, hardlinks),
 //! `internal/disk/xfs_layout.go:9-105` (allocator with reserved
-//! windows) plus `dataForkBytes` at `173-192`. Determinism is
-//! load-bearing: BFS order from the root, bytewise-sorted entries,
-//! bump allocator with reserved windows (log at `xfsLogStartRel`,
-//! first data blocks per `newXFSAllocator` chunkEnd logic).
+//! windows) and `xfs_layout.go:194-453` (`layout`/`layoutDir`: the one
+//! breadth-first pass that interleaves file-extent and
+//! directory-block allocation). Determinism is load-bearing: BFS
+//! order from the root, bytewise-sorted entries, bump allocator with
+//! reserved windows (log at `xfsLogStartRel`, first data blocks per
+//! `newXFSAllocator` chunkEnd logic).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::XfsError;
-use crate::format::{BLOCK_SIZE, INODE_LITERAL_SIZE, INODES_PER_CHUNK, LOG_BLOCKS};
+use crate::dir::{
+    DIR_FREE_BESTS_MAX, DIR_LEAF_N_MAX, DirEntry, dir_bestfrees, dir_entry_lists,
+    encode_dir_block_format, encode_dir_free_block, encode_dir_leaf_block, encode_dir_node_block,
+    encode_shortform_dir, leaf_entries_for, leaf1_capacity, pack_dir_data_blocks, split_leaf_even,
+};
+use crate::format::{
+    BLOCK_SIZE, DIR_FREE_DBLK, DIR_LEAF_DBLK, FMT_EXTENTS, FMT_LOCAL, FT_DIR, FT_REG_FILE,
+    FT_SYMLINK, INODE_LITERAL_SIZE, INODES_PER_CHUNK, LOG_BLOCKS,
+};
+use crate::inode::Extent;
 use crate::spec::{EntrySpec, XfsSpec, validate_xfs_name};
 
 /// Minimum filesystem blocks for the internal log to fit after the
@@ -267,6 +279,459 @@ impl Plan {
         }
         s
     }
+}
+
+// ---------------------------------------------------------------------------
+// The layout pass (`xfs_layout.go:194-453`)
+// ---------------------------------------------------------------------------
+
+/// Per-inode emission data from the layout pass.
+///
+/// One entry exists per distinct inode: hardlink aliases share their
+/// representative's entry.
+#[derive(Clone, Debug)]
+pub struct LayoutEntry {
+    /// Inode format: `FMT_LOCAL` or `FMT_EXTENTS`.
+    pub format: u8,
+    /// File size in bytes (`di_size`).
+    pub size: u64,
+    /// Block count (`di_nblocks`).
+    pub nblocks: u64,
+    /// Extent list, ordered by file offset.
+    pub extents: Vec<Extent>,
+    /// Inline payload for `FMT_LOCAL`: the shortform directory or the
+    /// symlink target.
+    pub local_data: Vec<u8>,
+    /// Encoded directory blocks in physical order, for block, leaf and
+    /// node directories. The order matches the extent order, so the
+    /// writer walks extents and blocks together.
+    pub dir_blocks: Vec<Vec<u8>>,
+}
+
+/// The layout pass result: emission data per inode number.
+#[derive(Debug, Default)]
+pub struct Layout {
+    /// Emission data, keyed by inode number.
+    pub by_ino: BTreeMap<u64, LayoutEntry>,
+}
+
+/// Returns whether `path` is its hardlink group's representative
+/// (`xfs_layout.go:236-239`). An entry outside a group represents
+/// itself.
+pub(crate) fn is_representative(plan: &Plan, path: &str, hl_group: Option<usize>) -> bool {
+    match hl_group.and_then(|g| plan.hl_groups.get(g)) {
+        Some(group) => group.first().is_some_and(|rep| rep == path),
+        None => true,
+    }
+}
+
+/// Builds the child entries of the directory at `rel`.
+///
+/// Names are the base name; the file type comes from the child entry
+/// (`xfs_layout.go:116-149`).
+fn child_entries(plan: &Plan, rel: &str, idx_by_rel: &BTreeMap<String, usize>) -> Vec<DirEntry> {
+    let mut out = Vec::new();
+    let Some(kids) = plan.children_map.get(rel) else {
+        return out;
+    };
+    for child_rel in kids {
+        let Some(&ci) = idx_by_rel.get(child_rel) else {
+            continue;
+        };
+        let child = &plan.entries[ci];
+        let base = if rel.is_empty() {
+            child_rel.clone()
+        } else {
+            child_rel
+                .get(rel.len() + 1..)
+                .unwrap_or(child_rel.as_str())
+                .to_string()
+        };
+        let ftype = if child.is_dir {
+            FT_DIR
+        } else if child.is_symlink {
+            FT_SYMLINK
+        } else {
+            FT_REG_FILE
+        };
+        out.push(DirEntry {
+            name: base,
+            ino: child.ino,
+            ftype,
+        });
+    }
+    out
+}
+
+/// Runs the one allocation pass (`xfs_layout.go:194-284`).
+///
+/// One breadth-first pass interleaves file-extent and directory-block
+/// allocation in BFS order, so the block order on disk is a pure
+/// function of the tree. Directories pick their format and emit their
+/// blocks per `layoutDir` (`xfs_layout.go:294-453`). The pass mutates
+/// the plan's allocator; call it once per plan.
+pub fn layout(spec: &XfsSpec, plan: &mut Plan) -> Result<Layout, XfsError> {
+    let fsuuid = spec.uuid;
+    let mut by_ino: BTreeMap<u64, LayoutEntry> = BTreeMap::new();
+
+    // Entry index by rel, so big directories avoid O(n) scans.
+    let idx_by_rel: BTreeMap<String, usize> = plan
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.rel.clone(), i))
+        .collect();
+
+    // BFS iteration order for locality (`xfs_layout.go:221-231`).
+    let mut queue: Vec<String> = vec![String::new()];
+    let mut qpos = 0;
+    while qpos < queue.len() {
+        let rel = queue[qpos].clone();
+        qpos += 1;
+        if let Some(kids) = plan.children_map.get(&rel) {
+            for k in kids {
+                queue.push(k.clone());
+            }
+        }
+    }
+
+    for rel in &queue {
+        let Some(&ei) = idx_by_rel.get(rel) else {
+            continue;
+        };
+        let (ino, is_dir, is_symlink, hl_group, path) = {
+            let e = &plan.entries[ei];
+            (e.ino, e.is_dir, e.is_symlink, e.hl_group, e.path.clone())
+        };
+        if is_dir {
+            let le = layout_dir_entry(plan, ei, &idx_by_rel, fsuuid)?;
+            by_ino.insert(ino, le);
+            continue;
+        }
+        // Hardlink aliases share the representative's inode, so only
+        // the representative contributes layout data.
+        if !is_representative(plan, &path, hl_group) {
+            continue;
+        }
+        if is_symlink {
+            let target = plan.entries[ei].symlink_target.clone().unwrap_or_default();
+            let size = target.len() as u64;
+            by_ino.insert(
+                ino,
+                LayoutEntry {
+                    format: FMT_LOCAL,
+                    size,
+                    nblocks: 0,
+                    extents: Vec::new(),
+                    local_data: target.into_bytes(),
+                    dir_blocks: Vec::new(),
+                },
+            );
+            continue;
+        }
+        // Regular file: one extent per file, blocks from the bump
+        // allocator (`xfs_layout.go:235-252`).
+        let len = plan.entries[ei]
+            .file_content
+            .as_ref()
+            .map_or(0, |b: &Vec<u8>| b.len()) as u64;
+        let n = len.div_ceil(BLOCK_SIZE as u64);
+        let (extents, nblocks) = if n == 0 {
+            (Vec::new(), 0)
+        } else {
+            let abs = plan.alloc.alloc(n)?;
+            (
+                vec![Extent {
+                    start_off: 0,
+                    start_block: abs,
+                    block_count: n,
+                    unwritten: false,
+                }],
+                n,
+            )
+        };
+        by_ino.insert(
+            ino,
+            LayoutEntry {
+                format: FMT_EXTENTS,
+                size: len,
+                nblocks,
+                extents,
+                local_data: Vec::new(),
+                dir_blocks: Vec::new(),
+            },
+        );
+    }
+    Ok(Layout { by_ino })
+}
+
+/// Adds two block numbers, refusing overflow.
+fn blocks_add(a: u64, b: u64) -> Result<u64, XfsError> {
+    a.checked_add(b).ok_or_else(|| XfsError::InvalidGeometry {
+        detail: format!("directory block number overflow: {a} + {b}"),
+    })
+}
+
+/// Error for a directory dblock that exceeds the u32 pointer field.
+fn dir_dblock_error(path: &str) -> XfsError {
+    XfsError::InvalidGeometry {
+        detail: format!("directory {path:?}: a leaf dblock exceeds the u32 pointer field"),
+    }
+}
+
+/// Converts a block number to the 8-byte-sector `blkno` field.
+fn blkno_bytes(block: u64) -> Result<u64, XfsError> {
+    block
+        .checked_mul(8)
+        .ok_or_else(|| XfsError::InvalidGeometry {
+            detail: format!("directory block number {block} overflows the blkno field"),
+        })
+}
+
+/// Lays out one directory: format choice, allocation and block
+/// emission (`xfs_layout.go:294-453`).
+fn layout_dir_entry(
+    plan: &mut Plan,
+    ei: usize,
+    idx_by_rel: &BTreeMap<String, usize>,
+    fsuuid: uuid::Uuid,
+) -> Result<LayoutEntry, XfsError> {
+    let entry = plan.entries[ei].clone();
+    let self_ino = entry.ino;
+    let parent_ino = if entry.rel.is_empty() {
+        self_ino
+    } else {
+        let parent_rel = parent_of_rel(&entry.rel);
+        let parent_path = if parent_rel.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{parent_rel}")
+        };
+        plan.by_path.get(&parent_path).copied().unwrap_or(self_ino)
+    };
+    let sf_entries = child_entries(plan, &entry.rel, idx_by_rel);
+    let full_entries = dir_entry_lists(&sf_entries, self_ino, parent_ino).1;
+    let fork = data_fork_bytes(&entry.xattrs).map_err(|e| XfsError::InvalidGeometry {
+        detail: format!("directory {:?}: {e}", entry.path),
+    })?;
+
+    // Shortform: the payload fits the data fork (`layoutDir:300-312`).
+    if let Ok(sf) = encode_shortform_dir(&sf_entries, parent_ino)
+        && sf.len() <= fork
+    {
+        return Ok(LayoutEntry {
+            format: FMT_LOCAL,
+            size: sf.len() as u64,
+            nblocks: 0,
+            extents: Vec::new(),
+            local_data: sf,
+            dir_blocks: Vec::new(),
+        });
+    }
+
+    // Block format: one XDB3 block (`layoutDir:314-330`).
+    if encode_dir_block_format(&full_entries, self_ino, *fsuuid.as_bytes(), 0).is_ok() {
+        let abs = plan.alloc.alloc(1)?;
+        let block = encode_dir_block_format(&full_entries, self_ino, *fsuuid.as_bytes(), abs)?;
+        return Ok(LayoutEntry {
+            format: FMT_EXTENTS,
+            size: BLOCK_SIZE as u64,
+            nblocks: 1,
+            extents: vec![Extent {
+                start_off: 0,
+                start_block: abs,
+                block_count: 1,
+                unwritten: false,
+            }],
+            local_data: Vec::new(),
+            dir_blocks: vec![block],
+        });
+    }
+
+    // Count data blocks first with a size pass at base 0
+    // (`layoutDir:332-338`).
+    let (blocks0, _) = pack_dir_data_blocks(&full_entries, self_ino, *fsuuid.as_bytes(), 0)?;
+    let ndata = blocks0.len();
+    let n_ent = full_entries.len();
+
+    // LEAF1 only when its tail leaves room for every entry; a negative
+    // capacity must not wrap through unsigned arithmetic
+    // (`layoutDir:340-370`).
+    let cap = leaf1_capacity(ndata);
+    if cap > 0 && (n_ent as isize) <= cap {
+        let total = blocks_add(ndata as u64, 1)?;
+        let abs_data = plan.alloc.alloc(total)?;
+        let (blocks, placements) =
+            pack_dir_data_blocks(&full_entries, self_ino, *fsuuid.as_bytes(), abs_data)?;
+        let leaf_block = blocks_add(abs_data, ndata as u64)?;
+        let leaf_ents = leaf_entries_for(&full_entries, &placements)?;
+        let bests = dir_bestfrees(&blocks);
+        let leaf = encode_dir_leaf_block(
+            &leaf_ents,
+            blkno_bytes(leaf_block)?,
+            self_ino,
+            *fsuuid.as_bytes(),
+            0,
+            0,
+            true,
+            Some(&bests),
+        )?;
+        let mut dir_blocks: Vec<Vec<u8>> = blocks.into_iter().map(|b| b.data).collect();
+        dir_blocks.push(leaf);
+        return Ok(LayoutEntry {
+            format: FMT_EXTENTS,
+            size: ndata as u64 * BLOCK_SIZE as u64,
+            nblocks: total,
+            extents: vec![
+                Extent {
+                    start_off: 0,
+                    start_block: abs_data,
+                    block_count: ndata as u64,
+                    unwritten: false,
+                },
+                Extent {
+                    start_off: DIR_LEAF_DBLK,
+                    start_block: leaf_block,
+                    block_count: 1,
+                    unwritten: false,
+                },
+            ],
+            local_data: Vec::new(),
+            dir_blocks,
+        });
+    }
+
+    // NODE: data blocks, the node root at dblock 8388608, LEAFN blocks
+    // and the free index at dblock 16777216 (`layoutDir:372-452`).
+    let nleaf = n_ent.div_ceil(DIR_LEAF_N_MAX);
+    if nleaf > DIR_LEAF_N_MAX {
+        return Err(XfsError::InvalidGeometry {
+            detail: format!(
+                "directory {:?} needs {nleaf} leaf blocks; the node root holds at most {DIR_LEAF_N_MAX}",
+                entry.path
+            ),
+        });
+    }
+    // One XDF3 free-index block tracks DIR_FREE_BESTS_MAX data blocks;
+    // free block k covers data blocks
+    // [k*DIR_FREE_BESTS_MAX, (k+1)*DIR_FREE_BESTS_MAX), the kernel's
+    // xfs_dir2_db_to_fdb mapping.
+    let nfree = ndata.div_ceil(DIR_FREE_BESTS_MAX);
+    let total = blocks_add(
+        blocks_add(blocks_add(ndata as u64, nleaf as u64)?, nfree as u64)?,
+        1,
+    )?;
+    let abs_data = plan.alloc.alloc(total)?;
+    let (blocks, placements) =
+        pack_dir_data_blocks(&full_entries, self_ino, *fsuuid.as_bytes(), abs_data)?;
+    let node_block = blocks_add(abs_data, ndata as u64)?;
+    let leaf0 = blocks_add(node_block, 1)?;
+    let free0 = blocks_add(leaf0, nleaf as u64)?;
+
+    let leaf_ents = leaf_entries_for(&full_entries, &placements)?;
+    // Split hash-sorted entries into even, deterministic chunks.
+    let chunks = split_leaf_even(leaf_ents, nleaf);
+    let bests = dir_bestfrees(&blocks);
+    let data_blocks: Vec<Vec<u8>> = blocks.into_iter().map(|b| b.data).collect();
+
+    let mut leaf_bytes = Vec::with_capacity(nleaf);
+    let mut keys = Vec::with_capacity(nleaf);
+    let mut befores = Vec::with_capacity(nleaf);
+    for (i, chunk) in chunks.iter().enumerate() {
+        let forw = if i + 1 < chunks.len() {
+            u32::try_from(blocks_add(DIR_LEAF_DBLK, 2 + i as u64)?)
+                .map_err(|_| dir_dblock_error(entry.path.as_str()))?
+        } else {
+            0
+        };
+        let back = if i > 0 {
+            u32::try_from(blocks_add(DIR_LEAF_DBLK, i as u64)?)
+                .map_err(|_| dir_dblock_error(entry.path.as_str()))?
+        } else {
+            0
+        };
+        leaf_bytes.push(encode_dir_leaf_block(
+            chunk,
+            blkno_bytes(blocks_add(leaf0, i as u64)?)?,
+            self_ino,
+            *fsuuid.as_bytes(),
+            forw,
+            back,
+            false,
+            None,
+        )?);
+        // The key for a child is the greatest hash it contains
+        // (unlike the freespace btrees).
+        let last = chunk.last().ok_or_else(|| XfsError::InvalidGeometry {
+            detail: format!("directory {:?} leaf {i} is empty", entry.path),
+        })?;
+        keys.push(*last);
+        befores.push(
+            u32::try_from(blocks_add(DIR_LEAF_DBLK, 1 + i as u64)?)
+                .map_err(|_| dir_dblock_error(entry.path.as_str()))?,
+        );
+    }
+    let node_bytes = encode_dir_node_block(
+        &keys,
+        &befores,
+        blkno_bytes(node_block)?,
+        self_ino,
+        *fsuuid.as_bytes(),
+        1,
+    )?;
+    let mut free_bytes = Vec::with_capacity(nfree);
+    for k in 0..nfree {
+        let lo = k * DIR_FREE_BESTS_MAX;
+        let hi = (lo + DIR_FREE_BESTS_MAX).min(bests.len());
+        free_bytes.push(encode_dir_free_block(
+            lo as u32,
+            &bests[lo..hi],
+            blkno_bytes(blocks_add(free0, k as u64)?)?,
+            self_ino,
+            *fsuuid.as_bytes(),
+        )?);
+    }
+
+    // Physical order: data, node root, leaves, free index. The writer
+    // walks the extents in the same order.
+    let mut dir_blocks = data_blocks;
+    dir_blocks.push(node_bytes);
+    dir_blocks.extend(leaf_bytes);
+    dir_blocks.extend(free_bytes);
+
+    Ok(LayoutEntry {
+        format: FMT_EXTENTS,
+        size: ndata as u64 * BLOCK_SIZE as u64,
+        nblocks: total,
+        extents: vec![
+            Extent {
+                start_off: 0,
+                start_block: abs_data,
+                block_count: ndata as u64,
+                unwritten: false,
+            },
+            Extent {
+                start_off: DIR_LEAF_DBLK,
+                start_block: node_block,
+                block_count: 1,
+                unwritten: false,
+            },
+            Extent {
+                start_off: DIR_LEAF_DBLK + 1,
+                start_block: leaf0,
+                block_count: nleaf as u64,
+                unwritten: false,
+            },
+            Extent {
+                start_off: DIR_FREE_DBLK,
+                start_block: free0,
+                block_count: nfree as u64,
+                unwritten: false,
+            },
+        ],
+        local_data: Vec::new(),
+        dir_blocks,
+    })
 }
 
 // ---------------------------------------------------------------------------
