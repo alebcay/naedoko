@@ -472,6 +472,91 @@ pub struct BtreeHeader {
     pub crc: LeU32,
 }
 
+/// XFS v5 dinode, 512 bytes at inode chunk slots.
+///
+/// Layout follows `xfs_inode.go:9-34` (`xfsInodeCoreSize = 176`) and
+/// `xfs_inode.go:224-300` (`encodeXFSIno`). All integers big-endian
+/// except `crc` which is little-endian at `0x64` per the v5 rules.
+/// Determinism: every timestamp is the epoch (zero), `projid` zero,
+/// `lsn` zero. The literal area (data fork + attr fork) starts at
+/// `0xb0` (`DATA_FORK_OFFSET`).
+#[derive(Clone, Copy, Debug, FromBytes, Immutable, IntoBytes)]
+#[repr(C)]
+pub struct Dinode {
+    /// Magic `IN` at offset 0x00 (`xfs_inode.go:16`).
+    pub magic: BeU16,
+    /// Mode at offset 0x02 (`xfs_inode.go:16`).
+    pub mode: BeU16,
+    /// Version at offset 0x04 (`xfs_inode.go:17`).
+    pub version: u8,
+    /// Format at offset 0x05 (`xfs_inode.go:17`).
+    pub format: u8,
+    /// Metatype at offset 0x06 (`xfs_inode.go:17`).
+    pub metatype: BeU16,
+    /// UID at offset 0x08 (`xfs_inode.go:18`).
+    pub uid: BeU32,
+    /// GID at offset 0x0c (`xfs_inode.go:18`).
+    pub gid: BeU32,
+    /// Nlink at offset 0x10 (`xfs_inode.go:18`).
+    pub nlink: BeU32,
+    /// Projid lo at offset 0x14 (`xfs_inode.go:19`).
+    pub projid_lo: BeU16,
+    /// Projid hi at offset 0x16 (`xfs_inode.go:19`).
+    pub projid_hi: BeU16,
+    /// V3 pad at offset 0x18 (`xfs_inode.go:20`).
+    pub _pad_0x18: [u8; 8],
+    /// Atime at offset 0x20 (`xfs_inode.go:21`).
+    pub atime: BeU64,
+    /// Mtime at offset 0x28 (`xfs_inode.go:21`).
+    pub mtime: BeU64,
+    /// Ctime at offset 0x30 (`xfs_inode.go:21`).
+    pub ctime: BeU64,
+    /// Size at offset 0x38 (`xfs_inode.go:22`).
+    pub size: BeU64,
+    /// Nblocks at offset 0x40 (`xfs_inode.go:22`).
+    pub nblocks: BeU64,
+    /// Extsize at offset 0x48 (`xfs_inode.go:23`).
+    pub extsize: BeU32,
+    /// Nextents at offset 0x4c (`xfs_inode.go:23`).
+    pub nextents: BeU32,
+    /// Anextents at offset 0x50 (`xfs_inode.go:23`).
+    pub anextents: BeU16,
+    /// Forkoff at offset 0x52 (`xfs_inode.go:24`).
+    pub forkoff: u8,
+    /// Aformat at offset 0x53 (`xfs_inode.go:24`).
+    pub aformat: u8,
+    /// Dmevmask at offset 0x54 (`xfs_inode.go:25`).
+    pub dmevmask: BeU32,
+    /// Dmstate at offset 0x58 (`xfs_inode.go:25`).
+    pub dmstate: BeU16,
+    /// Flags at offset 0x5a (`xfs_inode.go:25`).
+    pub flags: BeU16,
+    /// Gen at offset 0x5c (`xfs_inode.go:26`).
+    pub r#gen: BeU32,
+    /// Next unlinked at offset 0x60 (`xfs_inode.go:27`).
+    pub next_unlinked: BeU32,
+    /// CRC at offset 0x64, little-endian (`xfs_inode.go:28`).
+    pub crc: LeU32,
+    /// Changecount at offset 0x68 (`xfs_inode.go:29`).
+    pub changecount: BeU64,
+    /// LSN at offset 0x70 (`xfs_inode.go:29`).
+    pub lsn: BeU64,
+    /// Flags2 at offset 0x78 (`xfs_inode.go:29`).
+    pub flags2: BeU64,
+    /// Cowextsize at offset 0x80 (`xfs_inode.go:30`).
+    pub cowextsize: BeU32,
+    /// Pad2 at offset 0x84 (`xfs_inode.go:30`).
+    pub _pad_0x84: [u8; 12],
+    /// Crtime at offset 0x90 (`xfs_inode.go:31`).
+    pub crtime: BeU64,
+    /// Ino at offset 0x98 (`xfs_inode.go:31`).
+    pub ino: BeU64,
+    /// UUID at offset 0xa0 (`xfs_inode.go:31`).
+    pub uuid: [u8; 16],
+    /// Literal area (data fork + attr fork) at offset 0xb0 (`xfs_inode.go:36`).
+    pub literal: [u8; 336],
+}
+
 // ---------------------------------------------------------------------------
 // Const size assertions
 // ---------------------------------------------------------------------------
@@ -481,6 +566,7 @@ const _: () = assert!(core::mem::size_of::<Agf>() == 512);
 const _: () = assert!(core::mem::size_of::<Agi>() == 512);
 const _: () = assert!(core::mem::size_of::<Agfl>() == 512);
 const _: () = assert!(core::mem::size_of::<BtreeHeader>() == 56);
+const _: () = assert!(core::mem::size_of::<Dinode>() == 512);
 
 // CRC field offsets — single owner for ag.rs. Derived from `offset_of!`
 // so drift against the structs is impossible.
@@ -489,6 +575,7 @@ pub(crate) const AGF_CRC_OFFSET: usize = core::mem::offset_of!(Agf, crc);
 pub(crate) const AGI_CRC_OFFSET: usize = core::mem::offset_of!(Agi, crc);
 pub(crate) const AGFL_CRC_OFFSET: usize = core::mem::offset_of!(Agfl, crc);
 pub(crate) const BTREE_CRC_OFFSET: usize = core::mem::offset_of!(BtreeHeader, crc);
+pub(crate) const INODE_CRC_OFFSET: usize = core::mem::offset_of!(Dinode, crc);
 
 // ---------------------------------------------------------------------------
 // Offset-pinning tests
@@ -810,6 +897,92 @@ mod tests {
         assert_eq!(h.block.get(), 0x1234_5678_9abc_def0);
         assert_eq!(h.owner.get(), 0);
         assert_eq!(h.crc.get(), 0xcaf1_babe);
+    }
+
+    // ---- dinode offsets, pinned to `xfs_inode.go:9-34` -------------------
+
+    #[test]
+    fn dinode_is_512() {
+        assert_eq!(size_of::<Dinode>(), 512);
+    }
+
+    /// Dinode field offsets pinned to `xfs_inode.go:9-34`.
+    ///
+    /// Source: `xfs_inode.go:16-31` (comment block listing offsets).
+    /// Kernel: `fs/xfs/libxfs/xfs_format.h` `struct xfs_dinode`.
+    #[test]
+    fn dinode_offsets() {
+        assert_eq!(offset_of!(Dinode, magic), 0x00);
+        assert_eq!(offset_of!(Dinode, mode), 0x02);
+        assert_eq!(offset_of!(Dinode, version), 0x04);
+        assert_eq!(offset_of!(Dinode, format), 0x05);
+        assert_eq!(offset_of!(Dinode, metatype), 0x06);
+        assert_eq!(offset_of!(Dinode, uid), 0x08);
+        assert_eq!(offset_of!(Dinode, gid), 0x0c);
+        assert_eq!(offset_of!(Dinode, nlink), 0x10);
+        assert_eq!(offset_of!(Dinode, projid_lo), 0x14);
+        assert_eq!(offset_of!(Dinode, projid_hi), 0x16);
+        assert_eq!(offset_of!(Dinode, _pad_0x18), 0x18);
+        assert_eq!(offset_of!(Dinode, atime), 0x20);
+        assert_eq!(offset_of!(Dinode, mtime), 0x28);
+        assert_eq!(offset_of!(Dinode, ctime), 0x30);
+        assert_eq!(offset_of!(Dinode, size), 0x38);
+        assert_eq!(offset_of!(Dinode, nblocks), 0x40);
+        assert_eq!(offset_of!(Dinode, extsize), 0x48);
+        assert_eq!(offset_of!(Dinode, nextents), 0x4c);
+        assert_eq!(offset_of!(Dinode, anextents), 0x50);
+        assert_eq!(offset_of!(Dinode, forkoff), 0x52);
+        assert_eq!(offset_of!(Dinode, aformat), 0x53);
+        assert_eq!(offset_of!(Dinode, dmevmask), 0x54);
+        assert_eq!(offset_of!(Dinode, dmstate), 0x58);
+        assert_eq!(offset_of!(Dinode, flags), 0x5a);
+        assert_eq!(offset_of!(Dinode, r#gen), 0x5c);
+        assert_eq!(offset_of!(Dinode, next_unlinked), 0x60);
+        assert_eq!(offset_of!(Dinode, crc), 0x64);
+        assert_eq!(offset_of!(Dinode, changecount), 0x68);
+        assert_eq!(offset_of!(Dinode, lsn), 0x70);
+        assert_eq!(offset_of!(Dinode, flags2), 0x78);
+        assert_eq!(offset_of!(Dinode, cowextsize), 0x80);
+        assert_eq!(offset_of!(Dinode, _pad_0x84), 0x84);
+        assert_eq!(offset_of!(Dinode, crtime), 0x90);
+        assert_eq!(offset_of!(Dinode, ino), 0x98);
+        assert_eq!(offset_of!(Dinode, uuid), 0xa0);
+        assert_eq!(offset_of!(Dinode, literal), 0xb0);
+    }
+
+    /// Dinode endianness: big-endian except CRC little-endian.
+    ///
+    /// Source: `xfs_inode.go:227-298` (`putBE*` vs `putLE32` at `0x64`).
+    #[test]
+    fn dinode_endianness() {
+        let mut raw = [0u8; 512];
+        raw[0x00..0x02].copy_from_slice(&0x494eu16.to_be_bytes());
+        raw[0x02..0x04].copy_from_slice(&0o100644u16.to_be_bytes());
+        raw[0x04] = 3;
+        raw[0x05] = 1;
+        raw[0x08..0x0c].copy_from_slice(&1000u32.to_be_bytes());
+        raw[0x38..0x40].copy_from_slice(&12345u64.to_be_bytes());
+        raw[0x40..0x48].copy_from_slice(&2u64.to_be_bytes());
+        raw[0x4c..0x50].copy_from_slice(&1u32.to_be_bytes());
+        raw[0x52] = 5;
+        raw[0x60..0x64].copy_from_slice(&0xffff_ffffu32.to_be_bytes());
+        raw[0x64..0x68].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        raw[0x68..0x70].copy_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+        raw[0x98..0xa0].copy_from_slice(&128u64.to_be_bytes());
+        let din = Dinode::read_from_bytes(&raw).expect("dinode from bytes");
+        assert_eq!(din.magic.get(), 0x494e);
+        assert_eq!(din.mode.get(), 0o100644);
+        assert_eq!(din.version, 3);
+        assert_eq!(din.format, 1);
+        assert_eq!(din.uid.get(), 1000);
+        assert_eq!(din.size.get(), 12345);
+        assert_eq!(din.nblocks.get(), 2);
+        assert_eq!(din.nextents.get(), 1);
+        assert_eq!(din.forkoff, 5);
+        assert_eq!(din.next_unlinked.get(), 0xffff_ffff);
+        assert_eq!(din.crc.get(), 0xdead_beef);
+        assert_eq!(din.changecount.get(), 0x1122_3344_5566_7788);
+        assert_eq!(din.ino.get(), 128);
     }
 
     // ---- CRC helper ----------------------------------------------------
