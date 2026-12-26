@@ -96,6 +96,26 @@ pub fn xattr_name(index: u8, short: &[u8]) -> String {
 /// `h_shared_count` u8, 7 reserved) with `h_shared_count = 0` (inline only),
 /// then 4-aligned entries (`e_name_len`, `e_name_index`, `e_value_size`, name,
 /// value). `icount` is `1 + words` where `words` is the entry payload in
+fn aligned_entry_size(e: &SynthesizedXattr) -> Result<usize, ErofsError> {
+    if e.name.len() > 255 {
+        return Err(ErofsError::IbodyOverflow {
+            name: xattr_name(e.index, e.name.as_bytes()),
+        });
+    }
+    if e.value.len() > 65535 {
+        return Err(ErofsError::IbodyOverflow {
+            name: xattr_name(e.index, e.name.as_bytes()),
+        });
+    }
+    let rec_len = 4usize
+        .checked_add(e.name.len())
+        .and_then(|v| v.checked_add(e.value.len()))
+        .ok_or_else(|| ErofsError::IbodyOverflow {
+            name: xattr_name(e.index, e.name.as_bytes()),
+        })?;
+    Ok((rec_len + 3) & !3)
+}
+
 /// 4-byte units, matching `12 + 4*(icount-1)` in the reader.
 pub fn encode_ibody(entries: &[SynthesizedXattr]) -> Result<EncodedIbody, ErofsError> {
     // Deterministic order: by index then name (Go sorts by index then name).
@@ -112,36 +132,10 @@ pub fn encode_ibody(entries: &[SynthesizedXattr]) -> Result<EncodedIbody, ErofsE
     let mut total = XATTR_IBODY_HEADER_SIZE;
 
     for e in &sorted {
-        if e.name.len() > 255 {
-            return Err(ErofsError::IbodyOverflow {
-                name: xattr_name(e.index, e.name.as_bytes()),
-            });
-        }
-        if e.value.len() > 65535 {
-            return Err(ErofsError::IbodyOverflow {
-                name: xattr_name(e.index, e.name.as_bytes()),
-            });
-        }
-        let rec_len = 4usize
-            .checked_add(e.name.len())
-            .and_then(|v| v.checked_add(e.value.len()));
-        let rec_len = match rec_len {
-            Some(v) => v,
-            None => {
-                return Err(ErofsError::IbodyOverflow {
-                    name: xattr_name(e.index, e.name.as_bytes()),
-                });
-            }
-        };
-        let aligned = (rec_len + 3) & !3;
-        let new_total = match total.checked_add(aligned) {
-            Some(v) => v,
-            None => {
-                return Err(ErofsError::IbodyOverflow {
-                    name: xattr_name(e.index, e.name.as_bytes()),
-                });
-            }
-        };
+        let aligned = aligned_entry_size(e)?;
+        let new_total = total.checked_add(aligned).ok_or_else(|| ErofsError::IbodyOverflow {
+            name: xattr_name(e.index, e.name.as_bytes()),
+        })?;
         if new_total > capacity {
             return Err(ErofsError::IbodyOverflow {
                 name: xattr_name(e.index, e.name.as_bytes()),
@@ -155,23 +149,7 @@ pub fn encode_ibody(entries: &[SynthesizedXattr]) -> Result<EncodedIbody, ErofsE
     let mut words: usize = 0;
 
     for e in &sorted {
-        if e.name.len() > 255 {
-            return Err(ErofsError::IbodyOverflow {
-                name: xattr_name(e.index, e.name.as_bytes()),
-            });
-        }
-        if e.value.len() > 65535 {
-            return Err(ErofsError::IbodyOverflow {
-                name: xattr_name(e.index, e.name.as_bytes()),
-            });
-        }
-        let rec_len = 4usize
-            .checked_add(e.name.len())
-            .and_then(|v| v.checked_add(e.value.len()))
-            .ok_or_else(|| ErofsError::IbodyOverflow {
-                name: xattr_name(e.index, e.name.as_bytes()),
-            })?;
-        let aligned = (rec_len + 3) & !3;
+        let aligned = aligned_entry_size(e)?;
         let mut rec = vec![0u8; aligned];
         // e_name_len, e_name_index, e_value_size
         rec[0] = e.name.len() as u8;
