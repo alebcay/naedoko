@@ -1,6 +1,6 @@
 //! Xattr emission: ibody area and external block.
 
-use crate::write::alloc::Alloc;
+use crate::write::alloc::{Alloc, Allocations};
 use crate::write::inode::EXTRA_ISIZE;
 use crate::write::layout::Geometry;
 use crate::xattr::{BLOCK_HEADER_SIZE, ENTRY_SIZE, H_CHECKSUM_OFFSET, PREFIXES, XATTR_MAGIC};
@@ -293,12 +293,15 @@ pub(crate) fn check_fits(xattrs: &XattrList, geometry: &Geometry) -> Result<(), 
 /// When the list fits the ibody area, that area is returned. Otherwise the
 /// entries spill to an external block: the prefix that fits the ibody stays
 /// there and the suffix moves to one block. A list too large for either
-/// placement fails with BadPath.
+/// placement fails with BadPath. The external block is tracked in `undo`,
+/// so a caller whose later steps fail frees it with the rest of its
+/// allocations.
 pub(crate) fn prepare(
     xattrs: &XattrList,
     geometry: &Geometry,
     checksum: Option<u32>,
     alloc: &mut Alloc,
+    undo: &mut Allocations,
     device: &mut dyn BlockDevice,
 ) -> Result<(Option<Vec<u8>>, u64), Ext4Error> {
     if xattrs.is_empty() {
@@ -323,6 +326,7 @@ pub(crate) fn prepare(
         0
     } else {
         let (blk, _) = alloc.alloc_extent(1)?;
+        undo.track_extent(blk, 1);
         let block = build_block(suffix, block_size, blk.0, checksum)?;
         let off = blk
             .0

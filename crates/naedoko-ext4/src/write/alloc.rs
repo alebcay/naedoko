@@ -107,6 +107,14 @@ impl Alloc {
         }
     }
 
+    fn clear_bit(bitmap: &mut [u8], bit: u32) {
+        let idx = (bit / 8) as usize;
+        if idx < bitmap.len() {
+            let off = (bit % 8) as u8;
+            bitmap[idx] &= !(1 << off);
+        }
+    }
+
     fn is_set(bitmap: &[u8], bit: u32) -> bool {
         let idx = (bit / 8) as usize;
         if idx >= bitmap.len() {
@@ -177,6 +185,57 @@ impl Alloc {
         Err(Ext4Error::NoSpace)
     }
 
+    /// Frees the extent `block..block + len` an earlier
+    /// [`Alloc::alloc_extent`] granted.
+    ///
+    /// The bits the bitmap holds are cleared and the derived free
+    /// counts recompute from them. Only ranges the allocator granted
+    /// may be freed: a range outside the groups changes nothing, so
+    /// the tail bits past a group's capacity stay marked.
+    pub(crate) fn free_extent(&mut self, block: Block, len: u32) {
+        let Some(rel) = block.0.checked_sub(u64::from(self.geometry.first_data_block)) else {
+            return;
+        };
+        let bpg = u64::from(self.geometry.blocks_per_group);
+        let group = rel / bpg;
+        let bit = rel % bpg;
+        let Ok(group) = u32::try_from(group) else {
+            return;
+        };
+        if group >= self.geometry.groups {
+            return;
+        }
+        let Ok(bit) = u32::try_from(bit) else {
+            return;
+        };
+        let Some(end) = bit.checked_add(len) else {
+            return;
+        };
+        let bitmap = &mut self.block_bitmaps[group as usize];
+        for b in bit..end {
+            Self::clear_bit(bitmap, b);
+        }
+    }
+
+    /// Frees the inode an earlier [`Alloc::alloc_inode`] granted.
+    ///
+    /// Only a granted inode may be freed: the reserved inodes 1
+    /// through 11 stay marked, and a number no group holds changes
+    /// nothing.
+    pub(crate) fn free_inode(&mut self, ino: Inode) {
+        let Some(idx) = ino.0.checked_sub(1) else {
+            return;
+        };
+        let ipg = self.geometry.inodes_per_group;
+        let group = idx / ipg;
+        let bit = idx % ipg;
+        if group >= self.geometry.groups {
+            return;
+        }
+        let bitmap = &mut self.inode_bitmaps[group as usize];
+        Self::clear_bit(bitmap, bit);
+    }
+
     /// Returns the free block count: sum over groups of
     /// `capacity - popcount`.
     ///
@@ -221,6 +280,43 @@ impl Alloc {
     /// Returns the inode bitmaps, one per group.
     pub(crate) fn inode_bitmaps(&self) -> &[Vec<u8>] {
         &self.inode_bitmaps
+    }
+}
+
+/// The blocks and inodes an in-flight operation allocated.
+///
+/// Every allocation an operation makes is tracked here as it happens;
+/// when a later step fails, [`Allocations::rollback`] frees the whole
+/// set, so the bitmaps return to the state before the operation and
+/// `finish` serializes no orphaned counts. Only ranges the allocator
+/// granted may be tracked.
+#[derive(Default)]
+pub(crate) struct Allocations {
+    /// The granted extents, one `(start, length)` per allocation.
+    blocks: Vec<(Block, u32)>,
+    /// The granted inode numbers.
+    inodes: Vec<Inode>,
+}
+
+impl Allocations {
+    /// Tracks a granted extent.
+    pub(crate) fn track_extent(&mut self, block: Block, len: u32) {
+        self.blocks.push((block, len));
+    }
+
+    /// Tracks a granted inode.
+    pub(crate) fn track_inode(&mut self, ino: Inode) {
+        self.inodes.push(ino);
+    }
+
+    /// Frees every tracked allocation.
+    pub(crate) fn rollback(&self, alloc: &mut Alloc) {
+        for &(block, len) in &self.blocks {
+            alloc.free_extent(block, len);
+        }
+        for &ino in &self.inodes {
+            alloc.free_inode(ino);
+        }
     }
 }
 

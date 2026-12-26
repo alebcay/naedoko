@@ -1,7 +1,7 @@
 //! The extent tree builder: from allocated runs to on-disk nodes.
 
 use crate::extent::NodeChecksum;
-use crate::write::alloc::Alloc;
+use crate::write::alloc::{Alloc, Allocations};
 use crate::{Block, Ext4Error, csum};
 
 /// The extent-tree magic number.
@@ -37,11 +37,16 @@ pub(crate) struct Tree {
 /// merges adjacent extents and caps ee_len at 32768, splits into index levels
 /// when a level overflows, computes every node checksum, and rejects depth
 /// above 5 with NoSpace.
+///
+/// Every node block the builder allocates is tracked in `undo`, so a
+/// caller whose later steps fail frees the whole tree with the rest of
+/// its allocations.
 pub(crate) fn build_extent_tree(
     extents: &[(u32, u32, Block, bool)],
     block_size: u32,
     checksum: Option<NodeChecksum>,
     alloc: &mut Alloc,
+    undo: &mut Allocations,
 ) -> Result<Tree, Ext4Error> {
     // Handle empty file: empty header in i_block.
     if extents.is_empty() {
@@ -167,6 +172,7 @@ pub(crate) fn build_extent_tree(
     let mut current_level: Vec<(Block, u32)> = Vec::new();
     for chunk in merged.chunks(usize::from(node_max)) {
         let (phys, _) = alloc.alloc_extent(1)?;
+        undo.track_extent(phys, 1);
         let mut node = vec![0u8; block_size as usize];
         write_extent_header(&mut node, chunk.len() as u16, node_max, 0);
         for (i, &(logical, len, block, written)) in chunk.iter().enumerate() {
@@ -193,6 +199,7 @@ pub(crate) fn build_extent_tree(
         let mut next_level: Vec<(Block, u32)> = Vec::new();
         for chunk in current_level.chunks(usize::from(node_max)) {
             let (phys, _) = alloc.alloc_extent(1)?;
+            undo.track_extent(phys, 1);
             let mut node = vec![0u8; block_size as usize];
             write_extent_header(&mut node, chunk.len() as u16, node_max, depth);
             for (j, &(child_phys, child_logical)) in chunk.iter().enumerate() {
@@ -340,6 +347,7 @@ mod tests {
     use super::*;
     use crate::Block;
     use crate::write::FormatParams;
+    use crate::write::alloc::Allocations;
     use crate::write::layout::Geometry;
 
     fn smoke_geometry() -> Geometry {
@@ -372,7 +380,8 @@ mod tests {
     fn empty_extents_produces_empty_header() {
         let geom = smoke_geometry();
         let mut alloc = Alloc::new(&geom).unwrap();
-        let tree = build_extent_tree(&[], 4096, None, &mut alloc).unwrap();
+        let mut undo = Allocations::default();
+        let tree = build_extent_tree(&[], 4096, None, &mut alloc, &mut undo).unwrap();
         assert_eq!(root_entries(&tree), 0);
         assert_eq!(root_depth(&tree), 0);
         assert_eq!(
@@ -387,7 +396,8 @@ mod tests {
         let geom = smoke_geometry();
         let mut alloc = Alloc::new(&geom).unwrap();
         let extents = vec![(0u32, 1u32, Block(100), true)];
-        let tree = build_extent_tree(&extents, 4096, None, &mut alloc).unwrap();
+        let mut undo = Allocations::default();
+        let tree = build_extent_tree(&extents, 4096, None, &mut alloc, &mut undo).unwrap();
         assert_eq!(root_entries(&tree), 1);
         assert_eq!(root_depth(&tree), 0);
         assert!(tree.nodes.is_empty());
@@ -410,7 +420,8 @@ mod tests {
         let extents: Vec<(u32, u32, Block, bool)> = (0..5)
             .map(|i| (i * 10, 1, Block(100 + i as u64 * 10), true))
             .collect();
-        let tree = build_extent_tree(&extents, 4096, None, &mut alloc).unwrap();
+        let mut undo = Allocations::default();
+        let tree = build_extent_tree(&extents, 4096, None, &mut alloc, &mut undo).unwrap();
         assert_eq!(root_depth(&tree), 1);
         assert!(!tree.nodes.is_empty());
         // All five extents fit one leaf node, so the root names it
@@ -425,7 +436,8 @@ mod tests {
         let extents: Vec<(u32, u32, Block, bool)> = (0..12)
             .map(|i| (i, 1, Block(200 + i as u64), true))
             .collect();
-        let tree = build_extent_tree(&extents, 4096, None, &mut alloc).unwrap();
+        let mut undo = Allocations::default();
+        let tree = build_extent_tree(&extents, 4096, None, &mut alloc, &mut undo).unwrap();
         assert!(root_depth(&tree) <= 5);
     }
 
@@ -437,11 +449,12 @@ mod tests {
         let geom = smoke_geometry();
         let mut alloc = Alloc::new(&geom).unwrap();
         let last = vec![(u32::MAX - 1, 1u32, Block(100), true)];
-        let tree = build_extent_tree(&last, 4096, None, &mut alloc).unwrap();
+        let mut undo = Allocations::default();
+        let tree = build_extent_tree(&last, 4096, None, &mut alloc, &mut undo).unwrap();
         assert_eq!(root_entries(&tree), 1);
         let over = vec![(u32::MAX, 1u32, Block(100), true)];
         assert!(matches!(
-            build_extent_tree(&over, 4096, None, &mut alloc),
+            build_extent_tree(&over, 4096, None, &mut alloc, &mut undo),
             Err(Ext4Error::BadGeometry)
         ));
     }

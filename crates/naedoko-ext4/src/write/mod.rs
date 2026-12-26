@@ -224,13 +224,16 @@ fn write_one_block_extent(
     checksum: Option<u32>,
     ino: u32,
     alloc: &mut alloc::Alloc,
+    undo: &mut alloc::Allocations,
 ) -> Result<([u8; 60], Block), Ext4Error> {
     let (start, len) = alloc.alloc_extent(1)?;
+    undo.track_extent(start, len);
     let tree = extent::build_extent_tree(
         &[(0, len, start, true)],
         geometry.block_size,
         node_checksum(checksum, ino),
         alloc,
+        undo,
     )?;
     write_nodes(device, geometry.block_size, &tree.nodes)?;
     Ok((tree.i_block, start))
@@ -263,6 +266,10 @@ impl<'a> Writer<'a> {
         crate::write::xattr::check_fits(&root.xattrs, &geometry)?;
         let checksum = checksum_seed(params);
         let mut alloc = alloc::Alloc::new(&geometry)?;
+        // The format's own allocations land in a scratch tracker: a
+        // failed format returns no writer, so the half-written image
+        // is abandoned with nothing to keep consistent.
+        let mut undo = alloc::Allocations::default();
 
         // The primary superblock and GDT, with zero free counts:
         // `finish` rewrites both with the final counts.
@@ -322,6 +329,7 @@ impl<'a> Writer<'a> {
                 geometry.block_size,
                 node_checksum(checksum, 8),
                 &mut alloc,
+                &mut undo,
             )?;
             write_nodes(device, geometry.block_size, &tree.nodes)?;
             let spec = NewInode {
@@ -340,7 +348,7 @@ impl<'a> Writer<'a> {
 
         // Root inode 2: mode 040000 | perm bits, one data block.
         let (root_i_block, r_start) =
-            write_one_block_extent(device, &geometry, checksum, 2, &mut alloc)?;
+            write_one_block_extent(device, &geometry, checksum, 2, &mut alloc, &mut undo)?;
         let root_spec = NewInode {
             mode: MODE_DIR | ((root.mode & 0o7777) as u16),
             uid: root.uid,
@@ -357,6 +365,7 @@ impl<'a> Writer<'a> {
             &geometry,
             checksum,
             &mut alloc,
+            &mut undo,
             device,
         )?;
         let record = InodeRecord::from_spec(&root_spec, ibody, file_acl);
@@ -364,7 +373,7 @@ impl<'a> Writer<'a> {
 
         // lost+found inode 11: mode 040700, root:root, one block.
         let (lf_i_block, lf_start) =
-            write_one_block_extent(device, &geometry, checksum, 11, &mut alloc)?;
+            write_one_block_extent(device, &geometry, checksum, 11, &mut alloc, &mut undo)?;
         let lf_spec = NewInode {
             mode: 0o40700,
             uid: 0,
@@ -418,12 +427,15 @@ impl<'a> Writer<'a> {
     #[cfg(test)]
     pub(crate) fn write_inode(&mut self, spec: NewInode) -> Result<Inode, Ext4Error> {
         crate::write::xattr::check_fits(&spec.xattrs, &self.geometry)?;
+        let mut undo = alloc::Allocations::default();
         let ino = self.alloc.alloc_inode()?;
+        undo.track_inode(ino);
         let (ibody, file_acl) = crate::write::xattr::prepare(
             &spec.xattrs,
             &self.geometry,
             self.checksum,
             &mut self.alloc,
+            &mut undo,
             self.device,
         )?;
         let record = InodeRecord::from_spec(&spec, ibody, file_acl);
@@ -468,6 +480,26 @@ impl<'a> Writer<'a> {
     /// counts 512-byte sectors of the allocated data blocks. An empty
     /// file writes the empty extent header in `i_block`.
     pub fn write_file(&mut self, path: &str, file: FileSpec) -> Result<Inode, Ext4Error> {
+        // Every allocation the populate step makes is tracked and
+        // freed when a later step fails, so a NoSpace part-way
+        // through leaves no orphaned blocks or inodes for `finish`
+        // to serialize.
+        let mut undo = alloc::Allocations::default();
+        let result = self.write_file_populate(path, &file, &mut undo);
+        if result.is_err() {
+            undo.rollback(&mut self.alloc);
+        }
+        result
+    }
+
+    /// Populates the file at `path`, tracking every allocation in
+    /// `undo` for [`Writer::write_file`] to roll back on failure.
+    fn write_file_populate(
+        &mut self,
+        path: &str,
+        file: &FileSpec,
+        undo: &mut alloc::Allocations,
+    ) -> Result<Inode, Ext4Error> {
         let (parent, name) = self.resolve_new_entry(path)?;
         crate::write::xattr::check_fits(&file.xattrs, &self.geometry)?;
 
@@ -563,6 +595,7 @@ impl<'a> Writer<'a> {
                 if u64::from(phys_len) != u64::from(chunk) {
                     return Err(Ext4Error::BadGeometry);
                 }
+                undo.track_extent(phys_start, chunk);
                 allocated_extents.push((chunk_start, chunk, phys_start, true));
                 total_data_blocks = total_data_blocks
                     .checked_add(u64::from(chunk))
@@ -588,11 +621,13 @@ impl<'a> Writer<'a> {
         // The inode number comes before the extent tree: node
         // checksums fold it in.
         let ino = self.alloc.alloc_inode()?;
+        undo.track_inode(ino);
         let tree = extent::build_extent_tree(
             &allocated_extents,
             self.geometry.block_size,
             node_checksum(self.checksum, ino.0),
             &mut self.alloc,
+            undo,
         )?;
         write_nodes(self.device, self.geometry.block_size, &tree.nodes)?;
         // i_blocks counts the data blocks and the tree's index blocks.
@@ -614,13 +649,14 @@ impl<'a> Writer<'a> {
             i_block: tree.i_block,
             size: file.content.size,
             blocks_512,
-            xattrs: file.xattrs,
+            xattrs: file.xattrs.clone(),
         };
         let (ibody, file_acl) = crate::write::xattr::prepare(
             &spec.xattrs,
             &self.geometry,
             self.checksum,
             &mut self.alloc,
+            undo,
             self.device,
         )?;
         let record = InodeRecord::from_spec(&spec, ibody, file_acl);
@@ -641,18 +677,38 @@ impl<'a> Writer<'a> {
     /// and one data block; the parent's link count grows by one for
     /// the child's `..` entry.
     pub fn mkdir(&mut self, path: &str, dir: DirSpec) -> Result<Inode, Ext4Error> {
+        // The populate step's allocations are tracked and freed when a
+        // later step fails, the [`Writer::write_file`] pattern.
+        let mut undo = alloc::Allocations::default();
+        let result = self.mkdir_populate(path, &dir, &mut undo);
+        if result.is_err() {
+            undo.rollback(&mut self.alloc);
+        }
+        result
+    }
+
+    /// Populates the directory at `path`, tracking every allocation in
+    /// `undo` for [`Writer::mkdir`] to roll back on failure.
+    fn mkdir_populate(
+        &mut self,
+        path: &str,
+        dir: &DirSpec,
+        undo: &mut alloc::Allocations,
+    ) -> Result<Inode, Ext4Error> {
         let (parent, name) = self.resolve_new_entry(path)?;
         crate::write::xattr::check_fits(&dir.xattrs, &self.geometry)?;
 
         // The inode number comes before the data block: node
         // checksums fold it in.
         let ino = self.alloc.alloc_inode()?;
+        undo.track_inode(ino);
         let (i_block, blk_start) = write_one_block_extent(
             self.device,
             &self.geometry,
             self.checksum,
             ino.0,
             &mut self.alloc,
+            undo,
         )?;
 
         let spec = NewInode {
@@ -671,6 +727,7 @@ impl<'a> Writer<'a> {
             &self.geometry,
             self.checksum,
             &mut self.alloc,
+            undo,
             self.device,
         )?;
         let record = InodeRecord::from_spec(&spec, ibody, file_acl);
@@ -699,6 +756,24 @@ impl<'a> Writer<'a> {
     /// through the extent path, one extent, `i_size` equal to the
     /// target length. The parent dirent's file type is 7.
     pub fn symlink(&mut self, path: &str, spec: SymlinkSpec) -> Result<Inode, Ext4Error> {
+        // The populate step's allocations are tracked and freed when a
+        // later step fails, the [`Writer::write_file`] pattern.
+        let mut undo = alloc::Allocations::default();
+        let result = self.symlink_populate(path, &spec, &mut undo);
+        if result.is_err() {
+            undo.rollback(&mut self.alloc);
+        }
+        result
+    }
+
+    /// Populates the symlink at `path`, tracking every allocation in
+    /// `undo` for [`Writer::symlink`] to roll back on failure.
+    fn symlink_populate(
+        &mut self,
+        path: &str,
+        spec: &SymlinkSpec,
+        undo: &mut alloc::Allocations,
+    ) -> Result<Inode, Ext4Error> {
         let (parent, name) = self.resolve_new_entry(path)?;
         let target_bytes = spec.target.as_bytes();
         if target_bytes.is_empty() {
@@ -714,6 +789,7 @@ impl<'a> Writer<'a> {
             let mut i_block = [0u8; 60];
             i_block[..target_bytes.len()].copy_from_slice(target_bytes);
             let ino = self.alloc.alloc_inode()?;
+            undo.track_inode(ino);
             let rec = NewInode {
                 mode: MODE_SYMLINK | ((spec.mode & 0o7777) as u16),
                 uid: spec.uid,
@@ -730,6 +806,7 @@ impl<'a> Writer<'a> {
                 &self.geometry,
                 self.checksum,
                 &mut self.alloc,
+                undo,
                 self.device,
             )?;
             let record = InodeRecord::from_spec(&rec, ibody, file_acl);
@@ -759,6 +836,7 @@ impl<'a> Writer<'a> {
             if u64::from(phys_len) != blocks_needed {
                 return Err(Ext4Error::BadGeometry);
             }
+            undo.track_extent(phys_start, phys_len);
             // Write the target blocks, zero-padded.
             for idx in 0..blocks_needed {
                 let start = idx.checked_mul(block_size).ok_or(Ext4Error::BadGeometry)? as usize;
@@ -775,11 +853,13 @@ impl<'a> Writer<'a> {
                 self.device.write_at(off, &buf)?;
             }
             let ino = self.alloc.alloc_inode()?;
+            undo.track_inode(ino);
             let tree = extent::build_extent_tree(
                 &[(0, phys_len, phys_start, true)],
                 self.geometry.block_size,
                 node_checksum(self.checksum, ino.0),
                 &mut self.alloc,
+                undo,
             )?;
             write_nodes(self.device, self.geometry.block_size, &tree.nodes)?;
             let nodes_512 = u64::try_from(tree.nodes.len())
@@ -806,6 +886,7 @@ impl<'a> Writer<'a> {
                 &self.geometry,
                 self.checksum,
                 &mut self.alloc,
+                undo,
                 self.device,
             )?;
             let record = InodeRecord::from_spec(&rec, ibody, file_acl);
@@ -872,69 +953,38 @@ impl<'a> Writer<'a> {
         // Materialize every buffered directory: lay out its blocks,
         // allocate any extra blocks, build its extent tree and patch
         // its inode record. The `dirs` map iterates in inode order,
-        // which is deterministic.
+        // which is deterministic. A directory that fails part-way
+        // frees what its own materialization allocated, so the free
+        // counts the later steps serialize hold no orphans.
         let seed = hash_seed(&params.uuid);
+        let mut ctx = FinishCtx {
+            device,
+            geometry: &geometry,
+            checksum,
+            seed,
+            alloc: &mut alloc,
+        };
         for (dir_ino, children) in &dirs {
             let parent_ino = parent_of.get(dir_ino).copied().unwrap_or(*dir_ino);
-            let ctx = dir::DirCtx {
-                inodes: &inodes,
-                block_size: geometry.block_size,
-                checksum,
-                hash_seed: seed,
-            };
-            let blocks_data = dir::build_blocks(*dir_ino, parent_ino, children, &ctx)?;
-            let needed = blocks_data.len() as u64;
             let mut blocks = dir_blocks.remove(dir_ino).unwrap_or_default();
-            while blocks.len() < needed as usize {
-                let (blk, len) = alloc.alloc_extent(1)?;
-                if len != 1 {
-                    return Err(Ext4Error::BadGeometry);
-                }
-                blocks.push(blk);
-            }
-            // One extent per block: the tree builder merges the run.
-            let mut extents: Vec<(u32, u32, Block, bool)> = Vec::with_capacity(blocks_data.len());
-            for (idx, phys) in blocks.iter().enumerate() {
-                let logical = u32::try_from(idx).map_err(|_| Ext4Error::BadGeometry)?;
-                extents.push((logical, 1, *phys, true));
-            }
-            let tree = extent::build_extent_tree(
-                &extents,
-                geometry.block_size,
-                node_checksum(checksum, dir_ino.0),
-                &mut alloc,
-            )?;
-            write_nodes(device, geometry.block_size, &tree.nodes)?;
-            let size = needed
-                .checked_mul(u64::from(geometry.block_size))
-                .ok_or(Ext4Error::BadGeometry)?;
-            // i_blocks counts the data blocks and the tree's index blocks.
-            let nodes_512 = u64::try_from(tree.nodes.len())
-                .map_err(|_| Ext4Error::BadGeometry)?
-                .checked_mul(u64::from(geometry.block_size) / 512)
-                .ok_or(Ext4Error::BadGeometry)?;
-            let blocks_512 = needed
-                .checked_mul(u64::from(geometry.block_size) / 512)
-                .and_then(|v| v.checked_add(nodes_512))
-                .ok_or(Ext4Error::BadGeometry)?;
-
-            // Update the record with the final size, blocks and
-            // i_block; the checksum is computed at flush.
-            inodes
-                .get_mut(*dir_ino)
-                .ok_or(Ext4Error::BadGeometry)?
-                .finalize_directory(tree.i_block, size, blocks_512, blocks_data.len() > 1);
-
-            // Write the directory data blocks.
-            for (idx, block_data) in blocks_data.iter().enumerate() {
-                let phys = blocks.get(idx).copied().ok_or(Ext4Error::BadGeometry)?;
-                let off = phys
-                    .0
-                    .checked_mul(u64::from(geometry.block_size))
-                    .ok_or(Ext4Error::BadGeometry)?;
-                device.write_at(off, block_data)?;
+            let mut undo = alloc::Allocations::default();
+            if let Err(e) = materialize_directory(
+                &mut ctx,
+                &mut inodes,
+                *dir_ino,
+                parent_ino,
+                children,
+                &mut blocks,
+                &mut undo,
+            ) {
+                undo.rollback(&mut *ctx.alloc);
+                return Err(e);
             }
         }
+        // The ctx's borrows end here: the device moves back out for
+        // the tables, bitmaps and superblocks the rest of finish
+        // writes.
+        let FinishCtx { device, .. } = ctx;
 
         // Write the inode tables from the buffered records.
         Self::flush_inode_tables(device, &geometry, &params, checksum, &inodes)?;
@@ -1113,6 +1163,101 @@ fn backup_offsets(geometry: &layout::Geometry, g: u32) -> Result<(u64, u64, u64)
         .and_then(|v| v.checked_mul(u64::from(geometry.block_size)))
         .ok_or(Ext4Error::BadGeometry)?;
     Ok((sb_offset, gdt_off, first))
+}
+
+/// The shared state of `finish`'s directory materialization.
+///
+/// The device reference outlives the step: `finish` keeps writing to
+/// it after the directories are laid out, so its lifetime is its own
+/// and the geometry and allocator borrows end when the context drops.
+struct FinishCtx<'dev, 'a> {
+    /// The device the finished image is written to.
+    device: &'dev mut dyn naedoko_block::BlockDevice,
+    /// The format geometry.
+    geometry: &'a layout::Geometry,
+    /// The metadata checksum seed, none without `metadata_csum`.
+    checksum: Option<u32>,
+    /// The HTREE hash seed.
+    seed: [u32; 4],
+    /// The allocation bitmaps.
+    alloc: &'a mut alloc::Alloc,
+}
+
+/// Materializes one buffered directory: lays out its blocks, allocates
+/// any extra blocks, builds its extent tree, finalizes its inode
+/// record and writes the data blocks.
+///
+/// Every allocation this step makes is tracked in `undo`, so a failure
+/// frees it before `finish` gives up.
+fn materialize_directory(
+    ctx: &mut FinishCtx<'_, '_>,
+    inodes: &mut inode::InodeTable,
+    dir_ino: Inode,
+    parent_ino: Inode,
+    children: &std::collections::BTreeMap<Vec<u8>, Inode>,
+    blocks: &mut Vec<Block>,
+    undo: &mut alloc::Allocations,
+) -> Result<(), Ext4Error> {
+    let dir_ctx = dir::DirCtx {
+        inodes,
+        block_size: ctx.geometry.block_size,
+        checksum: ctx.checksum,
+        hash_seed: ctx.seed,
+    };
+    let blocks_data = dir::build_blocks(dir_ino, parent_ino, children, &dir_ctx)?;
+    let needed = blocks_data.len() as u64;
+    while blocks.len() < needed as usize {
+        let (blk, len) = ctx.alloc.alloc_extent(1)?;
+        if len != 1 {
+            return Err(Ext4Error::BadGeometry);
+        }
+        undo.track_extent(blk, len);
+        blocks.push(blk);
+    }
+    // One extent per block: the tree builder merges the run.
+    let mut extents: Vec<(u32, u32, Block, bool)> = Vec::with_capacity(blocks_data.len());
+    for (idx, phys) in blocks.iter().enumerate() {
+        let logical = u32::try_from(idx).map_err(|_| Ext4Error::BadGeometry)?;
+        extents.push((logical, 1, *phys, true));
+    }
+    let tree = extent::build_extent_tree(
+        &extents,
+        ctx.geometry.block_size,
+        node_checksum(ctx.checksum, dir_ino.0),
+        ctx.alloc,
+        undo,
+    )?;
+    write_nodes(ctx.device, ctx.geometry.block_size, &tree.nodes)?;
+    let size = needed
+        .checked_mul(u64::from(ctx.geometry.block_size))
+        .ok_or(Ext4Error::BadGeometry)?;
+    // i_blocks counts the data blocks and the tree's index blocks.
+    let nodes_512 = u64::try_from(tree.nodes.len())
+        .map_err(|_| Ext4Error::BadGeometry)?
+        .checked_mul(u64::from(ctx.geometry.block_size) / 512)
+        .ok_or(Ext4Error::BadGeometry)?;
+    let blocks_512 = needed
+        .checked_mul(u64::from(ctx.geometry.block_size) / 512)
+        .and_then(|v| v.checked_add(nodes_512))
+        .ok_or(Ext4Error::BadGeometry)?;
+
+    // Update the record with the final size, blocks and i_block; the
+    // checksum is computed at flush.
+    inodes
+        .get_mut(dir_ino)
+        .ok_or(Ext4Error::BadGeometry)?
+        .finalize_directory(tree.i_block, size, blocks_512, blocks_data.len() > 1);
+
+    // Write the directory data blocks.
+    for (idx, block_data) in blocks_data.iter().enumerate() {
+        let phys = blocks.get(idx).copied().ok_or(Ext4Error::BadGeometry)?;
+        let off = phys
+            .0
+            .checked_mul(u64::from(ctx.geometry.block_size))
+            .ok_or(Ext4Error::BadGeometry)?;
+        ctx.device.write_at(off, block_data)?;
+    }
+    Ok(())
 }
 
 /// The per-group free counts and bitmap checksums the final GDT

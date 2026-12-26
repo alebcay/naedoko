@@ -6,8 +6,8 @@ mod harness;
 
 use harness::kit::{crc32c, descriptor_checksum, le_u16, le_u32, popcount_bits};
 use naedoko_block::{BlockDevice, InMemory};
-use naedoko_ext4::write::{DirSpec, FormatParams};
-use naedoko_ext4::{FileSystem, Group, Inode};
+use naedoko_ext4::write::{DirSpec, FileContent, FileSpec, FormatParams, Writer};
+use naedoko_ext4::{Ext4Error, FileSystem, Group, Inode};
 
 fn smoke_params() -> FormatParams {
     FormatParams {
@@ -349,4 +349,96 @@ fn metadata_blocks_marked_and_counted_multi_group() {
     assert_eq!(sb_free_blocks, sum_free_blocks);
     let sb_free_inodes = le_u32(&raw_sb, 0x10);
     assert_eq!(u64::from(sb_free_inodes), sum_free_inodes);
+}
+
+#[test]
+fn nospace_mid_file_rolls_back_its_allocations() {
+    // A file whose data blocks fit but whose extent index block does
+    // not: the group holds five free blocks, the five single-block
+    // runs take them all, and the leaf node the five extents need
+    // (they outnumber the root's four slots) has nothing left. The
+    // failed write frees its data blocks and its inode, so the
+    // finished image's accounting equals an image built without the
+    // failed file.
+    let params = FormatParams {
+        uuid: [0u8; 16],
+        blocks: 20,
+        block_size: 1024,
+        inode_size: 512,
+        inodes: Some(16),
+        volume_name: String::new(),
+        ext64bit: true,
+        metadata_csum: true,
+        has_journal: false,
+    };
+    let total = params.blocks * u64::from(params.block_size);
+
+    let mut failed = InMemory::new(total);
+    let mut w = Writer::format(&mut failed, &params, smoke_root()).unwrap();
+    let runs: Vec<(u64, Vec<u8>)> = (0..5u8)
+        .map(|i| (u64::from(i) * 2 * 1024, vec![i + 1; 1024]))
+        .collect();
+    let big = FileSpec {
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        xattrs: Vec::new(),
+        content: FileContent {
+            size: 9 * 1024,
+            runs,
+        },
+    };
+    assert!(matches!(w.write_file("/big", big), Err(Ext4Error::NoSpace)));
+
+    // The freed space is usable again: a file that fits writes.
+    w.write_file("/small", small_file()).unwrap();
+    w.finish().unwrap();
+
+    // The clean image: the same sequence without the failed write.
+    let mut clean = InMemory::new(total);
+    let mut w = Writer::format(&mut clean, &params, smoke_root()).unwrap();
+    w.write_file("/small", small_file()).unwrap();
+    w.finish().unwrap();
+
+    let a = read_all(&failed);
+    let b = read_all(&clean);
+
+    // The accounting both images serialize: five free blocks minus
+    // the small file's one, and five free inodes (sixteen less the
+    // eleven reserved) minus the small file's one.
+    // s_free_blocks_count_lo sits at superblock offset 0x0C and
+    // s_free_inodes_count at 0x10.
+    assert_eq!(le_u32(&a, 1024 + 0x0C), 4);
+    assert_eq!(le_u32(&a, 1024 + 0x10), 4);
+    assert_eq!(le_u32(&b, 1024 + 0x0C), 4);
+    assert_eq!(le_u32(&b, 1024 + 0x10), 4);
+
+    // Everything structural is byte-identical: the boot block, the
+    // superblock, the group descriptor, both bitmaps, the inode
+    // table, and the root's and lost+found's data blocks (blocks 13
+    // and 14, bytes 13312..15360). The failed write's five data
+    // blocks at bytes 15360.. hold content the freed bitmap no longer
+    // names, so the comparison ends there.
+    assert_eq!(&a[..15360], &b[..15360]);
+}
+
+/// A one-block file.
+fn small_file() -> FileSpec {
+    FileSpec {
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        xattrs: Vec::new(),
+        content: FileContent {
+            size: 1024,
+            runs: vec![(0, vec![0xAA; 1024])],
+        },
+    }
+}
+
+/// Returns the whole image.
+fn read_all(dev: &InMemory) -> Vec<u8> {
+    let mut buf = vec![0u8; dev.size() as usize];
+    dev.read_at(0, &mut buf).unwrap();
+    buf
 }
