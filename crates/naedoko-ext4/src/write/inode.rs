@@ -305,7 +305,7 @@ mod tests {
     fn reader_reads_written_inode() {
         let params = smoke_params();
         let total = params.blocks * u64::from(params.block_size);
-        let mut dev = InMemory::new(total);
+        let mut dev = InMemory::new(total).unwrap();
         let mut w = crate::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
 
         let spec = NewInode {
@@ -386,7 +386,7 @@ mod tests {
             let mut params = smoke_params();
             params.inode_size = inode_size;
             let total = params.blocks * u64::from(params.block_size);
-            let mut dev = InMemory::new(total);
+            let mut dev = InMemory::new(total).unwrap();
             let mut w = crate::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
             let spec = NewInode {
                 mode: 0o100644,
@@ -460,7 +460,7 @@ mod tests {
         let mut params = smoke_params();
         params.inode_size = 256;
         let total = params.blocks * u64::from(params.block_size);
-        let mut dev = InMemory::new(total);
+        let mut dev = InMemory::new(total).unwrap();
         let mut w = crate::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
         let spec = NewInode {
             mode: 0o100644,
@@ -509,7 +509,7 @@ mod tests {
         let mut params = smoke_params();
         params.metadata_csum = false;
         let total = params.blocks * u64::from(params.block_size);
-        let mut dev = InMemory::new(total);
+        let mut dev = InMemory::new(total).unwrap();
         let mut w = crate::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
         let spec = NewInode {
             mode: 0o100644,

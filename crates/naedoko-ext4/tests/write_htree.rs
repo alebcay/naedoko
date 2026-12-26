@@ -178,7 +178,7 @@ fn smoke_root() -> DirSpec {
 fn many_files_round_trips() {
     let params = many_files_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
 
     let expected = expected_tree("many-files");
@@ -286,7 +286,7 @@ fn collision_names_share_a_leaf() {
     let (a, b) = pair.expect("should find colliding names within 100k");
 
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
 
     // Create a directory to hold the colliding files, with enough filler to force htree
@@ -414,7 +414,7 @@ fn collision_names_share_a_leaf() {
 fn small_dirs_stay_linear() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     w.mkdir(
         "/empty-dir",
@@ -456,7 +456,7 @@ fn small_dirs_stay_linear() {
 fn dx_checksum_first_principles() {
     let params = many_files_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     let expected = expected_tree("many-files");
     let mut sorted = expected.clone();

@@ -666,7 +666,7 @@ mod tests {
         for (p, data) in &files {
             img.add_file(p, data).unwrap();
         }
-        let mut dev = InMemory::new(size);
+        let mut dev = InMemory::new(size).unwrap();
         img.write_into(&mut dev).unwrap();
 
         let data = read_device(&dev);
@@ -693,7 +693,7 @@ mod tests {
         let size = 512u64 * 1024;
         let mut img = Fat32Image::new(size, 0).unwrap();
         img.add_file("A.TXT", b"hello").unwrap();
-        let mut dev = InMemory::new(size);
+        let mut dev = InMemory::new(size).unwrap();
         img.write_into(&mut dev).unwrap();
         let data = read_device(&dev);
 
@@ -745,7 +745,7 @@ mod tests {
         let mut img = Fat32Image::new(size, 0).unwrap();
         img.add_file("EFI/BOOT/BIG.BIN", &vec![0x01; 600_000])
             .unwrap();
-        let mut dev = InMemory::new(size);
+        let mut dev = InMemory::new(size).unwrap();
         let err = img.write_into(&mut dev).unwrap_err();
         match err {
             crate::FatError::CapacityExceeded {
@@ -774,7 +774,7 @@ mod tests {
         let size = 512u64 * 1024 * 1024;
         let mut img = Fat32Image::new(size, 2048).unwrap();
         img.add_file("EFI/BOOT/FILE.TXT", b"hello world").unwrap();
-        let mut dev = InMemory::new(size);
+        let mut dev = InMemory::new(size).unwrap();
         img.write_into(&mut dev).unwrap();
         let data = read_device(&dev);
         let reader = Fat32Reader::new(data.clone());

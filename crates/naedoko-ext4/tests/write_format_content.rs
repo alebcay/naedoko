@@ -43,7 +43,7 @@ fn be_u32(b: &[u8], at: usize) -> u32 {
 fn journal_inode_reads() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     w.finish().unwrap();
 
@@ -83,7 +83,7 @@ fn journal_superblock_bytes() {
         let mut params = smoke_params();
         params.metadata_csum = metadata_csum;
         let total = params.blocks * u64::from(params.block_size);
-        let mut dev = InMemory::new(total);
+        let mut dev = InMemory::new(total).unwrap();
         let w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
         w.finish().unwrap();
 
@@ -190,7 +190,7 @@ fn journal_superblock_bytes() {
 fn root_and_lost_found_records() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     w.finish().unwrap();
 
@@ -265,7 +265,7 @@ fn journal_off_writes_nothing() {
     let mut params = smoke_params();
     params.has_journal = false;
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     w.finish().unwrap();
 

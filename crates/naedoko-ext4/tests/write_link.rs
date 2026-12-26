@@ -60,7 +60,7 @@ fn hardlinks_scenario_round_trips() {
         has_journal: true,
     };
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let root_xattrs: Vec<(Vec<u8>, Vec<u8>)> = m
         .xattrs
         .iter()
@@ -143,7 +143,7 @@ fn hardlinks_scenario_round_trips() {
 fn link_rejects_directory() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     let err = w.link(Inode(2), "/x").unwrap_err();
     assert!(matches!(err, Ext4Error::IsADirectory));
@@ -179,7 +179,7 @@ fn too_many_links_fails() {
         has_journal: false,
     };
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     let file = FileSpec {
         mode: 0o644,
@@ -212,7 +212,7 @@ fn too_many_links_fails() {
 fn nlink_checksum_updates() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     let file = FileSpec {
         mode: 0o644,
@@ -262,7 +262,7 @@ fn nlink_checksum_updates() {
 fn root_xattrs_survive() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let label = b"system_u:object_r:container_file_t:s0:c1022,c1023\0".to_vec();
     let root = DirSpec {
         mode: 0o755,

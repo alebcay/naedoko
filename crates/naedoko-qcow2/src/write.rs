@@ -448,7 +448,7 @@ mod tests {
         raw[3 * cluster_size as usize..4 * cluster_size as usize].fill(0xAB);
         raw[20 * cluster_size as usize] = 0x01;
         let src = InMemory::with_data(raw.clone());
-        let mut dst = InMemory::new(0);
+        let mut dst = InMemory::new(0).unwrap();
         convert_raw(&mut dst, &src, virtual_size, DEFAULT_CLUSTER_BITS).unwrap();
         let lay = layout(virtual_size, DEFAULT_CLUSTER_BITS).unwrap();
         assert_eq!(dst.size(), lay.data_offset + 21 * cluster_size);
@@ -519,7 +519,7 @@ mod tests {
         let virtual_size = 4 * 1024 * 1024u64;
         let raw = vec![0u8; virtual_size as usize];
         let src = InMemory::with_data(raw.clone());
-        let mut dst = InMemory::new(0);
+        let mut dst = InMemory::new(0).unwrap();
         convert_raw(&mut dst, &src, virtual_size, DEFAULT_CLUSTER_BITS).unwrap();
         let lay = layout(virtual_size, DEFAULT_CLUSTER_BITS).unwrap();
         assert_eq!(dst.size(), lay.data_offset);
@@ -558,7 +558,7 @@ mod tests {
         raw[2 * cluster_size as usize + 100] = 0x44;
         raw[virtual_size as usize - 1] = 0x55;
         let src = InMemory::with_data(raw.clone());
-        let mut dst = InMemory::new(0);
+        let mut dst = InMemory::new(0).unwrap();
         convert_raw(&mut dst, &src, virtual_size, DEFAULT_CLUSTER_BITS).unwrap();
         let out = expand_qcow2(&dst, virtual_size, DEFAULT_CLUSTER_BITS);
         assert_eq!(out, raw);
@@ -618,7 +618,7 @@ mod tests {
             raw[(c * cluster_size) as usize..((c + 1) * cluster_size) as usize].fill(0x9C);
         }
         let src = InMemory::with_data(raw.clone());
-        let mut dst = InMemory::new(0);
+        let mut dst = InMemory::new(0).unwrap();
         convert_raw(&mut dst, &src, virtual_size, cluster_bits).unwrap();
         let lay = layout(virtual_size, cluster_bits).unwrap();
 
@@ -677,7 +677,7 @@ mod tests {
         let virtual_size = 2 * cluster_size;
         let raw = vec![0xFFu8; cluster_size as usize];
         let src = InMemory::with_data(raw);
-        let mut dst = InMemory::new(0);
+        let mut dst = InMemory::new(0).unwrap();
         let err = convert_raw(&mut dst, &src, virtual_size, DEFAULT_CLUSTER_BITS).unwrap_err();
         match err {
             crate::Qcow2Error::SourceTooShort { needed, available } => {

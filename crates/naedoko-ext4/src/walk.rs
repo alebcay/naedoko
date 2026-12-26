@@ -302,7 +302,7 @@ mod tests {
     fn diamond_image(names: usize) -> InMemory {
         let p = params(2048);
         let total = p.blocks * u64::from(p.block_size);
-        let mut dev = InMemory::new(total);
+        let mut dev = InMemory::new(total).unwrap();
         let mut w = Writer::format(&mut dev, &p, root()).unwrap();
         let content = b"shared".to_vec();
         let ino = w

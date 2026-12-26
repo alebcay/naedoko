@@ -45,10 +45,26 @@ pub struct InMemory {
 
 impl InMemory {
     /// Creates a device of `size` bytes.
-    pub fn new(size: u64) -> InMemory {
-        InMemory {
-            data: vec![0; size as usize],
-        }
+    ///
+    /// Fails with [`io::ErrorKind::InvalidInput`] when `size` does not fit
+    /// in a `usize`, and with [`io::ErrorKind::OutOfMemory`] when the
+    /// allocation cannot be reserved.
+    pub fn new(size: u64) -> io::Result<InMemory> {
+        let n = usize::try_from(size).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "device size does not fit the platform",
+            )
+        })?;
+        let mut data = Vec::new();
+        data.try_reserve(n).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!("device allocation failed: {e}"),
+            )
+        })?;
+        data.resize(n, 0);
+        Ok(InMemory { data })
     }
 
     /// Creates a device that holds `data`.
@@ -83,9 +99,34 @@ impl BlockDevice for InMemory {
         }
         let end = range_end(offset, buf.len())?;
         if end > self.size() {
-            self.data.resize(end as usize, 0);
+            let end_usize = usize::try_from(end).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "device size does not fit the platform",
+                )
+            })?;
+            let additional = end_usize - self.data.len();
+            self.data.try_reserve(additional).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    format!("device allocation failed: {e}"),
+                )
+            })?;
+            self.data.resize(end_usize, 0);
         }
-        self.data[offset as usize..end as usize].copy_from_slice(buf);
+        let offset_usize = usize::try_from(offset).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "device size does not fit the platform",
+            )
+        })?;
+        let end_usize = usize::try_from(end).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "device size does not fit the platform",
+            )
+        })?;
+        self.data[offset_usize..end_usize].copy_from_slice(buf);
         Ok(())
     }
 }

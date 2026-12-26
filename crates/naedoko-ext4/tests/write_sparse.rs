@@ -97,7 +97,7 @@ fn expected_sparse_bytes(sparse: &Sparse) -> Vec<u8> {
 fn sparse_scenario_round_trips() {
     let params = sparse_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, sparse_root()).unwrap();
 
     let manifest = harness::load_manifest("sparse");
@@ -189,7 +189,7 @@ fn sparse_scenario_round_trips() {
 fn leading_and_trailing_holes() {
     let params = sparse_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, sparse_root()).unwrap();
 
     let block_size = u64::from(params.block_size);

@@ -46,7 +46,7 @@ fn hello_bytes() -> Vec<u8> {
 fn round_trips_smoke_file() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
 
     let bytes = hello_bytes();
@@ -74,7 +74,7 @@ fn round_trips_smoke_file() {
 fn empty_file_reads_empty() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
 
     let file = FileSpec {
@@ -105,7 +105,7 @@ fn empty_file_reads_empty() {
 fn deep_tree_round_trips() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
 
     // 12 runs each at separate logical block with gaps, each 100 bytes, create 12 extents
@@ -155,7 +155,7 @@ fn deep_tree_round_trips() {
 fn setuid_mode_round_trips() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
 
     let file = FileSpec {
@@ -181,7 +181,7 @@ fn setuid_mode_round_trips() {
 fn rejects_overlapping_runs() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
 
     let file = FileSpec {
@@ -202,7 +202,7 @@ fn rejects_overlapping_runs() {
 fn rejects_bad_paths() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
 
     let ok_file = || FileSpec {
@@ -241,7 +241,7 @@ fn rejects_bad_paths() {
 fn node_checksums_verified_by_reader() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
 
     // Create file that forces index node to test checksums, with gaps to create 12 extents.
@@ -292,7 +292,7 @@ fn dense_file_larger_than_one_group_round_trips() {
     params.inodes = Some(64);
     params.has_journal = false;
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
 
     let blocks: u64 = 10000;

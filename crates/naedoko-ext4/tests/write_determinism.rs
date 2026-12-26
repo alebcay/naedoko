@@ -75,7 +75,7 @@ fn build_image_with_params(
         .blocks
         .checked_mul(u64::from(params.block_size))
         .unwrap();
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let root = DirSpec {
         mode: writable.root.mode,
         uid: writable.root.uid,

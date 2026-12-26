@@ -61,7 +61,7 @@ fn is_backup_group(g: u64) -> bool {
 fn metadata_blocks_marked_and_counted() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     w.finish().unwrap();
 
@@ -207,7 +207,7 @@ fn checksums_are_zero_when_metadata_csum_off() {
     let mut params = smoke_params();
     params.metadata_csum = false;
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     w.finish().unwrap();
 
@@ -254,7 +254,7 @@ fn metadata_blocks_marked_and_counted_multi_group() {
     params.block_size = 1024;
     params.inode_size = 512;
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     w.finish().unwrap();
 
@@ -373,7 +373,7 @@ fn nospace_mid_file_rolls_back_its_allocations() {
     };
     let total = params.blocks * u64::from(params.block_size);
 
-    let mut failed = InMemory::new(total);
+    let mut failed = InMemory::new(total).unwrap();
     let mut w = Writer::format(&mut failed, &params, smoke_root()).unwrap();
     let runs: Vec<(u64, Vec<u8>)> = (0..5u8)
         .map(|i| (u64::from(i) * 2 * 1024, vec![i + 1; 1024]))
@@ -395,7 +395,7 @@ fn nospace_mid_file_rolls_back_its_allocations() {
     w.finish().unwrap();
 
     // The clean image: the same sequence without the failed write.
-    let mut clean = InMemory::new(total);
+    let mut clean = InMemory::new(total).unwrap();
     let mut w = Writer::format(&mut clean, &params, smoke_root()).unwrap();
     w.write_file("/small", small_file()).unwrap();
     w.finish().unwrap();
