@@ -73,54 +73,7 @@ pub fn validate(image: &[u8]) -> Result<(), ErofsError> {
 
 /// Parses the image into an ordered map from path to node info.
 pub fn parse(image: &[u8]) -> Result<BTreeMap<String, NodeInfo>, ErofsError> {
-    // composefs header at 0
-    if (image.len() as u64) < 1024 {
-        return Err(ErofsError::Truncated {
-            needed: 1024,
-            have: image.len() as u64,
-        });
-    }
-    let magic = read_u32_le(image, 0).ok_or(ErofsError::MissingComposefsHeader)?;
-    if magic != COMPOSEFS_MAGIC {
-        return Err(ErofsError::MissingComposefsHeader);
-    }
-    let version = read_u32_le(image, 4).ok_or(ErofsError::MissingComposefsHeader)?;
-    if version != 1 {
-        return Err(ErofsError::MissingComposefsHeader);
-    }
-    let cv = read_u32_le(image, 0x0c).ok_or(ErofsError::MissingComposefsHeader)?;
-    if cv != 0 && cv != 1 {
-        return Err(ErofsError::MissingComposefsHeader);
-    }
-
-    let sb = parse_superblock(image)?;
-
-    if !(image.len() as u64).is_multiple_of(BLOCK_SIZE) {
-        return Err(ErofsError::InvalidStructure {
-            detail: format!(
-                "erofs image size {} is not a multiple of {}",
-                image.len(),
-                BLOCK_SIZE
-            ),
-        });
-    }
-    let blocks_lo = sb.blocks_lo as u64;
-    let expected_size =
-        blocks_lo
-            .checked_mul(BLOCK_SIZE)
-            .ok_or_else(|| ErofsError::InvalidStructure {
-                detail: "blocks_lo overflow".to_string(),
-            })?;
-    if expected_size != image.len() as u64 {
-        return Err(ErofsError::InvalidStructure {
-            detail: format!(
-                "erofs blocks_lo {} does not match image size {}",
-                sb.blocks_lo,
-                image.len()
-            ),
-        });
-    }
-
+    let sb = check_header_and_superblock(image)?;
     parse_with_budget(image, &sb, walk_budget_for(sb.inos, image.len()))
 }
 
@@ -129,7 +82,12 @@ pub fn parse_with_floor(
     image: &[u8],
     floor: i64,
 ) -> Result<BTreeMap<String, NodeInfo>, ErofsError> {
-    // Header checks same as parse
+    let sb = check_header_and_superblock(image)?;
+    let budget_limit = walk_budget_for_with_floor(sb.inos, image.len(), floor);
+    parse_with_budget(image, &sb, budget_limit)
+}
+
+fn check_header_and_superblock(image: &[u8]) -> Result<SuperblockInfo, ErofsError> {
     if (image.len() as u64) < 1024 {
         return Err(ErofsError::Truncated {
             needed: 1024,
@@ -174,8 +132,7 @@ pub fn parse_with_floor(
             ),
         });
     }
-    let budget_limit = walk_budget_for_with_floor(sb.inos, image.len(), floor);
-    parse_with_budget(image, &sb, budget_limit)
+    Ok(sb)
 }
 
 fn parse_with_budget(
