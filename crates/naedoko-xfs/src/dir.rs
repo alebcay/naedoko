@@ -1,16 +1,18 @@
-//! Directory encoding: shortform, single-block XDB3 and leaf XDD3/XDF3.
+//! Directory encoding: shortform, single-block XDB3, leaf XDD3/XDF3
+//! and the DA3 node block.
 //!
-//! Ports `internal/disk/xfs_dir.go` (dir formats, entry layouts, bests)
-//! and `xfs_layout.go:116-149` (`dirEntryLists`), `294-453` (`layoutDir`)
+//! Ports `internal/disk/xfs_dir.go` (dir formats, entry layouts,
+//! bests, the node block) plus `xfs_layout.go:116-149` (`dirEntryLists`)
 //! and `455-472` (`splitLeafEven`). The module produces block buffers
-//! and in-inode payloads; allocation and device writing land in task 6.
+//! and in-inode payloads; the allocating pass lives in
+//! [`crate::plan::layout`].
 
 #![allow(missing_docs)]
 
 use crate::XfsError;
 use crate::format::{
     BLOCK_SIZE, DIR_ADDR_SHIFT, DIR3_BLOCK_MAGIC, DIR3_DATA_MAGIC, DIR3_FREE_MAGIC,
-    DIR3_LEAF1_MAGIC, DIR3_LEAFN_MAGIC,
+    DIR3_LEAF1_MAGIC, DIR3_LEAFN_MAGIC, DIR3_NODE_MAGIC,
 };
 
 // ---------------------------------------------------------------------------
@@ -28,17 +30,6 @@ pub const DIR_LEAF_N_MAX: usize = (BLOCK_SIZE - 64) / 8;
 
 /// Tail reserve for LEAF1: bestcount BE32.
 pub const DIR_LEAF1_TAIL_RESERVE: usize = 4;
-
-/// Error sentinel for shortform/block overflow, mirroring `errorDirTooBig`.
-#[derive(Debug, Clone)]
-pub struct DirTooBigError(pub String);
-
-impl std::fmt::Display for DirTooBigError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-impl std::error::Error for DirTooBigError {}
 
 // ---------------------------------------------------------------------------
 // Low-level endian helpers
@@ -82,7 +73,7 @@ pub struct DirPlacement {
 }
 
 /// Leaf entry: hash and compressed address, mirroring `dirLeafEntry`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirLeafEntry {
     /// Hash of the name.
     pub hash: u32,
@@ -187,9 +178,11 @@ pub fn encode_shortform_dir(entries: &[DirEntry], parent: u64) -> Result<Vec<u8>
             sf.extend_from_slice(&(e.ino as u32).to_be_bytes());
         }
         let add = dir_data_entsize(e.name.len()) as u64;
-        offset = offset.checked_add(add).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("shortform offset overflow adding entry {:?}", e.name),
-        })?;
+        offset = offset
+            .checked_add(add)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("shortform offset overflow adding entry {:?}", e.name),
+            })?;
     }
     debug_assert_eq!(sf.len(), total);
     Ok(sf)
@@ -385,9 +378,11 @@ pub fn pack_dir_data_blocks(
     let mut off: usize = 64;
     for (i, e) in entries.iter().enumerate() {
         let size = dir_data_entsize(e.name.len());
-        let need = 64usize.checked_add(size).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("directory entry {:?} size overflow: 64 + {size}", e.name),
-        })?;
+        let need = 64usize
+            .checked_add(size)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory entry {:?} size overflow: 64 + {size}", e.name),
+            })?;
         if need > BLOCK_SIZE {
             return Err(XfsError::InvalidGeometry {
                 detail: format!(
@@ -396,9 +391,11 @@ pub fn pack_dir_data_blocks(
                 ),
             });
         }
-        let off_plus = off.checked_add(size).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("directory data offset overflow: {off} + {size}"),
-        })?;
+        let off_plus = off
+            .checked_add(size)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory data offset overflow: {off} + {size}"),
+            })?;
         if off_plus > BLOCK_SIZE {
             let finished = finish_dir_data_block(
                 cur,
@@ -415,23 +412,29 @@ pub fn pack_dir_data_blocks(
                 bestfree: [[0, 0]; 3],
                 firstdb: 0,
             };
-            cur_index = cur_index.checked_add(1).ok_or_else(|| XfsError::InvalidGeometry {
-                detail: format!("directory block index overflow: {cur_index} + 1"),
-            })?;
+            cur_index = cur_index
+                .checked_add(1)
+                .ok_or_else(|| XfsError::InvalidGeometry {
+                    detail: format!("directory block index overflow: {cur_index} + 1"),
+                })?;
             off = 64;
         }
         let entry_bytes = encode_dir_data_entry(e, off);
-        let end = off.checked_add(size).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("directory entry slice overflow: {off} + {size}"),
-        })?;
+        let end = off
+            .checked_add(size)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory entry slice overflow: {off} + {size}"),
+            })?;
         cur.data[off..end].copy_from_slice(&entry_bytes);
         placements[i] = DirPlacement {
             db: cur_index as u64,
             offset: off as u64,
         };
-        off = off.checked_add(size).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("directory offset overflow: {off} + {size}"),
-        })?;
+        off = off
+            .checked_add(size)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory offset overflow: {off} + {size}"),
+            })?;
     }
     let finished = finish_dir_data_block(
         cur,
@@ -457,14 +460,18 @@ fn finish_dir_data_block(
 ) -> Result<DirDataBlock, XfsError> {
     b.firstdb = index as u64;
     b.bestfree = [[0, 0]; 3];
-    let free = BLOCK_SIZE.checked_sub(end_off).ok_or_else(|| XfsError::InvalidGeometry {
-        detail: format!("directory data block free overflow: {BLOCK_SIZE} - {end_off}"),
-    })?;
+    let free = BLOCK_SIZE
+        .checked_sub(end_off)
+        .ok_or_else(|| XfsError::InvalidGeometry {
+            detail: format!("directory data block free overflow: {BLOCK_SIZE} - {end_off}"),
+        })?;
     if free >= 8 {
         let unused = encode_dir_data_unused(end_off, free);
-        let end = end_off.checked_add(free).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("directory data block tail overflow: {end_off} + {free}"),
-        })?;
+        let end = end_off
+            .checked_add(free)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory data block tail overflow: {end_off} + {free}"),
+            })?;
         b.data[end_off..end].copy_from_slice(&unused);
         let off_u16 = u16::try_from(end_off).map_err(|_| XfsError::InvalidGeometry {
             detail: format!("directory data offset {end_off} exceeds u16"),
@@ -474,12 +481,20 @@ fn finish_dir_data_block(
         })?;
         b.bestfree[0] = [off_u16, free_u16];
     }
-    let base_plus = abs_block_base.checked_add(index as u64).ok_or_else(|| XfsError::InvalidGeometry {
-        detail: format!("directory block number overflow: {abs_block_base} + {}", index as u64),
-    })?;
-    let blkno_bytes = base_plus.checked_mul(8).ok_or_else(|| XfsError::InvalidGeometry {
-        detail: format!("directory block bytes overflow: {base_plus} * 8"),
-    })?;
+    let base_plus =
+        abs_block_base
+            .checked_add(index as u64)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!(
+                    "directory block number overflow: {abs_block_base} + {}",
+                    index as u64
+                ),
+            })?;
+    let blkno_bytes = base_plus
+        .checked_mul(8)
+        .ok_or_else(|| XfsError::InvalidGeometry {
+            detail: format!("directory block bytes overflow: {base_plus} * 8"),
+        })?;
     let hdr = encode_dir3_data_hdr(magic, blkno_bytes, owner, uuid, b.bestfree);
     b.data[..64].copy_from_slice(&hdr);
     finalize_dir3_block(&mut b.data);
@@ -500,16 +515,26 @@ pub fn dir_bestfrees(blocks: &[DirDataBlock]) -> Vec<u16> {
 ///
 /// Entries are ordered by `(hash, name)` so hash collisions are deterministic
 /// bytewise regardless of insertion order.
-pub fn leaf_entries_for(entries: &[DirEntry], placements: &[DirPlacement]) -> Result<Vec<DirLeafEntry>, XfsError> {
+pub fn leaf_entries_for(
+    entries: &[DirEntry],
+    placements: &[DirPlacement],
+) -> Result<Vec<DirLeafEntry>, XfsError> {
     let mut tmp: Vec<(u32, String, DirLeafEntry)> = Vec::with_capacity(entries.len());
     for (e, p) in entries.iter().zip(placements.iter()) {
         let hash = dir_hash(&e.name);
-        let mul = p.db.checked_mul(BLOCK_SIZE as u64).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("leaf address overflow: db {} * block size {}", p.db, BLOCK_SIZE),
-        })?;
-        let base = mul.checked_add(p.offset).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("leaf address overflow: {mul} + offset {}", p.offset),
-        })?;
+        let mul =
+            p.db.checked_mul(BLOCK_SIZE as u64)
+                .ok_or_else(|| XfsError::InvalidGeometry {
+                    detail: format!(
+                        "leaf address overflow: db {} * block size {}",
+                        p.db, BLOCK_SIZE
+                    ),
+                })?;
+        let base = mul
+            .checked_add(p.offset)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("leaf address overflow: {mul} + offset {}", p.offset),
+            })?;
         let addr = (base >> DIR_ADDR_SHIFT) as u32;
         tmp.push((hash, e.name.clone(), DirLeafEntry { hash, addr }));
     }
@@ -542,23 +567,29 @@ pub fn encode_dir_block_format(
     let mut off = 64usize;
     for (i, e) in entries.iter().enumerate() {
         let pace = dir_data_entsize(e.name.len());
-        let off_plus = off.checked_add(pace).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("directory block offset overflow: {off} + {pace}"),
-        })?;
+        let off_plus = off
+            .checked_add(pace)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory block offset overflow: {off} + {pace}"),
+            })?;
         if off_plus > BLOCK_SIZE {
             return Err(XfsError::InvalidGeometry {
                 detail: "directory too big for shortform/block format".to_string(),
             });
         }
         let entry_bytes = encode_dir_data_entry(e, off);
-        let end = off.checked_add(pace).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("directory block slice overflow: {off} + {pace}"),
-        })?;
+        let end = off
+            .checked_add(pace)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory block slice overflow: {off} + {pace}"),
+            })?;
         b[off..end].copy_from_slice(&entry_bytes);
         place[i] = off;
-        off = off.checked_add(pace).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("directory block offset overflow: {off} + {pace}"),
-        })?;
+        off = off
+            .checked_add(pace)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory block offset overflow: {off} + {pace}"),
+            })?;
     }
     let data_end = off;
     // Sort indices by (hash, name) for deterministic bytewise order on collisions.
@@ -568,24 +599,34 @@ pub fn encode_dir_block_format(
         .map(|(i, e)| (i, dir_hash(&e.name), e.name.clone()))
         .collect();
     sorted.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
-    let leaf_bytes = sorted.len().checked_mul(8).ok_or_else(|| XfsError::InvalidGeometry {
-        detail: format!("directory leaf bytes overflow: {} * 8", sorted.len()),
-    })?;
-    let leaf_start_tmp = BLOCK_SIZE.checked_sub(8).ok_or_else(|| XfsError::InvalidGeometry {
-        detail: format!("directory leaf start overflow: {BLOCK_SIZE} - 8"),
-    })?;
-    let leaf_start = leaf_start_tmp.checked_sub(leaf_bytes).ok_or_else(|| XfsError::InvalidGeometry {
-        detail: format!("directory leaf start overflow: {leaf_start_tmp} - {leaf_bytes}"),
-    })?;
+    let leaf_bytes = sorted
+        .len()
+        .checked_mul(8)
+        .ok_or_else(|| XfsError::InvalidGeometry {
+            detail: format!("directory leaf bytes overflow: {} * 8", sorted.len()),
+        })?;
+    let leaf_start_tmp = BLOCK_SIZE
+        .checked_sub(8)
+        .ok_or_else(|| XfsError::InvalidGeometry {
+            detail: format!("directory leaf start overflow: {BLOCK_SIZE} - 8"),
+        })?;
+    let leaf_start =
+        leaf_start_tmp
+            .checked_sub(leaf_bytes)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory leaf start overflow: {leaf_start_tmp} - {leaf_bytes}"),
+            })?;
     if leaf_start < data_end {
         return Err(XfsError::InvalidGeometry {
             detail: "directory too big for shortform/block format".to_string(),
         });
     }
     let mut bestfree = [[0u16; 2]; 3];
-    let free_space = leaf_start.checked_sub(data_end).ok_or_else(|| XfsError::InvalidGeometry {
-        detail: format!("directory free space overflow: {leaf_start} - {data_end}"),
-    })?;
+    let free_space = leaf_start
+        .checked_sub(data_end)
+        .ok_or_else(|| XfsError::InvalidGeometry {
+            detail: format!("directory free space overflow: {leaf_start} - {data_end}"),
+        })?;
     if free_space >= 8 {
         let free_len = free_space;
         let unused = encode_dir_data_unused(data_end, free_len);
@@ -602,20 +643,26 @@ pub fn encode_dir_block_format(
     }
     for (i, (idx, hash, _)) in sorted.iter().enumerate() {
         let addr = (place[*idx] >> DIR_ADDR_SHIFT) as u32;
-        let off1 = leaf_start.checked_add(i.checked_mul(8).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("directory leaf entry offset overflow: {i} * 8"),
-        })?).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("directory leaf entry overflow: {leaf_start} + {}", i * 8),
-        })?;
-        let off2 = off1.checked_add(4).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("directory leaf entry overflow: {off1} + 4"),
-        })?;
+        let off1 = leaf_start
+            .checked_add(i.checked_mul(8).ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory leaf entry offset overflow: {i} * 8"),
+            })?)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory leaf entry overflow: {leaf_start} + {}", i * 8),
+            })?;
+        let off2 = off1
+            .checked_add(4)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory leaf entry overflow: {off1} + 4"),
+            })?;
         put_be32(&mut b, off1, *hash);
         put_be32(&mut b, off2, addr);
     }
-    let blk_bytes = abs_block.checked_mul(8).ok_or_else(|| XfsError::InvalidGeometry {
-        detail: format!("directory block bytes overflow: {abs_block} * 8"),
-    })?;
+    let blk_bytes = abs_block
+        .checked_mul(8)
+        .ok_or_else(|| XfsError::InvalidGeometry {
+            detail: format!("directory block bytes overflow: {abs_block} * 8"),
+        })?;
     let hdr = encode_dir3_data_hdr(DIR3_BLOCK_MAGIC, blk_bytes, owner, uuid, bestfree);
     b[..64].copy_from_slice(&hdr);
     put_be32(&mut b, BLOCK_SIZE - 8, entries.len() as u32);
@@ -646,19 +693,28 @@ pub fn encode_dir_leaf_block(
         let two_n = n.checked_mul(2).ok_or_else(|| XfsError::InvalidGeometry {
             detail: format!("directory leaf tail overflow: 2 * {n}"),
         })?;
-        tail = 4usize.checked_add(two_n).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("directory leaf tail overflow: 4 + {two_n}"),
-        })?;
+        tail = 4usize
+            .checked_add(two_n)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory leaf tail overflow: 4 + {two_n}"),
+            })?;
     }
-    let entries_bytes = entries.len().checked_mul(8).ok_or_else(|| XfsError::InvalidGeometry {
-        detail: format!("directory leaf entries overflow: {} * 8", entries.len()),
-    })?;
-    let need1 = 64usize.checked_add(entries_bytes).ok_or_else(|| XfsError::InvalidGeometry {
-        detail: format!("directory leaf need overflow: 64 + {entries_bytes}"),
-    })?;
-    let need = need1.checked_add(tail).ok_or_else(|| XfsError::InvalidGeometry {
-        detail: format!("directory leaf need overflow: {need1} + {tail}"),
-    })?;
+    let entries_bytes = entries
+        .len()
+        .checked_mul(8)
+        .ok_or_else(|| XfsError::InvalidGeometry {
+            detail: format!("directory leaf entries overflow: {} * 8", entries.len()),
+        })?;
+    let need1 = 64usize
+        .checked_add(entries_bytes)
+        .ok_or_else(|| XfsError::InvalidGeometry {
+            detail: format!("directory leaf need overflow: 64 + {entries_bytes}"),
+        })?;
+    let need = need1
+        .checked_add(tail)
+        .ok_or_else(|| XfsError::InvalidGeometry {
+            detail: format!("directory leaf need overflow: {need1} + {tail}"),
+        })?;
     if need > BLOCK_SIZE {
         return Err(XfsError::InvalidGeometry {
             detail: format!(
@@ -690,36 +746,131 @@ pub fn encode_dir_leaf_block(
         let base_off = i.checked_mul(8).ok_or_else(|| XfsError::InvalidGeometry {
             detail: format!("directory leaf entry offset overflow: {i} * 8"),
         })?;
-        let off1 = 64usize.checked_add(base_off).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("directory leaf entry overflow: 64 + {base_off}"),
-        })?;
-        let off2 = off1.checked_add(4).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("directory leaf entry overflow: {off1} + 4"),
-        })?;
+        let off1 = 64usize
+            .checked_add(base_off)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory leaf entry overflow: 64 + {base_off}"),
+            })?;
+        let off2 = off1
+            .checked_add(4)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory leaf entry overflow: {off1} + 4"),
+            })?;
         put_be32(&mut b, off1, e.hash);
         put_be32(&mut b, off2, e.addr);
     }
     if is_leaf1 {
         if let Some(bests) = bests {
-            let two_len = bests.len().checked_mul(2).ok_or_else(|| XfsError::InvalidGeometry {
-                detail: format!("directory leaf bests overflow: {} * 2", bests.len()),
-            })?;
-            let base_tmp = BLOCK_SIZE.checked_sub(4).ok_or_else(|| XfsError::InvalidGeometry {
-                detail: format!("directory leaf bests base overflow: {BLOCK_SIZE} - 4"),
-            })?;
-            let base = base_tmp.checked_sub(two_len).ok_or_else(|| XfsError::InvalidGeometry {
-                detail: format!("directory leaf bests base overflow: {base_tmp} - {two_len}"),
-            })?;
-            for (i, v) in bests.iter().enumerate() {
-                let off = base.checked_add(i.checked_mul(2).ok_or_else(|| XfsError::InvalidGeometry {
-                    detail: format!("directory leaf bests offset overflow: {i} * 2"),
-                })?).ok_or_else(|| XfsError::InvalidGeometry {
-                    detail: format!("directory leaf bests offset overflow: {base} + {}", i * 2),
+            let two_len = bests
+                .len()
+                .checked_mul(2)
+                .ok_or_else(|| XfsError::InvalidGeometry {
+                    detail: format!("directory leaf bests overflow: {} * 2", bests.len()),
                 })?;
+            let base_tmp = BLOCK_SIZE
+                .checked_sub(4)
+                .ok_or_else(|| XfsError::InvalidGeometry {
+                    detail: format!("directory leaf bests base overflow: {BLOCK_SIZE} - 4"),
+                })?;
+            let base = base_tmp
+                .checked_sub(two_len)
+                .ok_or_else(|| XfsError::InvalidGeometry {
+                    detail: format!("directory leaf bests base overflow: {base_tmp} - {two_len}"),
+                })?;
+            for (i, v) in bests.iter().enumerate() {
+                let off = base
+                    .checked_add(i.checked_mul(2).ok_or_else(|| XfsError::InvalidGeometry {
+                        detail: format!("directory leaf bests offset overflow: {i} * 2"),
+                    })?)
+                    .ok_or_else(|| XfsError::InvalidGeometry {
+                        detail: format!("directory leaf bests offset overflow: {base} + {}", i * 2),
+                    })?;
                 put_be16(&mut b, off, *v);
             }
             put_be32(&mut b, BLOCK_SIZE - 4, bests.len() as u32);
         }
+    }
+    finalize_da3_block(&mut b);
+    Ok(b)
+}
+
+// ---------------------------------------------------------------------------
+// Node block, mirroring `encodeDirNodeBlock`
+// ---------------------------------------------------------------------------
+
+/// Encodes a DA3 node block: the btree root above LEAFN leaves.
+///
+/// `keys[i]` is the greatest hash child `i` contains (the node root
+/// keys differ from the freespace btrees, which key on the lowest
+/// value; `xfs_layout.go:414-419`). `befores[i]` is the child's
+/// dblock. `level` is 1 for a root above leaves. The root has no
+/// siblings, so `forw` and `back` stay zero.
+pub fn encode_dir_node_block(
+    keys: &[DirLeafEntry],
+    befores: &[u32],
+    blkno_bytes: u64,
+    owner: u64,
+    uuid: [u8; 16],
+    level: u16,
+) -> Result<Vec<u8>, XfsError> {
+    if keys.len() != befores.len() {
+        return Err(XfsError::InvalidGeometry {
+            detail: format!(
+                "directory node block: {} keys but {} pointers",
+                keys.len(),
+                befores.len()
+            ),
+        });
+    }
+    let keys_bytes = keys
+        .len()
+        .checked_mul(8)
+        .ok_or_else(|| XfsError::InvalidGeometry {
+            detail: format!("directory node keys overflow: {} * 8", keys.len()),
+        })?;
+    let need = 64usize
+        .checked_add(keys_bytes)
+        .ok_or_else(|| XfsError::InvalidGeometry {
+            detail: format!("directory node need overflow: 64 + {keys_bytes}"),
+        })?;
+    if need > BLOCK_SIZE {
+        return Err(XfsError::InvalidGeometry {
+            detail: format!(
+                "directory node block overflow: {} keys exceed one block",
+                keys.len()
+            ),
+        });
+    }
+    let count_u16 = u16::try_from(keys.len()).map_err(|_| XfsError::InvalidGeometry {
+        detail: format!("directory node key count {} exceeds u16", keys.len()),
+    })?;
+    let mut b = vec![0u8; BLOCK_SIZE];
+    // forw/back at 0/4 stay 0: the root has no siblings
+    put_be16(&mut b, 8, DIR3_NODE_MAGIC);
+    put_be16(&mut b, 10, 0); // pad
+    put_be64(&mut b, 16, blkno_bytes);
+    // lsn at 24 = 0
+    b[32..48].copy_from_slice(&uuid);
+    put_be64(&mut b, 48, owner);
+    put_be16(&mut b, 56, count_u16);
+    put_be16(&mut b, 58, level);
+    put_be32(&mut b, 60, 0); // pad
+    for (i, (k, before)) in keys.iter().zip(befores.iter()).enumerate() {
+        let base_off = i.checked_mul(8).ok_or_else(|| XfsError::InvalidGeometry {
+            detail: format!("directory node key offset overflow: {i} * 8"),
+        })?;
+        let off1 = 64usize
+            .checked_add(base_off)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory node key overflow: 64 + {base_off}"),
+            })?;
+        let off2 = off1
+            .checked_add(4)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory node key overflow: {off1} + 4"),
+            })?;
+        put_be32(&mut b, off1, k.hash);
+        put_be32(&mut b, off2, *before);
     }
     finalize_da3_block(&mut b);
     Ok(b)
@@ -757,18 +908,18 @@ pub fn encode_dir_free_block(
     put_be32(&mut b, 56, bests.len() as u32);
     put_be32(&mut b, 60, 0);
     for (i, v) in bests.iter().enumerate() {
-        let off = 64usize.checked_add(i.checked_mul(2).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("directory free block offset overflow: {i} * 2"),
-        })?).ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!("directory free block offset overflow: 64 + {}", i * 2),
-        })?;
+        let off = 64usize
+            .checked_add(i.checked_mul(2).ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory free block offset overflow: {i} * 2"),
+            })?)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("directory free block offset overflow: 64 + {}", i * 2),
+            })?;
         put_be16(&mut b, off, *v);
     }
     finalize_dir3_block(&mut b);
     Ok(b)
 }
-
-
 
 // ---------------------------------------------------------------------------
 // Even leaf splits, mirroring `splitLeafEven`
@@ -883,6 +1034,7 @@ pub fn dir_entry_lists(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::format::DIR_LEAF_DBLK;
     use crate::plan::plan;
     use crate::spec::{DirSpec, EntrySpec, FileSpec, XfsSpec};
     use std::collections::BTreeMap;
@@ -1245,7 +1397,9 @@ mod tests {
         let mut threshold = None;
         for n in 0..100 {
             let sf = make_entries(n);
-            let sz = encode_shortform_dir(&sf, root_ino).expect("shortform encode").len();
+            let sz = encode_shortform_dir(&sf, root_ino)
+                .expect("shortform encode")
+                .len();
             if sz > fork {
                 threshold = Some(n);
                 break;
@@ -1480,6 +1634,66 @@ mod tests {
             flat.extend(c);
         }
         assert_eq!(flat, entries);
+    }
+
+    #[test]
+    fn node_block_encoding() {
+        // DA3 node block: keys are greatest-hash records, ptrs are dblocks.
+        let keys = vec![
+            DirLeafEntry { hash: 100, addr: 1 },
+            DirLeafEntry {
+                hash: 5000,
+                addr: 2,
+            },
+        ];
+        let befores = vec![(DIR_LEAF_DBLK + 1) as u32, (DIR_LEAF_DBLK + 2) as u32];
+        let node =
+            encode_dir_node_block(&keys, &befores, 8_388_608 * 8, 131, *uuid().as_bytes(), 1)
+                .expect("node encode");
+        assert_eq!(node.len(), 4096);
+        assert_eq!(
+            u16::from_be_bytes(node[8..10].try_into().unwrap()),
+            crate::format::DIR3_NODE_MAGIC,
+            "node magic"
+        );
+        assert!(verify_da3_crc(&node), "node CRC");
+        // forw/back zero: the root has no siblings
+        assert_eq!(u32::from_be_bytes(node[0..4].try_into().unwrap()), 0);
+        assert_eq!(u32::from_be_bytes(node[4..8].try_into().unwrap()), 0);
+        assert_eq!(
+            u16::from_be_bytes(node[56..58].try_into().unwrap()),
+            2,
+            "count"
+        );
+        assert_eq!(
+            u16::from_be_bytes(node[58..60].try_into().unwrap()),
+            1,
+            "level"
+        );
+        for i in 0..2 {
+            let h = u32::from_be_bytes(node[64 + i * 8..64 + i * 8 + 4].try_into().unwrap());
+            let p = u32::from_be_bytes(node[64 + i * 8 + 4..64 + i * 8 + 8].try_into().unwrap());
+            assert_eq!(h, keys[i].hash, "key {i}");
+            assert_eq!(p, befores[i], "ptr {i}");
+        }
+        // blkno and owner fields
+        assert_eq!(
+            u64::from_be_bytes(node[16..24].try_into().unwrap()),
+            8_388_608 * 8
+        );
+        assert_eq!(u64::from_be_bytes(node[48..56].try_into().unwrap()), 131);
+        // Mismatched keys and pointers fail.
+        let err = encode_dir_node_block(&keys, &[1], 0, 131, *uuid().as_bytes(), 1)
+            .expect_err("mismatched keys/ptrs must fail");
+        assert!(err.to_string().contains("node block"));
+        // Too many keys fail.
+        let many: Vec<DirLeafEntry> = (0..600)
+            .map(|i| DirLeafEntry { hash: i, addr: 0 })
+            .collect();
+        let ptrs = vec![1u32; 600];
+        let err = encode_dir_node_block(&many, &ptrs, 0, 131, *uuid().as_bytes(), 1)
+            .expect_err("oversize node must fail");
+        assert!(err.to_string().contains("exceed one block"));
     }
 
     #[test]
