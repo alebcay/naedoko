@@ -857,15 +857,26 @@ pub(crate) fn xattr_name(index: u8, short: &[u8]) -> String {
     }
 }
 
-pub(crate) fn parse_xattr_entry(buf: &[u8], pos: usize) -> Option<(String, Vec<u8>, usize)> {
-    if pos + 4 > buf.len() {
+/// Parses one xattr entry at `pos`, bounding the header, name and value
+/// by `limit`: the end of the region the entry must fit in. Inline
+/// entries must stay inside the inode body (the kernel bounds xattr
+/// iteration by the inode's `xattr_isize`), shared entries legitimately
+/// read from anywhere in the image, so the caller passes the image end
+/// there.
+pub(crate) fn parse_xattr_entry(
+    buf: &[u8],
+    pos: usize,
+    limit: usize,
+) -> Option<(String, Vec<u8>, usize)> {
+    let header_end = pos.checked_add(4)?;
+    if header_end > limit {
         return None;
     }
     let name_len = buf[pos] as usize;
     let index = buf[pos + 1];
     let value_size = u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
-    let mut p = pos + 4;
-    if p.checked_add(name_len)?.checked_add(value_size)? > buf.len() {
+    let mut p = header_end;
+    if p.checked_add(name_len)?.checked_add(value_size)? > limit {
         return None;
     }
     let name = xattr_name(index, &buf[p..p + name_len]);
@@ -957,10 +968,11 @@ pub(crate) fn read_inode_xattrs(
     let inline_end = ib_usize + ib_size as usize;
     let mut pos = inline_start;
     while pos < inline_end {
-        let (name, value, next) =
-            parse_xattr_entry(image, pos).ok_or_else(|| ErofsError::InvalidStructure {
+        let (name, value, next) = parse_xattr_entry(image, pos, inline_end).ok_or_else(|| {
+            ErofsError::InvalidStructure {
                 detail: format!("inode {nid}: corrupt inline xattr at {pos}"),
-            })?;
+            }
+        })?;
         if name.is_empty() {
             return Err(ErofsError::InvalidStructure {
                 detail: format!("inode {nid}: empty xattr entry at {pos}"),
@@ -985,8 +997,10 @@ pub(crate) fn read_inode_xattrs(
         let spos_usize = spos as usize;
         // Need enough bytes for at least header
         let (name, value, _next) =
-            parse_xattr_entry(image, spos_usize).ok_or_else(|| ErofsError::InvalidStructure {
-                detail: format!("inode {nid}: corrupt shared xattr id {id}"),
+            parse_xattr_entry(image, spos_usize, image.len()).ok_or_else(|| {
+                ErofsError::InvalidStructure {
+                    detail: format!("inode {nid}: corrupt shared xattr id {id}"),
+                }
             })?;
         if name.is_empty() {
             return Err(ErofsError::InvalidStructure {

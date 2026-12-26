@@ -126,6 +126,13 @@ mismatch, the same check the verifier already enforces. The Go
 `walkDir` dispatches on stat mode and cannot trip over the
 disagreement the way the eager reader can.
 
+Inline xattr entries are bounded by the inode body: an entry
+whose name or value would cross the end of the ibody fails with
+`InvalidStructure` even when the bytes exist elsewhere in the
+image, matching the kernel's `xattr_isize` iteration bound. The
+Go `parseXattrEntry` bounds against the whole image and accepts
+such an entry, sourcing the value from the adjacent inode slots.
+
 ## Coverage gap
 
 LZMA (algorithm id 1) and ZSTD (algorithm id 3) are not supported:
