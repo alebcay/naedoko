@@ -118,7 +118,7 @@ fn inodes_past_the_bitmap_capacity_fail_bad_geometry() {
     params.blocks = 65536;
     params.inode_size = 256;
     params.inodes = Some(70000);
-    let mut dev = naedoko_block::InMemory::new(0);
+    let mut dev = naedoko_block::InMemory::new(0).unwrap();
     let root = naedoko_ext4::write::DirSpec {
         mode: 0o755,
         uid: 0,
@@ -134,7 +134,8 @@ fn inodes_past_the_bitmap_capacity_fail_bad_geometry() {
     // group of a 16 MiB image.
     let mut params = valid_params();
     params.inodes = Some(1024);
-    let mut dev = naedoko_block::InMemory::new(params.blocks * u64::from(params.block_size));
+    let mut dev =
+        naedoko_block::InMemory::new(params.blocks * u64::from(params.block_size)).unwrap();
     assert!(naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root_dir()).is_ok());
 }
 

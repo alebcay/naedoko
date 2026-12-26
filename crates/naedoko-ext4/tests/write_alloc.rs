@@ -373,7 +373,7 @@ fn nospace_mid_file_rolls_back_its_allocations() {
     };
     let total = params.blocks * u64::from(params.block_size);
 
-    let mut failed = InMemory::new(total);
+    let mut failed = InMemory::new(total).unwrap();
     let mut w = Writer::format(&mut failed, &params, smoke_root()).unwrap();
     let runs: Vec<(u64, Vec<u8>)> = (0..5u8)
         .map(|i| (u64::from(i) * 2 * 1024, vec![i + 1; 1024]))
@@ -395,7 +395,7 @@ fn nospace_mid_file_rolls_back_its_allocations() {
     w.finish().unwrap();
 
     // The clean image: the same sequence without the failed write.
-    let mut clean = InMemory::new(total);
+    let mut clean = InMemory::new(total).unwrap();
     let mut w = Writer::format(&mut clean, &params, smoke_root()).unwrap();
     w.write_file("/small", small_file()).unwrap();
     w.finish().unwrap();

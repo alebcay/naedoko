@@ -292,7 +292,7 @@ fn dense_file_larger_than_one_group_round_trips() {
     params.inodes = Some(64);
     params.has_journal = false;
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
 
     let blocks: u64 = 10000;
