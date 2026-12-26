@@ -11,6 +11,7 @@ use crate::ErofsError;
 use crate::format::EROFS_NAME_LEN;
 
 use super::model::{EntrySpec, FileContent, ImageSpec};
+use crate::emit::xattrs::xattr_index_for;
 
 /// Kind of an emitted node.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,33 +77,6 @@ pub fn is_hex_n(s: &str, n: usize) -> bool {
         return false;
     }
     s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Resolves an xattr name to its index and short name.
-///
-/// Mirrors `xattrIndexFor` in `emit.go:161-177`.
-pub fn xattr_index_for(name: &str) -> Result<(u8, String), ErofsError> {
-    if let Some(rest) = name.strip_prefix("user.") {
-        return Ok((1, rest.to_string()));
-    }
-    if name == "system.posix_acl_access" {
-        return Ok((2, String::new()));
-    }
-    if name == "system.posix_acl_default" {
-        return Ok((3, String::new()));
-    }
-    if let Some(rest) = name.strip_prefix("trusted.") {
-        return Ok((4, rest.to_string()));
-    }
-    if let Some(rest) = name.strip_prefix("security.") {
-        return Ok((6, rest.to_string()));
-    }
-    if let Some(rest) = name.strip_prefix("system.") {
-        return Ok((7, rest.to_string()));
-    }
-    Err(ErofsError::UnknownXattrScheme {
-        name: name.to_string(),
-    })
 }
 
 /// Validates a single path component.

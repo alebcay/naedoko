@@ -38,6 +38,7 @@ pub fn ibody_capacity() -> usize {
 /// Resolves an xattr name to its EROFS index and short name.
 ///
 /// Mirrors `xattrIndexFor` in `emit.go:161-177`.
+/// Index 5 (`lustre.`) is decode-only and intentionally omitted here.
 pub fn xattr_index_for(name: &str) -> Result<(u8, String), ErofsError> {
     if let Some(rest) = name.strip_prefix("user.") {
         return Ok((1, rest.to_string()));
@@ -111,6 +112,16 @@ pub fn encode_ibody(entries: &[SynthesizedXattr]) -> Result<EncodedIbody, ErofsE
     let mut total = XATTR_IBODY_HEADER_SIZE;
 
     for e in &sorted {
+        if e.name.len() > 255 {
+            return Err(ErofsError::IbodyOverflow {
+                name: xattr_name(e.index, e.name.as_bytes()),
+            });
+        }
+        if e.value.len() > 65535 {
+            return Err(ErofsError::IbodyOverflow {
+                name: xattr_name(e.index, e.name.as_bytes()),
+            });
+        }
         let rec_len = 4usize
             .checked_add(e.name.len())
             .and_then(|v| v.checked_add(e.value.len()));
@@ -144,7 +155,22 @@ pub fn encode_ibody(entries: &[SynthesizedXattr]) -> Result<EncodedIbody, ErofsE
     let mut words: usize = 0;
 
     for e in &sorted {
-        let rec_len = 4 + e.name.len() + e.value.len();
+        if e.name.len() > 255 {
+            return Err(ErofsError::IbodyOverflow {
+                name: xattr_name(e.index, e.name.as_bytes()),
+            });
+        }
+        if e.value.len() > 65535 {
+            return Err(ErofsError::IbodyOverflow {
+                name: xattr_name(e.index, e.name.as_bytes()),
+            });
+        }
+        let rec_len = 4usize
+            .checked_add(e.name.len())
+            .and_then(|v| v.checked_add(e.value.len()))
+            .ok_or_else(|| ErofsError::IbodyOverflow {
+                name: xattr_name(e.index, e.name.as_bytes()),
+            })?;
         let aligned = (rec_len + 3) & !3;
         let mut rec = vec![0u8; aligned];
         // e_name_len, e_name_index, e_value_size
@@ -154,11 +180,29 @@ pub fn encode_ibody(entries: &[SynthesizedXattr]) -> Result<EncodedIbody, ErofsE
         rec[4..4 + e.name.len()].copy_from_slice(e.name.as_bytes());
         rec[4 + e.name.len()..4 + e.name.len() + e.value.len()].copy_from_slice(&e.value);
         data.extend_from_slice(&rec);
-        words = words.checked_add(aligned / 4).unwrap_or(words);
+        words = words
+            .checked_add(aligned / 4)
+            .ok_or_else(|| ErofsError::IbodyOverflow {
+                name: xattr_name(e.index, e.name.as_bytes()),
+            })?;
     }
 
-    let icount = 1u16.checked_add(words as u16).unwrap_or(1);
+    let words_u16 = u16::try_from(words).map_err(|_| {
+        let name = sorted
+            .last()
+            .map(|e| xattr_name(e.index, e.name.as_bytes()))
+            .unwrap_or_else(|| "xattr icount overflow".to_string());
+        ErofsError::IbodyOverflow { name }
+    })?;
+    let icount = 1u16.checked_add(words_u16).ok_or_else(|| {
+        let name = sorted
+            .last()
+            .map(|e| xattr_name(e.index, e.name.as_bytes()))
+            .unwrap_or_else(|| "xattr icount overflow".to_string());
+        ErofsError::IbodyOverflow { name }
+    })?;
 
+    // has_acl from synthesized entries (including overlay) is equivalent to Go's original-map check (emit.go:586-593): overlay never sets ACL.
     let has_acl = sorted.iter().any(|e| {
         e.index == XATTR_INDEX_POSIX_ACL_ACCESS || e.index == XATTR_INDEX_POSIX_ACL_DEFAULT
     });
@@ -527,5 +571,23 @@ mod tests {
         assert_eq!(empty.data.len(), XATTR_IBODY_HEADER_SIZE);
         assert_eq!(empty.icount, 1);
         assert!(!empty.has_acl);
+    }
+
+    #[test]
+    fn xattr_name_too_long_fails() {
+        // Guard: name length >255 must fail with IbodyOverflow (field width 1 byte).
+        let long = "a".repeat(256);
+        let entries = vec![crate::emit::collect::SynthesizedXattr {
+            index: 1,
+            name: long,
+            value: b"v".to_vec(),
+        }];
+        let err = encode_ibody(&entries).expect_err("256-byte name must fail");
+        match err {
+            ErofsError::IbodyOverflow { name } => {
+                assert!(!name.is_empty(), "overflow must carry name");
+            }
+            other => panic!("want IbodyOverflow for 256-byte name, got {other:?}"),
+        }
     }
 }
