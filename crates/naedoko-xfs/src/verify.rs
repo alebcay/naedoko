@@ -387,7 +387,7 @@ fn decode_superblock(dev: &dyn BlockDevice) -> Result<(Superblock, Geom), XfsErr
             detail: format!("XFS v4 images are not supported (version low bits {low:#x})"),
         });
     }
-    // agblklog >=32 rejection (deferred finding)
+    // agblklog must be <32; agblocks is u32.
     if sb.agblklog >= 32 {
         return Err(XfsError::InvalidGeometry {
             detail: format!(
@@ -437,33 +437,97 @@ fn decode_superblock(dev: &dyn BlockDevice) -> Result<(Superblock, Geom), XfsErr
             ),
         });
     }
-    if u64::from(geom.blocksize) * geom.dblocks != dev.size() {
-        // Allow device larger than image (prefix), but not smaller.
-        // The image size is dblocks*blocksize; device must hold it.
-        if dev.size() < u64::from(geom.blocksize) * geom.dblocks {
+    // Validate dblocks against agcount*agblocks (kernel xfs_validate_sb_common).
+    let agcount_u64 = u64::from(geom.agcount);
+    let agblocks_u64 = u64::from(geom.agblocks);
+    let max_blocks = agcount_u64
+        .checked_mul(agblocks_u64)
+        .ok_or_else(|| XfsError::InvalidGeometry {
+            detail: format!(
+                "superblock agcount {} * agblocks {} overflows",
+                geom.agcount, geom.agblocks
+            ),
+        })?;
+    if geom.dblocks == 0 || geom.dblocks > max_blocks {
+        return Err(XfsError::InvalidGeometry {
+            detail: format!(
+                "superblock dblocks {} out of range for agcount {} * agblocks {} (max {max_blocks})",
+                geom.dblocks, geom.agcount, geom.agblocks
+            ),
+        });
+    }
+    if geom.agcount > 1 {
+        let min_blocks = (agcount_u64 - 1)
+            .checked_mul(agblocks_u64)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!(
+                    "superblock agcount {} * agblocks {} overflows",
+                    geom.agcount, geom.agblocks
+                ),
+            })?;
+        if geom.dblocks <= min_blocks {
             return Err(XfsError::InvalidGeometry {
                 detail: format!(
-                    "device size {} smaller than dblocks {} * blocksize {}",
-                    dev.size(),
-                    geom.dblocks,
-                    geom.blocksize
+                    "superblock dblocks {} too small for agcount {} * agblocks {} (need > {min_blocks})",
+                    geom.dblocks, geom.agcount, geom.agblocks
                 ),
             });
         }
     }
+    let image_bytes =
+        u64::from(geom.blocksize)
+            .checked_mul(geom.dblocks)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!(
+                    "superblock blocksize {} * dblocks {} overflows",
+                    geom.blocksize, geom.dblocks
+                ),
+            })?;
+    if dev.size() < image_bytes {
+        return Err(XfsError::InvalidGeometry {
+            detail: format!(
+                "device size {} smaller than dblocks {} * blocksize {}",
+                dev.size(),
+                geom.dblocks,
+                geom.blocksize
+            ),
+        });
+    }
     Ok((sb, geom))
 }
 
-fn ag_base_len(geom: &Geom, agno: u32) -> (u64, u64) {
+fn ag_base_len(geom: &Geom, agno: u32) -> Result<(u64, u64), XfsError> {
     let agblocks = u64::from(geom.agblocks);
     let blocksize = u64::from(geom.blocksize);
-    let base = u64::from(agno) * agblocks * blocksize;
+    let base = u64::from(agno)
+        .checked_mul(agblocks)
+        .and_then(|v| v.checked_mul(blocksize))
+        .ok_or_else(|| XfsError::InvalidGeometry {
+            detail: format!("AG {agno} base offset overflows"),
+        })?;
     let len = if agno == geom.agcount - 1 {
-        geom.dblocks - u64::from(geom.agcount - 1) * agblocks
+        let prefix = u64::from(geom.agcount - 1)
+            .checked_mul(agblocks)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!(
+                    "superblock agcount {} * agblocks {} overflows",
+                    geom.agcount, geom.agblocks
+                ),
+            })?;
+        geom.dblocks
+            .checked_sub(prefix)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!(
+                    "AG {agno} length underflows: dblocks {} < {} * agblocks {}",
+                    geom.dblocks,
+                    geom.agcount - 1,
+                    geom.agblocks
+                ),
+            })?
     } else {
         agblocks
     };
-    (base, len)
+    Ok((base, len))
 }
 
 // ---------------------------------------------------------------------------
@@ -545,7 +609,7 @@ impl<'a> Walker<'a> {
     fn load_meta(&mut self) -> Result<(), XfsError> {
         // Secondary superblocks identical
         for ag in 1..self.geom.agcount {
-            let (base, _) = ag_base_len(&self.geom, ag);
+            let (base, _) = ag_base_len(&self.geom, ag)?;
             let raw = read_at_exact(self.dev, base, 512)?;
             if raw != self.sb_raw {
                 return Err(XfsError::InvalidGeometry {
@@ -564,7 +628,7 @@ impl<'a> Walker<'a> {
         }
         // AG headers
         for ag in 0..self.geom.agcount {
-            let (base, ag_len) = ag_base_len(&self.geom, ag);
+            let (base, ag_len) = ag_base_len(&self.geom, ag)?;
             // AGF at base+512
             let agf_raw = read_at_exact(self.dev, base + 512, 512)?;
             verify_crc(&agf_raw, AGF_CRC_OFFSET, "agf")?;
@@ -888,7 +952,7 @@ impl<'a> Walker<'a> {
         }
 
         for ag in 0..self.geom.agcount {
-            let (base, ag_len) = ag_base_len(&self.geom, ag);
+            let (base, ag_len) = ag_base_len(&self.geom, ag)?;
             let agi = self.agi_cache[ag as usize];
             // Chunk placement comes from the inobt records: each record
             // covers one 64-inode chunk whose first inode is startino, so
@@ -1092,16 +1156,24 @@ impl<'a> Walker<'a> {
                     let totsize = u16::from_be_bytes([attr_slice[0], attr_slice[1]]) as usize;
                     let count = attr_slice[2] as usize;
                     let mut off = 4;
-                    for _ in 0..count {
+                    for idx in 0..count {
                         if off + 3 > attr_slice.len() {
-                            break;
+                            return Err(XfsError::InvalidGeometry {
+                                detail: format!(
+                                    "inode {ino}: truncated xattr entry {idx} header"
+                                ),
+                            });
                         }
                         let name_len = attr_slice[off] as usize;
                         let val_len = attr_slice[off + 1] as usize;
                         let flags = attr_slice[off + 2];
                         off += 3;
                         if off + name_len + val_len > attr_slice.len() {
-                            break;
+                            return Err(XfsError::InvalidGeometry {
+                                detail: format!(
+                                    "inode {ino}: truncated xattr entry {idx} name_len {name_len} val_len {val_len}"
+                                ),
+                            });
                         }
                         let name =
                             String::from_utf8_lossy(&attr_slice[off..off + name_len]).to_string();
@@ -1343,17 +1415,8 @@ impl<'a> Walker<'a> {
 
     fn verify_fsb(&self, path: &str, fsb: u64) -> Result<(), XfsError> {
         if self.geom.agblklog >= 32 {
-            // should have been rejected earlier, but guard
             return Err(XfsError::InvalidGeometry {
                 detail: format!("{path}: agblklog {} >=32 cannot decode", self.geom.agblklog),
-            });
-        }
-        if self.geom.agblklog >= 64 {
-            return Err(XfsError::InvalidGeometry {
-                detail: format!(
-                    "{path}: superblock agblklog {} cannot decode any block",
-                    self.geom.agblklog
-                ),
             });
         }
         let shift = self.geom.agblklog as u64;
@@ -2420,17 +2483,7 @@ pub fn walk_image(dev: &dyn BlockDevice) -> Result<BTreeMap<String, NodeInfo>, X
     w.load_meta()?;
     let budget = compute_budget(&w);
     w.walk(budget)?;
-    // Cross-inode invariants are not required for walk_image, but we
-    // run them to keep behavior close to VerifyXFSImage, except we
-    // allow walk to succeed even if nlink/extents fail? The Go walkXFSImage
-    // does full verification too, but walk_image spec says "extracting every node"
-    // — we will run the same checks as verify except lost+found.
-    // To keep walk usable on foreign images that may have nlink quirks,
-    // we only enforce the walk itself; callers can call verify_image for cross-checks.
-    // For now, we return nodes even if disjoint/nlink would fail? But the Go
-    // walkXFSImage also does full verification (including nlink? No, VerifyXFSImage
-    // does nlink, walkXFSImage only does walk with CRCs and directory checks).
-    // So we will NOT enforce disjoint/nlink for walk_image, just return nodes.
+    // walk_image returns extracted nodes; cross-inode checks belong to verify_image.
     Ok(w.nodes)
 }
 
@@ -3402,13 +3455,7 @@ mod tests {
 
     #[test]
     fn foreign_geom_blocksize_1024_walk() {
-        // Blocksize 1024 is exercised at decoder level: a 1024-byte XDB3
-        // block must decode with blocksize 1024 and fail with 4096.
-        // This proves the decoder parametrizes blocksize rather than
-        // assuming 4096. Full-image walk for 1024 is covered by the
-        // leaf-vs-data unit logic; a minimal hand-crafted 1024 image
-        // would require AG layout changes (bnobt at different agbno) that
-        // the task's hand-crafted option allows to defer.
+        // Decoder parametrizes blocksize; 1024-byte XDB3 decode proves it without a full image.
         let blocksize: usize = 1024;
         // Build a minimal 1024 block with XDB3 magic and valid CRC
         let mut blk = vec![0u8; blocksize];
@@ -3752,6 +3799,110 @@ mod tests {
         assert!(
             msg.contains("truncated") || msg.contains("need 4096") || msg.contains("4096"),
             "wrong-blocksize error must mention truncated/4096, got: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_hostile_geometry_inconsistent_dblocks() {
+        // Crafted hostile geometry: valid superblock CRC, dblocks=1, agcount=3,
+        // agblocks=4. Old code reached ag_base_len last-AG subtraction and
+        // panicked; new code fails in decode_superblock with InvalidGeometry.
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let mut sb_raw = bytes[0..512].to_vec();
+        sb_raw[0x08..0x10].copy_from_slice(&1u64.to_be_bytes());
+        sb_raw[0x54..0x58].copy_from_slice(&4u32.to_be_bytes());
+        sb_raw[0x58..0x5c].copy_from_slice(&3u32.to_be_bytes());
+        sb_raw[0x7c] = 2;
+        sb_raw[crate::format::SUPERBLOCK_CRC_OFFSET..crate::format::SUPERBLOCK_CRC_OFFSET + 4]
+            .copy_from_slice(&[0, 0, 0, 0]);
+        let crc = crate::format::crc32c(&sb_raw);
+        sb_raw[crate::format::SUPERBLOCK_CRC_OFFSET..crate::format::SUPERBLOCK_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_le_bytes());
+        bytes[0..512].copy_from_slice(&sb_raw);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("inconsistent geometry must fail");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        let msg = format!("{err}").to_lowercase();
+        assert!(
+            msg.contains("dblocks") || msg.contains("agcount") || msg.contains("out of range") || msg.contains("too small"),
+            "error must mention geometry: {err}"
+        );
+        let err2 = walk_image(&bad).expect_err("walk must also fail");
+        assert!(matches!(err2, XfsError::InvalidGeometry { .. }));
+    }
+
+    #[test]
+    fn rejects_truncated_xattr_entry() {
+        let mut entries = basic_files();
+        // Add xattr to one file so the inode has an attr fork.
+        for e in &mut entries {
+            if e.path() == "/etc/passwd"
+                && let crate::spec::EntrySpec::File(f) = e
+            {
+                let mut m = std::collections::BTreeMap::new();
+                m.insert("user.test".to_string(), b"hello".to_vec());
+                f.xattrs = m;
+            }
+        }
+        let dev = build_image(entries, 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        // Locate an inode with an xattr fork and truncate its first entry.
+        let chunk_base = 16 * crate::format::BLOCK_SIZE as u64;
+        let mut found = false;
+        for slot in 0..crate::format::INODES_PER_CHUNK as u64 {
+            let off = chunk_base + slot * crate::format::INODE_SIZE as u64;
+            if off as usize + 512 > bytes.len() {
+                break;
+            }
+            let raw = &bytes[off as usize..off as usize + 512];
+            if raw[0..2] != crate::format::DINODE_MAGIC.to_be_bytes() {
+                continue;
+            }
+            let forkoff = raw[0x52];
+            if forkoff == 0 {
+                continue;
+            }
+            let attr_start = 176 + forkoff as usize * 8;
+            if attr_start + 4 > raw.len() {
+                continue;
+            }
+            let count = raw[attr_start + 2] as usize;
+            if count == 0 {
+                continue;
+            }
+            // Found candidate; mutate first entry to be truncated.
+            let mut inode_copy = raw.to_vec();
+            let entry_off = attr_start + 4;
+            // Set name_len to a value that exceeds remaining bytes.
+            if entry_off + 3 <= inode_copy.len() {
+                inode_copy[entry_off] = 200; // name_len
+                inode_copy[entry_off + 1] = 0; // val_len
+                // Recompute inode CRC.
+                inode_copy[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET + 4]
+                    .copy_from_slice(&[0, 0, 0, 0]);
+                let crc = crate::format::crc32c(&inode_copy);
+                inode_copy[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET + 4]
+                    .copy_from_slice(&crc.to_le_bytes());
+                bytes[off as usize..off as usize + 512].copy_from_slice(&inode_copy);
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "must find inode with xattrs to mutate");
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("truncated xattr must fail");
+        let msg = format!("{err}").to_lowercase();
+        assert!(
+            msg.contains("xattr") || msg.contains("truncated"),
+            "error must mention xattr/truncated: {err}"
+        );
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. } | XfsError::BadInode { .. }),
+            "want InvalidGeometry or BadInode, got {err:?}"
         );
     }
 }

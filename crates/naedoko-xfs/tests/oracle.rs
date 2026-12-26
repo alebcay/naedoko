@@ -218,9 +218,7 @@ fn decompress_to_temp(path: &Path) -> (PathBuf, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let out_path = dir.path().join("image.img");
     std::fs::write(&out_path, &data).expect("write temp image");
-    // Return both path and dir to keep dir alive; caller must hold dir
-    // For simplicity we leak dir via keeping it in a temp holder.
-    // Instead we return path and dir; caller binds dir.
+    // Caller holds TempDir to keep the file alive.
     (out_path, dir)
 }
 
@@ -246,10 +244,8 @@ fn assert_no_error_lines(output: &std::process::Output, context: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{stdout}{stderr}");
     let lower = combined.to_lowercase();
-    // For xfs_repair, error indicators include "bad", "corrupt", "would have been modified" on clean images
-    // Clean images should have no "bad" or "corrupt" and should not require modifications.
-    // However, "would have been modified" indicates repair would change image, which for -n on clean should not happen.
-    // Allow "Repair may fail" warning about host geometry as it's informational.
+    // Clean xfs_repair output must not contain corruption or modification markers.
+
     assert!(
         !lower.contains("bad primary superblock"),
         "xfs_repair {context} output contains error 'bad primary superblock': stdout: {stdout} stderr: {stderr}"
@@ -262,9 +258,6 @@ fn assert_no_error_lines(output: &std::process::Output, context: &str) {
         !lower.contains("corruption detected"),
         "xfs_repair {context} output contains error 'corruption detected': stdout: {stdout} stderr: {stderr}"
     );
-    // "would have been modified" with "bad superblock" already caught; but standalone would indicate needed repair on clean image.
-    // For clean images, it should not appear. For 1 AG patched images, it would appear but we removed those.
-    // So we check that if it appears, it's considered error.
     if lower.contains("would have been modified") {
         panic!(
             "xfs_repair {context} output indicates needed modifications (not clean): stdout: {stdout} stderr: {stderr}"
@@ -537,9 +530,6 @@ fn oracle_walk_extracts_fixtures() {
                         got.kind,
                         path.display()
                     );
-                    // For huge dirs, we check content size, not exact bytes for large files? But we can check size via content length if we had it.
-                    // Our fixtures have small file contents, so we can check exact content if available via verify output? walk_image gives NodeInfo with size but not content bytes directly.
-                    // We check size: expected content len vs got.size
                     assert_eq!(
                         got.size,
                         exp.content.len() as u64,
