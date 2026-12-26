@@ -1,10 +1,3 @@
-#![allow(
-    clippy::identity_op,
-    clippy::useless_conversion,
-    clippy::manual_checked_ops,
-    unused_assignments
-)]
-
 //! Verification reader — core.
 //!
 //! Ports `internal/disk/xfs_verify.go`'s core: superblock/AG decode
@@ -98,11 +91,7 @@ pub fn walk_budget_for_with_floor(
     inode_size: u64,
     floor: u64,
 ) -> u64 {
-    let max_by_size = if inode_size == 0 {
-        0
-    } else {
-        image_size / u64::from(inode_size)
-    };
+    let max_by_size = image_size.checked_div(inode_size).unwrap_or(0);
     let eff = effective_inodes.min(max_by_size);
     let four_eff = eff.saturating_mul(4);
     let with_floor = four_eff.max(floor);
@@ -170,7 +159,6 @@ fn read_at_exact(dev: &dyn BlockDevice, offset: u64, len: usize) -> Result<Vec<u
 // Superblock decode with geometry validation
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
 struct Geom {
     blocksize: u32,
     inodesize: u16,
@@ -178,15 +166,22 @@ struct Geom {
     agblocks: u32,
     agblklog: u8,
     dblocks: u64,
+    #[allow(dead_code)]
     inopb: u16,
+    #[allow(dead_code)]
     blocklog: u8,
+    #[allow(dead_code)]
     inodelog: u8,
+    #[allow(dead_code)]
     inopblog: u8,
     logstart: u64,
     logblocks: u32,
     rootino: u64,
+    #[allow(dead_code)]
     versionnum: u16,
+    #[allow(dead_code)]
     features2: u32,
+    #[allow(dead_code)]
     features_incompat: u32,
     features_rocompat: u32,
 }
@@ -194,7 +189,7 @@ struct Geom {
 fn decode_superblock(dev: &dyn BlockDevice) -> Result<(Superblock, Geom), XfsError> {
     let raw = read_at_exact(dev, 0, 512)?;
     // Magic check before CRC? Go does magic then CRC.
-    let magic = u32::from_be_bytes([raw[0], raw[0 + 1], raw[0 + 2], raw[0 + 3]]);
+    let magic = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
     if magic != SUPER_MAGIC {
         return Err(XfsError::BadMagic {
             found: magic,
@@ -217,14 +212,6 @@ fn decode_superblock(dev: &dyn BlockDevice) -> Result<(Superblock, Geom), XfsErr
         return Err(XfsError::InvalidGeometry {
             detail: format!(
                 "superblock agblklog {} is >=32; agblklog must be <32 (agblocks bounded to u32)",
-                sb.agblklog
-            ),
-        });
-    }
-    if sb.agblklog >= 64 {
-        return Err(XfsError::InvalidGeometry {
-            detail: format!(
-                "superblock agblklog {} cannot decode any block",
                 sb.agblklog
             ),
         });
@@ -297,6 +284,7 @@ struct Walker<'a> {
     sb_raw: Vec<u8>,
     sb: Superblock,
     geom: Geom,
+    agi_cache: Vec<Agi>,
     // Inode maps
     inodes: BTreeMap<u64, InodeRec>,
     raw_inodes: BTreeMap<u64, Vec<u8>>,
@@ -310,7 +298,6 @@ struct Walker<'a> {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 struct InodeRec {
     ino: u64,
     mode: u16,
@@ -318,9 +305,12 @@ struct InodeRec {
     uid: u32,
     gid: u32,
     size: u64,
+    #[allow(dead_code)]
     nblocks: u64,
     format: u8,
+    #[allow(dead_code)]
     forkoff: u8,
+    #[allow(dead_code)]
     aformat: u8,
     extents: Vec<Extent>,
     local_data: Vec<u8>,
@@ -330,8 +320,8 @@ struct InodeRec {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 struct Extent {
+    #[allow(dead_code)]
     start_off: u64,
     start_block: u64,
     block_count: u64,
@@ -349,6 +339,7 @@ impl<'a> Walker<'a> {
             sb_raw,
             sb,
             geom,
+            agi_cache: Vec::new(),
             inodes: BTreeMap::new(),
             raw_inodes: BTreeMap::new(),
             offs: BTreeMap::new(),
@@ -371,7 +362,7 @@ impl<'a> Walker<'a> {
                 });
             }
             // Decode to verify CRC/magic
-            let magic = u32::from_be_bytes([raw[0], raw[0 + 1], raw[0 + 2], raw[0 + 3]]);
+            let magic = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
             if magic != SUPER_MAGIC {
                 return Err(XfsError::BadMagic {
                     found: magic,
@@ -439,6 +430,7 @@ impl<'a> Walker<'a> {
                     detail: format!("ag {ag}: agi seqno {}", agi.seqno.get()),
                 });
             }
+            self.agi_cache.push(agi);
             // AGFL at base+1536
             let agfl_raw = read_at_exact(self.dev, base + 1536, 512)?;
             verify_crc(&agfl_raw, AGFL_CRC_OFFSET, "agfl")?;
@@ -641,13 +633,7 @@ impl<'a> Walker<'a> {
 
         for ag in 0..self.geom.agcount {
             let (base, ag_len) = ag_base_len(&self.geom, ag);
-            let agi_raw = read_at_exact(self.dev, base + 1024, 512)?;
-            // Already verified CRC above, but re-decode
-            verify_crc(&agi_raw, AGI_CRC_OFFSET, "agi")?;
-            let agi =
-                Agi::read_from_bytes(&agi_raw[..512]).map_err(|_| XfsError::InvalidGeometry {
-                    detail: format!("ag {ag}: agi decode failed"),
-                })?;
+            let agi = self.agi_cache[ag as usize];
             let nchunks = u64::from(agi.count.get()) / inodes_per_chunk;
             for c in 0..nchunks {
                 let agbno = 16 + c * chunk_blocks;
@@ -716,6 +702,9 @@ impl<'a> Walker<'a> {
         _slot: u64,
         _agino_log: u32,
     ) -> Result<InodeRec, XfsError> {
+        // 512 is the writer's inode size used only as a sanity bound on raw
+        // slot length; the decode itself uses geom.inodesize, so foreign
+        // 256-byte inodes decode correctly.
         if raw.len() < crate::format::INODE_SIZE && raw.len() < 256 {
             return Err(XfsError::InvalidGeometry {
                 detail: "inode truncated".to_string(),
@@ -1112,7 +1101,14 @@ impl<'a> Walker<'a> {
             return Ok(());
         }
         self.verify_fsb(path, ex.start_block)?;
-        self.verify_fsb(path, ex.start_block + ex.block_count - 1)?;
+        let last = ex
+            .start_block
+            .checked_add(ex.block_count)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("{path}: extent block range overflows"),
+            })?;
+        self.verify_fsb(path, last)?;
         Ok(())
     }
 
@@ -1192,9 +1188,28 @@ impl<'a> Walker<'a> {
                         detail: format!("{full_path}: unwritten extent"),
                     });
                 }
-                let off = ex.start_block * u64::from(self.geom.blocksize);
-                let end = off + ex.block_count * u64::from(self.geom.blocksize);
-                if end > self.geom.dblocks * u64::from(self.geom.blocksize) {
+                let blocksize = u64::from(self.geom.blocksize);
+                let off = ex.start_block.checked_mul(blocksize).ok_or_else(|| {
+                    XfsError::InvalidGeometry {
+                        detail: format!("{full_path}: extent offset overflows"),
+                    }
+                })?;
+                let extent_bytes = ex.block_count.checked_mul(blocksize).ok_or_else(|| {
+                    XfsError::InvalidGeometry {
+                        detail: format!("{full_path}: extent length overflows"),
+                    }
+                })?;
+                let end =
+                    off.checked_add(extent_bytes)
+                        .ok_or_else(|| XfsError::InvalidGeometry {
+                            detail: format!("{full_path}: extent end overflows"),
+                        })?;
+                let image_bytes = self.geom.dblocks.checked_mul(blocksize).ok_or_else(|| {
+                    XfsError::InvalidGeometry {
+                        detail: format!("{full_path}: image size overflows"),
+                    }
+                })?;
+                if end > image_bytes {
                     return Err(XfsError::InvalidGeometry {
                         detail: format!("{full_path}: extent out of image"),
                     });
@@ -1267,16 +1282,6 @@ impl<'a> Walker<'a> {
                 let mut dotdot: Option<DirEntry> = None;
                 let mut rest: Vec<DirEntry> = Vec::new();
                 if rec.format == FMT_LOCAL {
-                    dot = Some(DirEntry {
-                        name: ".".to_string(),
-                        ino: it.ino,
-                        ftype: 2,
-                    });
-                    dotdot = Some(DirEntry {
-                        name: "..".to_string(),
-                        ino: it.parent_ino,
-                        ftype: 2,
-                    });
                     rest = entries;
                 } else {
                     for e in entries {
@@ -1314,11 +1319,6 @@ impl<'a> Walker<'a> {
                             ),
                         });
                     }
-                }
-                // Check .. for shortform synthesized
-                if rec.format == FMT_LOCAL {
-                    // already synthesized, check they match expectations
-                    // dot/dotdot already correct
                 }
                 // Count refs
                 *self.dir_refs.entry(it.ino).or_insert(0) += 1;
@@ -1913,14 +1913,11 @@ mod tests {
         }
         let bad = bytes_to_dev(bytes);
         let err = verify_image(&bad).expect_err("self-loop must exceed budget or depth");
-        let msg = format!("{err:?}").to_ascii_lowercase();
-        // Self-loop creates deep chain that hits DepthCap or Budget; either is hostile success
+        // The chain deterministically fires DepthCapExceeded at depth 513
+        // (each level charges 1+entries ≈ 7 against the 1<<20 floor).
         assert!(
-            matches!(err, XfsError::BudgetExceeded { .. })
-                || matches!(err, XfsError::DepthCapExceeded)
-                || msg.contains("budget")
-                || msg.contains("depth"),
-            "expected BudgetExceeded or DepthCapExceeded, got {err:?}"
+            matches!(err, XfsError::DepthCapExceeded),
+            "expected DepthCapExceeded, got {err:?}"
         );
     }
 

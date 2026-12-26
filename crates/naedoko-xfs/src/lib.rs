@@ -264,9 +264,11 @@ impl Fsb {
     /// (`internal/disk/xfs_format.go:65-68`; kernel
     /// `fs/xfs/libxfs/xfs_format.h` `XFS_FSB_TO_AGNO` and
     /// `XFS_FSB_TO_AGBNO`).
+    ///
+    /// The superblock validation is the first gate; the type is the second.
     #[must_use]
     pub fn from_ag(agno: AgNo, agbno: AgBlock, agblklog: u8) -> Option<Self> {
-        if agblklog >= 64 {
+        if agblklog >= 32 {
             return None;
         }
         let shift = agblklog as u64;
@@ -283,9 +285,11 @@ impl Fsb {
     /// Decomposes a filesystem block into its AG number and AG block.
     ///
     /// Inverse of [`Self::from_ag`].
+    ///
+    /// The superblock validation is the first gate; the type is the second.
     #[must_use]
     pub fn to_ag(self, agblklog: u8) -> Option<(AgNo, AgBlock)> {
-        if agblklog >= 64 {
+        if agblklog >= 32 {
             return None;
         }
         let shift = agblklog as u64;
