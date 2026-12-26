@@ -6,14 +6,15 @@
 //! the later writer and verification reader share.
 
 pub mod ag;
+pub mod dir;
 pub mod format;
 pub mod inode;
 pub mod plan;
 pub mod spec;
 
 pub use format::{
-    Agf, Agfl, Agi, BLOCK_SIZE, BLOCK_SIZE_BITS, BtreeHeader, Dinode, DIR_ADDR_SHIFT,
-    INODE_SIZE, INODES_PER_BLOCK, INODES_PER_CHUNK, LOG_BLOCKS, Superblock, crc32c,
+    Agf, Agfl, Agi, BLOCK_SIZE, BLOCK_SIZE_BITS, BtreeHeader, DIR_ADDR_SHIFT, Dinode, INODE_SIZE,
+    INODES_PER_BLOCK, INODES_PER_CHUNK, LOG_BLOCKS, Superblock, crc32c,
 };
 
 use thiserror::Error;
