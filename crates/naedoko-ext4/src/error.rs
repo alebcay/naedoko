@@ -74,6 +74,13 @@ pub enum Ext4Error {
     /// 65535.
     #[error("the inode has too many hard links")]
     TooManyLinks,
+    /// The reader cannot allocate the memory a read must materialize.
+    /// The reader returns whole structures in memory, and a size the
+    /// inode names but the host cannot hold fails here instead of
+    /// aborting the process, so a hostile `i_size` fails with a named
+    /// error however large the claim.
+    #[error("the reader cannot allocate the memory a read must materialize")]
+    MaterializeFailed,
     /// The device read failed.
     #[error("the device read failed: {0}")]
     Io(#[from] std::io::Error),

@@ -324,6 +324,125 @@ fn rejects_size_beyond_the_extent_format() {
     );
 }
 
+/// A device whose size dwarfs any allocation: reads below 8 KiB come
+/// from the image bytes and every other read returns zeros. The
+/// crafted image below names a 2 ^ 63-byte block size, so the group
+/// descriptor sits at byte 2 ^ 63 and only a device this large holds
+/// it. The device is memory-backed: nothing touches the host
+/// filesystem, and no byte past the image is ever read into memory.
+struct HugeDevice {
+    image: Vec<u8>,
+}
+
+impl HugeDevice {
+    /// The size covers the descriptor read at byte 2 ^ 63 and nothing
+    /// else needs: the superblock at 1024, the descriptor at 2 ^ 63
+    /// and the inode records below 1024.
+    fn size_of() -> u64 {
+        (1 << 63) + 65536
+    }
+}
+
+impl naedoko_block::BlockDevice for HugeDevice {
+    fn size(&self) -> u64 {
+        Self::size_of()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let len = u64::try_from(buf.len())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "length"))?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "range"))?;
+        if end > self.size() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "read past the device",
+            ));
+        }
+        buf.fill(0);
+        let image_len = self.image.len() as u64;
+        if offset < image_len {
+            let from = offset as usize;
+            let to = end.min(image_len) as usize;
+            buf[..to - from].copy_from_slice(&self.image[from..to]);
+        }
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+        let len = u64::try_from(buf.len())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "length"))?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "range"))?;
+        if end > self.size() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "write past the device",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A whole image with a 2 ^ 63-byte block size and an inode whose
+/// size is 2 ^ 63 bytes: the reader accepts both (the log-block-size
+/// bound is 53 and the size bound overflows to none), but no host can
+/// materialize the file. Without metadata_csum no checksum is
+/// verified, and the all-zero group descriptor at byte 2 ^ 63 places
+/// the inode table at block 0, so inode 2's record is the 512 bytes
+/// before the superblock.
+fn huge_claim_image() -> HugeDevice {
+    let mut image = vec![0u8; 8192];
+    // The superblock at byte 1024. Every offset is pinned against
+    // <https://docs.kernel.org/filesystems/ext4/super.html>.
+    put(&mut image, 1024 + 0x38, &0xEF53u16.to_le_bytes()); // s_magic
+    put(&mut image, 1024, &16u32.to_le_bytes()); // s_inodes_count
+    put(&mut image, 1024 + 0x04, &8u32.to_le_bytes()); // s_blocks_count_lo
+    put(&mut image, 1024 + 0x18, &53u32.to_le_bytes()); // s_log_block_size: 2^63-byte blocks
+    put(&mut image, 1024 + 0x20, &8u32.to_le_bytes()); // s_blocks_per_group
+    put(&mut image, 1024 + 0x28, &16u32.to_le_bytes()); // s_inodes_per_group
+    put(&mut image, 1024 + 0x58, &512u16.to_le_bytes()); // s_inode_size
+    // No feature the reader refuses: no 64bit, no metadata_csum.
+    put(&mut image, 1024 + 0x60, &0u32.to_le_bytes()); // s_feature_incompat
+    put(&mut image, 1024 + 0x64, &0u32.to_le_bytes()); // s_feature_ro_compat
+
+    // Inode 2's record at byte 512: the descriptor's inode table is
+    // block 0 and the record starts at (2 - 1) * 512.
+    let base = 512;
+    put(&mut image, base, &0o100644u16.to_le_bytes()); // i_mode: a regular file
+    put(&mut image, base + 0x04, &0u32.to_le_bytes()); // i_size_lo
+    put(&mut image, base + 0x6C, &0x8000_0000u32.to_le_bytes()); // i_size_high: size 2^63
+    put(&mut image, base + 0x1A, &1u16.to_le_bytes()); // i_links_count
+    put(&mut image, base + 0x20, &0x80000u32.to_le_bytes()); // i_flags: extents
+    // i_block at 0x28: an empty extent root the reader accepts.
+    put(&mut image, base + 0x28, &0xF30Au16.to_le_bytes()); // eh_magic
+    put(&mut image, base + 0x2A, &0u16.to_le_bytes()); // eh_entries
+    put(&mut image, base + 0x2C, &4u16.to_le_bytes()); // eh_max: the root's four slots
+    put(&mut image, base + 0x2E, &0u16.to_le_bytes()); // eh_depth: a leaf
+    HugeDevice { image }
+}
+
+#[test]
+fn read_file_fails_materialize_on_a_size_no_host_can_hold() {
+    // The inode parses: the reader accepts a 2 ^ 63-byte block size
+    // and the size bound, 2 ^ 32 blocks, overflows to none at that
+    // block size, so the 2 ^ 63-byte claim is a size the format
+    // names. read_file must refuse to materialize it with a named
+    // error instead of aborting the process, and it must do so
+    // without allocating: 2 ^ 63 bytes past isize::MAX fails the
+    // reservation itself on every host, whatever the memory.
+    let dev = huge_claim_image();
+    let fs = FileSystem::open(&dev).unwrap();
+    let inode = fs.read_inode(Inode(2)).unwrap();
+    assert_eq!(inode.size, 1 << 63);
+    assert!(
+        matches!(fs.read_file(Inode(2)), Err(Ext4Error::MaterializeFailed)),
+        "a size no host can hold must fail read_file with MaterializeFailed"
+    );
+}
+
 /// A synthetic filesystem with 256-byte inode records and metadata_csum
 /// on: 1024-byte blocks, one group of 16 inodes whose table starts at
 /// block 6, no csum_seed feature (the seed derives from the zero
