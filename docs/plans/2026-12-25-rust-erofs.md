@@ -359,3 +359,17 @@ Expected: unchanged, green (this plan touches no Go code).
 git add crates/naedoko-erofs/fuzz .github/workflows/rust-fuzz.yml docs/plans/2026-12-25-rust-erofs.md
 git commit -m "test(erofs): pin determinism and fuzz the reader"
 ```
+
+## Corrections recorded after execution
+
+Task 8 assumed the reader accepts plain mkfs.erofs output. Plain EROFS has no composefs header, so bytes 0..32 are zero padding. The oracle patches the header in memory before parse and walk. Three of four mkfs scenarios recover fully. The chunk-based scenario is out of contract because plain EROFS uses device-block chunks while composefs artifacts always redirect. This is documented in docs/erofs.md.
+
+The kernel header moved during the phase. The old path include/uapi/linux/erofs_fs.h now returns 404 on master. The facts come from fs/erofs/erofs_fs.h. docs/erofs.md and test citations use the current path.
+
+The compressed decode has a loud-error floor. UnsupportedCompressedLayout covers fragment inodes, big pclusters, interlaced placement, extent records, and compact 2-byte indexes above 4 KiB lclusters. The floor is recorded so task 8 fixtures at default mkfs settings stay within the decodeable set.
+
+Non-0padding LZ4 streams use a trailing-zero trim. A pathological unpadded stream that ends in zero literals is trimmed incorrectly and fails with DecompressFailed rather than decoding to wrong bytes.
+
+FileContent changed from Object(String) to Object { hash, size }. The plan carried only the hash. The Go anchor sets en.size from the content length at emit.go:266 and enforces the u32::MAX bound at emit.go:435. Task 4 added the size field to match.
+
+ErofsError gained variants beyond the at-minimum list. BadOwner reports uid or gid outside the 16-bit compact inode range. FileTooLarge reports a file larger than u32::MAX for u32 i_size. DirentOverflow reports a name that does not fit in a dirent block. UnsupportedCompressedLayout reports the decode floor above.

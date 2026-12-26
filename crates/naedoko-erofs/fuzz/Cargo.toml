@@ -1,0 +1,27 @@
+[package]
+name = "naedoko-erofs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.naedoko-erofs]
+path = ".."
+
+# The fuzz crate is its own workspace: it must not join the main
+# workspace, whose members glob reaches crates/* only. This is also
+# the standard cargo-fuzz layout, and it keeps the workspace lints
+# and the workspace's stable toolchain pin away from the fuzz build.
+[workspace]
+
+[[bin]]
+name = "reader"
+path = "fuzz_targets/reader.rs"
+test = false
+doc = false
+bench = false
