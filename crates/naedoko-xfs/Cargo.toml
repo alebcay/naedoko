@@ -1,0 +1,15 @@
+[package]
+name = "naedoko-xfs"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crc.workspace = true
+naedoko-block = { path = "../naedoko-block" }
+thiserror.workspace = true
+uuid.workspace = true
+zerocopy.workspace = true
