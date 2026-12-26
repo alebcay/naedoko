@@ -5,21 +5,19 @@ use crate::{
     Ext4Error, FileSystem, Inode, MODE_DIR, MODE_REG, MODE_SYMLINK, MODE_TYPE_MASK, XattrList,
 };
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The floor of the walk budget: the smallest entry allowance any
 /// image gets, so a legitimate small image with many hardlink names
-/// is never refused. A static so the unit tests can lower it, the
-/// way the composefs walk test lowers its `maxWalkEntries`
-/// (internal/composefs/composefs.go).
-static WALK_BUDGET_FLOOR: AtomicU64 = AtomicU64::new(1 << 20);
+/// is never refused.
+const WALK_BUDGET_FLOOR: u64 = 1 << 20;
 
 /// The ceiling of the walk budget: even an image that declares a
 /// huge inode count never grants more entries than this.
 const WALK_BUDGET_CEILING: u64 = 1 << 23;
 
 /// Returns the entry budget of a walk over an image of `image_size`
-/// bytes that declares `inodes` inodes.
+/// bytes that declares `inodes` inodes, with its entry allowance
+/// floored at `floor`.
 ///
 /// A legitimate walk charges about one entry per dirent plus one per
 /// directory, so four entries per inode the image can hold leave
@@ -28,11 +26,11 @@ const WALK_BUDGET_CEILING: u64 = 1 << 23;
 /// by the image size over 32: a small hostile artifact cannot declare
 /// its way past the budget. The floor keeps small images walkable and
 /// the ceiling bounds the largest.
-fn walk_budget(inodes: u64, image_size: u64) -> u64 {
+fn walk_budget(inodes: u64, image_size: u64, floor: u64) -> u64 {
     let effective = inodes.min(image_size / 32);
     effective
         .saturating_mul(4)
-        .max(WALK_BUDGET_FLOOR.load(Ordering::Relaxed))
+        .max(floor)
         .min(WALK_BUDGET_CEILING)
 }
 
@@ -46,10 +44,11 @@ struct WalkBudget {
 
 impl WalkBudget {
     /// Returns the budget for an image of `image_size` bytes that
-    /// declares `inodes` inodes.
-    fn new(inodes: u64, image_size: u64) -> WalkBudget {
+    /// declares `inodes` inodes, with its entry allowance floored at
+    /// `floor`.
+    fn new(inodes: u64, image_size: u64, floor: u64) -> WalkBudget {
         WalkBudget {
-            limit: walk_budget(inodes, image_size),
+            limit: walk_budget(inodes, image_size, floor),
             used: 0,
         }
     }
@@ -147,8 +146,16 @@ impl FileSystem<'_> {
     /// demand unbounded work: the visited set stops loops, and the
     /// budget stops a deep chain of names.
     pub fn extract_tree(&self) -> Result<Vec<TreeEntry>, Ext4Error> {
+        self.extract_tree_with_floor(WALK_BUDGET_FLOOR)
+    }
+
+    /// Extracts the tree with the budget floor set to `floor`. The
+    /// unit tests lower the floor to make the budget arithmetic
+    /// visible, the way the composefs walk test lowers its
+    /// `maxWalkEntries` (internal/composefs/composefs.go).
+    fn extract_tree_with_floor(&self, floor: u64) -> Result<Vec<TreeEntry>, Ext4Error> {
         let mut out = Vec::new();
-        let mut budget = WalkBudget::new(self.superblock.inodes_count(), self.device.size());
+        let mut budget = WalkBudget::new(self.superblock.inodes_count(), self.device.size(), floor);
         // One work item per path: an explicit stack keeps the walk
         // off the call stack, so no depth the format can name
         // exhausts it.
@@ -245,33 +252,10 @@ impl FileSystem<'_> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::{WALK_BUDGET_FLOOR, walk_budget};
+    use super::{WALK_BUDGET_CEILING, WALK_BUDGET_FLOOR, walk_budget};
     use crate::TreeKind;
     use crate::write::{DirSpec, FileContent, FileSpec, FormatParams, Writer};
     use naedoko_block::InMemory;
-
-    /// Lowers the budget floor for one test and restores it on exit,
-    /// the way the composefs walk test lowers its `maxWalkEntries`.
-    /// A panic between the two still restores the floor: the guard
-    /// drops.
-    struct LoweredFloor(u64);
-
-    impl LoweredFloor {
-        fn to(floor: u64) -> LoweredFloor {
-            LoweredFloor(WALK_BUDGET_FLOOR.swap(floor, std::sync::atomic::Ordering::Relaxed))
-        }
-    }
-
-    impl Drop for LoweredFloor {
-        fn drop(&mut self) {
-            WALK_BUDGET_FLOOR.store(self.0, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// Serializes the tests that change the floor: a lowered floor and
-    /// a default-floor assertion must not interleave on the test
-    /// threads.
-    static FLOOR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn params(blocks: u64) -> FormatParams {
         FormatParams {
@@ -333,20 +317,16 @@ mod tests {
         // four entries per effective inode, the declared count capped
         // by the image size over 32, never under the floor and never
         // over the ceiling.
-        let _lock = FLOOR_LOCK.lock().unwrap();
-        {
-            let _floor = LoweredFloor::to(64);
-            assert_eq!(walk_budget(100, 1024), 128); // 4 * min(100, 32)
-            assert_eq!(walk_budget(1, 1024), 64); // the floor
-            assert_eq!(walk_budget(0, 0), 64); // an empty claim gets the floor
-            assert_eq!(
-                walk_budget(u32::MAX as u64, 1 << 30),
-                super::WALK_BUDGET_CEILING
-            );
-        }
-        // Restored: at the default floor a small image walks at least
+        assert_eq!(walk_budget(100, 1024, 64), 128); // 4 * min(100, 32)
+        assert_eq!(walk_budget(1, 1024, 64), 64); // the floor
+        assert_eq!(walk_budget(0, 0, 64), 64); // an empty claim gets the floor
+        assert_eq!(
+            walk_budget(u32::MAX as u64, 1 << 30, 64),
+            WALK_BUDGET_CEILING
+        );
+        // At the default floor a small image walks at least
         // 2 ^ 20 entries.
-        assert_eq!(walk_budget(1, 1024), 1 << 20);
+        assert_eq!(walk_budget(1, 1024, WALK_BUDGET_FLOOR), 1 << 20);
     }
 
     #[test]
@@ -356,12 +336,13 @@ mod tests {
         // the scaled budget is 4 * 32 = 128 even above the lowered
         // floor, and the walk fails with BudgetExceeded instead of
         // working through every name the image spent bytes on.
-        let _lock = FLOOR_LOCK.lock().unwrap();
-        let _floor = LoweredFloor::to(64);
         let dev = diamond_image(200);
         let fs = crate::FileSystem::open(&dev).unwrap();
         assert!(
-            matches!(fs.extract_tree(), Err(crate::Ext4Error::BudgetExceeded)),
+            matches!(
+                fs.extract_tree_with_floor(64),
+                Err(crate::Ext4Error::BudgetExceeded)
+            ),
             "a diamond chain past the budget must fail with BudgetExceeded"
         );
     }
