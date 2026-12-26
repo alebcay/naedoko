@@ -62,8 +62,22 @@ fn sha256_file(path: &Path) -> String {
     sha256_bytes(&data)
 }
 
+fn build_qcow2(dir: &Path, virtual_size: u64, raw: &[u8]) -> PathBuf {
+    let qcow2_path = dir.join("out.qcow2");
+    let src_mem = naedoko_block::InMemory::with_data(raw.to_vec());
+    let mut qcow2_file = SparseFile::create(&qcow2_path, 0).unwrap();
+    naedoko_qcow2::write::convert_raw(
+        &mut qcow2_file,
+        &src_mem,
+        virtual_size,
+        DEFAULT_CLUSTER_BITS,
+    )
+    .unwrap();
+    qcow2_path
+}
+
 #[test]
-fn oracle_round_trip() {
+fn oracle_qemu_img_check() {
     let qemu_img_bin = match qemu_img() {
         Some(p) => p,
         None => {
@@ -74,24 +88,9 @@ fn oracle_round_trip() {
 
     let virtual_size = 64 * 1024 * 1024u64;
     let raw = build_raw(virtual_size);
-    let expected_hash = sha256_bytes(&raw);
-
     let dir = tempfile::tempdir().unwrap();
-    let qcow2_path = dir.path().join("out.qcow2");
-    let back_path = dir.path().join("back.raw");
+    let qcow2_path = build_qcow2(dir.path(), virtual_size, &raw);
 
-    let src_mem = naedoko_block::InMemory::with_data(raw.clone());
-    let mut qcow2_file = SparseFile::create(&qcow2_path, 0).unwrap();
-    naedoko_qcow2::write::convert_raw(
-        &mut qcow2_file,
-        &src_mem,
-        virtual_size,
-        DEFAULT_CLUSTER_BITS,
-    )
-    .unwrap();
-    drop(qcow2_file);
-
-    // qemu-img check: output contains "No errors were found"
     let out = match std::process::Command::new(&qemu_img_bin)
         .args(["check", qcow2_path.to_str().unwrap()])
         .output()
@@ -119,8 +118,23 @@ fn oracle_round_trip() {
         combined.contains("No errors were found"),
         "qemu-img check output missing 'No errors were found': stdout {stdout} stderr {stderr}"
     );
+}
 
-    // qemu-img info: reports the 64 MiB virtual size
+#[test]
+fn oracle_qemu_img_info() {
+    let qemu_img_bin = match qemu_img() {
+        Some(p) => p,
+        None => {
+            println!("skip: qemu-img not found; install qemu to run this test");
+            return;
+        }
+    };
+
+    let virtual_size = 64 * 1024 * 1024u64;
+    let raw = build_raw(virtual_size);
+    let dir = tempfile::tempdir().unwrap();
+    let qcow2_path = build_qcow2(dir.path(), virtual_size, &raw);
+
     let out = match std::process::Command::new(&qemu_img_bin)
         .args(["info", qcow2_path.to_str().unwrap()])
         .output()
@@ -148,8 +162,25 @@ fn oracle_round_trip() {
         info_combined.contains("67108864"),
         "qemu-img info missing virtual size 67108864: {info_combined}"
     );
+}
 
-    // qemu-img convert -O raw back to a second file whose SHA-256 equals the source's
+#[test]
+fn oracle_qemu_img_convert() {
+    let qemu_img_bin = match qemu_img() {
+        Some(p) => p,
+        None => {
+            println!("skip: qemu-img not found; install qemu to run this test");
+            return;
+        }
+    };
+
+    let virtual_size = 64 * 1024 * 1024u64;
+    let raw = build_raw(virtual_size);
+    let expected_hash = sha256_bytes(&raw);
+    let dir = tempfile::tempdir().unwrap();
+    let qcow2_path = build_qcow2(dir.path(), virtual_size, &raw);
+    let back_path = dir.path().join("back.raw");
+
     let out = match std::process::Command::new(&qemu_img_bin)
         .args([
             "convert",
