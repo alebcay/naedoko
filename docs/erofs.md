@@ -136,6 +136,13 @@ image, matching the kernel's `xattr_isize` iteration bound. The
 Go `parseXattrEntry` bounds against the whole image and accepts
 such an entry, sourcing the value from the adjacent inode slots.
 
+A redirect that does not yield a 64-hex-char object name fails
+with `BadName` before the host resolver callback runs, so a
+resolver that trusts its argument never receives
+attacker-controlled bytes. The Go anchor resolves first and
+derives the hash afterwards; the pre-validation is deliberate
+hardening.
+
 ## Coverage gap
 
 LZMA (algorithm id 1) and ZSTD (algorithm id 3) are not supported:

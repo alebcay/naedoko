@@ -1207,6 +1207,19 @@ fn read_file_content(
             String::from_utf8_lossy(&s).to_string()
         };
         let hash = object_hash_from_redirect(&redir_str);
+        // The redirect must yield a 64-hex-char object name before the
+        // host resolver runs: a malformed redirect fails with BadName
+        // here instead of invoking resolve with attacker-controlled
+        // bytes. The Go anchor resolves first, so this is a recorded
+        // hardening divergence (docs/erofs.md).
+        if !is_hex_n(&hash, 64) {
+            return Err(ErofsError::BadName {
+                name: format!(
+                    "malformed redirect {redir_str:?}: want /<shard>/<hash>.file \
+                     with a 64-hex-char object name"
+                ),
+            });
+        }
         // Resolve via callback
         let content = match resolve(redir_str.as_str()) {
             Ok(v) => v,
@@ -1218,7 +1231,7 @@ fn read_file_content(
             }
         };
         // Verify size maybe? Not needed
-        return Ok((content, if hash.is_empty() { None } else { Some(hash) }));
+        return Ok((content, Some(hash)));
     }
 
     // No redirect: handle based on layout
@@ -2338,11 +2351,42 @@ mod tests {
     #[test]
     fn build_tree_composefs_missing_backing() {
         let nodes = vec![
-            TestNode { path: "/".to_string(), mode:0o755, uid:0,gid:0, kind:0, link_target:String::new(), file_size:0, xattrs: vec![("selinux".to_string(),6,b"system_u:object_r:root_t:s0\x00".to_vec())]},
-            TestNode { path: "/a".to_string(), mode:0o644, uid:0,gid:0, kind:1, link_target:String::new(), file_size:10, xattrs: vec![
-                ("selinux".to_string(),6,b"system_u:object_r:root_t:s0\x00".to_vec()),
-                ("overlay.redirect".to_string(),4,b"/00/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.file".to_vec())
-            ]},
+            TestNode {
+                path: "/".to_string(),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                kind: 0,
+                link_target: String::new(),
+                file_size: 0,
+                xattrs: vec![(
+                    "selinux".to_string(),
+                    6,
+                    b"system_u:object_r:root_t:s0\x00".to_vec(),
+                )],
+            },
+            TestNode {
+                path: "/a".to_string(),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                kind: 1,
+                link_target: String::new(),
+                file_size: 10,
+                xattrs: vec![
+                    (
+                        "selinux".to_string(),
+                        6,
+                        b"system_u:object_r:root_t:s0\x00".to_vec(),
+                    ),
+                    (
+                        "overlay.redirect".to_string(),
+                        4,
+                        b"/00/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.file"
+                            .to_vec(),
+                    ),
+                ],
+            },
         ];
         let img = build_test_composefs(nodes);
         let mut resolve = |_: &str| -> Result<Vec<u8>, std::io::Error> {
@@ -2936,6 +2980,61 @@ mod tests {
         assert!(
             matches!(err, ErofsError::Truncated { .. }),
             "want Truncated from validate, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_redirect_fails_before_resolver() {
+        // A redirect that does not yield a 64-hex-char object name fails
+        // with BadName before the resolver callback runs, so a naive
+        // resolver never sees attacker-controlled bytes.
+        let file_nid = 37u64;
+        let mut img = craft_skeleton(2, 2);
+        put_root_and_dirent(&mut img, 1, &[("file", file_nid, 1)]);
+        let off = (file_nid * 32) as usize;
+        // FLAT_INLINE regular file, icount 9 -> ibody 12 + 4*8 = 44
+        // bytes, inline area 32 bytes at ib + 12.
+        u16le(&mut img, off, (LAYOUT_FLAT_INLINE as u16) << 1);
+        u16le(&mut img, off + 2, 9);
+        u16le(&mut img, off + 4, 0x81A4);
+        u16le(&mut img, off + 6, 1);
+        u32le(&mut img, off + 8, 0); // size 0
+        u32le(&mut img, off + 16, 0);
+        u32le(&mut img, off + 20, file_nid as u32);
+        u16le(&mut img, off + 24, 0);
+        u16le(&mut img, off + 26, 0);
+        let ib = off + 32;
+        u32le(&mut img, ib, 0);
+        img[ib + 4] = 0;
+        // One inline entry filling the area exactly: name_len 16,
+        // index 4 (trusted.), value_size 12; the name is
+        // "overlay.redirect", the value is not an object path.
+        img[ib + 12] = 16;
+        img[ib + 13] = 4;
+        u16le(&mut img, ib + 14, 12);
+        img[ib + 16..ib + 32].copy_from_slice(b"overlay.redirect");
+        img[ib + 32..ib + 44].copy_from_slice(b"garbage!!!!!");
+
+        let mut called = false;
+        let mut resolve = |_p: &str| -> Result<Vec<u8>, std::io::Error> {
+            called = true;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no backing",
+            ))
+        };
+        let err = walk(&img, "/", &mut resolve).expect_err("malformed redirect must fail");
+        assert!(
+            !called,
+            "resolver must not be invoked for a malformed redirect"
+        );
+        assert!(
+            matches!(err, ErofsError::BadName { .. }),
+            "want BadName, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("malformed redirect"),
+            "error must name the malformed redirect, got {err}"
         );
     }
 
