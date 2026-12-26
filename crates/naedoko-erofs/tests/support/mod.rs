@@ -225,7 +225,11 @@ pub fn build_wide_tree(n: usize, with_dots: bool) -> Vec<u8> {
         written += count;
     }
     // dir size = dir_blocks * BLOCK_SIZE (as Go)
-    u32le(&mut img, root_off + 8, (dir_blocks as u32 * block_size as u32));
+    u32le(
+        &mut img,
+        root_off + 8,
+        (dir_blocks as u32 * block_size as u32),
+    );
 
     // symlink inodes FLAT_INLINE target "/x"
     for i in 0..n {
@@ -235,7 +239,11 @@ pub fn build_wide_tree(n: usize, with_dots: bool) -> Vec<u8> {
         u16le(&mut img, sym_off + 4, 0xA1FF);
         u16le(&mut img, sym_off + 6, 1);
         u32le(&mut img, sym_off + 8, 2);
-        u32le(&mut img, sym_off + 0x14, (first_nid + 1 + (i * symlink_slots) as u64) as u32);
+        u32le(
+            &mut img,
+            sym_off + 0x14,
+            (first_nid + 1 + (i * symlink_slots) as u64) as u32,
+        );
         img[sym_off + 32..sym_off + 32 + 2].copy_from_slice(b"/x");
     }
 

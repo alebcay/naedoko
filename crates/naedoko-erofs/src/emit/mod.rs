@@ -107,7 +107,11 @@ mod tests {
         let blocks = u32le_at(img, sb_off + 36) as u64;
 
         // Basic sanity: image size matches blocks.
-        assert_eq!(img.len() as u64, blocks * BLOCK_SIZE, "image size vs blocks");
+        assert_eq!(
+            img.len() as u64,
+            blocks * BLOCK_SIZE,
+            "image size vs blocks"
+        );
 
         // Build nid -> pos map by scanning inode table.
         // We need to reconstruct positions using same logic as layout for scanning:
@@ -125,7 +129,10 @@ mod tests {
             }
             visited_nids.insert(nid);
             let pos = (nid * COMPACT_INODE_SIZE as u64) as usize;
-            assert!(pos + COMPACT_INODE_SIZE <= img.len(), "inode out of bounds nid={nid} path={path}");
+            assert!(
+                pos + COMPACT_INODE_SIZE <= img.len(),
+                "inode out of bounds nid={nid} path={path}"
+            );
 
             let i_format = u16le_at(img, pos);
             let i_xattr_icount = u16le_at(img, pos + 2);
@@ -144,7 +151,10 @@ mod tests {
             } else {
                 12 + (i_xattr_icount as usize - 1) * 4
             };
-            assert!(pos + COMPACT_INODE_SIZE + ibody_len <= img.len(), "ibody out of bounds");
+            assert!(
+                pos + COMPACT_INODE_SIZE + ibody_len <= img.len(),
+                "ibody out of bounds"
+            );
 
             // Decode xattrs from ibody.
             let xattrs = if ibody_len >= 12 {
@@ -167,7 +177,9 @@ mod tests {
                 assert_eq!(layout, 2, "symlink layout want 2 got {layout} for {path}");
                 let inline_off = pos + COMPACT_INODE_SIZE + ibody_len;
                 assert!(inline_off + i_size as usize <= img.len());
-                let target = String::from_utf8_lossy(&img[inline_off..inline_off + i_size as usize]).to_string();
+                let target =
+                    String::from_utf8_lossy(&img[inline_off..inline_off + i_size as usize])
+                        .to_string();
                 link_target = Some(target);
             } else if is_file {
                 if i_size == 0 {
@@ -248,13 +260,16 @@ mod tests {
                         // However parse_dirent_blocks using our parser will give us entries, but we need to know total bytes to compare to i_size.
                         // Simpler: after we have pushed blocks, re-parse all blocks together and see if total_entries covers expected.
                         // We'll stop when we have read enough blocks that the sum of names+dirents equals i_size, or next block appears to be free (all zeros).
-                        let total_bytes = blocks.iter().map(|b| {
-                            // For padded blocks, actual bytes without padding is less than 4096.
-                            // We can compute actual by parsing that single block and summing.
-                            let entries = parse_dirent_blocks(&[b.clone()]);
-                            // Each entry contributes 12 + name len
-                            entries.iter().map(|(_, n, _)| 12 + n.len()).sum::<usize>()
-                        }).sum::<usize>();
+                        let total_bytes = blocks
+                            .iter()
+                            .map(|b| {
+                                // For padded blocks, actual bytes without padding is less than 4096.
+                                // We can compute actual by parsing that single block and summing.
+                                let entries = parse_dirent_blocks(&[b.clone()]);
+                                // Each entry contributes 12 + name len
+                                entries.iter().map(|(_, n, _)| 12 + n.len()).sum::<usize>()
+                            })
+                            .sum::<usize>();
                         if total_bytes >= i_size as usize {
                             break;
                         }
@@ -378,7 +393,10 @@ mod tests {
                 let nameoff = u16::from_le_bytes([block[off + 8], block[off + 9]]) as usize;
                 let ftype = block[off + 10];
                 let next_off = if i + 1 < ndirents {
-                    u16::from_le_bytes([block[(i + 1) * DIRENT_SIZE + 8], block[(i + 1) * DIRENT_SIZE + 9]]) as usize
+                    u16::from_le_bytes([
+                        block[(i + 1) * DIRENT_SIZE + 8],
+                        block[(i + 1) * DIRENT_SIZE + 9],
+                    ]) as usize
                 } else {
                     block.len()
                 };
@@ -424,14 +442,20 @@ mod tests {
             0o755,
             0,
             0,
-            BTreeMap::from([("security.selinux".to_string(), selinux_val("system_u:object_r:lib_t:s0"))]),
+            BTreeMap::from([(
+                "security.selinux".to_string(),
+                selinux_val("system_u:object_r:lib_t:s0"),
+            )]),
             vec![
                 EntrySpec::Dir(DirSpec::new(
                     "bin",
                     0o755,
                     0,
                     0,
-                    BTreeMap::from([("security.selinux".to_string(), selinux_val("system_u:object_r:bin_t:s0"))]),
+                    BTreeMap::from([(
+                        "security.selinux".to_string(),
+                        selinux_val("system_u:object_r:bin_t:s0"),
+                    )]),
                     vec![],
                 )),
                 EntrySpec::Dir(DirSpec::new(
@@ -439,7 +463,10 @@ mod tests {
                     0o755,
                     0,
                     0,
-                    BTreeMap::from([("security.selinux".to_string(), selinux_val("system_u:object_r:lib_t:s0"))]),
+                    BTreeMap::from([(
+                        "security.selinux".to_string(),
+                        selinux_val("system_u:object_r:lib_t:s0"),
+                    )]),
                     vec![],
                 )),
             ],
@@ -449,7 +476,10 @@ mod tests {
             0o750,
             0,
             0,
-            BTreeMap::from([("security.selinux".to_string(), selinux_val("system_u:object_r:etc_t:s0"))]),
+            BTreeMap::from([(
+                "security.selinux".to_string(),
+                selinux_val("system_u:object_r:etc_t:s0"),
+            )]),
             vec![],
         )));
 
@@ -462,8 +492,17 @@ mod tests {
             0,
             {
                 let mut m = BTreeMap::new();
-                m.insert("security.selinux".to_string(), selinux_val("system_u:object_r:bin_t:s0"));
-                m.insert("security.capability".to_string(), vec![0x40,0x20,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00]);
+                m.insert(
+                    "security.selinux".to_string(),
+                    selinux_val("system_u:object_r:bin_t:s0"),
+                );
+                m.insert(
+                    "security.capability".to_string(),
+                    vec![
+                        0x40, 0x20, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    ],
+                );
                 m
             },
             FileContent::Bytes(bash_content),
@@ -472,8 +511,28 @@ mod tests {
         // However bash should be under /usr/bin, not root. Fix fixture: put bash under usr/bin etc.
         // Rebuild correctly: root has /usr and /etc, and files inside.
         let mut root2 = empty_root();
-        let mut usr = DirSpec::new("usr", 0o755, 0, 0, BTreeMap::from([("security.selinux".to_string(), selinux_val("system_u:object_r:lib_t:s0"))]), Vec::new());
-        let mut usr_bin = DirSpec::new("bin", 0o755, 0, 0, BTreeMap::from([("security.selinux".to_string(), selinux_val("system_u:object_r:bin_t:s0"))]), Vec::new());
+        let mut usr = DirSpec::new(
+            "usr",
+            0o755,
+            0,
+            0,
+            BTreeMap::from([(
+                "security.selinux".to_string(),
+                selinux_val("system_u:object_r:lib_t:s0"),
+            )]),
+            Vec::new(),
+        );
+        let mut usr_bin = DirSpec::new(
+            "bin",
+            0o755,
+            0,
+            0,
+            BTreeMap::from([(
+                "security.selinux".to_string(),
+                selinux_val("system_u:object_r:bin_t:s0"),
+            )]),
+            Vec::new(),
+        );
         usr_bin.children.push(EntrySpec::File(FileSpec::new(
             "bash",
             0o4755,
@@ -481,30 +540,83 @@ mod tests {
             0,
             {
                 let mut m = BTreeMap::new();
-                m.insert("security.selinux".to_string(), selinux_val("system_u:object_r:bin_t:s0"));
-                m.insert("security.capability".to_string(), vec![0x40,0x20,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00]);
+                m.insert(
+                    "security.selinux".to_string(),
+                    selinux_val("system_u:object_r:bin_t:s0"),
+                );
+                m.insert(
+                    "security.capability".to_string(),
+                    vec![
+                        0x40, 0x20, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    ],
+                );
                 m
             },
             FileContent::Bytes(vec![b'B'; 200_000]),
         )));
-        usr_bin.children.push(EntrySpec::Symlink(SymlinkSpec::new("sh", 0o777, 0, 0, BTreeMap::from([("security.selinux".to_string(), selinux_val("system_u:object_r:bin_t:s0"))]), "bash")));
-        let mut usr_lib = DirSpec::new("lib", 0o755, 0, 0, BTreeMap::from([("security.selinux".to_string(), selinux_val("system_u:object_r:lib_t:s0"))]), Vec::new());
+        usr_bin.children.push(EntrySpec::Symlink(SymlinkSpec::new(
+            "sh",
+            0o777,
+            0,
+            0,
+            BTreeMap::from([(
+                "security.selinux".to_string(),
+                selinux_val("system_u:object_r:bin_t:s0"),
+            )]),
+            "bash",
+        )));
+        let mut usr_lib = DirSpec::new(
+            "lib",
+            0o755,
+            0,
+            0,
+            BTreeMap::from([(
+                "security.selinux".to_string(),
+                selinux_val("system_u:object_r:lib_t:s0"),
+            )]),
+            Vec::new(),
+        );
         usr_lib.children.push(EntrySpec::File(FileSpec::new(
             "os-release",
             0o644,
             0,
             0,
-            BTreeMap::from([("security.selinux".to_string(), selinux_val("system_u:object_r:lib_t:s0"))]),
+            BTreeMap::from([(
+                "security.selinux".to_string(),
+                selinux_val("system_u:object_r:lib_t:s0"),
+            )]),
             FileContent::Bytes(b"PRETTY_NAME=\"Synthetic Fedora Linux 45 (Test)\"\n".to_vec()),
         )));
         usr.children.push(EntrySpec::Dir(usr_bin));
         usr.children.push(EntrySpec::Dir(usr_lib));
         root2.children.push(EntrySpec::Dir(usr));
-        root2.children.push(EntrySpec::Dir(DirSpec::new("etc", 0o750, 0, 0, BTreeMap::from([("security.selinux".to_string(), selinux_val("system_u:object_r:etc_t:s0"))]), vec![
-            EntrySpec::File(FileSpec::new("hostname", 0o644, 0, 0, BTreeMap::from([("security.selinux".to_string(), selinux_val("system_u:object_r:etc_t:s0"))]), FileContent::Bytes(b"synthetic\n".to_vec()))),
-        ])));
+        root2.children.push(EntrySpec::Dir(DirSpec::new(
+            "etc",
+            0o750,
+            0,
+            0,
+            BTreeMap::from([(
+                "security.selinux".to_string(),
+                selinux_val("system_u:object_r:etc_t:s0"),
+            )]),
+            vec![EntrySpec::File(FileSpec::new(
+                "hostname",
+                0o644,
+                0,
+                0,
+                BTreeMap::from([(
+                    "security.selinux".to_string(),
+                    selinux_val("system_u:object_r:etc_t:s0"),
+                )]),
+                FileContent::Bytes(b"synthetic\n".to_vec()),
+            ))],
+        )));
 
-        ImageSpec { prefix: "/".to_string(), root: root2 }
+        ImageSpec {
+            prefix: "/".to_string(),
+            root: root2,
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -532,7 +644,17 @@ mod tests {
         // Count input paths: we have root + usr + usr/bin + usr/bin/bash + usr/bin/sh + usr/lib + usr/lib/os-release + etc + etc/hostname = 9?
         // + 256 whiteouts = 265
         // Let's just check that all expected paths present.
-        let expected = ["/", "/usr", "/usr/bin", "/usr/bin/bash", "/usr/bin/sh", "/usr/lib", "/usr/lib/os-release", "/etc", "/etc/hostname"];
+        let expected = [
+            "/",
+            "/usr",
+            "/usr/bin",
+            "/usr/bin/bash",
+            "/usr/bin/sh",
+            "/usr/lib",
+            "/usr/lib/os-release",
+            "/etc",
+            "/etc/hostname",
+        ];
         for p in expected {
             assert!(nodes.contains_key(p), "missing {p}");
         }
@@ -548,8 +670,17 @@ mod tests {
 
         // Root checks
         let root = nodes.get("/").expect("root");
-        assert_eq!(root.xattrs.get("trusted.overlay.opaque").map(|v| v.as_slice()), Some(b"y".as_slice()), "opaque");
-        assert_eq!(root.xattrs.get("security.selinux").map(|v| v.as_slice()), Some(b"system_u:object_r:root_t:s0\x00".as_slice()));
+        assert_eq!(
+            root.xattrs
+                .get("trusted.overlay.opaque")
+                .map(|v| v.as_slice()),
+            Some(b"y".as_slice()),
+            "opaque"
+        );
+        assert_eq!(
+            root.xattrs.get("security.selinux").map(|v| v.as_slice()),
+            Some(b"system_u:object_r:root_t:s0\x00".as_slice())
+        );
         assert_eq!(root.mode & 0xF000, 0x4000, "root not dir");
         assert_eq!(root.nlink, 4, "root nlink want 4 (2+usr+etc)");
 
@@ -559,8 +690,14 @@ mod tests {
             let n = nodes.get(&p).unwrap();
             assert_eq!(n.mode & 0xF000, 0x2000, "whiteout not chardev {p}");
             assert_eq!(n.mode & 0o7777, 0o644, "whiteout mode {p}");
-            assert_eq!(n.xattrs.get("security.selinux").map(|v| v.as_slice()), Some(b"system_u:object_r:root_t:s0\x00".as_slice()));
-            assert!(!n.xattrs.contains_key("trusted.overlay.redirect"), "whiteout must not carry redirect {p}");
+            assert_eq!(
+                n.xattrs.get("security.selinux").map(|v| v.as_slice()),
+                Some(b"system_u:object_r:root_t:s0\x00".as_slice())
+            );
+            assert!(
+                !n.xattrs.contains_key("trusted.overlay.redirect"),
+                "whiteout must not carry redirect {p}"
+            );
         }
 
         // Per-node checks vs spec (simplified)
@@ -580,7 +717,10 @@ mod tests {
 
         // Verify selinux passes through for etc/hostname
         let hn = nodes.get("/etc/hostname").unwrap();
-        assert_eq!(hn.xattrs.get("security.selinux").map(|v| v.as_slice()), Some(b"system_u:object_r:etc_t:s0\x00".as_slice()));
+        assert_eq!(
+            hn.xattrs.get("security.selinux").map(|v| v.as_slice()),
+            Some(b"system_u:object_r:etc_t:s0\x00".as_slice())
+        );
     }
 
     #[test]
@@ -594,14 +734,32 @@ mod tests {
         let want_redirect = format!("/{}/{}", &hash[0..2], &hash[2..]);
 
         let mut root = empty_root();
-        root.children.push(EntrySpec::Dir(DirSpec::new("data", 0o755, 0, 0, selinux_root(), vec![
-            EntrySpec::File(FileSpec::new("blob.bin", 0o644, 0, 0, selinux_root(), FileContent::Bytes(content.clone()))),
-        ])));
-        let spec = ImageSpec { prefix: "/".to_string(), root };
+        root.children.push(EntrySpec::Dir(DirSpec::new(
+            "data",
+            0o755,
+            0,
+            0,
+            selinux_root(),
+            vec![EntrySpec::File(FileSpec::new(
+                "blob.bin",
+                0o644,
+                0,
+                0,
+                selinux_root(),
+                FileContent::Bytes(content.clone()),
+            ))],
+        )));
+        let spec = ImageSpec {
+            prefix: "/".to_string(),
+            root,
+        };
         let img = emit(&spec).expect("emit");
         let nodes = parse_image(&img);
         let n = nodes.get("/data/blob.bin").expect("blob missing");
-        assert_eq!(String::from_utf8_lossy(n.xattrs.get("trusted.overlay.redirect").unwrap()), format!("{want_redirect}.file"));
+        assert_eq!(
+            String::from_utf8_lossy(n.xattrs.get("trusted.overlay.redirect").unwrap()),
+            format!("{want_redirect}.file")
+        );
         assert!(n.xattrs.contains_key("trusted.overlay.metacopy"));
         assert_eq!(n.chunks, 2);
         assert_eq!(n.size as usize, 5000);
@@ -609,8 +767,21 @@ mod tests {
         // ObjectHash wins
         let fake_hash = "0123456789abcdef".repeat(4);
         let mut root2 = empty_root();
-        root2.children.push(EntrySpec::File(FileSpec::new("f", 0o644, 0, 0, selinux_root(), FileContent::Object { hash: fake_hash.clone(), size: 5000 })));
-        let spec2 = ImageSpec { prefix: "/".to_string(), root: root2 };
+        root2.children.push(EntrySpec::File(FileSpec::new(
+            "f",
+            0o644,
+            0,
+            0,
+            selinux_root(),
+            FileContent::Object {
+                hash: fake_hash.clone(),
+                size: 5000,
+            },
+        )));
+        let spec2 = ImageSpec {
+            prefix: "/".to_string(),
+            root: root2,
+        };
         let img2 = emit(&spec2).expect("emit2");
         let nodes2 = parse_image(&img2);
         let n2 = nodes2.get("/f").unwrap();
@@ -621,8 +792,18 @@ mod tests {
     #[test]
     fn emit_zero_byte_file() {
         let mut root = empty_root();
-        root.children.push(EntrySpec::File(FileSpec::new("empty", 0o644, 0, 0, selinux_root(), FileContent::Bytes(vec![]))));
-        let spec = ImageSpec { prefix: "/".to_string(), root };
+        root.children.push(EntrySpec::File(FileSpec::new(
+            "empty",
+            0o644,
+            0,
+            0,
+            selinux_root(),
+            FileContent::Bytes(vec![]),
+        )));
+        let spec = ImageSpec {
+            prefix: "/".to_string(),
+            root,
+        };
         let img = emit(&spec).expect("emit");
         let nodes = parse_image(&img);
         let n = nodes.get("/empty").expect("empty missing");
@@ -634,52 +815,131 @@ mod tests {
         hasher.update([]);
         let hash = hex::encode(hasher.finalize());
         let want = format!("/{}/{}", &hash[0..2], &hash[2..]);
-        assert_eq!(String::from_utf8_lossy(n.xattrs.get("trusted.overlay.redirect").unwrap()), format!("{want}.file"));
+        assert_eq!(
+            String::from_utf8_lossy(n.xattrs.get("trusted.overlay.redirect").unwrap()),
+            format!("{want}.file")
+        );
         assert_eq!(n.layout, 2, "zero file layout should be inline");
         assert_eq!(n.chunks, 0);
     }
 
     #[test]
     fn emit_chunk_boundaries() {
-        for (size, want_chunks) in [(1,1),(4095,1),(4096,1),(4097,2),(8192,2),(8193,3)] {
+        for (size, want_chunks) in [
+            (1, 1),
+            (4095, 1),
+            (4096, 1),
+            (4097, 2),
+            (8192, 2),
+            (8193, 3),
+        ] {
             let mut root = empty_root();
-            root.children.push(EntrySpec::File(FileSpec::new("f", 0o644, 0, 0, selinux_root(), FileContent::Bytes(vec![0; size]))));
-            let spec = ImageSpec { prefix: "/".to_string(), root };
+            root.children.push(EntrySpec::File(FileSpec::new(
+                "f",
+                0o644,
+                0,
+                0,
+                selinux_root(),
+                FileContent::Bytes(vec![0; size]),
+            )));
+            let spec = ImageSpec {
+                prefix: "/".to_string(),
+                root,
+            };
             let img = emit(&spec).expect("emit");
             let nodes = parse_image(&img);
             let n = nodes.get("/f").unwrap();
-            assert_eq!(n.chunks, want_chunks as u64, "size {size} chunks want {want_chunks} got {}", n.chunks);
+            assert_eq!(
+                n.chunks, want_chunks as u64,
+                "size {size} chunks want {want_chunks} got {}",
+                n.chunks
+            );
         }
     }
 
     #[test]
     fn emit_symlink() {
         let mut root = empty_root();
-        root.children.push(EntrySpec::Symlink(SymlinkSpec::new("lib", 0o777, 0, 0, BTreeMap::from([("security.selinux".to_string(), selinux_val("system_u:object_r:lib_t:s0"))]), "usr/lib")));
-        let spec = ImageSpec { prefix: "/".to_string(), root };
+        root.children.push(EntrySpec::Symlink(SymlinkSpec::new(
+            "lib",
+            0o777,
+            0,
+            0,
+            BTreeMap::from([(
+                "security.selinux".to_string(),
+                selinux_val("system_u:object_r:lib_t:s0"),
+            )]),
+            "usr/lib",
+        )));
+        let spec = ImageSpec {
+            prefix: "/".to_string(),
+            root,
+        };
         let img = emit(&spec).expect("emit");
         let nodes = parse_image(&img);
         let n = nodes.get("/lib").expect("lib missing");
         assert_eq!(n.link_target.as_deref(), Some("usr/lib"));
         assert_eq!(n.mode & 0xF000, 0xA000);
         assert!(!n.xattrs.contains_key("trusted.overlay.redirect"));
-        assert_eq!(n.xattrs.get("security.selinux").map(|v| v.as_slice()), Some(b"system_u:object_r:lib_t:s0\x00".as_slice()));
+        assert_eq!(
+            n.xattrs.get("security.selinux").map(|v| v.as_slice()),
+            Some(b"system_u:object_r:lib_t:s0\x00".as_slice())
+        );
     }
 
     #[test]
     fn emit_dir_xattrs_and_nlink() {
         let mut root = empty_root();
-        root.children.push(EntrySpec::Dir(DirSpec::new("usr", 0o755, 0, 0, BTreeMap::from([("security.selinux".to_string(), selinux_val("system_u:object_r:lib_t:s0"))]), vec![
-            EntrySpec::Dir(DirSpec::new("bin", 0o755, 0, 0, BTreeMap::from([("security.selinux".to_string(), selinux_val("system_u:object_r:bin_t:s0"))]), Vec::new())),
-        ])));
-        root.children.push(EntrySpec::Dir(DirSpec::new("etc", 0o750, 0, 0, BTreeMap::from([("security.selinux".to_string(), selinux_val("system_u:object_r:etc_t:s0"))]), Vec::new())));
-        let spec = ImageSpec { prefix: "/".to_string(), root };
+        root.children.push(EntrySpec::Dir(DirSpec::new(
+            "usr",
+            0o755,
+            0,
+            0,
+            BTreeMap::from([(
+                "security.selinux".to_string(),
+                selinux_val("system_u:object_r:lib_t:s0"),
+            )]),
+            vec![EntrySpec::Dir(DirSpec::new(
+                "bin",
+                0o755,
+                0,
+                0,
+                BTreeMap::from([(
+                    "security.selinux".to_string(),
+                    selinux_val("system_u:object_r:bin_t:s0"),
+                )]),
+                Vec::new(),
+            ))],
+        )));
+        root.children.push(EntrySpec::Dir(DirSpec::new(
+            "etc",
+            0o750,
+            0,
+            0,
+            BTreeMap::from([(
+                "security.selinux".to_string(),
+                selinux_val("system_u:object_r:etc_t:s0"),
+            )]),
+            Vec::new(),
+        )));
+        let spec = ImageSpec {
+            prefix: "/".to_string(),
+            root,
+        };
         let img = emit(&spec).expect("emit");
         let nodes = parse_image(&img);
         assert_eq!(nodes.get("/").unwrap().nlink, 4);
         assert_eq!(nodes.get("/usr").unwrap().nlink, 3);
         assert_eq!(nodes.get("/etc").unwrap().mode & 0o7777, 0o750);
-        assert_eq!(nodes.get("/etc").unwrap().xattrs.get("security.selinux").map(|v| v.as_slice()), Some(b"system_u:object_r:etc_t:s0\x00".as_slice()));
+        assert_eq!(
+            nodes
+                .get("/etc")
+                .unwrap()
+                .xattrs
+                .get("security.selinux")
+                .map(|v| v.as_slice()),
+            Some(b"system_u:object_r:etc_t:s0\x00".as_slice())
+        );
     }
 
     #[test]
@@ -708,7 +968,7 @@ mod tests {
     mod hex {
         pub fn encode(bytes: impl AsRef<[u8]>) -> String {
             let b = bytes.as_ref();
-            let mut s = String::with_capacity(b.len()*2);
+            let mut s = String::with_capacity(b.len() * 2);
             for byte in b {
                 s.push_str(&format!("{byte:02x}"));
             }

@@ -599,7 +599,10 @@ mod tests {
             0,
             0,
             selinux_root(),
-            FileContent::Object { hash: "../../etc/passwd".to_string(), size: 0 },
+            FileContent::Object {
+                hash: "../../etc/passwd".to_string(),
+                size: 0,
+            },
         )));
         let spec = ImageSpec {
             prefix: "/".to_string(),
@@ -750,7 +753,10 @@ mod tests {
             gid: 0,
             xattrs: BTreeMap::new(),
             symlink_target: None,
-            file_content: Some(FileContent::Object { hash: "0123456789abcdef".repeat(4), size: 0 }),
+            file_content: Some(FileContent::Object {
+                hash: "0123456789abcdef".repeat(4),
+                size: 0,
+            }),
             synthesized_xattrs: Vec::new(),
         };
         let syn = synthesize_xattrs(&node).expect("synthesize should succeed");
@@ -1043,7 +1049,10 @@ mod tests {
                 gid: 0,
                 xattrs: BTreeMap::new(),
                 symlink_target: None,
-                file_content: Some(FileContent::Object { hash: bad.to_string(), size: 0 }),
+                file_content: Some(FileContent::Object {
+                    hash: bad.to_string(),
+                    size: 0,
+                }),
                 synthesized_xattrs: Vec::new(),
             };
             assert!(
@@ -1061,7 +1070,10 @@ mod tests {
             gid: 0,
             xattrs: BTreeMap::new(),
             symlink_target: None,
-            file_content: Some(FileContent::Object { hash: good, size: 0 }),
+            file_content: Some(FileContent::Object {
+                hash: good,
+                size: 0,
+            }),
             synthesized_xattrs: Vec::new(),
         };
         assert!(synthesize_xattrs(&node).is_ok());

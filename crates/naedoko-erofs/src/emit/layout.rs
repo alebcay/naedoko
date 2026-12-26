@@ -9,9 +9,9 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::ErofsError;
-use crate::format::{BlockNo, Nid, BLOCK_SIZE, COMPACT_INODE_SIZE, DIRENT_SIZE};
 use crate::emit::collect::{CollectedKind, CollectedNode};
 use crate::emit::xattrs::encode_ibody;
+use crate::format::{BLOCK_SIZE, BlockNo, COMPACT_INODE_SIZE, DIRENT_SIZE, Nid};
 
 /// On-disk layout type.
 pub const LAYOUT_FLAT_PLAIN: u8 = 0;
@@ -140,11 +140,7 @@ pub fn align32(n: u64) -> Option<u64> {
 ///
 /// `self_nid` and `parent_nid` are the NIDs for `"."` and `".."`.
 #[must_use]
-pub fn build_dirents(
-    children: &[&LayoutNode],
-    self_nid: u64,
-    parent_nid: u64,
-) -> Vec<DirentEntry> {
+pub fn build_dirents(children: &[&LayoutNode], self_nid: u64, parent_nid: u64) -> Vec<DirentEntry> {
     let mut entries = Vec::with_capacity(children.len() + 2);
     entries.push(DirentEntry {
         nid: self_nid,
@@ -184,9 +180,12 @@ pub fn plan_dirent_blocks(entries: &[DirentEntry]) -> Result<Vec<Vec<u8>>, Erofs
         for j in i..entries.len() {
             let nl = entries[j].name.len();
             // Check overflow for dirent bytes calculation.
-            let dirent_bytes = DIRENT_SIZE.checked_mul(k + 1).ok_or_else(|| ErofsError::BadName {
-                name: format!("dirent count overflow at {}", entries[j].name),
-            })?;
+            let dirent_bytes =
+                DIRENT_SIZE
+                    .checked_mul(k + 1)
+                    .ok_or_else(|| ErofsError::BadName {
+                        name: format!("dirent count overflow at {}", entries[j].name),
+                    })?;
             let total = dirent_bytes
                 .checked_add(names_len)
                 .and_then(|v| v.checked_add(nl))
@@ -199,9 +198,11 @@ pub fn plan_dirent_blocks(entries: &[DirentEntry]) -> Result<Vec<Vec<u8>>, Erofs
             k = k.checked_add(1).ok_or_else(|| ErofsError::BadName {
                 name: "dirent count overflow".to_string(),
             })?;
-            names_len = names_len.checked_add(nl).ok_or_else(|| ErofsError::BadName {
-                name: "names len overflow".to_string(),
-            })?;
+            names_len = names_len
+                .checked_add(nl)
+                .ok_or_else(|| ErofsError::BadName {
+                    name: "names len overflow".to_string(),
+                })?;
         }
         if k == 0 {
             return Err(ErofsError::DirentOverflow {
@@ -219,16 +220,18 @@ pub fn plan_dirent_blocks(entries: &[DirentEntry]) -> Result<Vec<Vec<u8>>, Erofs
         let mut names_at = DIRENT_SIZE * k;
         for j in 0..k {
             let e = &entries[i + j];
-            block[j * DIRENT_SIZE..j * DIRENT_SIZE + 8]
-                .copy_from_slice(&e.nid.to_le_bytes());
+            block[j * DIRENT_SIZE..j * DIRENT_SIZE + 8].copy_from_slice(&e.nid.to_le_bytes());
             block[j * DIRENT_SIZE + 8..j * DIRENT_SIZE + 10]
                 .copy_from_slice(&nameoff.to_le_bytes());
             block[j * DIRENT_SIZE + 10] = e.ftype;
             block[j * DIRENT_SIZE + 11] = 0;
             let name_bytes = e.name.as_bytes();
-            let end = names_at.checked_add(name_bytes.len()).ok_or_else(|| ErofsError::BadName {
-                name: "name copy overflow".to_string(),
-            })?;
+            let end =
+                names_at
+                    .checked_add(name_bytes.len())
+                    .ok_or_else(|| ErofsError::BadName {
+                        name: "name copy overflow".to_string(),
+                    })?;
             if end > block.len() {
                 return Err(ErofsError::BadName {
                     name: format!("dirent name out of bounds {}", e.name),
@@ -236,9 +239,11 @@ pub fn plan_dirent_blocks(entries: &[DirentEntry]) -> Result<Vec<Vec<u8>>, Erofs
             }
             block[names_at..end].copy_from_slice(name_bytes);
             names_at = end;
-            nameoff = nameoff.checked_add(name_bytes.len() as u16).ok_or_else(|| ErofsError::BadName {
-                name: format!("nameoff overflow for {}", e.name),
-            })?;
+            nameoff = nameoff
+                .checked_add(name_bytes.len() as u16)
+                .ok_or_else(|| ErofsError::BadName {
+                    name: format!("nameoff overflow for {}", e.name),
+                })?;
         }
         blocks.push(block);
         i = i.checked_add(k).ok_or_else(|| ErofsError::BadName {
@@ -393,11 +398,11 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
 
         match collected.kind {
             CollectedKind::Dir => {
-                let nlink = 2u16
-                    .checked_add(subdirs as u16)
-                    .ok_or_else(|| ErofsError::BadName {
-                        name: format!("nlink overflow for {}", collected.path),
-                    })?;
+                let nlink =
+                    2u16.checked_add(subdirs as u16)
+                        .ok_or_else(|| ErofsError::BadName {
+                            name: format!("nlink overflow for {}", collected.path),
+                        })?;
                 lnodes[idx].nlink = nlink;
             }
             CollectedKind::File => {
@@ -429,12 +434,13 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
                 lnodes[idx].nlink = 1;
             }
             CollectedKind::Symlink => {
-                let target = collected
-                    .symlink_target
-                    .as_ref()
-                    .ok_or_else(|| ErofsError::BadName {
-                        name: format!("symlink {} missing target", collected.path),
-                    })?;
+                let target =
+                    collected
+                        .symlink_target
+                        .as_ref()
+                        .ok_or_else(|| ErofsError::BadName {
+                            name: format!("symlink {} missing target", collected.path),
+                        })?;
                 let tlen = target.len() as u64;
                 // Check fits in block.
                 let avail = BLOCK_SIZE
@@ -531,12 +537,13 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
         } else {
             0
         };
-        let chunk_len: u64 = lnodes[idx]
-            .ichunks
-            .checked_mul(4)
-            .ok_or_else(|| ErofsError::BadName {
-                name: format!("chunk len overflow for {}", lnodes[idx].path),
-            })?;
+        let chunk_len: u64 =
+            lnodes[idx]
+                .ichunks
+                .checked_mul(4)
+                .ok_or_else(|| ErofsError::BadName {
+                    name: format!("chunk len overflow for {}", lnodes[idx].path),
+                })?;
         let core = (COMPACT_INODE_SIZE as u64)
             .checked_add(ibody_len)
             .and_then(|v| v.checked_add(inline_payload))
@@ -550,19 +557,21 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
                 name: format!("pos+core overflow for {}", lnodes[idx].path),
             })?;
             if sum > BLOCK_SIZE {
-                let pad = BLOCK_SIZE.checked_sub(rem).ok_or_else(|| ErofsError::BadName {
-                    name: "pad overflow".to_string(),
-                })?;
+                let pad = BLOCK_SIZE
+                    .checked_sub(rem)
+                    .ok_or_else(|| ErofsError::BadName {
+                        name: "pad overflow".to_string(),
+                    })?;
                 pos = pos.checked_add(pad).ok_or_else(|| ErofsError::BadName {
                     name: format!("pos pad overflow for {}", lnodes[idx].path),
                 })?;
             }
         }
-        let nid_val = pos
-            .checked_div(COMPACT_INODE_SIZE as u64)
-            .ok_or_else(|| ErofsError::BadName {
-                name: format!("nid div overflow for {}", lnodes[idx].path),
-            })?;
+        let nid_val =
+            pos.checked_div(COMPACT_INODE_SIZE as u64)
+                .ok_or_else(|| ErofsError::BadName {
+                    name: format!("nid div overflow for {}", lnodes[idx].path),
+                })?;
         if nid_val > u32::MAX as u64 {
             return Err(ErofsError::BadName {
                 name: format!("nid overflow for {}", lnodes[idx].path),
@@ -580,9 +589,11 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
         let aligned = align32(total_slot).ok_or_else(|| ErofsError::BadName {
             name: format!("align overflow for {}", lnodes[idx].path),
         })?;
-        pos = pos.checked_add(aligned).ok_or_else(|| ErofsError::BadName {
-            name: format!("pos advance overflow for {}", lnodes[idx].path),
-        })?;
+        pos = pos
+            .checked_add(aligned)
+            .ok_or_else(|| ErofsError::BadName {
+                name: format!("pos advance overflow for {}", lnodes[idx].path),
+            })?;
     }
 
     // Patch directory entries with final NIDs and re-plan blocks.
@@ -686,8 +697,8 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::emit::model::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec};
     use crate::emit::collect::collect;
+    use crate::emit::model::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec};
     use std::collections::BTreeMap;
 
     fn selinux_root() -> BTreeMap<String, Vec<u8>> {
@@ -729,7 +740,10 @@ mod tests {
                 let off = i * DIRENT_SIZE;
                 let nameoff = u16::from_le_bytes([block[off + 8], block[off + 9]]) as usize;
                 let next_off = if i + 1 < ndirents {
-                    u16::from_le_bytes([block[(i + 1) * DIRENT_SIZE + 8], block[(i + 1) * DIRENT_SIZE + 9]]) as usize
+                    u16::from_le_bytes([
+                        block[(i + 1) * DIRENT_SIZE + 8],
+                        block[(i + 1) * DIRENT_SIZE + 9],
+                    ]) as usize
                 } else {
                     block.len()
                 };
@@ -771,7 +785,11 @@ mod tests {
         };
         let nodes = collect(&spec).expect("collect");
         let layout = layout_nodes(&nodes).expect("layout");
-        let root_node = layout.order.iter().find(|n| n.path == "/").expect("root missing");
+        let root_node = layout
+            .order
+            .iter()
+            .find(|n| n.path == "/")
+            .expect("root missing");
         let blocks: Vec<Vec<u8>> = if root_node.layout == LAYOUT_FLAT_INLINE {
             if root_node.inline_data.is_empty() {
                 Vec::new()
@@ -787,7 +805,10 @@ mod tests {
         assert_eq!(names, sorted, "dirents not bytewise sorted: {names:?}");
         let expected = ["Alpha", "GAMMA", "beta", "delta", "zeta"];
         for exp in expected {
-            assert!(names.contains(&exp.to_string()), "missing {exp} in {names:?}");
+            assert!(
+                names.contains(&exp.to_string()),
+                "missing {exp} in {names:?}"
+            );
         }
         // Ensure "." and ".." present and first after sorting.
         assert!(names.contains(&".".to_string()));
@@ -825,8 +846,16 @@ mod tests {
         };
         let nodes = collect(&spec).expect("collect");
         let layout = layout_nodes(&nodes).expect("layout");
-        let big = layout.order.iter().find(|n| n.path == "/big").expect("/big missing");
-        assert_eq!(big.layout, LAYOUT_FLAT_PLAIN, "/big layout want FLAT_PLAIN got {}", big.layout);
+        let big = layout
+            .order
+            .iter()
+            .find(|n| n.path == "/big")
+            .expect("/big missing");
+        assert_eq!(
+            big.layout, LAYOUT_FLAT_PLAIN,
+            "/big layout want FLAT_PLAIN got {}",
+            big.layout
+        );
         assert!(big.size > BLOCK_SIZE, "/big size {} want > block", big.size);
         assert_eq!(big.nlink, 2, "/big nlink want 2 got {}", big.nlink);
         assert!(big.dir_blocks.len() > 1, "want multi-block dirents");
@@ -927,8 +956,16 @@ mod tests {
         };
         let nodes = collect(&spec).expect("collect");
         let layout = layout_nodes(&nodes).expect("layout");
-        let root_node = layout.order.iter().find(|n| n.path == "/").expect("root missing");
-        assert_ne!(root_node.nid.get(), 36, "precondition: root nid still 36, enlarge xattr");
+        let root_node = layout
+            .order
+            .iter()
+            .find(|n| n.path == "/")
+            .expect("root missing");
+        assert_ne!(
+            root_node.nid.get(),
+            36,
+            "precondition: root nid still 36, enlarge xattr"
+        );
         let dotdot_of = |path: &str| -> u64 {
             let node = layout.order.iter().find(|n| n.path == path).unwrap();
             let blocks = if node.layout == LAYOUT_FLAT_INLINE {
@@ -951,7 +988,10 @@ mod tests {
                     let nid = u64::from_le_bytes(block[off..off + 8].try_into().unwrap());
                     let nameoff = u16::from_le_bytes([block[off + 8], block[off + 9]]) as usize;
                     let next_off = if i + 1 < ndirents {
-                        u16::from_le_bytes([block[(i + 1) * DIRENT_SIZE + 8], block[(i + 1) * DIRENT_SIZE + 9]]) as usize
+                        u16::from_le_bytes([
+                            block[(i + 1) * DIRENT_SIZE + 8],
+                            block[(i + 1) * DIRENT_SIZE + 9],
+                        ]) as usize
                     } else {
                         block.len()
                     };
@@ -976,11 +1016,14 @@ mod tests {
             panic!("no .. found for {path}");
         };
         let root_dotdot = dotdot_of("/");
-        assert_eq!(root_dotdot, root_node.nid.get() as u64, "root .. want self nid");
+        assert_eq!(
+            root_dotdot,
+            root_node.nid.get() as u64,
+            "root .. want self nid"
+        );
         for path in ["/big", "/usr"] {
             let got = dotdot_of(path);
             assert_eq!(got, root_node.nid.get() as u64, "{path} .. want root nid");
         }
     }
-
 }

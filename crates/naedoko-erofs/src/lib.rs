@@ -7,6 +7,7 @@
 
 pub mod emit;
 pub mod format;
+pub mod reader;
 pub mod verify;
 
 pub use format::{BlockNo, ChunkIndex, Nid};
@@ -102,7 +103,9 @@ pub enum ErofsError {
     /// that this emitter targets). Values above `u32::MAX` cannot be
     /// represented, so this distinct variant is used instead of `BadName` to
     /// keep the error honest.
-    #[error("file too large for {path:?}: size {size} exceeds u32::MAX (compact inode 32-bit i_size)")]
+    #[error(
+        "file too large for {path:?}: size {size} exceeds u32::MAX (compact inode 32-bit i_size)"
+    )]
     FileTooLarge {
         /// The path whose size is too large.
         path: String,

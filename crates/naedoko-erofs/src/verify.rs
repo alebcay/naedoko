@@ -98,13 +98,19 @@ pub fn parse(image: &[u8]) -> Result<BTreeMap<String, NodeInfo>, ErofsError> {
 
     if !(image.len() as u64).is_multiple_of(BLOCK_SIZE) {
         return Err(ErofsError::BadName {
-            name: format!("erofs image size {} is not a multiple of {}", image.len(), BLOCK_SIZE),
+            name: format!(
+                "erofs image size {} is not a multiple of {}",
+                image.len(),
+                BLOCK_SIZE
+            ),
         });
     }
     let blocks_lo = sb.blocks_lo as u64;
-    let expected_size = blocks_lo.checked_mul(BLOCK_SIZE).ok_or_else(|| ErofsError::BadName {
-        name: "blocks_lo overflow".to_string(),
-    })?;
+    let expected_size = blocks_lo
+        .checked_mul(BLOCK_SIZE)
+        .ok_or_else(|| ErofsError::BadName {
+            name: "blocks_lo overflow".to_string(),
+        })?;
     if expected_size != image.len() as u64 {
         return Err(ErofsError::BadName {
             name: format!(
@@ -119,7 +125,10 @@ pub fn parse(image: &[u8]) -> Result<BTreeMap<String, NodeInfo>, ErofsError> {
 }
 
 /// Parses with an explicit budget (test-local helper for hostile-image tests).
-pub fn parse_with_floor(image: &[u8], floor: i64) -> Result<BTreeMap<String, NodeInfo>, ErofsError> {
+pub fn parse_with_floor(
+    image: &[u8],
+    floor: i64,
+) -> Result<BTreeMap<String, NodeInfo>, ErofsError> {
     // Header checks same as parse
     if (image.len() as u64) < 1024 {
         return Err(ErofsError::Truncated {
@@ -142,13 +151,19 @@ pub fn parse_with_floor(image: &[u8], floor: i64) -> Result<BTreeMap<String, Nod
     let sb = parse_superblock(image)?;
     if !(image.len() as u64).is_multiple_of(BLOCK_SIZE) {
         return Err(ErofsError::BadName {
-            name: format!("erofs image size {} is not a multiple of {}", image.len(), BLOCK_SIZE),
+            name: format!(
+                "erofs image size {} is not a multiple of {}",
+                image.len(),
+                BLOCK_SIZE
+            ),
         });
     }
     let blocks_lo = sb.blocks_lo as u64;
-    let expected_size = blocks_lo.checked_mul(BLOCK_SIZE).ok_or_else(|| ErofsError::BadName {
-        name: "blocks_lo overflow".to_string(),
-    })?;
+    let expected_size = blocks_lo
+        .checked_mul(BLOCK_SIZE)
+        .ok_or_else(|| ErofsError::BadName {
+            name: "blocks_lo overflow".to_string(),
+        })?;
     if expected_size != image.len() as u64 {
         return Err(ErofsError::BadName {
             name: format!(
@@ -193,13 +208,17 @@ fn parse_with_budget(
         let depth = task.depth;
 
         if depth > MAX_WALK_DEPTH {
-            return Err(ErofsError::DepthCapExceeded { depth: MAX_WALK_DEPTH });
+            return Err(ErofsError::DepthCapExceeded {
+                depth: MAX_WALK_DEPTH,
+            });
         }
         budget.charge(1, &path)?;
 
-        let pos = nid.checked_mul(COMPACT_INODE_SIZE as u64).ok_or_else(|| ErofsError::BadName {
-            name: format!("inode {nid} (path {path}) offset overflow"),
-        })?;
+        let pos =
+            nid.checked_mul(COMPACT_INODE_SIZE as u64)
+                .ok_or_else(|| ErofsError::BadName {
+                    name: format!("inode {nid} (path {path}) offset overflow"),
+                })?;
         if pos + COMPACT_INODE_SIZE as u64 > image.len() as u64 {
             return Err(ErofsError::Truncated {
                 needed: pos + COMPACT_INODE_SIZE as u64,
@@ -210,7 +229,9 @@ fn parse_with_budget(
         let format = read_u16_le(image, pos_usize).unwrap_or(0);
         if format & 0xFFE0 != 0 {
             return Err(ErofsError::BadName {
-                name: format!("inode {nid} (path {path}): reserved i_format bits set ({format:#06x})"),
+                name: format!(
+                    "inode {nid} (path {path}): reserved i_format bits set ({format:#06x})"
+                ),
             });
         }
         if format & 1 != 0 {
@@ -230,15 +251,22 @@ fn parse_with_budget(
         let ibody_len: u64 = if icount == 0 {
             0
         } else {
-            12u64.checked_add(4u64.checked_mul((icount as u64).saturating_sub(1)).ok_or_else(|| ErofsError::BadName {
-                name: format!("inode {nid} ibody overflow"),
-            })?).ok_or_else(|| ErofsError::BadName {
-                name: format!("inode {nid} ibody overflow"),
-            })?
+            12u64
+                .checked_add(
+                    4u64.checked_mul((icount as u64).saturating_sub(1))
+                        .ok_or_else(|| ErofsError::BadName {
+                            name: format!("inode {nid} ibody overflow"),
+                        })?,
+                )
+                .ok_or_else(|| ErofsError::BadName {
+                    name: format!("inode {nid} ibody overflow"),
+                })?
         };
-        let iboff = pos.checked_add(COMPACT_INODE_SIZE as u64).ok_or_else(|| ErofsError::BadName {
-            name: format!("inode {nid} iboff overflow"),
-        })?;
+        let iboff =
+            pos.checked_add(COMPACT_INODE_SIZE as u64)
+                .ok_or_else(|| ErofsError::BadName {
+                    name: format!("inode {nid} iboff overflow"),
+                })?;
 
         match layout {
             2 => {
@@ -255,7 +283,9 @@ fn parse_with_budget(
                     let last_byte_block = (end - 1) / BLOCK_SIZE;
                     if start_block != end_block && last_byte_block != start_block {
                         return Err(ErofsError::BadName {
-                            name: format!("inode {nid} (path {path}): inline payload crosses a block boundary"),
+                            name: format!(
+                                "inode {nid} (path {path}): inline payload crosses a block boundary"
+                            ),
                         });
                     }
                 } else if ibody_len > 0 {
@@ -265,27 +295,39 @@ fn parse_with_budget(
                     let end_block = ibody_end / BLOCK_SIZE;
                     if start_block != end_block && last != start_block {
                         return Err(ErofsError::BadName {
-                            name: format!("inode {nid} (path {path}): inline payload crosses a block boundary"),
+                            name: format!(
+                                "inode {nid} (path {path}): inline payload crosses a block boundary"
+                            ),
                         });
                     }
                 }
             }
-            4
-                if ibody_len > 0 => {
-                    let ibody_end = iboff.checked_add(ibody_len).ok_or_else(|| ErofsError::BadName {
-                        name: format!("inode {nid} ibody end overflow"),
-                    })?;
-                    if iboff / BLOCK_SIZE != (iboff + ibody_len - 1) / BLOCK_SIZE && iboff + ibody_len > 0 {
-                        let start_block = pos / BLOCK_SIZE;
-                        let ibody_last_block = (pos + COMPACT_INODE_SIZE as u64 + ibody_len - 1) / BLOCK_SIZE;
-                        if start_block != ibody_last_block && iboff + ibody_len > 0 && ibody_last_block > start_block {
-                            return Err(ErofsError::BadName {
-                                name: format!("inode {nid} (path {path}): ibody crosses a block boundary"),
-                            });
-                        }
+            4 if ibody_len > 0 => {
+                let ibody_end =
+                    iboff
+                        .checked_add(ibody_len)
+                        .ok_or_else(|| ErofsError::BadName {
+                            name: format!("inode {nid} ibody end overflow"),
+                        })?;
+                if iboff / BLOCK_SIZE != (iboff + ibody_len - 1) / BLOCK_SIZE
+                    && iboff + ibody_len > 0
+                {
+                    let start_block = pos / BLOCK_SIZE;
+                    let ibody_last_block =
+                        (pos + COMPACT_INODE_SIZE as u64 + ibody_len - 1) / BLOCK_SIZE;
+                    if start_block != ibody_last_block
+                        && iboff + ibody_len > 0
+                        && ibody_last_block > start_block
+                    {
+                        return Err(ErofsError::BadName {
+                            name: format!(
+                                "inode {nid} (path {path}): ibody crosses a block boundary"
+                            ),
+                        });
                     }
-                    let _ = ibody_end;
                 }
+                let _ = ibody_end;
+            }
             _ => {}
         }
 
@@ -336,9 +378,11 @@ fn parse_with_budget(
             layout,
         };
 
-        let data_off = iboff.checked_add(ibody_len).ok_or_else(|| ErofsError::BadName {
-            name: format!("inode {nid} data_off overflow"),
-        })?;
+        let data_off = iboff
+            .checked_add(ibody_len)
+            .ok_or_else(|| ErofsError::BadName {
+                name: format!("inode {nid} data_off overflow"),
+            })?;
         let data_off_usize = data_off as usize;
 
         match mode & 0xf000 {
@@ -346,9 +390,12 @@ fn parse_with_budget(
                 // directory
                 let dir_blocks: Vec<Vec<u8>> = match layout {
                     2 => {
-                        let end = data_off.checked_add(size).ok_or_else(|| ErofsError::BadName {
-                            name: format!("dir {path} (nid {nid}): data end overflow"),
-                        })?;
+                        let end =
+                            data_off
+                                .checked_add(size)
+                                .ok_or_else(|| ErofsError::BadName {
+                                    name: format!("dir {path} (nid {nid}): data end overflow"),
+                                })?;
                         if end > image.len() as u64 {
                             return Err(ErofsError::Truncated {
                                 needed: end,
@@ -359,15 +406,26 @@ fn parse_with_budget(
                     }
                     0 => {
                         let base = i_u;
-                        let nblocks = size.checked_add(BLOCK_SIZE - 1).map(|v| v / BLOCK_SIZE).unwrap_or(0);
+                        let nblocks = size
+                            .checked_add(BLOCK_SIZE - 1)
+                            .map(|v| v / BLOCK_SIZE)
+                            .unwrap_or(0);
                         let mut out = Vec::new();
                         for b in 0..nblocks {
-                            let off = base.checked_add(b).and_then(|v| v.checked_mul(BLOCK_SIZE)).ok_or_else(|| ErofsError::BadName {
-                                name: format!("dir {path} (nid {nid}): block {} offset overflow", b),
-                            })?;
-                            let mut end = off.checked_add(BLOCK_SIZE).ok_or_else(|| ErofsError::BadName {
-                                name: format!("dir {path} block end overflow"),
-                            })?;
+                            let off = base
+                                .checked_add(b)
+                                .and_then(|v| v.checked_mul(BLOCK_SIZE))
+                                .ok_or_else(|| ErofsError::BadName {
+                                    name: format!(
+                                        "dir {path} (nid {nid}): block {} offset overflow",
+                                        b
+                                    ),
+                                })?;
+                            let mut end =
+                                off.checked_add(BLOCK_SIZE)
+                                    .ok_or_else(|| ErofsError::BadName {
+                                        name: format!("dir {path} block end overflow"),
+                                    })?;
                             if b + 1 == nblocks {
                                 let rem = size - b * BLOCK_SIZE;
                                 if rem < BLOCK_SIZE {
@@ -409,7 +467,9 @@ fn parse_with_budget(
                             dot_seen = true;
                             if *e_nid != nid {
                                 return Err(ErofsError::BadName {
-                                    name: format!("dir {path}: '.' points at nid {e_nid}, want the directory's own nid {nid}"),
+                                    name: format!(
+                                        "dir {path}: '.' points at nid {e_nid}, want the directory's own nid {nid}"
+                                    ),
                                 });
                             }
                         }
@@ -417,7 +477,9 @@ fn parse_with_budget(
                             dot_dot_seen = true;
                             if *e_nid != parent_nid {
                                 return Err(ErofsError::BadName {
-                                    name: format!("dir {path}: '..' points at nid {e_nid}, want the parent nid {parent_nid}"),
+                                    name: format!(
+                                        "dir {path}: '..' points at nid {e_nid}, want the parent nid {parent_nid}"
+                                    ),
                                 });
                             }
                         }
@@ -437,18 +499,26 @@ fn parse_with_budget(
                         continue;
                     }
                     // File type check via direct inode read
-                    let child_pos = e_nid.checked_mul(COMPACT_INODE_SIZE as u64).ok_or_else(|| ErofsError::BadName {
-                        name: format!("inode {e_nid} offset overflow for dirent {e_name:?}"),
-                    })?;
+                    let child_pos =
+                        e_nid
+                            .checked_mul(COMPACT_INODE_SIZE as u64)
+                            .ok_or_else(|| ErofsError::BadName {
+                                name: format!(
+                                    "inode {e_nid} offset overflow for dirent {e_name:?}"
+                                ),
+                            })?;
                     if child_pos + COMPACT_INODE_SIZE as u64 <= image.len() as u64
-                        && let Some(child_mode) = read_u16_le(image, child_pos as usize + 4) {
-                            let got = mode_to_ft(child_mode);
-                            if got != e_ftype {
-                                return Err(ErofsError::BadName {
-                                    name: format!("dir {path}: dirent {e_name:?} file_type {e_ftype}, but child inode has file type {got}"),
-                                });
-                            }
+                        && let Some(child_mode) = read_u16_le(image, child_pos as usize + 4)
+                    {
+                        let got = mode_to_ft(child_mode);
+                        if got != e_ftype {
+                            return Err(ErofsError::BadName {
+                                name: format!(
+                                    "dir {path}: dirent {e_name:?} file_type {e_ftype}, but child inode has file type {got}"
+                                ),
+                            });
                         }
+                    }
                     let child_path = join_abs_path(&path, &e_name);
                     stack.push(Task {
                         path: child_path,
@@ -462,12 +532,16 @@ fn parse_with_budget(
             0xa000 => {
                 if layout != 2 {
                     return Err(ErofsError::BadName {
-                        name: format!("symlink {path} (nid {nid}): layout {layout}, want FLAT_INLINE"),
+                        name: format!(
+                            "symlink {path} (nid {nid}): layout {layout}, want FLAT_INLINE"
+                        ),
                     });
                 }
-                let end = data_off.checked_add(size).ok_or_else(|| ErofsError::BadName {
-                    name: format!("symlink {path} data end overflow"),
-                })?;
+                let end = data_off
+                    .checked_add(size)
+                    .ok_or_else(|| ErofsError::BadName {
+                        name: format!("symlink {path} data end overflow"),
+                    })?;
                 if end > image.len() as u64 {
                     return Err(ErofsError::Truncated {
                         needed: end,
@@ -483,55 +557,60 @@ fn parse_with_budget(
                 let target = String::from_utf8_lossy(target_bytes).to_string();
                 node.link_target = Some(target);
             }
-            0x8000 => {
-                match layout {
-                    4 => {
-                        let mut start = data_off;
-                        if start % 4 != 0 {
-                            start += 4 - (start % 4);
-                        }
-                        let chunks = size.checked_add(BLOCK_SIZE - 1).map(|v| v / BLOCK_SIZE).unwrap_or(0);
-                        let end = start.checked_add(chunks.checked_mul(4).ok_or_else(|| ErofsError::BadName {
+            0x8000 => match layout {
+                4 => {
+                    let mut start = data_off;
+                    if start % 4 != 0 {
+                        start += 4 - (start % 4);
+                    }
+                    let chunks = size
+                        .checked_add(BLOCK_SIZE - 1)
+                        .map(|v| v / BLOCK_SIZE)
+                        .unwrap_or(0);
+                    let end = start
+                        .checked_add(chunks.checked_mul(4).ok_or_else(|| ErofsError::BadName {
                             name: format!("file {path} chunk calc overflow"),
-                        })?).ok_or_else(|| ErofsError::BadName {
+                        })?)
+                        .ok_or_else(|| ErofsError::BadName {
                             name: format!("file {path} chunk end overflow"),
                         })?;
-                        if end > image.len() as u64 {
-                            return Err(ErofsError::Truncated {
-                                needed: end,
-                                have: image.len() as u64,
-                            });
-                        }
-                        for idx in 0..chunks {
-                            let mul = idx.checked_mul(4).ok_or_else(|| ErofsError::BadName {
-                                name: format!("file {path} chunk mul overflow"),
-                            })?;
-                            let off = start.checked_add(mul).ok_or_else(|| ErofsError::BadName {
-                                name: format!("file {path} chunk add overflow"),
-                            })? as usize;
-                            let val = read_u32_le(image, off).unwrap_or(0);
-                            if val != 0xffffffff {
-                                return Err(ErofsError::BadName {
-                                    name: format!("file {path} chunk {idx} = {val:#010x}, want 0xffffffff (EROFS_NULL_ADDR)"),
-                                });
-                            }
-                        }
-                        node.chunks = chunks as u32;
+                    if end > image.len() as u64 {
+                        return Err(ErofsError::Truncated {
+                            needed: end,
+                            have: image.len() as u64,
+                        });
                     }
-                    2 => {
-                        if size != 0 {
+                    for idx in 0..chunks {
+                        let mul = idx.checked_mul(4).ok_or_else(|| ErofsError::BadName {
+                            name: format!("file {path} chunk mul overflow"),
+                        })?;
+                        let off = start.checked_add(mul).ok_or_else(|| ErofsError::BadName {
+                            name: format!("file {path} chunk add overflow"),
+                        })? as usize;
+                        let val = read_u32_le(image, off).unwrap_or(0);
+                        if val != 0xffffffff {
                             return Err(ErofsError::BadName {
-                                name: format!("file {path} (nid {nid}): FLAT_INLINE with size {size}"),
+                                name: format!(
+                                    "file {path} chunk {idx} = {val:#010x}, want 0xffffffff (EROFS_NULL_ADDR)"
+                                ),
                             });
                         }
                     }
-                    _ => {
+                    node.chunks = chunks as u32;
+                }
+                2 => {
+                    if size != 0 {
                         return Err(ErofsError::BadName {
-                            name: format!("file {path} (nid {nid}): unexpected layout {layout}"),
+                            name: format!("file {path} (nid {nid}): FLAT_INLINE with size {size}"),
                         });
                     }
                 }
-            }
+                _ => {
+                    return Err(ErofsError::BadName {
+                        name: format!("file {path} (nid {nid}): unexpected layout {layout}"),
+                    });
+                }
+            },
             0x2000 => {}
             _ => {}
         }
@@ -553,11 +632,12 @@ fn parse_with_budget(
     // overlay.opaque only allowed on root dir
     for (path, node) in &nodes {
         if node.xattrs.contains_key("trusted.overlay.opaque")
-            && (node.mode & 0xf000 != 0x4000 || path != "/") {
-                return Err(ErofsError::BadName {
-                    name: format!("overlay.opaque on non-root node {:?}", path),
-                });
-            }
+            && (node.mode & 0xf000 != 0x4000 || path != "/")
+        {
+            return Err(ErofsError::BadName {
+                name: format!("overlay.opaque on non-root node {:?}", path),
+            });
+        }
     }
 
     Ok(nodes)
@@ -588,26 +668,29 @@ pub fn walk_budget_for_with_floor(inos: u64, image_size: usize, floor: i64) -> i
 // Internal
 // ---------------------------------------------------------------------------
 
-struct SuperblockInfo {
-    magic: u32,
-    blkszbits: u8,
-    root_nid: u16,
-    inos: u64,
-    blocks_lo: u32,
-    meta_blkaddr: u32,
-    xattr_blkaddr: u32,
+pub(crate) struct SuperblockInfo {
+    pub(crate) magic: u32,
+    pub(crate) blkszbits: u8,
+    pub(crate) root_nid: u16,
+    pub(crate) inos: u64,
+    pub(crate) blocks_lo: u32,
+    pub(crate) meta_blkaddr: u32,
+    pub(crate) xattr_blkaddr: u32,
 }
 
-struct WalkBudget {
-    limit: i64,
-    used: i64,
+pub(crate) struct WalkBudget {
+    pub(crate) limit: i64,
+    pub(crate) used: i64,
 }
 
 impl WalkBudget {
-    fn charge(&mut self, n: i64, path: &str) -> Result<(), ErofsError> {
-        self.used = self.used.checked_add(n).ok_or_else(|| ErofsError::BadName {
-            name: "walk budget overflow".to_string(),
-        })?;
+    pub(crate) fn charge(&mut self, n: i64, path: &str) -> Result<(), ErofsError> {
+        self.used = self
+            .used
+            .checked_add(n)
+            .ok_or_else(|| ErofsError::BadName {
+                name: "walk budget overflow".to_string(),
+            })?;
         if self.used > self.limit {
             return Err(ErofsError::BudgetExceeded {
                 budget: self.limit,
@@ -618,14 +701,14 @@ impl WalkBudget {
     }
 }
 
-fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
+pub(crate) fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
     if off + 2 > buf.len() {
         return None;
     }
     Some(u16::from_le_bytes([buf[off], buf[off + 1]]))
 }
 
-fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+pub(crate) fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
     if off + 4 > buf.len() {
         return None;
     }
@@ -637,7 +720,7 @@ fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
     ]))
 }
 
-fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
+pub(crate) fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
     if off + 8 > buf.len() {
         return None;
     }
@@ -653,7 +736,7 @@ fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
     ]))
 }
 
-fn parse_superblock(image: &[u8]) -> Result<SuperblockInfo, ErofsError> {
+pub(crate) fn parse_superblock(image: &[u8]) -> Result<SuperblockInfo, ErofsError> {
     if (image.len() as u64) < SUPERBLOCK_OFFSET + 128 {
         return Err(ErofsError::Truncated {
             needed: SUPERBLOCK_OFFSET + 128,
@@ -692,21 +775,21 @@ fn parse_superblock(image: &[u8]) -> Result<SuperblockInfo, ErofsError> {
     })
 }
 
-fn is_hex_n(s: &str, n: usize) -> bool {
+pub(crate) fn is_hex_n(s: &str, n: usize) -> bool {
     if s.len() != n {
         return false;
     }
     s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn split_last(p: &str) -> Option<(String, String)> {
+pub(crate) fn split_last(p: &str) -> Option<(String, String)> {
     let idx = p.rfind('/')?;
     let dir = if idx == 0 { "/" } else { &p[..idx] };
     let base = &p[idx + 1..];
     Some((dir.to_string(), base.to_string()))
 }
 
-fn join_abs_path(parent: &str, name: &str) -> String {
+pub(crate) fn join_abs_path(parent: &str, name: &str) -> String {
     if parent == "/" {
         format!("/{name}")
     } else {
@@ -714,7 +797,7 @@ fn join_abs_path(parent: &str, name: &str) -> String {
     }
 }
 
-fn mode_to_ft(mode: u16) -> u8 {
+pub(crate) fn mode_to_ft(mode: u16) -> u8 {
     match mode & 0xf000 {
         0x8000 => 1,
         0x4000 => 2,
@@ -724,7 +807,7 @@ fn mode_to_ft(mode: u16) -> u8 {
     }
 }
 
-fn xattr_name(index: u8, short: &[u8]) -> String {
+pub(crate) fn xattr_name(index: u8, short: &[u8]) -> String {
     if index == 2 {
         return "system.posix_acl_access".to_string();
     }
@@ -743,7 +826,7 @@ fn xattr_name(index: u8, short: &[u8]) -> String {
     }
 }
 
-fn parse_xattr_entry(buf: &[u8], pos: usize) -> Option<(String, Vec<u8>, usize)> {
+pub(crate) fn parse_xattr_entry(buf: &[u8], pos: usize) -> Option<(String, Vec<u8>, usize)> {
     if pos + 4 > buf.len() {
         return None;
     }
@@ -764,7 +847,7 @@ fn parse_xattr_entry(buf: &[u8], pos: usize) -> Option<(String, Vec<u8>, usize)>
     Some((name, value, p))
 }
 
-fn read_inode_xattrs(
+pub(crate) fn read_inode_xattrs(
     image: &[u8],
     sb: &SuperblockInfo,
     nid: u64,
@@ -792,11 +875,16 @@ fn read_inode_xattrs(
     let ib = off.checked_add(isize).ok_or_else(|| ErofsError::BadName {
         name: format!("inode {nid} xattr ibody overflow"),
     })?;
-    let ib_size = 12u64.checked_add(4u64.checked_mul((icount as u64).saturating_sub(1)).ok_or_else(|| ErofsError::BadName {
-        name: format!("inode {nid} icount overflow"),
-    })?).ok_or_else(|| ErofsError::BadName {
-        name: format!("inode {nid} ib_size overflow"),
-    })?;
+    let ib_size = 12u64
+        .checked_add(
+            4u64.checked_mul((icount as u64).saturating_sub(1))
+                .ok_or_else(|| ErofsError::BadName {
+                    name: format!("inode {nid} icount overflow"),
+                })?,
+        )
+        .ok_or_else(|| ErofsError::BadName {
+            name: format!("inode {nid} ib_size overflow"),
+        })?;
     if ib.checked_add(ib_size).ok_or_else(|| ErofsError::BadName {
         name: format!("inode {nid} ibody end overflow"),
     })? > image.len() as u64
@@ -833,9 +921,10 @@ fn read_inode_xattrs(
     let inline_end = ib_usize + ib_size as usize;
     let mut pos = inline_start;
     while pos < inline_end {
-        let (name, value, next) = parse_xattr_entry(image, pos).ok_or_else(|| ErofsError::BadName {
-            name: format!("inode {nid}: corrupt inline xattr at {pos}"),
-        })?;
+        let (name, value, next) =
+            parse_xattr_entry(image, pos).ok_or_else(|| ErofsError::BadName {
+                name: format!("inode {nid}: corrupt inline xattr at {pos}"),
+            })?;
         if name.is_empty() {
             return Err(ErofsError::BadName {
                 name: format!("inode {nid}: empty xattr entry at {pos}"),
@@ -859,9 +948,10 @@ fn read_inode_xattrs(
         }
         let spos_usize = spos as usize;
         // Need enough bytes for at least header
-        let (name, value, _next) = parse_xattr_entry(image, spos_usize).ok_or_else(|| ErofsError::BadName {
-            name: format!("inode {nid}: corrupt shared xattr id {id}"),
-        })?;
+        let (name, value, _next) =
+            parse_xattr_entry(image, spos_usize).ok_or_else(|| ErofsError::BadName {
+                name: format!("inode {nid}: corrupt shared xattr id {id}"),
+            })?;
         if name.is_empty() {
             return Err(ErofsError::BadName {
                 name: format!("inode {nid}: empty shared xattr id {id}"),
@@ -873,7 +963,7 @@ fn read_inode_xattrs(
     Ok(out)
 }
 
-fn check_whiteout_node(node: &NodeInfo, path: &str) -> Result<(), ErofsError> {
+pub(crate) fn check_whiteout_node(node: &NodeInfo, path: &str) -> Result<(), ErofsError> {
     if !node.is_whiteout {
         return Ok(());
     }
@@ -882,7 +972,9 @@ fn check_whiteout_node(node: &NodeInfo, path: &str) -> Result<(), ErofsError> {
     })?;
     if dir != "/" || !is_hex_n(&base, 2) {
         return Err(ErofsError::BadName {
-            name: format!("whiteout at unexpected path {path:?} (only root-level 00..ff are allowed)"),
+            name: format!(
+                "whiteout at unexpected path {path:?} (only root-level 00..ff are allowed)"
+            ),
         });
     }
     if node.mode != 0o20644 {
@@ -893,7 +985,10 @@ fn check_whiteout_node(node: &NodeInfo, path: &str) -> Result<(), ErofsError> {
     let selinux = node.xattrs.get("security.selinux").map(|v| v.as_slice());
     if selinux != Some(b"system_u:object_r:root_t:s0\x00".as_slice()) {
         return Err(ErofsError::BadName {
-            name: format!("whiteout {path}: selinux {:?}, want root_t", selinux.map(|v| String::from_utf8_lossy(v).to_string())),
+            name: format!(
+                "whiteout {path}: selinux {:?}, want root_t",
+                selinux.map(|v| String::from_utf8_lossy(v).to_string())
+            ),
         });
     }
     if node.xattrs.contains_key("trusted.overlay.redirect") {
@@ -904,7 +999,10 @@ fn check_whiteout_node(node: &NodeInfo, path: &str) -> Result<(), ErofsError> {
     Ok(())
 }
 
-fn parse_dirent_block(block: &[u8], where_: &str) -> Result<Vec<(u64, u8, String)>, ErofsError> {
+pub(crate) fn parse_dirent_block(
+    block: &[u8],
+    where_: &str,
+) -> Result<Vec<(u64, u8, String)>, ErofsError> {
     if (block.len() as u64) < DIRENT_SIZE as u64 {
         return Err(ErofsError::BadName {
             name: format!("dir {where_}: block too small ({} bytes)", block.len()),
@@ -965,7 +1063,10 @@ fn parse_dirent_block(block: &[u8], where_: &str) -> Result<Vec<(u64, u8, String
         let name_bytes = &block[poff..pend];
         if name_bytes.is_empty() || name_bytes.len() > 255 {
             return Err(ErofsError::BadName {
-                name: format!("dir {where_}: dirent {i} bad name length {}", name_bytes.len()),
+                name: format!(
+                    "dir {where_}: dirent {i} bad name length {}",
+                    name_bytes.len()
+                ),
             });
         }
         if name_bytes.contains(&0) {
