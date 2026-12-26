@@ -23,6 +23,8 @@ pub const MIN_DATABLOCKS: u64 = 16 + LOG_BLOCKS as u64;
 #[must_use]
 pub fn xfs_log_start_rel(dblocks: u64) -> i64 {
     // Go: int64(dblocks) - xfsLogBlocks (where xfsLogBlocks is int64)
+    // Intentional divergence: Go wraps int64 arithmetic; this saturates at
+    // i64::MAX — any real image has dblocks far below 2^63, the Go wrap is a bug class this workspace does not replicate.
     i64::try_from(dblocks).unwrap_or(i64::MAX) - i64::from(LOG_BLOCKS)
 }
 
@@ -322,7 +324,7 @@ fn path_for_rel(rel: &str) -> String {
 }
 
 // Internal mutable plan entry used during BFS.
-#[allow(dead_code)]
+#[allow(dead_code)] // tasks 3-6 consume these fields
 #[derive(Clone, Debug)]
 struct InternalEntry {
     path: String,
@@ -443,7 +445,11 @@ pub fn plan(spec: &XfsSpec) -> Result<Plan, XfsError> {
     // Convert to Vec<Vec<String>> where each group is [rep] + aliases, BTreeMap iteration gives deterministic rep order.
     let mut hl_groups_paths: Vec<Vec<String>> = Vec::new();
     for (rep, mut aliases) in groups_by_rep {
-        aliases.sort(); // deterministic
+        // Divergence from Go (xfs.go:165-189): Go preserves input order for
+        // non-representative members; this port sorts bytewise for determinism
+        // — inode assignment is unaffected since all aliases share the
+        // representative's inode.
+        aliases.sort();
         let mut group = Vec::with_capacity(1 + aliases.len());
         group.push(rep);
         group.extend(aliases);
@@ -608,8 +614,10 @@ pub fn plan(spec: &XfsSpec) -> Result<Plan, XfsError> {
         }
         let par = parent_of_rel(&ent.rel);
         if !rel_set.contains(&par) {
-            // Parent is not in the plan; error for strictness.
-            // Check if parent is "" (root) which always exists.
+            // Strictness divergence from Go (xfs.go:104-161): Go has no parent
+            // check — orphan children never join the tree, keep ino 0, and
+            // post-compaction silently collide with the root's inode 128; this
+            // port errors instead, following the ext4 crate's BadPath precedent.
             if !par.is_empty() {
                 return Err(XfsError::InvalidGeometry {
                     detail: format!(
@@ -1082,6 +1090,7 @@ mod tests {
 
     // TestXFSImageSizeFloor :403
     #[test]
+    #[allow(clippy::identity_op)]
     fn size_floor_rejected() {
         let spec = XfsSpec::new(
             1 * 1024 * 1024,
@@ -1113,13 +1122,28 @@ mod tests {
         );
     }
 
-    // TestXFSImageRejectsLogOverInodeChunks :733 — verifier side; planner must also not allow log overlapping chunks
+    // TestXFSImageRejectsLogOverInodeChunks :733 — verifier side; planner must also not allow log overlapping chunks.
+    // Split from the tautological single test into two deterministic pins:
+    // - the 1044-block inode+log overlap error (same as rejects_chunk_log_overlap)
+    // - the 200-file 5 MiB geometry's actual outcome with current constants
     #[test]
-    fn rejects_log_over_inode_chunks() {
-        // 5 MiB baseline would normally succeed; we exercise the allocator's check by using a size that forces overlap if chunks grow.
-        // For the planner, the same chunk/log overlap check as above covers this; we test a slightly larger case that still overlaps.
-        // With 5 MiB (1280 blocks) and many inodes, chunkEnd can exceed logRel.
-        // Build a spec with many inodes to push chunkEnd past log.
+    fn rejects_log_over_inode_chunks_at_1044_blocks() {
+        let size = 1044u64 * 4096;
+        let spec = XfsSpec::new(
+            size,
+            uuid(),
+            vec![EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0))],
+        );
+        let err = plan(&spec).expect_err("1044-block geometry must fail");
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("inode") && msg.contains("log"),
+            "chunk/log overlap error must name inode and log, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn geometry_5mib_with_200_files_is_ok() {
         let mut entries = vec![EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0))];
         for i in 0..200 {
             entries.push(EntrySpec::File(FileSpec::new(
@@ -1131,23 +1155,14 @@ mod tests {
             )));
         }
         let spec = XfsSpec::new(5 * 1024 * 1024, uuid(), entries);
-        // This may succeed or fail depending on chunk count; we at least verify that if it fails, it mentions log overlap.
-        // For a deterministic failing case, use 1044 blocks again.
-        let size2 = 1044u64 * 4096;
-        let spec2 = XfsSpec::new(
-            size2,
-            uuid(),
-            vec![EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0))],
-        );
-        let err = plan(&spec2).expect_err("log overlap must fail");
-        assert!(
-            err.to_string().to_lowercase().contains("log"),
-            "log overlap must mention log, got: {}",
-            err
-        );
-        // Also check that the 200-file 5 MiB case either succeeds or fails with log message; we don't assert failure here to avoid flakiness,
-        // but we ensure the planner's check is exercised.
-        let _ = plan(&spec);
+        let p = plan(&spec).expect("200-file 5 MiB geometry must succeed with current constants");
+        assert_eq!(p.chunks_needed, 4);
+        assert_eq!(p.alloc.dblocks, 1280);
+        assert_eq!(p.alloc.limit, 256);
+        assert_eq!(p.alloc.next, 48);
+        assert_eq!(p.entries.len(), 202);
+        let max_ino = p.entries.iter().map(|e| e.ino).max().unwrap();
+        assert_eq!(max_ino, 333);
     }
 
     // Allocator reserved windows

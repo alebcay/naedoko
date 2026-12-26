@@ -305,20 +305,7 @@ pub fn validate_path(path: &str) -> Result<(), crate::XfsError> {
 
 /// Validates a single XFS name component length (≤ 255 bytes).
 pub fn validate_name_component(component: &str) -> Result<(), crate::XfsError> {
-    if component.len() > 255 {
-        return Err(crate::XfsError::InvalidGeometry {
-            detail: format!(
-                "name component is {} bytes; XFS limits name components to 255 bytes",
-                component.len()
-            ),
-        });
-    }
-    if component.contains('\0') {
-        return Err(crate::XfsError::InvalidGeometry {
-            detail: format!("name component {component:?} contains a NUL byte"),
-        });
-    }
-    Ok(())
+    validate_xfs_name(component)
 }
 
 /// Validates an XFS relative path (as stored in the plan, without
