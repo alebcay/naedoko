@@ -7,15 +7,25 @@ The EROFS on-disk layout is defined in the kernel at
 ## Provenance
 
 The primary format reference is `fs/erofs/erofs_fs.h` from the
-Linux kernel tree (torvalds/linux, `EROFS_SUPER_OFFSET` at line 13,
-`struct erofs_super_block` at line 54, `struct erofs_inode_compact`
-at line 161, `struct erofs_inode_extended` at line 177,
+Linux kernel tree (torvalds/linux), pinned to commit
+`e87827da8c351db0de504534e6aa17be3014bc25` (2026-06-21):
+`EROFS_SUPER_OFFSET` at line 13, `struct erofs_super_block` at
+line 54, `struct erofs_inode_compact` at line 161,
+`struct erofs_inode_extended` at line 177,
 `struct erofs_xattr_ibody_header` at line 205,
-`struct erofs_xattr_entry` at line 232, `struct erofs_dirent` at line
-281). The Go code in `internal/composefs/xattr.go` lines 8-48 and
-`internal/composefs/erofs.go` already cite this header for the same
-facts; those comments were used as the first-pass anchor and checked
-against the header source.
+`struct erofs_xattr_entry` at line 232, `struct erofs_dirent` at
+line 281. The Go code in `internal/composefs/xattr.go` lines 8-48
+and `internal/composefs/erofs.go` already cite this header for the
+same facts; those comments were used as the first-pass anchor and
+checked against the header source.
+
+The header drifts on master, so every line citation in this
+document, in `format.rs` and in `reader.rs` refers to the pinned
+commit above. Two facts already drifted there: the superblock
+`BUILD_BUG_ON` at line 449 pins the struct at 144 bytes (it grew
+a field after the 128-byte base), while this crate's read
+contract stays the 128-byte struct with `sb_extslots == 0`, and
+the struct-size `BUILD_BUG_ON` block sits at lines 449-458.
 
 The libcomposefs project (containers/composefs, Apache-2.0) provides
 additional cross-checks for composefs-specific behavior such as the
@@ -28,8 +38,10 @@ verification, not a format authority.
 
 - Superblock base size 128 bytes at offset 1024
   (`EROFS_SUPER_OFFSET` 1024, `sb_extslots == 0` gives
-  `128 + sb_extslots * 16`). The kernel `BUILD_BUG_ON` pins 144 as the
-  maximum with one extension slot.
+  `128 + sb_extslots * 16`). On the pinned commit the kernel
+  `BUILD_BUG_ON` at line 449 pins the struct itself at 144 bytes
+  because it grew a field; this crate's read contract stays the
+  128-byte base struct.
 - Block size 4096 (`BLOCK_SIZE_BITS` 12).
 - Compact inode 32 bytes, extended inode 64 bytes.
 - Dirent 12 bytes (`__le64 nid`, `__le16 nameoff`, `__u8 file_type`,
@@ -70,11 +82,29 @@ The crate emits only the subset that composefs needs:
   the `XATTR_FILTER` feature is not set, so `h_name_filter` is zero.
 - UIDs and GIDs are 16-bit compact values. All mtimes are the epoch.
 
+## Divergences from the Go anchor
+
+Three behavior differences are deliberate. The emitter errors when
+the root NID does not fit the superblock's 16-bit `rootnid_2b`
+field, where the Go emitter silently truncates it
+(`emit.go:619`); the case is unreachable at sane sizes and failing
+beats writing a wrong root. Files larger than `u32::MAX` error
+with `FileTooLarge`: full composefs V1 could represent them with
+extended inodes, but this emitter writes compact inodes only and
+the Go anchor errors too, so this is anchor parity. The reader
+skips root-level whiteout char devices after validating them,
+where the Go `BuildTree` treats them as regular files and errors
+on the missing redirect; the skip is load-bearing because this
+crate's own V1 output carries the 256-entry whiteout stub table
+and could not be walked back without it.
+
 ## Coverage gap
 
-LZO compression is not supported. A foreign artifact that uses LZO
-fails with `ErofsError::UnsupportedCompression { algo }`. LZ4 is
-decoded through `lz4_flex::block` and deflate through `flate2` with
+LZMA (algorithm id 1) and ZSTD (algorithm id 3) are not supported:
+EROFS defines no LZO algorithm, so those two are the gaps. A
+foreign artifact that uses either fails with
+`ErofsError::UnsupportedCompression { algo }`. LZ4 is decoded
+through `lz4_flex::block` and deflate (id 2) through `flate2` with
 the `rust_backend` feature, matching the coverage of the go-diskfs
 reader that this crate replaces.
 

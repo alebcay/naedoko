@@ -6,10 +6,11 @@
 //! helpers. The decode layer reads compact and extended inodes, chunk-based
 //! and inline data, and compressed payloads. Inode layouts, chunk formats
 //! and compression index formats come from `fs/erofs/erofs_fs.h`
-//! (torvalds master; the header moved from `include/uapi/linux/` back to
+//! (torvalds/linux commit `e87827da8c351db0de504534e6aa17be3014bc25`,
+//! 2026-06-21; the header moved from `include/uapi/linux/` back to
 //! `fs/erofs/`): superblock at 1024 (line 13), `erofs_inode_compact` at 161,
-//! `erofs_inode_extended` at 177, `erofs_inode_chunk_info`/`chunk_index` at
-//! 195-203, dirent 12 bytes at 281, `z_erofs_map_header` at 360,
+//! `erofs_inode_extended` at 177, `erofs_inode_chunk_info` at 142 and
+//! `erofs_inode_chunk_index` at 271, dirent 12 bytes at 281, `z_erofs_map_header` at 360,
 //! `z_erofs_lcluster_index` at 405, advise bits at 347-359, and the index
 //! start macros at 420-422. The lcluster mapping follows the kernel's
 //! `fs/erofs/zmap.c`. LZ4 via `lz4_flex::block`, deflate via `flate2`;
