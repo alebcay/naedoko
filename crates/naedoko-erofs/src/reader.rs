@@ -228,9 +228,17 @@ fn read_inode_meta(image: &[u8], sb: &SuperblockInfo, nid: u64) -> Result<InodeM
         .ok_or_else(|| ErofsError::InvalidStructure {
             detail: format!("inode {nid} offset overflow"),
         })?;
-    if iloc + COMPACT_INODE_SIZE as u64 > image.len() as u64 {
+    // Checked: a dirent nid near 2^59 makes iloc + 32 wrap; the walk
+    // must fail with the intended Truncated, not read a wrapped offset.
+    let inode_end =
+        iloc.checked_add(COMPACT_INODE_SIZE as u64)
+            .ok_or_else(|| ErofsError::Truncated {
+                needed: u64::MAX,
+                have: image.len() as u64,
+            })?;
+    if inode_end > image.len() as u64 {
         return Err(ErofsError::Truncated {
-            needed: iloc + COMPACT_INODE_SIZE as u64,
+            needed: inode_end,
             have: image.len() as u64,
         });
     }
@@ -247,9 +255,15 @@ fn read_inode_meta(image: &[u8], sb: &SuperblockInfo, nid: u64) -> Result<InodeM
         COMPACT_INODE_SIZE as u64
     };
     // Ensure extended inode fits
-    if iloc + isize > image.len() as u64 {
+    let inode_full_end = iloc
+        .checked_add(isize)
+        .ok_or_else(|| ErofsError::Truncated {
+            needed: u64::MAX,
+            have: image.len() as u64,
+        })?;
+    if inode_full_end > image.len() as u64 {
         return Err(ErofsError::Truncated {
-            needed: iloc + isize,
+            needed: inode_full_end,
             have: image.len() as u64,
         });
     }
@@ -1327,11 +1341,19 @@ fn read_dirents(
             .ok_or_else(|| ErofsError::InvalidStructure {
                 detail: "dir off overflow".to_string(),
             })?;
-        let mut end = off + block_size;
+        let mut end = off
+            .checked_add(block_size)
+            .ok_or_else(|| ErofsError::Truncated {
+                needed: u64::MAX,
+                have: image.len() as u64,
+            })?;
         if b + 1 == nblocks {
             let rem = meta.size - b * block_size;
             if rem < block_size {
-                end = off + rem;
+                end = off.checked_add(rem).ok_or_else(|| ErofsError::Truncated {
+                    needed: u64::MAX,
+                    have: image.len() as u64,
+                })?;
             }
         }
         if end > image.len() as u64 {
@@ -2891,6 +2913,29 @@ mod tests {
         assert!(
             matches!(err, ErofsError::InvalidStructure { .. }),
             "want InvalidStructure from validate, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn absurd_dirent_nid_reports_truncated() {
+        // A dirent nid near 2^59 makes nid * 32 + 32 overflow u64; walk
+        // and parse fail with the intended Truncated instead of wrapping
+        // to a small offset and reporting a confusing file-type error
+        // read from arbitrary bytes.
+        let mut img = craft_skeleton(2, 2);
+        put_root_and_dirent(&mut img, 1, &[("file", 37, 1)]);
+        let blk = BLOCK_SIZE as usize;
+        u64le(&mut img, blk + 2 * 12, (1u64 << 59) - 1);
+        let mut resolve = no_backing();
+        let err = walk(&img, "/", &mut resolve).expect_err("absurd nid must fail");
+        assert!(
+            matches!(err, ErofsError::Truncated { .. }),
+            "want Truncated from walk, got {err:?}"
+        );
+        let err = crate::verify::validate(&img).expect_err("absurd nid must fail parse");
+        assert!(
+            matches!(err, ErofsError::Truncated { .. }),
+            "want Truncated from validate, got {err:?}"
         );
     }
 
