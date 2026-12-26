@@ -133,9 +133,11 @@ pub fn encode_ibody(entries: &[SynthesizedXattr]) -> Result<EncodedIbody, ErofsE
 
     for e in &sorted {
         let aligned = aligned_entry_size(e)?;
-        let new_total = total.checked_add(aligned).ok_or_else(|| ErofsError::IbodyOverflow {
-            name: xattr_name(e.index, e.name.as_bytes()),
-        })?;
+        let new_total = total
+            .checked_add(aligned)
+            .ok_or_else(|| ErofsError::IbodyOverflow {
+                name: xattr_name(e.index, e.name.as_bytes()),
+            })?;
         if new_total > capacity {
             return Err(ErofsError::IbodyOverflow {
                 name: xattr_name(e.index, e.name.as_bytes()),
