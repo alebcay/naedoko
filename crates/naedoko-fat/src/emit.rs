@@ -80,6 +80,39 @@ impl Fat32Image {
             }
         }
 
+        // Early check: each directory must fit in one cluster.
+        for path in &bfs_paths {
+            let dir = dir_ref(&self.root, path).ok_or_else(|| {
+                FatError::Io(std::io::Error::other("internal: dir not found for size check"))
+            })?;
+            let entries = if path.is_empty() {
+                1usize
+                    .checked_add(dir.children.len())
+                    .and_then(|v| v.checked_add(dir.files.len()))
+                    .ok_or_else(|| FatError::Io(std::io::Error::other("entry count overflow")))?
+            } else {
+                2usize
+                    .checked_add(dir.children.len())
+                    .and_then(|v| v.checked_add(dir.files.len()))
+                    .ok_or_else(|| FatError::Io(std::io::Error::other("entry count overflow")))?
+            };
+            let needed_bytes = (entries as u64)
+                .checked_mul(32)
+                .ok_or_else(|| FatError::Io(std::io::Error::other("needed bytes overflow")))?;
+            if needed_bytes > bpc {
+                let display = if path.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{}", path.join("/"))
+                };
+                return Err(FatError::DirectoryTooLarge {
+                    path: display,
+                    needed_bytes,
+                    available_bytes: bpc,
+                });
+            }
+        }
+
         for path in &bfs_paths {
             let used = self
                 .next_cluster
@@ -185,13 +218,18 @@ impl Fat32Image {
 
     fn write_directories(&self, dst: &mut (dyn BlockDevice + '_)) -> Result<(), FatError> {
         // BFS queue mirrors Go's writeDirectories: root first, then each level.
+        // Note: Go writes 0 for the ".." entry of first-level subdirectories
+        // (treating the FAT32 root as virtual). This Rust port follows the
+        // FAT32 spec and writes the root cluster (2) instead, so that
+        // chkdsk/fsck and UEFI firmware see a conformant chain. The emitted
+        // bytes intentionally diverge from the Go anchor here.
         let mut queue: VecDeque<(&Dir, u32, bool)> = VecDeque::new();
         // (dir, parent_cluster, is_root)
         queue.push_back((&self.root, 0, true));
         while let Some((dir, parent_cluster, is_root)) = queue.pop_front() {
             self.write_dir(dst, dir, parent_cluster, is_root)?;
             for child in dir.children.values() {
-                let p = if is_root { 0 } else { dir.cluster };
+                let p = dir.cluster;
                 queue.push_back((child, p, false));
             }
         }
@@ -370,6 +408,11 @@ impl Fat32Image {
         fsinfo[492..496].copy_from_slice(&self.next_cluster.to_le_bytes());
         fsinfo[508..512].copy_from_slice(&0xAA550000u32.to_le_bytes());
         dst.write_at(512, &fsinfo).map_err(FatError::Io)?;
+        // Go's writeBootSectors writes FSInfo only at sector 1. This
+        // port writes the backup copy at sector 7 (backup boot sector 6
+        // plus one) so the image is self-consistent and mirrors
+        // mkfs.fat, intentionally diverging from the Go anchor.
+        dst.write_at(7 * 512, &fsinfo).map_err(FatError::Io)?;
         Ok(())
     }
 }
