@@ -4,7 +4,7 @@
 //! the standard [`Read`], [`Write`] and [`Seek`] traits that
 //! [`gptman`](https://docs.rs/gptman) expects. The device size governs:
 //! a seek past the end is allowed, but a subsequent read returns `0`
-//! and a subsequent write past the end fails with [`io::ErrorKind::WriteZero"]
+//! and a subsequent write past the end fails with [`io::ErrorKind::WriteZero`]
 //! and does not extend the device.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
