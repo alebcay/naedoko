@@ -81,6 +81,9 @@ The crate emits only the subset that composefs needs:
   (`xattr_blkaddr == 0`). No xattr name filter bitmap is emitted and
   the `XATTR_FILTER` feature is not set, so `h_name_filter` is zero.
 - UIDs and GIDs are 16-bit compact values. All mtimes are the epoch.
+- Spec modes are masked to the permission and special bits (`0o7777`)
+  at collect, matching the Go emitter's `permBits`, before the type
+  bits are ORed into `i_mode`.
 
 ## Divergences from the Go anchor
 
