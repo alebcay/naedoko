@@ -120,6 +120,12 @@ and any `meta_blkaddr` while hardcoding 4096-byte geometry in its
 inode, image-size and chunk math, so a foreign geometry
 mis-decoded silently; the rejection is deliberate.
 
+The reader cross-checks each dirent's `file_type` against the
+child inode's mode and fails with `InvalidStructure` on a
+mismatch, the same check the verifier already enforces. The Go
+`walkDir` dispatches on stat mode and cannot trip over the
+disagreement the way the eager reader can.
+
 ## Coverage gap
 
 LZMA (algorithm id 1) and ZSTD (algorithm id 3) are not supported:
