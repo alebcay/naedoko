@@ -1049,10 +1049,7 @@ impl<'a> Writer<'a> {
         inodes: &inode::InodeTable,
     ) -> Result<(), Ext4Error> {
         let inode_size = usize::from(geometry.inode_size);
-        let table_blocks = (u64::from(geometry.inodes_per_group)
-            .checked_mul(u64::from(geometry.inode_size))
-            .ok_or(Ext4Error::BadGeometry)?)
-        .div_ceil(u64::from(geometry.block_size));
+        let table_blocks = layout::inode_table_blocks(geometry)?;
         let table_bytes = table_blocks
             .checked_mul(u64::from(geometry.block_size))
             .ok_or(Ext4Error::BadGeometry)? as usize;
@@ -1145,13 +1142,7 @@ fn gdt_offset(geometry: &layout::Geometry) -> Result<u64, Ext4Error> {
 /// 1024-byte blocks, and at byte 1024 of that block with larger
 /// blocks; the backup GDT follows the superblock's block.
 fn backup_offsets(geometry: &layout::Geometry, g: u32) -> Result<(u64, u64, u64), Ext4Error> {
-    let first = u64::from(geometry.first_data_block)
-        .checked_add(
-            u64::from(g)
-                .checked_mul(u64::from(geometry.blocks_per_group))
-                .ok_or(Ext4Error::BadGeometry)?,
-        )
-        .ok_or(Ext4Error::BadGeometry)?;
+    let first = layout::group_first_block(geometry, g)?;
     let base = first
         .checked_mul(u64::from(geometry.block_size))
         .ok_or(Ext4Error::BadGeometry)?;
