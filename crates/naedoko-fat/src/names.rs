@@ -81,12 +81,12 @@ pub fn to83(name: &str) -> Result<String, FatError> {
     // Belt-and-braces: the 11-byte padded form must not collide with the
     // "." and ".." directory entries.
     let padded = padded_11(&upper);
-    if padded == [b'.', b' ', b' ', b' ', b' ', b' ', b' ', b' ', b' ', b' ', b' '] {
+    if padded == *b".          " {
         return Err(FatError::InvalidName {
             name: name.to_owned(),
         });
     }
-    if padded == [b'.', b'.', b' ', b' ', b' ', b' ', b' ', b' ', b' ', b' ', b' '] {
+    if padded == *b"..         " {
         return Err(FatError::InvalidName {
             name: name.to_owned(),
         });

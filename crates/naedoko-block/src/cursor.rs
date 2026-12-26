@@ -95,10 +95,7 @@ fn clamped_len(buf_len: usize, available: u64) -> usize {
 }
 
 fn write_zero_error() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WriteZero,
-        "write past the end of the device",
-    )
+    io::Error::new(io::ErrorKind::WriteZero, "write past the end of the device")
 }
 
 fn invalid_input(msg: &'static str) -> io::Error {

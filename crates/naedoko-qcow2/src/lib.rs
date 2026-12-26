@@ -314,9 +314,10 @@ fn encode_header(layout: &Layout) -> Result<[u8; 72], Qcow2Error> {
     out[20..24].copy_from_slice(&layout.cluster_bits.to_be_bytes());
     out[24..32].copy_from_slice(&layout.virtual_size.to_be_bytes());
     // 32..36 crypt_method = 0
-    let l1_size_u32 = u32::try_from(layout.l1_size).map_err(|_| Qcow2Error::VirtualSizeTooLarge {
-        size: layout.virtual_size,
-    })?;
+    let l1_size_u32 =
+        u32::try_from(layout.l1_size).map_err(|_| Qcow2Error::VirtualSizeTooLarge {
+            size: layout.virtual_size,
+        })?;
     out[36..40].copy_from_slice(&l1_size_u32.to_be_bytes());
     out[40..48].copy_from_slice(&layout.l1_offset.to_be_bytes());
     out[48..56].copy_from_slice(&layout.refcount_table_offset.to_be_bytes());

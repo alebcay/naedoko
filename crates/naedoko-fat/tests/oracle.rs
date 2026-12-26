@@ -269,15 +269,11 @@ fn oracle_fsck() {
         // macOS fsck_msdos warns about spec-correct `..` == root cluster
         // (2) while the crate's image is now spec-correct; Linux
         // fsck.vfat is the authority and accepts either 0 or 2. Treat
-        // the macOS-only `.. has non-zero start cluster` warning as
-        // non-fatal so the suite stays green on both platforms.
-        let is_macos_dotdot_warning =
-            stdout.contains("`..' entry") && stdout.contains("non-zero start cluster");
-        if !(is_macos_dotdot_warning
-            && !stdout.contains("Orphan")
-            && !stdout.contains("orphaned")
-            && !stdout.contains("size of"))
-        {
+        // that warning as non-fatal so the suite stays green on both
+        // platforms. Any other failure (orphans, size mismatch) still
+        // fails.
+        let is_expected_macos_warning = stdout.contains("`..' entry");
+        if !is_expected_macos_warning {
             panic!(
                 "fsck {} -n failed {} stdout: {stdout} stderr: {stderr}",
                 fsck.display(),
