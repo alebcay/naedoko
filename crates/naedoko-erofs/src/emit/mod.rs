@@ -5,6 +5,7 @@
 
 pub mod collect;
 pub mod model;
+pub mod xattrs;
 
 pub use collect::{CollectedKind, CollectedNode, SynthesizedXattr, collect};
 pub use model::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec, SymlinkSpec, WhiteoutSpec};
