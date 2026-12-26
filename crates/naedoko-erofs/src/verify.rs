@@ -188,6 +188,12 @@ fn parse_with_budget(
         limit: budget_limit,
         used: 0,
     };
+    // Chunk arrays are image data and cannot change mid-walk, so each
+    // nid's array validates once even when M dirent entries reference
+    // the same file; without the memo a same-nid revisit re-read the
+    // whole array and made the work quadratic in the entry count. The
+    // budget still charges per walked entry, not per unique nid.
+    let mut chunk_memo: BTreeMap<u64, u32> = BTreeMap::new();
     // Iterative DFS to avoid stack overflow on deep nesting (e.g. root-loop).
     struct Task {
         path: String,
@@ -578,28 +584,33 @@ fn parse_with_budget(
                             have: image.len() as u64,
                         });
                     }
-                    for idx in 0..chunks {
-                        let mul =
-                            idx.checked_mul(4)
-                                .ok_or_else(|| ErofsError::InvalidStructure {
-                                    detail: format!("file {path} chunk mul overflow"),
-                                })?;
-                        let off =
-                            start
-                                .checked_add(mul)
-                                .ok_or_else(|| ErofsError::InvalidStructure {
-                                    detail: format!("file {path} chunk add overflow"),
-                                })? as usize;
-                        let val = read_u32_le(image, off).unwrap_or(0);
-                        if val != 0xffffffff {
-                            return Err(ErofsError::BadName {
-                                name: format!(
-                                    "file {path} chunk {idx} = {val:#010x}, want 0xffffffff (EROFS_NULL_ADDR)"
-                                ),
-                            });
+                    if let Some(&memo_chunks) = chunk_memo.get(&nid) {
+                        node.chunks = memo_chunks;
+                    } else {
+                        for idx in 0..chunks {
+                            let mul =
+                                idx.checked_mul(4)
+                                    .ok_or_else(|| ErofsError::InvalidStructure {
+                                        detail: format!("file {path} chunk mul overflow"),
+                                    })?;
+                            let off =
+                                start
+                                    .checked_add(mul)
+                                    .ok_or_else(|| ErofsError::InvalidStructure {
+                                        detail: format!("file {path} chunk add overflow"),
+                                    })? as usize;
+                            let val = read_u32_le(image, off).unwrap_or(0);
+                            if val != 0xffffffff {
+                                return Err(ErofsError::BadName {
+                                    name: format!(
+                                        "file {path} chunk {idx} = {val:#010x}, want 0xffffffff (EROFS_NULL_ADDR)"
+                                    ),
+                                });
+                            }
                         }
+                        chunk_memo.insert(nid, chunks as u32);
+                        node.chunks = chunks as u32;
                     }
-                    node.chunks = chunks as u32;
                 }
                 2 => {
                     if size != 0 {

@@ -84,9 +84,9 @@ The crate emits only the subset that composefs needs:
 
 ## Divergences from the Go anchor
 
-Three behavior differences are deliberate. The emitter errors when
-the root NID does not fit the superblock's 16-bit `rootnid_2b`
-field, where the Go emitter silently truncates it
+The deliberate behavior differences from the Go anchor follow. The
+emitter errors when the root NID does not fit the superblock's 16-bit
+`rootnid_2b` field, where the Go emitter silently truncates it
 (`emit.go:619`); the case is unreachable at sane sizes and failing
 beats writing a wrong root. Files larger than `u32::MAX` error
 with `FileTooLarge`: full composefs V1 could represent them with
@@ -97,6 +97,14 @@ where the Go `BuildTree` treats them as regular files and errors
 on the missing redirect; the skip is load-bearing because this
 crate's own V1 output carries the 256-entry whiteout stub table
 and could not be walked back without it.
+
+The verifier validates a chunk array once per nid and reuses the
+result for every dirent that references the same file. The Go
+`parseWalk` (`erofs.go:164`) rescans the array on every revisit,
+which is quadratic when M entries share one K-chunk file; the
+budget charges per walked entry, not per unique nid, in both
+implementations, so the memo changes asymptotics, not budget
+semantics.
 
 ## Coverage gap
 

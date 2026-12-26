@@ -226,3 +226,23 @@ fn parse_depth_cap_stops_root_loop() {
         "error {err:?} must mention depth cap"
     );
 }
+
+#[test]
+fn parse_same_nid_chunk_revisit_is_linear() {
+    // 40000 dirent entries all reference one file with a 150000-entry
+    // chunk array. Before per-nid memoization this performed 6e9 chunk
+    // reads (quadratic in the image); the wall-clock guard keeps a
+    // regression from silently reintroducing the rescan.
+    let start = std::time::Instant::now();
+    let img = support::build_same_nid_chunk_revisit(40_000, 150_000);
+    let nodes = verify::parse(&img).expect("same-nid revisit must parse");
+    assert_eq!(nodes.len(), 40_001);
+    assert!(nodes.contains_key("/f00000"));
+    assert!(nodes.contains_key("/f39999"));
+    assert_eq!(nodes["/f00000"].chunks, 150_000);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.as_secs() < 30,
+        "parse took {elapsed:?}; per-nid chunk memoization regressed"
+    );
+}
