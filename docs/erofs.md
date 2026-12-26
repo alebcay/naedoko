@@ -77,3 +77,13 @@ fails with `ErofsError::UnsupportedCompression { algo }`. LZ4 is
 decoded through `lz4_flex::block` and deflate through `flate2` with
 the `rust_backend` feature, matching the coverage of the go-diskfs
 reader that this crate replaces.
+
+Chunk-based content is supported only through the composefs redirect
+model: regular files must carry `trusted.overlay.redirect` with an
+`EROFS_NULL_ADDR` chunk array whose data is resolved from the object
+store. Plain-EROFS chunked data with device-block chunk addresses and
+no redirect is outside the two input classes (emitted composefs images
+and foreign flat/compressed artifacts) and fails predictably with
+`ErofsError::BadName` mentioning the missing redirect on walk and the
+non-null chunk address on parse. Revisit this boundary if the pipeline
+ever needs to mount plain-EROFS chunked images.
