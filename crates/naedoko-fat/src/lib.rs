@@ -117,6 +117,29 @@ fn check_file_size(len: u64) -> Result<(), FatError> {
     Ok(())
 }
 
+fn bad_path(path: &str) -> FatError {
+    FatError::BadPath {
+        path: path.to_owned(),
+    }
+}
+
+fn has_file_collision(dir: &Dir, padded: &[u8; 11]) -> bool {
+    dir.files
+        .keys()
+        .any(|k| crate::names::padded_11(k) == *padded)
+}
+
+fn has_child_collision(dir: &Dir, padded: &[u8; 11], exclude: Option<&str>) -> bool {
+    dir.children.keys().any(|k| {
+        if let Some(name) = exclude
+            && k == name
+        {
+            return false;
+        }
+        crate::names::padded_11(k) == *padded
+    })
+}
+
 impl Fat32Image {
     /// Creates a new FAT32 image.
     ///
@@ -188,32 +211,16 @@ impl Fat32Image {
     /// uniqueness, the u32 size-field limit.
     pub fn add_file(&mut self, path: &str, data: &[u8]) -> Result<&mut Self, FatError> {
         check_file_size(data.len() as u64)?;
-        if path.is_empty() {
-            return Err(FatError::BadPath {
-                path: path.to_owned(),
-            });
-        }
-        if path.starts_with('/') || path.ends_with('/') {
-            return Err(FatError::BadPath {
-                path: path.to_owned(),
-            });
+        if path.is_empty() || path.starts_with('/') || path.ends_with('/') {
+            return Err(bad_path(path));
         }
         let parts: Vec<&str> = path.split('/').collect();
         if parts.len() > MAX_DEPTH {
-            return Err(FatError::BadPath {
-                path: path.to_owned(),
-            });
+            return Err(bad_path(path));
         }
         for part in &parts {
-            if part.is_empty() {
-                return Err(FatError::BadPath {
-                    path: path.to_owned(),
-                });
-            }
-            if *part == "." || *part == ".." {
-                return Err(FatError::BadPath {
-                    path: path.to_owned(),
-                });
+            if part.is_empty() || *part == "." || *part == ".." {
+                return Err(bad_path(path));
             }
         }
 
@@ -222,17 +229,7 @@ impl Fat32Image {
             let name = crate::names::to83(part)?;
             let padded = crate::names::padded_11(&name);
             if i == parts.len() - 1 {
-                // File insertion: any existing file or child whose 11-byte
-                // form collides is a name collision.
-                let collides = dir
-                    .files
-                    .keys()
-                    .any(|k| crate::names::padded_11(k) == padded)
-                    || dir
-                        .children
-                        .keys()
-                        .any(|k| crate::names::padded_11(k) == padded);
-                if collides {
+                if has_file_collision(dir, &padded) || has_child_collision(dir, &padded, None) {
                     return Err(FatError::NameCollision { name });
                 }
                 let file = File {
@@ -243,22 +240,7 @@ impl Fat32Image {
                 dir.files.insert(name, file);
                 return Ok(self);
             }
-            // Intermediate directory: check for a colliding entry that is
-            // not the exact directory we would reuse.
-            let file_collides = dir
-                .files
-                .keys()
-                .any(|k| crate::names::padded_11(k) == padded);
-            if file_collides {
-                return Err(FatError::NameCollision { name });
-            }
-            let child_collides = dir.children.keys().any(|k| {
-                if k == &name {
-                    return false;
-                }
-                crate::names::padded_11(k) == padded
-            });
-            if child_collides {
+            if has_file_collision(dir, &padded) || has_child_collision(dir, &padded, Some(&name)) {
                 return Err(FatError::NameCollision { name });
             }
             dir = dir.children.entry(name.clone()).or_insert_with(|| Dir {
@@ -268,9 +250,7 @@ impl Fat32Image {
                 children: BTreeMap::new(),
             });
         }
-        Err(FatError::BadPath {
-            path: path.to_owned(),
-        })
+        Err(bad_path(path))
     }
 }
 
