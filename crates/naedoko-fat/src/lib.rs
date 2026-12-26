@@ -210,7 +210,7 @@ impl Fat32Image {
                 return Ok(self);
             }
             dir = dir.children.entry(name.clone()).or_insert_with(|| Dir {
-                name: name.clone(),
+                name,
                 cluster: 0,
                 files: BTreeMap::new(),
                 children: BTreeMap::new(),
