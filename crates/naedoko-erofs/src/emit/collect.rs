@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ErofsError;
 use crate::format::EROFS_NAME_LEN;
+use crate::verify::MAX_WALK_DEPTH;
 
 use super::model::{EntrySpec, FileContent, ImageSpec};
 use crate::emit::xattrs::xattr_index_for;
@@ -358,143 +359,194 @@ fn collect_entries(
     parent_path: &str,
     nodes: &mut BTreeMap<String, CollectedNode>,
 ) -> Result<(), ErofsError> {
-    // Use BTreeSet to detect duplicates within same parent level as well as global
-    let mut seen_names = BTreeSet::new();
-    for entry in entries {
-        match entry {
-            EntrySpec::File(f) => {
-                validate_name(&f.name)?;
-                if !seen_names.insert(f.name.clone()) {
-                    return Err(ErofsError::BadName {
-                        name: format!("duplicate name {:?} under {:?}", f.name, parent_path),
-                    });
+    // Explicit worklist with the verifier's and reader's depth cap: a
+    // spec nested deeper than MAX_WALK_DEPTH fails with
+    // DepthCapExceeded instead of overflowing the stack (the Go anchor
+    // also recurses, but Go stacks grow on demand, so the port cannot
+    // keep the recursion). Frames dive into a directory's children the
+    // moment the directory is met, so the processing order and error
+    // precedence match the previous recursive pre-order walk.
+    struct Frame<'a> {
+        children: &'a [EntrySpec],
+        index: usize,
+        path: String,
+        depth: u32,
+        // Names already accepted under this parent, matching the
+        // per-level set the recursive walk used.
+        seen_names: BTreeSet<String>,
+    }
+    let mut stack = vec![Frame {
+        children: entries,
+        index: 0,
+        path: parent_path.to_string(),
+        depth: 0,
+        seen_names: BTreeSet::new(),
+    }];
+    while let Some(frame) = stack.last_mut() {
+        if frame.depth > MAX_WALK_DEPTH {
+            return Err(ErofsError::DepthCapExceeded {
+                depth: MAX_WALK_DEPTH,
+            });
+        }
+        if frame.index >= frame.children.len() {
+            stack.pop();
+            continue;
+        }
+        let children = frame.children;
+        let index = frame.index;
+        let entry = &children[index];
+        frame.index = index + 1;
+        // `frame` stays borrowed only inside this block; `entry` points
+        // into the caller's spec, so the push below is legal.
+        let pushed = {
+            let parent_path = frame.path.as_str();
+            let depth = frame.depth;
+            match entry {
+                EntrySpec::File(f) => {
+                    validate_name(&f.name)?;
+                    if !frame.seen_names.insert(f.name.clone()) {
+                        return Err(ErofsError::BadName {
+                            name: format!("duplicate name {:?} under {:?}", f.name, parent_path),
+                        });
+                    }
+                    let path = if parent_path == "/" {
+                        format!("/{}", f.name)
+                    } else {
+                        format!("{}/{}", parent_path, f.name)
+                    };
+                    if nodes.contains_key(&path) {
+                        return Err(ErofsError::BadName {
+                            name: format!("duplicate path {path:?}"),
+                        });
+                    }
+                    check_uid_gid(f.uid, f.gid, &path)?;
+                    check_no_overlay_xattrs(&f.xattrs, &path)?;
+                    let node = CollectedNode {
+                        path: path.clone(),
+                        kind: CollectedKind::File,
+                        mode: f.mode,
+                        uid: f.uid,
+                        gid: f.gid,
+                        xattrs: f.xattrs.clone(),
+                        symlink_target: None,
+                        file_content: Some(f.content.clone()),
+                        synthesized_xattrs: Vec::new(),
+                    };
+                    nodes.insert(path, node);
+                    None
                 }
-                let path = if parent_path == "/" {
-                    format!("/{}", f.name)
-                } else {
-                    format!("{}/{}", parent_path, f.name)
-                };
-                if nodes.contains_key(&path) {
-                    return Err(ErofsError::BadName {
-                        name: format!("duplicate path {path:?}"),
-                    });
+                EntrySpec::Dir(d) => {
+                    validate_name(&d.name)?;
+                    if !frame.seen_names.insert(d.name.clone()) {
+                        return Err(ErofsError::BadName {
+                            name: format!("duplicate name {:?} under {:?}", d.name, parent_path),
+                        });
+                    }
+                    let path = if parent_path == "/" {
+                        format!("/{}", d.name)
+                    } else {
+                        format!("{}/{}", parent_path, d.name)
+                    };
+                    if nodes.contains_key(&path) {
+                        return Err(ErofsError::BadName {
+                            name: format!("duplicate path {path:?}"),
+                        });
+                    }
+                    check_uid_gid(d.uid, d.gid, &path)?;
+                    check_no_overlay_xattrs(&d.xattrs, &path)?;
+                    let node = CollectedNode {
+                        path: path.clone(),
+                        kind: CollectedKind::Dir,
+                        mode: d.mode,
+                        uid: d.uid,
+                        gid: d.gid,
+                        xattrs: d.xattrs.clone(),
+                        symlink_target: None,
+                        file_content: None,
+                        synthesized_xattrs: Vec::new(),
+                    };
+                    nodes.insert(path.clone(), node);
+                    Some(Frame {
+                        children: &d.children,
+                        index: 0,
+                        path,
+                        depth: depth + 1,
+                        seen_names: BTreeSet::new(),
+                    })
                 }
-                check_uid_gid(f.uid, f.gid, &path)?;
-                check_no_overlay_xattrs(&f.xattrs, &path)?;
-                let node = CollectedNode {
-                    path: path.clone(),
-                    kind: CollectedKind::File,
-                    mode: f.mode,
-                    uid: f.uid,
-                    gid: f.gid,
-                    xattrs: f.xattrs.clone(),
-                    symlink_target: None,
-                    file_content: Some(f.content.clone()),
-                    synthesized_xattrs: Vec::new(),
-                };
-                nodes.insert(path, node);
+                EntrySpec::Symlink(s) => {
+                    validate_name(&s.name)?;
+                    if !frame.seen_names.insert(s.name.clone()) {
+                        return Err(ErofsError::BadName {
+                            name: format!("duplicate name {:?} under {:?}", s.name, parent_path),
+                        });
+                    }
+                    let path = if parent_path == "/" {
+                        format!("/{}", s.name)
+                    } else {
+                        format!("{}/{}", parent_path, s.name)
+                    };
+                    if nodes.contains_key(&path) {
+                        return Err(ErofsError::BadName {
+                            name: format!("duplicate path {path:?}"),
+                        });
+                    }
+                    check_uid_gid(s.uid, s.gid, &path)?;
+                    check_no_overlay_xattrs(&s.xattrs, &path)?;
+                    let node = CollectedNode {
+                        path: path.clone(),
+                        kind: CollectedKind::Symlink,
+                        mode: s.mode,
+                        uid: s.uid,
+                        gid: s.gid,
+                        xattrs: s.xattrs.clone(),
+                        symlink_target: Some(s.target.clone()),
+                        file_content: None,
+                        synthesized_xattrs: Vec::new(),
+                    };
+                    nodes.insert(path, node);
+                    None
+                }
+                EntrySpec::Whiteout(w) => {
+                    validate_name(&w.name)?;
+                    if !frame.seen_names.insert(w.name.clone()) {
+                        return Err(ErofsError::BadName {
+                            name: format!("duplicate name {:?} under {:?}", w.name, parent_path),
+                        });
+                    }
+                    let path = if parent_path == "/" {
+                        format!("/{}", w.name)
+                    } else {
+                        format!("{}/{}", parent_path, w.name)
+                    };
+                    if nodes.contains_key(&path) {
+                        return Err(ErofsError::BadName {
+                            name: format!("duplicate path {path:?}"),
+                        });
+                    }
+                    let mut xa = BTreeMap::new();
+                    xa.insert(
+                        "security.selinux".to_string(),
+                        b"system_u:object_r:root_t:s0\x00".to_vec(),
+                    );
+                    let node = CollectedNode {
+                        path: path.clone(),
+                        kind: CollectedKind::Whiteout,
+                        mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        xattrs: xa,
+                        symlink_target: None,
+                        file_content: None,
+                        synthesized_xattrs: Vec::new(),
+                    };
+                    nodes.insert(path, node);
+                    None
+                }
             }
-            EntrySpec::Dir(d) => {
-                validate_name(&d.name)?;
-                if !seen_names.insert(d.name.clone()) {
-                    return Err(ErofsError::BadName {
-                        name: format!("duplicate name {:?} under {:?}", d.name, parent_path),
-                    });
-                }
-                let path = if parent_path == "/" {
-                    format!("/{}", d.name)
-                } else {
-                    format!("{}/{}", parent_path, d.name)
-                };
-                if nodes.contains_key(&path) {
-                    return Err(ErofsError::BadName {
-                        name: format!("duplicate path {path:?}"),
-                    });
-                }
-                check_uid_gid(d.uid, d.gid, &path)?;
-                check_no_overlay_xattrs(&d.xattrs, &path)?;
-                let node = CollectedNode {
-                    path: path.clone(),
-                    kind: CollectedKind::Dir,
-                    mode: d.mode,
-                    uid: d.uid,
-                    gid: d.gid,
-                    xattrs: d.xattrs.clone(),
-                    symlink_target: None,
-                    file_content: None,
-                    synthesized_xattrs: Vec::new(),
-                };
-                nodes.insert(path.clone(), node);
-                // Recurse
-                collect_entries(&d.children, &path, nodes)?;
-            }
-            EntrySpec::Symlink(s) => {
-                validate_name(&s.name)?;
-                if !seen_names.insert(s.name.clone()) {
-                    return Err(ErofsError::BadName {
-                        name: format!("duplicate name {:?} under {:?}", s.name, parent_path),
-                    });
-                }
-                let path = if parent_path == "/" {
-                    format!("/{}", s.name)
-                } else {
-                    format!("{}/{}", parent_path, s.name)
-                };
-                if nodes.contains_key(&path) {
-                    return Err(ErofsError::BadName {
-                        name: format!("duplicate path {path:?}"),
-                    });
-                }
-                check_uid_gid(s.uid, s.gid, &path)?;
-                check_no_overlay_xattrs(&s.xattrs, &path)?;
-                let node = CollectedNode {
-                    path: path.clone(),
-                    kind: CollectedKind::Symlink,
-                    mode: s.mode,
-                    uid: s.uid,
-                    gid: s.gid,
-                    xattrs: s.xattrs.clone(),
-                    symlink_target: Some(s.target.clone()),
-                    file_content: None,
-                    synthesized_xattrs: Vec::new(),
-                };
-                nodes.insert(path, node);
-            }
-            EntrySpec::Whiteout(w) => {
-                validate_name(&w.name)?;
-                if !seen_names.insert(w.name.clone()) {
-                    return Err(ErofsError::BadName {
-                        name: format!("duplicate name {:?} under {:?}", w.name, parent_path),
-                    });
-                }
-                let path = if parent_path == "/" {
-                    format!("/{}", w.name)
-                } else {
-                    format!("{}/{}", parent_path, w.name)
-                };
-                if nodes.contains_key(&path) {
-                    return Err(ErofsError::BadName {
-                        name: format!("duplicate path {path:?}"),
-                    });
-                }
-                let mut xa = BTreeMap::new();
-                xa.insert(
-                    "security.selinux".to_string(),
-                    b"system_u:object_r:root_t:s0\x00".to_vec(),
-                );
-                let node = CollectedNode {
-                    path: path.clone(),
-                    kind: CollectedKind::Whiteout,
-                    mode: 0o644,
-                    uid: 0,
-                    gid: 0,
-                    xattrs: xa,
-                    symlink_target: None,
-                    file_content: None,
-                    synthesized_xattrs: Vec::new(),
-                };
-                nodes.insert(path, node);
-            }
+        };
+        if let Some(child_frame) = pushed {
+            stack.push(child_frame);
         }
     }
     Ok(())
@@ -518,6 +570,45 @@ mod tests {
             b"system_u:object_r:root_t:s0\x00".to_vec(),
         );
         m
+    }
+
+    /// Builds a spec with `levels` directories nested under the root,
+    /// constructed bottom-up so the shape is iteratively assembled.
+    fn nested_spec(levels: usize) -> ImageSpec {
+        let mut children: Vec<EntrySpec> = Vec::new();
+        for _ in 0..levels {
+            children = vec![EntrySpec::Dir(DirSpec::new(
+                "d",
+                0o755,
+                0,
+                0,
+                BTreeMap::new(),
+                children,
+            ))];
+        }
+        ImageSpec {
+            prefix: "/".to_string(),
+            root: DirSpec::new("/", 0o755, 0, 0, selinux_root(), children),
+        }
+    }
+
+    #[test]
+    fn collect_caps_nesting_depth() {
+        // 512 levels collect; the boundary matches the verifier's and
+        // reader's MAX_WALK_DEPTH, so an emitted image of the accepted
+        // spec still self-checks.
+        let nodes = collect(&nested_spec(512)).expect("512 levels must collect");
+        assert_eq!(nodes.len(), 512 + 1 + 256); // dirs, root, whiteouts
+        assert!(nodes.iter().any(|n| n.path == "/d/d"));
+
+        // 513 levels fail with DepthCapExceeded instead of overflowing
+        // the stack (the previous per-level recursion aborted on deep
+        // specs).
+        let err = collect(&nested_spec(513)).expect_err("513 levels must fail");
+        assert!(
+            matches!(err, ErofsError::DepthCapExceeded { .. }),
+            "want DepthCapExceeded, got {err:?}"
+        );
     }
 
     fn empty_root() -> DirSpec {

@@ -106,6 +106,12 @@ budget charges per walked entry, not per unique nid, in both
 implementations, so the memo changes asymptotics, not budget
 semantics.
 
+The emitter's collection walk uses an explicit worklist with the
+same 512-level depth cap as the verifier and the reader, so a spec
+nested deeper fails with `DepthCapExceeded`. The Go collector
+recurses and survives on growable Go stacks; Rust cannot, and the
+cap keeps a hostile spec from aborting the process.
+
 ## Coverage gap
 
 LZMA (algorithm id 1) and ZSTD (algorithm id 3) are not supported:
