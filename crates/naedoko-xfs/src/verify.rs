@@ -440,14 +440,15 @@ fn decode_superblock(dev: &dyn BlockDevice) -> Result<(Superblock, Geom), XfsErr
     // Validate dblocks against agcount*agblocks (kernel xfs_validate_sb_common).
     let agcount_u64 = u64::from(geom.agcount);
     let agblocks_u64 = u64::from(geom.agblocks);
-    let max_blocks = agcount_u64
-        .checked_mul(agblocks_u64)
-        .ok_or_else(|| XfsError::InvalidGeometry {
-            detail: format!(
-                "superblock agcount {} * agblocks {} overflows",
-                geom.agcount, geom.agblocks
-            ),
-        })?;
+    let max_blocks =
+        agcount_u64
+            .checked_mul(agblocks_u64)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!(
+                    "superblock agcount {} * agblocks {} overflows",
+                    geom.agcount, geom.agblocks
+                ),
+            })?;
     if geom.dblocks == 0 || geom.dblocks > max_blocks {
         return Err(XfsError::InvalidGeometry {
             detail: format!(
@@ -457,14 +458,14 @@ fn decode_superblock(dev: &dyn BlockDevice) -> Result<(Superblock, Geom), XfsErr
         });
     }
     if geom.agcount > 1 {
-        let min_blocks = (agcount_u64 - 1)
-            .checked_mul(agblocks_u64)
-            .ok_or_else(|| XfsError::InvalidGeometry {
+        let min_blocks = (agcount_u64 - 1).checked_mul(agblocks_u64).ok_or_else(|| {
+            XfsError::InvalidGeometry {
                 detail: format!(
                     "superblock agcount {} * agblocks {} overflows",
                     geom.agcount, geom.agblocks
                 ),
-            })?;
+            }
+        })?;
         if geom.dblocks <= min_blocks {
             return Err(XfsError::InvalidGeometry {
                 detail: format!(
@@ -474,15 +475,14 @@ fn decode_superblock(dev: &dyn BlockDevice) -> Result<(Superblock, Geom), XfsErr
             });
         }
     }
-    let image_bytes =
-        u64::from(geom.blocksize)
-            .checked_mul(geom.dblocks)
-            .ok_or_else(|| XfsError::InvalidGeometry {
-                detail: format!(
-                    "superblock blocksize {} * dblocks {} overflows",
-                    geom.blocksize, geom.dblocks
-                ),
-            })?;
+    let image_bytes = u64::from(geom.blocksize)
+        .checked_mul(geom.dblocks)
+        .ok_or_else(|| XfsError::InvalidGeometry {
+            detail: format!(
+                "superblock blocksize {} * dblocks {} overflows",
+                geom.blocksize, geom.dblocks
+            ),
+        })?;
     if dev.size() < image_bytes {
         return Err(XfsError::InvalidGeometry {
             detail: format!(
@@ -1159,9 +1159,7 @@ impl<'a> Walker<'a> {
                     for idx in 0..count {
                         if off + 3 > attr_slice.len() {
                             return Err(XfsError::InvalidGeometry {
-                                detail: format!(
-                                    "inode {ino}: truncated xattr entry {idx} header"
-                                ),
+                                detail: format!("inode {ino}: truncated xattr entry {idx} header"),
                             });
                         }
                         let name_len = attr_slice[off] as usize;
@@ -3828,7 +3826,10 @@ mod tests {
         );
         let msg = format!("{err}").to_lowercase();
         assert!(
-            msg.contains("dblocks") || msg.contains("agcount") || msg.contains("out of range") || msg.contains("too small"),
+            msg.contains("dblocks")
+                || msg.contains("agcount")
+                || msg.contains("out of range")
+                || msg.contains("too small"),
             "error must mention geometry: {err}"
         );
         let err2 = walk_image(&bad).expect_err("walk must also fail");
@@ -3901,7 +3902,10 @@ mod tests {
             "error must mention xattr/truncated: {err}"
         );
         assert!(
-            matches!(err, XfsError::InvalidGeometry { .. } | XfsError::BadInode { .. }),
+            matches!(
+                err,
+                XfsError::InvalidGeometry { .. } | XfsError::BadInode { .. }
+            ),
             "want InvalidGeometry or BadInode, got {err:?}"
         );
     }
