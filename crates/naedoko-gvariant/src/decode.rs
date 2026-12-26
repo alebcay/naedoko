@@ -1,6 +1,6 @@
 //! The GVariant decoder: `DecodeError` and `decode`.
 
-use crate::MAX_DEPTH;
+use crate::{MAX_DEPTH, MAX_ELEMENTS, MAX_TYPE_LEN};
 use crate::ty::{Kind, Type, TypeError, align_up};
 use crate::value::Value;
 use thiserror::Error;
@@ -31,8 +31,19 @@ pub enum DecodeError {
     /// The bytes do not frame a value of the type: an offset points
     /// outside the buffer, an offset table is not a normal table, or
     /// a variant carries no type string after a NUL.
+    ///
+    /// Non-UTF-8 variant type strings also map here; see
+    /// [`decode_variant`] (internal anchor: variant-utf8-is-framing).
     #[error("the bytes do not frame a value of the type")]
     BadFraming,
+    /// The value would need more than [`MAX_ELEMENTS`](crate::MAX_ELEMENTS) elements.
+    ///
+    /// The bound is fuzz-facing: hostile framing can claim millions of
+    /// elements; 1_000_000 is far above any legitimate OSTree object
+    /// while guaranteeing the decoder never allocates wildly on
+    /// attacker-controlled input.
+    #[error("the value is too large")]
+    TooLarge,
 }
 
 /// Decodes one GVariant value of type `ty` from `bytes`.
@@ -126,6 +137,9 @@ fn decode_tuple_members<'a>(
     depth: usize,
 ) -> Result<Vec<Value<'a>>, DecodeError> {
     let members = ty.members();
+    if members.len() > MAX_ELEMENTS {
+        return Err(DecodeError::TooLarge);
+    }
     if let Some((layout, total)) = crate::ty::fixed_member_layout(members, ty.alignment()) {
         check_exact_size(bytes, total)?;
         let mut items = Vec::with_capacity(members.len());
@@ -163,6 +177,9 @@ fn decode_table_tuple<'a>(
     depth: usize,
 ) -> Result<Vec<Value<'a>>, DecodeError> {
     let members = ty.members();
+    if members.len() > MAX_ELEMENTS {
+        return Err(DecodeError::TooLarge);
+    }
     let size = bytes.len();
     let os = offset_size(size);
     let infos = member_infos(members);
@@ -174,6 +191,12 @@ fn decode_table_tuple<'a>(
         .take(members.len().saturating_sub(1))
         .filter(|m| m.fixed_size().is_none())
         .count();
+    // A zero-byte value stores no offsets; any variable member would
+    // need a slot, so reject cleanly rather than synthesising bounds
+    // from the (a,b,c) constants.
+    if size == 0 && nslots > 0 {
+        return Err(DecodeError::BadFraming);
+    }
     // The table cannot claim more slots than the buffer holds.
     let head_end = slot_pos(size, os, nslots)?;
 
@@ -185,6 +208,9 @@ fn decode_table_tuple<'a>(
         if info.nvar > 0 {
             start = read_offset(bytes, slot_pos(size, os, info.nvar)?, os)?;
         }
+        // Wrapping math mirrors Go's uint64 decoder; the parser caps
+        // type width far below the u64 edge, so no real OSTree type
+        // wraps — this keeps Go parity on absurd types.
         start = start.wrapping_add(info.a) & info.b | info.c;
 
         let is_last = idx + 1 == members.len();
@@ -250,16 +276,21 @@ fn decode_array<'a>(ty: &Type, bytes: &'a [u8], depth: usize) -> Result<Value<'a
             return Err(DecodeError::BadFraming);
         }
         let n = (len / elem_size) as usize;
+        if n > MAX_ELEMENTS {
+            return Err(DecodeError::TooLarge);
+        }
         let mut items = Vec::with_capacity(n);
         let mut offset: u64 = 0;
         for _ in 0..n {
             let start = offset as usize;
-            let end = (offset + elem_size) as usize;
+            let end = offset
+                .checked_add(elem_size)
+                .ok_or(DecodeError::BadFraming)? as usize;
             let Some(element_bytes) = bytes.get(start..end) else {
                 return Err(DecodeError::BadFraming);
             };
             items.push(decode_at(elem, element_bytes, depth + 1)?);
-            offset += elem_size;
+            offset = offset.checked_add(elem_size).ok_or(DecodeError::BadFraming)?;
         }
         return Ok(Value::Array {
             element: elem.clone(),
@@ -276,21 +307,26 @@ fn decode_array<'a>(ty: &Type, bytes: &'a [u8], depth: usize) -> Result<Value<'a
     }
     let size = bytes.len();
     let os = offset_size(size);
-    // The last table entry is also the size of the element region,
-    // which is where the table starts.
-    let last_end = read_offset(bytes, size - os, os)?;
+    // A zero-byte variable array is empty (handled above), so size>0
+    // guarantees os>0 and size>=os; checked_sub maps the theoretical
+    // overflow to BadFraming.
+    let last_pos = size.checked_sub(os).ok_or(DecodeError::BadFraming)?;
+    let last_end = read_offset(bytes, last_pos, os)?;
     if last_end > size as u64 {
         // The Go decoder returns an empty array here; this decoder
         // rejects the offset.
         return Err(DecodeError::BadFraming);
     }
     let last_end = last_end as usize;
-    let table_size = size - last_end;
+    let table_size = size.checked_sub(last_end).ok_or(DecodeError::BadFraming)?;
     if !table_size.is_multiple_of(os) {
         // The table does not hold a whole number of offsets.
         return Err(DecodeError::BadFraming);
     }
     let n_offsets = table_size / os;
+    if n_offsets > MAX_ELEMENTS {
+        return Err(DecodeError::TooLarge);
+    }
     let align = elem.alignment();
     let mut items = Vec::with_capacity(n_offsets);
     let mut start: u64 = 0;
@@ -356,10 +392,18 @@ fn decode_variant<'a>(bytes: &'a [u8], depth: usize) -> Result<Value<'a>, Decode
         // returns an empty tuple here; this decoder rejects.
         return Err(DecodeError::BadFraming);
     };
-    let type_string = str::from_utf8(&bytes[sep + 1..]).map_err(|_| DecodeError::BadFraming)?;
+    let type_start = sep.checked_add(1).ok_or(DecodeError::BadFraming)?;
+    // Non-UTF-8 variant type strings map to BadFraming (anchor:
+    // variant-utf8-is-framing) to keep a single framing bucket; the
+    // caller cannot distinguish this from a missing NUL.
+    let type_string = str::from_utf8(&bytes[type_start..]).map_err(|_| DecodeError::BadFraming)?;
+    if type_string.len() > MAX_TYPE_LEN {
+        return Err(DecodeError::TooLarge);
+    }
     let child_bytes = &bytes[..sep];
     let child_ty = Type::parse_at_depth(type_string, depth + 1).map_err(|e| match e {
         TypeError::TooDeep => DecodeError::TooDeep,
+        TypeError::TooLarge => DecodeError::TooLarge,
         _ => DecodeError::BadFraming,
     })?;
     let child = decode_at(&child_ty, child_bytes, depth + 1)?;
