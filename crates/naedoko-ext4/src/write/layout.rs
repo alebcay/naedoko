@@ -80,6 +80,14 @@ impl Geometry {
         if inodes_per_group == 0 {
             return Err(Ext4Error::BadGeometry);
         }
+        // The inode bitmap is one block and holds one bit per inode:
+        // `block_size * 8` is the kernel's own limit on
+        // `s_inodes_per_group` (fs/ext4/super.c), and the writer's
+        // one-block bitmaps enforce the same bound. Without it a
+        // count past the capacity formats but panics at `finish`.
+        if inodes_per_group > block_size.checked_mul(8).ok_or(Ext4Error::BadGeometry)? {
+            return Err(Ext4Error::BadGeometry);
+        }
         // Recompute total inodes to be multiple of groups.
         total_inodes = inodes_per_group
             .checked_mul(groups)
