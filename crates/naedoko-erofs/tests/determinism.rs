@@ -152,12 +152,18 @@ fn two_builds_are_identical_and_pinned() {
     let a = naedoko_erofs::emit::emit(&spec).expect("emit a");
     let b = naedoko_erofs::emit::emit(&spec).expect("emit b");
     assert_eq!(a, b, "two emits of the same spec must be byte-identical");
-    let sha = image_sha256(&a);
+    let sha_a = image_sha256(&a);
     assert_eq!(
-        sha, DETERMINISM_FIXTURE_SHA256,
-        "determinism fixture SHA-256 mismatch: got {sha}"
+        sha_a, DETERMINISM_FIXTURE_SHA256,
+        "determinism fixture SHA-256 mismatch for build a: got {sha_a}"
     );
-    // A second build of the same spec confirms determinism.
+    // Both builds must hash to the pin, not just the first.
+    let sha_b = image_sha256(&b);
+    assert_eq!(
+        sha_b, DETERMINISM_FIXTURE_SHA256,
+        "determinism fixture SHA-256 mismatch for build b: got {sha_b}"
+    );
+    // A third build of the same spec confirms determinism holds.
     let c = naedoko_erofs::emit::emit(&spec).expect("emit c");
-    assert_eq!(a, c, "second build must match the first");
+    assert_eq!(a, c, "third build must match the first");
 }
