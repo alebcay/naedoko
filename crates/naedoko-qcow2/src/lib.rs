@@ -144,7 +144,7 @@ impl Layout {
     ///
     /// One place owns all header encoding; callers use this method
     /// rather than assembling bytes themselves.
-    pub(crate) fn header_bytes(&self) -> [u8; 72] {
+    pub(crate) fn header_bytes(&self) -> Result<[u8; 72], Qcow2Error> {
         encode_header(self)
     }
 }
@@ -305,7 +305,7 @@ pub(crate) fn layout(virtual_size: u64, cluster_bits: u32) -> Result<Layout, Qco
 ///
 /// This is the single owner of all header encoding: callers do not
 /// assemble header bytes themselves.
-fn encode_header(layout: &Layout) -> [u8; 72] {
+fn encode_header(layout: &Layout) -> Result<[u8; 72], Qcow2Error> {
     let mut out = [0u8; 72];
     out[0..4].copy_from_slice(&MAGIC);
     out[4..8].copy_from_slice(&VERSION.to_be_bytes());
@@ -314,13 +314,21 @@ fn encode_header(layout: &Layout) -> [u8; 72] {
     out[20..24].copy_from_slice(&layout.cluster_bits.to_be_bytes());
     out[24..32].copy_from_slice(&layout.virtual_size.to_be_bytes());
     // 32..36 crypt_method = 0
-    out[36..40].copy_from_slice(&(layout.l1_size as u32).to_be_bytes());
+    let l1_size_u32 = u32::try_from(layout.l1_size).map_err(|_| Qcow2Error::VirtualSizeTooLarge {
+        size: layout.virtual_size,
+    })?;
+    out[36..40].copy_from_slice(&l1_size_u32.to_be_bytes());
     out[40..48].copy_from_slice(&layout.l1_offset.to_be_bytes());
     out[48..56].copy_from_slice(&layout.refcount_table_offset.to_be_bytes());
-    out[56..60].copy_from_slice(&(layout.refcount_table_clusters as u32).to_be_bytes());
+    let refcount_u32 = u32::try_from(layout.refcount_table_clusters).map_err(|_| {
+        Qcow2Error::VirtualSizeTooLarge {
+            size: layout.virtual_size,
+        }
+    })?;
+    out[56..60].copy_from_slice(&refcount_u32.to_be_bytes());
     // 60..64 nb_snapshots = 0
     // 64..72 snapshots_offset = 0
-    out
+    Ok(out)
 }
 
 fn div_ceil(a: u64, b: u64) -> Option<u64> {
@@ -383,7 +391,7 @@ mod tests {
     #[test]
     fn header_encodes_exact_bytes() {
         let layout = layout(65536, DEFAULT_CLUSTER_BITS).unwrap();
-        let header = layout.header_bytes();
+        let header = layout.header_bytes().unwrap();
         let expected: [u8; 72] = [
             0x51, 0x46, 0x49, 0xfb, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00,
