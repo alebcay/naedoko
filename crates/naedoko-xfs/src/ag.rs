@@ -1359,6 +1359,8 @@ mod tests {
             by_path: BTreeMap::new(),
             alloc,
             chunks_needed: n_chunks,
+            hl_groups: Vec::new(),
+            children_map: BTreeMap::new(),
         };
         let u = uuid();
 

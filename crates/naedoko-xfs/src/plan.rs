@@ -156,6 +156,18 @@ pub struct PlannedEntry {
     pub is_symlink: bool,
     /// Hardlink group index, if any.
     pub hl_group: Option<usize>,
+    /// Permission bits (low 12 bits; type bits implied).
+    pub mode: u32,
+    /// Owner UID (`-1` means unmapped, clamped to 0 at emission).
+    pub uid: i32,
+    /// Owner GID.
+    pub gid: i32,
+    /// Extended attributes, ordered for determinism.
+    pub xattrs: BTreeMap<String, Vec<u8>>,
+    /// File bytes, if this entry is a regular file.
+    pub file_content: Option<Vec<u8>>,
+    /// Symlink target, if this entry is a symlink.
+    pub symlink_target: Option<String>,
 }
 
 /// The emission plan: inode numbers and allocator state.
@@ -171,6 +183,90 @@ pub struct Plan {
     pub alloc: XfsAllocator,
     /// Number of inode chunks needed.
     pub chunks_needed: u64,
+    /// Hardlink groups as ordered lists of member paths.
+    ///
+    /// Each group is `[representative, alias1, alias2, ...]`, sorted
+    /// deterministically by member path (see `plan` divergences).
+    pub hl_groups: Vec<Vec<String>>,
+    /// Parent → children mapping for directory nlink computation.
+    ///
+    /// Key is parent `rel` (`""` for root), value is child `rel`s in
+    /// deterministic order.
+    pub children_map: BTreeMap<String, Vec<String>>,
+}
+
+impl Plan {
+    /// Returns the `nlink` count for the entry at `path`.
+    ///
+    /// Directories: `2 + child_dirs`. Hardlinked files/symlinks:
+    /// group size. Others: `1`.
+    #[must_use]
+    pub fn nlink_for_path(&self, path: &str) -> u32 {
+        // Find entry.
+        let Some(entry) = self.entries.iter().find(|e| e.path == path) else {
+            return 1;
+        };
+        if entry.is_dir {
+            // Count child dirs via children_map.
+            let rel = if path == "/" {
+                String::new()
+            } else {
+                path.strip_prefix('/').unwrap_or(path).to_string()
+            };
+            let n_child_dirs = self
+                .children_map
+                .get(&rel)
+                .map(|kids| {
+                    kids.iter()
+                        .filter(|child_rel| {
+                            let child_path = if child_rel.is_empty() {
+                                "/".to_string()
+                            } else {
+                                format!("/{child_rel}")
+                            };
+                            self.entries
+                                .iter()
+                                .find(|e| e.path == child_path)
+                                .is_some_and(|e| e.is_dir)
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            return 2 + n_child_dirs as u32;
+        }
+        if let Some(group_idx) = entry.hl_group
+            && let Some(group) = self.hl_groups.get(group_idx)
+        {
+            return group.len() as u32;
+        }
+        // Also check if path is member of a group where it is representative but
+        // entry.hl_group is set — covered above. For safety, scan groups.
+        for g in &self.hl_groups {
+            if g.contains(&path.to_string()) {
+                return g.len() as u32;
+            }
+        }
+        1
+    }
+
+    /// Returns the planned entry for `path`, if any.
+    #[must_use]
+    pub fn entry_for_path(&self, path: &str) -> Option<&PlannedEntry> {
+        self.entries.iter().find(|e| e.path == path)
+    }
+
+    /// Returns the distinct inode numbers including the reserved
+    /// metadata inodes 129 and 130.
+    #[must_use]
+    pub fn distinct_inos(&self) -> std::collections::BTreeSet<u64> {
+        let mut s = std::collections::BTreeSet::new();
+        s.insert(129);
+        s.insert(130);
+        for ino in self.by_ino.keys() {
+            s.insert(*ino);
+        }
+        s
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -181,15 +277,14 @@ const INODE_SIZE: usize = 512;
 const INODE_CORE_SIZE: usize = 176;
 
 #[derive(Debug, Clone)]
-struct XfsAttr {
-    name: String,
-    value: Vec<u8>,
-    #[allow(dead_code)]
-    flags: u8,
+pub(crate) struct XfsAttr {
+    pub(crate) name: String,
+    pub(crate) value: Vec<u8>,
+    pub(crate) flags: u8,
 }
 
-const ATTR_ROOT: u8 = 1 << 1;
-const ATTR_SECURE: u8 = 1 << 2;
+pub(crate) const ATTR_ROOT: u8 = 1 << 1;
+pub(crate) const ATTR_SECURE: u8 = 1 << 2;
 
 fn xattr_flags_for(name: &str) -> Result<u8, XfsError> {
     if name.starts_with("security.") {
@@ -222,7 +317,7 @@ fn xattr_short_name(name: &str) -> Result<String, XfsError> {
     })
 }
 
-fn build_xattr_list(xattrs: &BTreeMap<String, Vec<u8>>) -> Result<Vec<XfsAttr>, XfsError> {
+pub(crate) fn build_xattr_list(xattrs: &BTreeMap<String, Vec<u8>>) -> Result<Vec<XfsAttr>, XfsError> {
     if xattrs.is_empty() {
         return Ok(Vec::new());
     }
@@ -256,7 +351,7 @@ fn build_xattr_list(xattrs: &BTreeMap<String, Vec<u8>>) -> Result<Vec<XfsAttr>, 
     Ok(out)
 }
 
-fn serialize_sfattr_len(attrs: &[XfsAttr]) -> usize {
+pub(crate) fn serialize_sfattr_len(attrs: &[XfsAttr]) -> usize {
     let mut totsize = 4usize;
     for a in attrs {
         totsize = totsize
@@ -266,6 +361,25 @@ fn serialize_sfattr_len(attrs: &[XfsAttr]) -> usize {
             .unwrap_or(usize::MAX);
     }
     totsize
+}
+
+pub(crate) fn serialize_sfattr(attrs: &[XfsAttr]) -> Vec<u8> {
+    let totsize = serialize_sfattr_len(attrs);
+    let mut buf = Vec::with_capacity(totsize);
+    let mut tmp = [0u8; 4];
+    tmp[0..2].copy_from_slice(&(totsize as u16).to_be_bytes());
+    tmp[2] = attrs.len() as u8;
+    tmp[3] = 0;
+    buf.extend_from_slice(&tmp);
+    for a in attrs {
+        buf.push(a.name.len() as u8);
+        buf.push(a.value.len() as u8);
+        buf.push(a.flags);
+        buf.extend_from_slice(a.name.as_bytes());
+        buf.extend_from_slice(&a.value);
+    }
+    debug_assert_eq!(buf.len(), totsize);
+    buf
 }
 
 /// Computes how many bytes the data fork has with these xattrs
@@ -553,9 +667,9 @@ pub fn plan(spec: &XfsSpec) -> Result<Plan, XfsError> {
 
     // Build hl_groups as indices into internal (sorted) vector.
     let mut hl_groups: Vec<Vec<usize>> = Vec::new();
-    for group_paths in hl_groups_paths {
+    for group_paths in &hl_groups_paths {
         let mut idxs: Vec<usize> = Vec::new();
-        for p in &group_paths {
+        for p in group_paths {
             if let Some(&idx) = path_to_idx.get(p) {
                 idxs.push(idx);
             } else {
@@ -684,7 +798,25 @@ pub fn plan(spec: &XfsSpec) -> Result<Plan, XfsError> {
             is_dir: e.is_dir,
             is_symlink: e.is_symlink,
             hl_group: e.hl_group,
+            mode: e.mode,
+            uid: e.uid,
+            gid: e.gid,
+            xattrs: e.xattrs.clone(),
+            file_content: e.content.clone(),
+            symlink_target: e.target.clone(),
         });
+    }
+
+    // Preserve hl groups as paths for nlink and inode emission.
+    let mut hl_groups_out: Vec<Vec<String>> = Vec::new();
+    for group_paths in &hl_groups_paths {
+        hl_groups_out.push(group_paths.clone());
+    }
+    // Preserve children map as rel -> Vec<rel> for nlink.
+    let mut children_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (par_rel, kids) in &children {
+        let child_rels: Vec<String> = kids.iter().map(|&idx| internal[idx].rel.clone()).collect();
+        children_map.insert(par_rel.clone(), child_rels);
     }
 
     Ok(Plan {
@@ -693,6 +825,8 @@ pub fn plan(spec: &XfsSpec) -> Result<Plan, XfsError> {
         by_path,
         alloc,
         chunks_needed,
+        hl_groups: hl_groups_out,
+        children_map,
     })
 }
 
