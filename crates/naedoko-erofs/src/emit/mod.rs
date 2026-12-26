@@ -30,8 +30,6 @@ pub fn emit(spec: &ImageSpec) -> Result<Vec<u8>, ErofsError> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-#[allow(clippy::all)]
-#[allow(dead_code, unused_variables, unused_mut)]
 mod tests {
     use super::*;
     use crate::format::{
@@ -83,18 +81,13 @@ mod tests {
 
     #[derive(Debug)]
     struct TestNode {
-        path: String,
         mode: u16,
         nlink: u16,
         size: u32,
-        uid: u16,
-        gid: u16,
         layout: u8,
-        nid: u64,
         chunks: u64,
         xattrs: BTreeMap<String, Vec<u8>>,
         link_target: Option<String>,
-        children: Vec<String>,
     }
 
     fn parse_image(img: &[u8]) -> BTreeMap<String, TestNode> {
@@ -139,11 +132,9 @@ mod tests {
             let i_mode = u16le_at(img, pos + 4);
             let i_nlink = u16le_at(img, pos + 6);
             let i_size = u32le_at(img, pos + 8);
-            // i_mtime 4 bytes at pos+12
+            // i_mtime at pos+12 is not read; uid/gid at pos+24/26 likewise.
             let i_u = u32le_at(img, pos + 16);
-            let i_ino = u32le_at(img, pos + 20);
-            let i_uid = u16le_at(img, pos + 24);
-            let i_gid = u16le_at(img, pos + 26);
+            let _i_ino = u32le_at(img, pos + 20);
 
             // ibody: 12 header + 4*(icount-1) bytes?
             let ibody_len = if i_xattr_icount == 0 {
@@ -190,7 +181,7 @@ mod tests {
                     // chunk array after ibody aligned to 4
                     let base = (pos + COMPACT_INODE_SIZE + ibody_len) as u64;
                     let aligned = (base + 3) & !3;
-                    let nchunks = (i_size as u64 + BLOCK_SIZE - 1) / BLOCK_SIZE;
+                    let nchunks = (i_size as u64).div_ceil(BLOCK_SIZE);
                     chunks = nchunks;
                     // Verify chunks are 0xffffffff
                     for idx in 0..nchunks {
@@ -236,7 +227,7 @@ mod tests {
                         // For now, just decrement by BLOCK_SIZE for non-final and by remainder for final.
                         // Heuristic: if bytes_needed > BLOCK_SIZE, then this is non-final block (padded), so we consumed BLOCK_SIZE of image but only some of i_size? Actually i_size is sum of unpadded block lengths, not padded. So we can't use bytes_needed vs BLOCK_SIZE.
                         // Instead, parse block to get actual dirent bytes length without padding.
-                        let parsed = parse_dirent_blocks(&[block_data.to_vec()]);
+                        let _parsed = parse_dirent_blocks(&[block_data.to_vec()]);
                         // Compute raw block_len for this block: if it's non-final, it was padded, but parsed will give us entries, we can compute theoretical len.
                         // But we need to know how many entries were in this block to decide next.
                         // Simpler: read all blocks from dir_base to total_blocks and try to parse them all, then filter.
@@ -255,7 +246,7 @@ mod tests {
                         }
                         // Check if we have collected enough dirents to account for i_size?
                         // We'll compare total dirent bytes of parsed blocks vs i_size after parsing all pushed blocks.
-                        let total_parsed = parse_dirent_blocks(&blocks);
+                        let _total_parsed = parse_dirent_blocks(&blocks);
                         // Estimate total bytes: sum of (12 + name_len) per entry? Not exactly, but we can compute via plan logic: total = sum(12*entries + names) per block without padding.
                         // However parse_dirent_blocks using our parser will give us entries, but we need to know total bytes to compare to i_size.
                         // Simpler: after we have pushed blocks, re-parse all blocks together and see if total_entries covers expected.
@@ -265,7 +256,7 @@ mod tests {
                             .map(|b| {
                                 // For padded blocks, actual bytes without padding is less than 4096.
                                 // We can compute actual by parsing that single block and summing.
-                                let entries = parse_dirent_blocks(&[b.clone()]);
+                                let entries = parse_dirent_blocks(std::slice::from_ref(b));
                                 // Each entry contributes 12 + name len
                                 entries.iter().map(|(_, n, _)| 12 + n.len()).sum::<usize>()
                             })
@@ -280,7 +271,7 @@ mod tests {
                 } else {
                     panic!("unknown dir layout {layout} for {path}")
                 };
-                for (nid, name, ftype) in &dir_entries {
+                for (nid, name, _ftype) in &dir_entries {
                     children.push(name.clone());
                     let child_path = if path == "/" {
                         format!("/{}", name)
@@ -300,18 +291,13 @@ mod tests {
             }
 
             let node = TestNode {
-                path: path.clone(),
                 mode: i_mode,
                 nlink: i_nlink,
                 size: i_size,
-                uid: i_uid,
-                gid: i_gid,
                 layout,
-                nid,
                 chunks,
                 xattrs,
                 link_target,
-                children,
             };
             nodes.insert(path, node);
         }
@@ -341,7 +327,7 @@ mod tests {
             let value = data[pos..pos + value_len].to_vec();
             pos += value_len;
             // 4-align
-            if pos % 4 != 0 {
+            if !pos.is_multiple_of(4) {
                 pos += 4 - (pos % 4);
             }
             let full = xattr_name(index, name);
@@ -377,7 +363,7 @@ mod tests {
             }
             // Determine number of dirents from first nameoff.
             let first_nameoff = u16::from_le_bytes([block[8], block[9]]) as usize;
-            if first_nameoff == 0 || first_nameoff % DIRENT_SIZE != 0 {
+            if first_nameoff == 0 || !first_nameoff.is_multiple_of(DIRENT_SIZE) {
                 continue;
             }
             let ndirents = first_nameoff / DIRENT_SIZE;
@@ -403,21 +389,15 @@ mod tests {
                 if nameoff >= block.len() || nameoff > next_off {
                     continue;
                 }
-                let mut end = next_off;
-                // For last entry, trim trailing zeros (padding).
-                if i + 1 == ndirents {
-                    // Find first zero byte after nameoff, or use block len with trimming of zeros.
-                    for p in nameoff..block.len() {
-                        if block[p] == 0 {
-                            end = p;
-                            break;
-                        }
-                    }
-                    // Also handle padded blocks where there are many zeros after names.
-                    // If end still == block.len() and block is 4096 padded, we need to trim zeros already done.
+                let end = if i + 1 == ndirents {
+                    // The last name runs to the first zero of the block padding.
+                    block[nameoff..]
+                        .iter()
+                        .position(|&b| b == 0)
+                        .map_or(next_off, |hit| nameoff + hit)
                 } else {
-                    end = next_off;
-                }
+                    next_off
+                };
                 if nameoff < end {
                     let name_bytes = &block[nameoff..end];
                     // Trim any embedded zeros (shouldn't happen, but be safe).
@@ -707,7 +687,7 @@ mod tests {
         assert_eq!(bash.size as usize, 200_000);
         assert!(bash.xattrs.contains_key("trusted.overlay.redirect"));
         assert!(bash.xattrs.contains_key("trusted.overlay.metacopy"));
-        assert_eq!(bash.chunks, (200_000 + 4095) / 4096);
+        assert_eq!(bash.chunks, 200_000_u64.div_ceil(4096));
 
         // Symlink
         let sh = nodes.get("/usr/bin/sh").unwrap();
@@ -950,8 +930,8 @@ mod tests {
         assert_eq!(u32le_at(&img, 4), 1, "header version");
         assert_eq!(u32le_at(&img, 8), 0, "header flags no ACL");
         assert_eq!(u32le_at(&img, 12), 1, "composefs_version");
-        for i in 16..32 {
-            assert_eq!(img[i], 0, "header unused byte {i}");
+        for (i, byte) in img.iter().enumerate().take(32).skip(16) {
+            assert_eq!(*byte, 0, "header unused byte {i}");
         }
         assert_eq!(u32le_at(&img, 1024), 0xe0f5e1e2, "superblock magic at 1024");
     }

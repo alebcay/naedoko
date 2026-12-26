@@ -1,4 +1,3 @@
-#![allow(clippy::all, unused)]
 //! Structural verifier for composefs/EROFS images.
 //!
 //! Ports `Parse`/`Validate`/`parseWalk`/`parseDirentBlock` (`erofs.go:49-412`)
@@ -669,7 +668,6 @@ pub fn walk_budget_for_with_floor(inos: u64, image_size: usize, floor: i64) -> i
 // ---------------------------------------------------------------------------
 
 pub(crate) struct SuperblockInfo {
-    pub(crate) magic: u32,
     pub(crate) blkszbits: u8,
     pub(crate) root_nid: u16,
     pub(crate) inos: u64,
@@ -765,7 +763,6 @@ pub(crate) fn parse_superblock(image: &[u8]) -> Result<SuperblockInfo, ErofsErro
     let xattr_blkaddr = read_u32_le(sb, 0x2c).unwrap_or(0);
 
     Ok(SuperblockInfo {
-        magic,
         blkszbits,
         root_nid,
         inos,
@@ -1046,14 +1043,10 @@ pub(crate) fn parse_dirent_block(
             // names are packed without NULs and the remainder of a padded
             // block is zeroed. When no NUL is present, the name runs to
             // the block end.
-            let mut end = block.len();
-            for p in poff..block.len() {
-                if block[p] == 0 {
-                    end = p;
-                    break;
-                }
-            }
-            end
+            block[poff..]
+                .iter()
+                .position(|&b| b == 0)
+                .map_or(block.len(), |hit| poff + hit)
         };
         if poff >= pend || pend > block.len() {
             return Err(ErofsError::BadName {

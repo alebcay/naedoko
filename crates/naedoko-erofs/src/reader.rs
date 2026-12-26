@@ -1781,16 +1781,10 @@ fn walk_body(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::all,
-    clippy::pedantic,
-    clippy::restriction,
-    clippy::nursery,
-    unused
-)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::verify::{MAX_WALK_ENTRIES_CEILING, walk_budget_for_with_floor};
+
     use std::collections::BTreeMap;
 
     // Helpers to craft EROFS images similar to Go fixture_test.go and walk_budget_test.go
@@ -1844,8 +1838,8 @@ mod tests {
             .collect();
 
         let mut children: Map<String, Vec<usize>> = Map::new();
-        for i in 0..internal.len() {
-            let p = internal[i].path.clone();
+        for (i, node) in internal.iter().enumerate() {
+            let p = node.path.clone();
             if p == "/" {
                 continue;
             }
@@ -1862,24 +1856,24 @@ mod tests {
         }
         let mut pos: i64 = 36 * 32;
         let mut nid = 36u64;
-        for i in 0..internal.len() {
-            internal[i].nid = nid;
-            let ib = xattrs_inline(&internal[i].xattrs);
-            let inline_sz = if internal[i].kind == 2 {
-                internal[i].link_target.len()
+        for node in &mut internal {
+            node.nid = nid;
+            let ib = xattrs_inline(&node.xattrs);
+            let inline_sz = if node.kind == 2 {
+                node.link_target.len()
             } else {
                 0
             };
             let slot = 32 + ib.len() + inline_sz;
-            let slots = (slot + 31) / 32;
+            let slots = slot.div_ceil(32);
             pos += (slots * 32) as i64;
             nid += slots as u64;
         }
         let meta_blocks = (pos + BLOCK_SIZE as i64 - 1) / BLOCK_SIZE as i64;
         let mut block_addr = meta_blocks as u64;
-        for i in 0..internal.len() {
-            if internal[i].kind == 0 {
-                internal[i].blocks = block_addr;
+        for node in &mut internal {
+            if node.kind == 0 {
+                node.blocks = block_addr;
                 block_addr += 1;
             }
         }
@@ -1923,12 +1917,12 @@ mod tests {
             u16le(&mut buf, off as usize + 4, mode);
             // nlink
             let mut subdirs = 0u16;
-            if n.kind == 0 {
-                if let Some(kids) = children.get(&n.path) {
-                    for &k in kids {
-                        if internal[k].kind == 0 {
-                            subdirs += 1;
-                        }
+            if n.kind == 0
+                && let Some(kids) = children.get(&n.path)
+            {
+                for &k in kids {
+                    if internal[k].kind == 0 {
+                        subdirs += 1;
                     }
                 }
             }
@@ -1954,7 +1948,7 @@ mod tests {
                 buf[at..at + n.link_target.len()].copy_from_slice(n.link_target.as_bytes());
             }
             let slot = 32 + ib.len() + if n.kind == 2 { n.link_target.len() } else { 0 };
-            pos2 += ((slot + 31) / 32 * 32) as i64;
+            pos2 += (slot.div_ceil(32) * 32) as i64;
         }
         // dir blocks
         for i in 0..internal.len() {
@@ -2086,7 +2080,7 @@ mod tests {
 
     #[test]
     fn build_tree_composefs() {
-        let selinux = |t: &str| vec![(t.to_string(), 6, format!("{t}\x00").into_bytes())];
+        let _selinux = |t: &str| vec![(t.to_string(), 6, format!("{t}\x00").into_bytes())];
         let nodes = vec![
             TestNode {
                 path: "/".to_string(),
@@ -2279,7 +2273,10 @@ mod tests {
             ("/usr/bin", 0o755, "system_u:object_r:bin_t:s0\x00"),
             ("/etc", 0o755, "system_u:object_r:etc_t:s0\x00"),
         ] {
-            let n = tree.entries.get(path).expect(&format!("{path} missing"));
+            let n = tree
+                .entries
+                .get(path)
+                .unwrap_or_else(|| panic!("{path} missing"));
             assert_eq!(n.kind, EntryKind::Directory);
             assert_eq!(n.mode & 0o7777, mode);
             assert_eq!(
@@ -2326,7 +2323,7 @@ mod tests {
         let block_size = BLOCK_SIZE;
         let first_nid = FIRST_NID;
         let inode_end = (first_nid + levels as u64) * 32;
-        let dir_block0 = (inode_end + block_size - 1) / block_size;
+        let dir_block0 = inode_end.div_ceil(block_size);
         let total_blocks = dir_block0 + levels as u64;
         let mut img = vec![0u8; (total_blocks * block_size) as usize];
         u32le(&mut img, 0, COMPOSEFS_MAGIC);
@@ -2436,19 +2433,6 @@ mod tests {
         u32le(ino, 8, 12 * 3 + 7);
         u32le(ino, 0x10, 1);
         u32le(ino, 0x14, 36);
-        let blk = &mut img[4096..];
-        for (j, n) in [".", "..", "loop"].iter().enumerate() {
-            u64le(blk, j * 12, 36);
-            u16le(
-                blk,
-                j * 12 + 8,
-                (12 * 3) as u16
-                    + [".", ".."].iter().map(|s| s.len()).sum::<usize>() as u16
-                    + if j == 2 { 0 } else { 0 },
-            ); // simplified but we compute correctly
-            // Actually compute nameoff correctly
-        }
-        // redo correctly
         let names = [".", "..", "loop"];
         let mut nameoff = 12 * names.len();
         for (j, n) in names.iter().enumerate() {
@@ -2491,7 +2475,7 @@ mod tests {
             comp_len <= u16::MAX as u32,
             "test payload must fit h_idata_size"
         );
-        let num_inodes = 2; // root + file
+        let _num_inodes = 2; // root + file
         let root_pos = FIRST_NID * 32;
         let file_nid = 37u64;
         let file_pos = file_nid * 32;
@@ -2505,7 +2489,7 @@ mod tests {
         let index_start = full_start;
         let payload_start = index_start + num_clusters * 8;
         let total_needed = payload_start + comp_len as u64;
-        let meta_blocks = (total_needed + block_size as u64 - 1) / block_size as u64;
+        let meta_blocks = total_needed.div_ceil(block_size as u64);
         // dir block after meta
         let dir_block = meta_blocks;
         let total_blocks = dir_block + 1;
@@ -2615,7 +2599,7 @@ mod tests {
             img[pay_off..pay_off + stored.len()].copy_from_slice(stored);
         }
         // Ensure image size block aligned
-        let aligned = ((img.len() as u64 + BLOCK_SIZE - 1) / BLOCK_SIZE) * BLOCK_SIZE;
+        let aligned = (img.len() as u64).div_ceil(BLOCK_SIZE) * BLOCK_SIZE;
         img.resize(aligned as usize, 0);
         // Fix superblock blocks_lo to match
         let total_blocks2 = (img.len() as u64 / BLOCK_SIZE) as u32;
@@ -2838,7 +2822,7 @@ mod tests {
         let header_pos = file_pos + 32; // compact inode, no xattrs
         let full_start = header_pos + 16; // MAP_HEADER_END + 8
         let index_end = full_start + indexes.len() * 8;
-        let meta_blocks = (index_end as u64 + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        let meta_blocks = (index_end as u64).div_ceil(BLOCK_SIZE);
         let dir_block = meta_blocks;
         let first_data = dir_block + 1;
         let total_blocks = first_data + streams.len() as u64;
@@ -2967,7 +2951,7 @@ mod tests {
         img[header_pos + 7] = 0;
         // One pack: entry0 bits [0,16), entry1 bits [16,32), base u32 at
         // +4. Entries are (type << lobits) | clusterofs with lobits = 12.
-        let v: u16 = (1u16 << 12) | 0; // HEAD1, clusterofs 0
+        let v: u16 = 1u16 << 12; // HEAD1, clusterofs 0
         img[ebase] = (v & 0xff) as u8;
         img[ebase + 1] = (v >> 8) as u8;
         img[ebase + 2] = (v & 0xff) as u8;
@@ -3003,7 +2987,7 @@ mod tests {
             img[off + 8..off + 16].copy_from_slice(&0u64.to_le_bytes());
             u32le(&mut img, off + 16, 0);
             u32le(&mut img, off + 20, *nid as u32);
-            u32le(&mut img, off + 24, (1000 + i as u32 * 1000) as u32);
+            u32le(&mut img, off + 24, 1000 + i as u32 * 1000);
             u32le(&mut img, off + 28, i as u32);
             img[off + 44..off + 48].copy_from_slice(&1u32.to_le_bytes()); // i_nlink
         }
