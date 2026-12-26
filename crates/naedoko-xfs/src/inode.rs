@@ -233,8 +233,14 @@ pub fn build_inode_chunks(
 ) -> Result<Vec<u8>, XfsError> {
     use crate::format::BLOCK_SIZE;
 
-    // Entry lookup per inode; hardlink aliases agree on every field
-    // the inode records, so the first entry wins.
+    // Divergence from Go (xfs_layout.go:251, 271-280; xfs_write.go:80-83): see the
+    // layout skip in plan.rs. Go's last-alias-wins map at :80-83 can emit di_size
+    // from one member and extents from another when hardlink members carry
+    // divergent content; this port makes the representative win for size, extents
+    // and data and keeps inode metadata from the bytewise-first member via
+    // or_insert, so the inode stays internally consistent. Entry lookup per
+    // inode; hardlink aliases agree on every field the inode records, so the
+    // first entry wins.
     let mut by_ino_entry: BTreeMap<u64, &crate::plan::PlannedEntry> = BTreeMap::new();
     for e in &plan.entries {
         by_ino_entry.entry(e.ino).or_insert(e);
