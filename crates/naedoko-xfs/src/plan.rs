@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::XfsError;
-use crate::format::{BLOCK_SIZE, INODES_PER_CHUNK, INODE_LITERAL_SIZE, LOG_BLOCKS};
+use crate::format::{BLOCK_SIZE, INODE_LITERAL_SIZE, INODES_PER_CHUNK, LOG_BLOCKS};
 use crate::spec::{EntrySpec, XfsSpec, validate_xfs_name};
 
 /// Minimum filesystem blocks for the internal log to fit after the
@@ -314,7 +314,9 @@ fn xattr_short_name(name: &str) -> Result<String, XfsError> {
     })
 }
 
-pub(crate) fn build_xattr_list(xattrs: &BTreeMap<String, Vec<u8>>) -> Result<Vec<XfsAttr>, XfsError> {
+pub(crate) fn build_xattr_list(
+    xattrs: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<XfsAttr>, XfsError> {
     if xattrs.is_empty() {
         return Ok(Vec::new());
     }

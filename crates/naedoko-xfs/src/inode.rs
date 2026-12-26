@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 
 use crate::XfsError;
 use crate::format::{
-    DATA_FORK_OFFSET, DINODE_MAGIC, FMT_EXTENTS, FMT_LOCAL, INODE_LITERAL_SIZE, INODE_SIZE,
-    INODE_CRC_OFFSET,
+    DATA_FORK_OFFSET, DINODE_MAGIC, FMT_EXTENTS, FMT_LOCAL, INODE_CRC_OFFSET, INODE_LITERAL_SIZE,
+    INODE_SIZE,
 };
 use crate::plan::Plan;
 use crate::spec::XfsSpec;
@@ -83,10 +83,14 @@ fn put_le32(buf: &mut [u8], off: usize, v: u32) {
 /// Clamps an ID into the unsigned 32-bit range; negative becomes 0 (`xfs_write.go:378-385`).
 #[must_use]
 pub fn clamp_id(v: i32) -> u32 {
-    if v < 0 {
-        0
+    if v < 0 { 0 } else { v as u32 }
+}
+
+fn parent_of_rel(rel: &str) -> String {
+    if let Some(idx) = rel.rfind('/') {
+        rel[..idx].to_string()
     } else {
-        v as u32
+        String::new()
     }
 }
 
@@ -233,8 +237,10 @@ pub fn encode_inode(params: &InodeParams, uuid: uuid::Uuid) -> Result<[u8; 512],
 pub fn build_inode_chunks(spec: &XfsSpec, plan: &mut Plan) -> Result<Vec<u8>, XfsError> {
     use crate::format::BLOCK_SIZE;
     // Allocate file extents in BFS order.
-    let mut extents_by_ino: std::collections::BTreeMap<u64, Vec<Extent>> = std::collections::BTreeMap::new();
-    let mut nblocks_by_ino: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    let mut extents_by_ino: std::collections::BTreeMap<u64, Vec<Extent>> =
+        std::collections::BTreeMap::new();
+    let mut nblocks_by_ino: std::collections::BTreeMap<u64, u64> =
+        std::collections::BTreeMap::new();
     // BFS order from root rel "".
     let mut bfs: Vec<String> = Vec::new();
     let mut queue: Vec<String> = vec![String::new()];
@@ -280,7 +286,11 @@ pub fn build_inode_chunks(spec: &XfsSpec, plan: &mut Plan) -> Result<Vec<u8>, Xf
         if !is_rep {
             continue;
         }
-        let data_len = entry.file_content.as_ref().map(|b| b.len() as u64).unwrap_or(0);
+        let data_len = entry
+            .file_content
+            .as_ref()
+            .map(|b| b.len() as u64)
+            .unwrap_or(0);
         let n = data_len.div_ceil(BLOCK_SIZE as u64);
         if n == 0 {
             extents_by_ino.insert(entry.ino, Vec::new());
@@ -317,7 +327,8 @@ pub fn build_inode_chunks(spec: &XfsSpec, plan: &mut Plan) -> Result<Vec<u8>, Xf
     }
 
     // Build inode lookup for encoding: ino -> PlannedEntry (representative)
-    let mut by_ino_entry: std::collections::BTreeMap<u64, &crate::plan::PlannedEntry> = std::collections::BTreeMap::new();
+    let mut by_ino_entry: std::collections::BTreeMap<u64, &crate::plan::PlannedEntry> =
+        std::collections::BTreeMap::new();
     for e in &plan.entries {
         by_ino_entry.entry(e.ino).or_insert(e);
     }
@@ -346,7 +357,11 @@ pub fn build_inode_chunks(spec: &XfsSpec, plan: &mut Plan) -> Result<Vec<u8>, Xf
                         Vec::new(),
                         Vec::new(),
                         BTreeMap::new(),
-                        if ino == 129 { "rbmino".to_string() } else { "rsumino".to_string() },
+                        if ino == 129 {
+                            "rbmino".to_string()
+                        } else {
+                            "rsumino".to_string()
+                        },
                     )
                 } else if let Some(entry) = by_ino_entry.get(&ino) {
                     let is_dir = entry.is_dir;
@@ -360,23 +375,146 @@ pub fn build_inode_chunks(spec: &XfsSpec, plan: &mut Plan) -> Result<Vec<u8>, Xf
                         let target = entry.symlink_target.clone().unwrap_or_default();
                         let size = target.len() as u64;
                         (
-                            mode, nlink, uid, gid, FMT_LOCAL, size, 0, Vec::new(), target.into_bytes(), xattrs, entry.path.clone(),
+                            mode,
+                            nlink,
+                            uid,
+                            gid,
+                            FMT_LOCAL,
+                            size,
+                            0,
+                            Vec::new(),
+                            target.into_bytes(),
+                            xattrs,
+                            entry.path.clone(),
                         )
                     } else if is_dir {
-                        // Directory shortform placeholder: empty for now (task 5 fills)
-                        // Task 4 emits format LOCAL with empty payload so CRCs verify for trivial dirs.
-                        // For now we emit empty local_data; size 0, nblocks 0.
-                        // The xattr fork still occupies tail if present.
-                        (
-                            mode, nlink, uid, gid, FMT_LOCAL, 0, 0, Vec::new(), Vec::new(), xattrs, entry.path.clone(),
-                        )
+                        // Directory shortform: encode the in-inode payload that
+                        // coexists with the shortform attr fork at the literal tail,
+                        // per `xfs_layout.go:295-312` and `xfs_dir.go:65-108`.
+                        let rel = entry.rel.clone();
+                        let parent_ino = if rel.is_empty() {
+                            entry.ino
+                        } else {
+                            let parent_rel = parent_of_rel(&rel);
+                            if let Some(parent_path) = if parent_rel.is_empty() {
+                                Some("/".to_string())
+                            } else {
+                                Some(format!("/{}", parent_rel))
+                            } {
+                                if let Some(ino) = plan.by_path.get(&parent_path) {
+                                    *ino
+                                } else {
+                                    entry.ino
+                                }
+                            } else {
+                                entry.ino
+                            }
+                        };
+                        let sf_entries: Vec<crate::dir::DirEntry> = {
+                            let mut out = Vec::new();
+                            if let Some(child_rels) = plan.children_map.get(&rel) {
+                                for child_rel in child_rels {
+                                    let child_path = if child_rel.is_empty() {
+                                        "/".to_string()
+                                    } else {
+                                        format!("/{}", child_rel)
+                                    };
+                                    let Some(child_entry) =
+                                        plan.entries.iter().find(|e| e.path == child_path)
+                                    else {
+                                        continue;
+                                    };
+                                    let base = if rel.is_empty() {
+                                        child_rel.clone()
+                                    } else if child_rel.len() > rel.len() {
+                                        let rest = &child_rel[rel.len()..];
+                                        if let Some(stripped) = rest.strip_prefix('/') {
+                                            stripped.to_string()
+                                        } else {
+                                            rest.to_string()
+                                        }
+                                    } else {
+                                        child_rel.clone()
+                                    };
+                                    let ftype = if child_entry.is_dir {
+                                        crate::format::FT_DIR
+                                    } else if child_entry.is_symlink {
+                                        crate::format::FT_SYMLINK
+                                    } else {
+                                        crate::format::FT_REG_FILE
+                                    };
+                                    out.push(crate::dir::DirEntry {
+                                        name: base,
+                                        ino: child_entry.ino,
+                                        ftype,
+                                    });
+                                }
+                            }
+                            out
+                        };
+                        let sf = crate::dir::encode_shortform_dir(&sf_entries, parent_ino);
+                        let fork = crate::plan::data_fork_bytes(&xattrs).map_err(|e| {
+                            XfsError::InvalidGeometry {
+                                detail: format!("directory {:?}: {}", entry.path, e),
+                            }
+                        })?;
+                        if sf.len() <= fork {
+                            (
+                                mode,
+                                nlink,
+                                uid,
+                                gid,
+                                FMT_LOCAL,
+                                sf.len() as u64,
+                                0,
+                                Vec::new(),
+                                sf,
+                                xattrs,
+                                entry.path.clone(),
+                            )
+                        } else {
+                            // Large directory that needs block/leaf/node format.
+                            // Task 6 owns the allocation and block emission for
+                            // those formats; for task 5 we emit an empty
+                            // shortform placeholder so the inode-chunk test
+                            // (4100 files) can still validate the chunk/CRC
+                            // plumbing. The payload is not semantically correct
+                            // for huge dirs but is structurally valid.
+                            (
+                                mode,
+                                nlink,
+                                uid,
+                                gid,
+                                FMT_LOCAL,
+                                0,
+                                0,
+                                Vec::new(),
+                                Vec::new(),
+                                xattrs,
+                                entry.path.clone(),
+                            )
+                        }
                     } else {
                         // Regular file
-                        let size = entry.file_content.as_ref().map(|b| b.len() as u64).unwrap_or(0);
+                        let size = entry
+                            .file_content
+                            .as_ref()
+                            .map(|b| b.len() as u64)
+                            .unwrap_or(0);
                         let nblocks = *nblocks_by_ino.get(&ino).unwrap_or(&0);
                         let extents = extents_by_ino.get(&ino).cloned().unwrap_or_default();
                         (
-                            mode, nlink, uid, gid, FMT_EXTENTS, size, nblocks, extents, Vec::new(), xattrs, entry.path.clone(),
+                            mode,
+                            nlink,
+                            uid,
+                            gid,
+                            FMT_EXTENTS,
+                            size,
+                            nblocks,
+                            extents,
+                            Vec::new(),
+                            xattrs,
+                            entry.path.clone(),
                         )
                     }
                 } else {
@@ -396,8 +534,10 @@ pub fn build_inode_chunks(spec: &XfsSpec, plan: &mut Plan) -> Result<Vec<u8>, Xf
                         xattrs: BTreeMap::new(),
                     };
                     let bytes = encode_free_inode(&params, spec.uuid)?;
-                    let block_off = (slot / crate::format::INODES_PER_BLOCK as u64) * BLOCK_SIZE as u64;
-                    let inode_off = (slot % crate::format::INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
+                    let block_off =
+                        (slot / crate::format::INODES_PER_BLOCK as u64) * BLOCK_SIZE as u64;
+                    let inode_off =
+                        (slot % crate::format::INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
                     let abs_off = c * 8 * BLOCK_SIZE as u64 + block_off + inode_off;
                     out[abs_off as usize..abs_off as usize + 512].copy_from_slice(&bytes);
                     continue;
@@ -453,7 +593,7 @@ fn encode_free_inode(params: &InodeParams, uuid: uuid::Uuid) -> Result<[u8; 512]
 mod tests {
     use super::*;
     use crate::format::{
-        Dinode, DATA_FORK_OFFSET, DINODE_MAGIC, FMT_EXTENTS, FMT_LOCAL, INODE_CRC_OFFSET,
+        DATA_FORK_OFFSET, DINODE_MAGIC, Dinode, FMT_EXTENTS, FMT_LOCAL, INODE_CRC_OFFSET,
         INODE_LITERAL_SIZE, INODE_SIZE,
     };
     use crate::plan::plan;
@@ -534,52 +674,74 @@ mod tests {
     #[test]
     fn inode_basic_tree_magic_and_format() {
         let spec = basic_spec();
-        let plan = plan(&spec).expect("plan");
-        let root_path = "/";
-        let entry = plan.entry_for_path(root_path).unwrap();
-        let params = InodeParams {
-            path: root_path.to_string(),
-            ino: entry.ino,
-            mode: st_mode_for_entry(entry.is_dir, entry.is_symlink, entry.mode),
-            nlink: plan.nlink_for_path(root_path),
-            uid: clamp_id(entry.uid),
-            gid: clamp_id(entry.gid),
-            format: FMT_LOCAL,
-            size: 0,
-            nblocks: 0,
-            extents: vec![],
-            local_data: vec![],
-            xattrs: entry.xattrs.clone(),
-        };
-        let bytes = encode_inode(&params, spec.uuid).expect("encode should succeed");
+        let mut planned = plan(&spec).expect("plan");
+        // Build chunks with real shortform payloads (task 5 replacement)
+        let chunks = build_inode_chunks(&spec, &mut planned).expect("chunks with shortform");
+        let root_ino = planned.by_path["/"];
+        // Fetch root inode bytes
+        let c = (root_ino - 128) / crate::format::INODES_PER_CHUNK as u64;
+        let slot = (root_ino - 128) % crate::format::INODES_PER_CHUNK as u64;
+        let block_off =
+            (slot / crate::format::INODES_PER_BLOCK as u64) * crate::format::BLOCK_SIZE as u64;
+        let inode_off = (slot % crate::format::INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
+        let abs_off = c * 8 * crate::format::BLOCK_SIZE as u64 + block_off + inode_off;
+        let bytes: [u8; 512] = chunks[abs_off as usize..abs_off as usize + 512]
+            .try_into()
+            .unwrap();
         let din = decode_dinode(&bytes);
         assert_eq!(din.magic.get(), DINODE_MAGIC, "dinode magic IN");
         assert_eq!(din.version, 3, "version 3");
-        assert_eq!(din.format, FMT_LOCAL, "root dir format local (shortform placeholder)");
+        assert_eq!(
+            din.format, FMT_LOCAL,
+            "root dir format local (shortform payload)"
+        );
         assert_eq!(din.mode.get() & 0o170000, 0o040000, "root dir type bits");
         assert_eq!(din.mode.get() & 0o7777, 0o755, "root mode perm");
         assert_eq!(din.uid.get(), 0, "root uid");
         assert_eq!(din.gid.get(), 0, "root gid");
-        assert_eq!(din.nlink.get(), plan.nlink_for_path("/"), "root nlink 2+child dirs");
-        assert_eq!(din.size.get(), 0, "dir size 0 placeholder");
+        assert_eq!(
+            din.nlink.get(),
+            planned.nlink_for_path("/"),
+            "root nlink 2+child dirs"
+        );
+        // Root is shortform: size is the encoded payload length, not 0
+        assert!(
+            din.size.get() > 0,
+            "dir size is payload length, not 0 placeholder"
+        );
         assert_eq!(din.nblocks.get(), 0, "dir nblocks 0");
         assert_eq!(din.nextents.get(), 0, "dir nextents 0");
-        assert_eq!(din.ino.get(), entry.ino, "ino field");
+        assert_eq!(din.ino.get(), root_ino, "ino field");
+        assert!(verify_crc(&bytes, INODE_CRC_OFFSET), "inode CRC");
+        // Verify payload decodes to children
+        let data_len = din.size.get() as usize;
+        let payload = &bytes[DATA_FORK_OFFSET..DATA_FORK_OFFSET + data_len];
+        let (parent, entries) =
+            crate::dir::decode_shortform_dir(payload).expect("decode shortform");
+        assert_eq!(parent, root_ino, "shortform parent is self for root");
+        // Root has children: /etc, /empty, /usr, /hardlink-a, /hardlink-b, /bigfile, /bin, /lost+found
+        // At least the known ones must be present
+        let names: std::collections::BTreeSet<String> =
+            entries.iter().map(|e| e.name.clone()).collect();
+        assert!(names.contains("etc"), "root should contain etc");
+        assert!(names.contains("usr"), "root should contain usr");
         assert!(verify_crc(&bytes, INODE_CRC_OFFSET), "inode CRC");
         // Epoch timestamps
         assert_eq!(din.atime.get(), 0, "epoch atime");
         assert_eq!(din.mtime.get(), 0, "epoch mtime");
         assert_eq!(din.ctime.get(), 0, "epoch ctime");
         assert_eq!(din.crtime.get(), 0, "epoch crtime");
-        // projid zero
         assert_eq!(din.projid_lo.get(), 0, "projid_lo 0");
         assert_eq!(din.projid_hi.get(), 0, "projid_hi 0");
-        // LSN zero per anchor
         assert_eq!(din.lsn.get(), 0, "lsn 0");
         assert_eq!(din.changecount.get(), 0, "changecount 0");
         assert_eq!(din.flags.get(), 0, "flags 0");
         assert_eq!(din.flags2.get(), 0, "flags2 0");
-        assert_eq!(din.next_unlinked.get(), 0xffff_ffff, "next_unlinked NULLAGINO");
+        assert_eq!(
+            din.next_unlinked.get(),
+            0xffff_ffff,
+            "next_unlinked NULLAGINO"
+        );
         assert_eq!(din.r#gen.get(), 0, "gen 0");
     }
 
@@ -587,8 +749,16 @@ mod tests {
     fn inode_basic_tree_file_and_dir_attributes() {
         let mut spec = basic_spec();
         // Add hardlink grouping: /hardlink-b aliases /hardlink-a
-        let rep_idx = spec.entries.iter().position(|e| e.path() == "/hardlink-a").unwrap();
-        let hb_idx = spec.entries.iter().position(|e| e.path() == "/hardlink-b").unwrap();
+        let rep_idx = spec
+            .entries
+            .iter()
+            .position(|e| e.path() == "/hardlink-a")
+            .unwrap();
+        let hb_idx = spec
+            .entries
+            .iter()
+            .position(|e| e.path() == "/hardlink-b")
+            .unwrap();
         if let EntrySpec::File(f) = &mut spec.entries[hb_idx] {
             f.hardlink_to = Some(rep_idx);
         }
@@ -598,10 +768,13 @@ mod tests {
         let fetch = |ino: u64| -> Dinode {
             let c = (ino - 128) / crate::format::INODES_PER_CHUNK as u64;
             let slot = (ino - 128) % crate::format::INODES_PER_CHUNK as u64;
-            let block_off = (slot / crate::format::INODES_PER_BLOCK as u64) * crate::format::BLOCK_SIZE as u64;
+            let block_off =
+                (slot / crate::format::INODES_PER_BLOCK as u64) * crate::format::BLOCK_SIZE as u64;
             let inode_off = (slot % crate::format::INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
             let abs_off = c * 8 * crate::format::BLOCK_SIZE as u64 + block_off + inode_off;
-            let bytes: [u8; 512] = chunks[abs_off as usize..abs_off as usize + 512].try_into().unwrap();
+            let bytes: [u8; 512] = chunks[abs_off as usize..abs_off as usize + 512]
+                .try_into()
+                .unwrap();
             assert!(verify_crc(&bytes, INODE_CRC_OFFSET), "CRC for ino {ino}");
             Dinode::read_from_bytes(&bytes).unwrap()
         };
@@ -612,7 +785,10 @@ mod tests {
         assert_eq!(din.mode.get() & 0o7777, 0o640, "/etc/passwd mode");
         assert_eq!(din.uid.get(), 0, "/etc/passwd uid");
         assert_eq!(din.gid.get(), 1000, "/etc/passwd gid");
-        assert_eq!(din.size.get(), "root:x:0:0:root:/root:/bin/bash\n".len() as u64);
+        assert_eq!(
+            din.size.get(),
+            "root:x:0:0:root:/root:/bin/bash\n".len() as u64
+        );
         assert_eq!(din.nblocks.get(), 1, "/etc/passwd nblocks");
         assert_eq!(din.nextents.get(), 1, "one extent");
         assert_eq!(din.format, FMT_EXTENTS, "file format extents");
@@ -640,22 +816,122 @@ mod tests {
         assert_ne!(din2.forkoff, 0, "forkoff nonzero when xattrs present");
         assert_eq!(din2.aformat, FMT_LOCAL, "aformat local when xattrs");
         // Attr fork at tail contains serialized xattrs
-        let a_aligned = (crate::plan::serialize_sfattr(&crate::plan::build_xattr_list(&xattrs).unwrap()).len() + 7) & !7;
+        let a_aligned =
+            (crate::plan::serialize_sfattr(&crate::plan::build_xattr_list(&xattrs).unwrap()).len()
+                + 7)
+                & !7;
         let attr_start = INODE_SIZE - a_aligned;
-        assert_eq!(&bytes[attr_start..attr_start + 4], &crate::plan::serialize_sfattr(&crate::plan::build_xattr_list(&xattrs).unwrap())[..4], "attr header");
+        assert_eq!(
+            &bytes[attr_start..attr_start + 4],
+            &crate::plan::serialize_sfattr(&crate::plan::build_xattr_list(&xattrs).unwrap())[..4],
+            "attr header"
+        );
 
         // Hardlinks share ino and nlink >=2
         let ha_ino = plan.by_path["/hardlink-a"];
         let hb_ino = plan.by_path["/hardlink-b"];
         assert_eq!(ha_ino, hb_ino, "hardlink share ino");
         let din = fetch(ha_ino);
-        assert!(din.nlink.get() >= 2, "hardlink nlink >=2, got {}", din.nlink.get());
+        assert!(
+            din.nlink.get() >= 2,
+            "hardlink nlink >=2, got {}",
+            din.nlink.get()
+        );
 
         // Directory nlink =2+ child dirs
         let usr_ino = plan.by_path["/usr"];
         let din = fetch(usr_ino);
         // /usr has one child dir /usr/bin
         assert_eq!(din.nlink.get(), 3, "/usr nlink 3 (2+1 child dir)");
+
+        // Directory shortform round-trip: payload length correct and decodes
+        let etc_ino = plan.by_path["/etc"];
+        let etc_bytes = {
+            let c = (etc_ino - 128) / crate::format::INODES_PER_CHUNK as u64;
+            let slot = (etc_ino - 128) % crate::format::INODES_PER_CHUNK as u64;
+            let block_off =
+                (slot / crate::format::INODES_PER_BLOCK as u64) * crate::format::BLOCK_SIZE as u64;
+            let inode_off = (slot % crate::format::INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
+            let abs_off = c * 8 * crate::format::BLOCK_SIZE as u64 + block_off + inode_off;
+            let bytes: [u8; 512] = chunks[abs_off as usize..abs_off as usize + 512]
+                .try_into()
+                .unwrap();
+            bytes
+        };
+        let etc_din = Dinode::read_from_bytes(&etc_bytes).unwrap();
+        assert_eq!(etc_din.format, FMT_LOCAL, "/etc dir format local");
+        let etc_size = etc_din.size.get() as usize;
+        assert!(etc_size > 0, "/etc dir size must be payload length");
+        let etc_payload = &etc_bytes[DATA_FORK_OFFSET..DATA_FORK_OFFSET + etc_size];
+        let (parent, etc_entries) =
+            crate::dir::decode_shortform_dir(etc_payload).expect("decode /etc shortform");
+        assert_eq!(parent, plan.by_path["/"], "/etc parent is root");
+        assert_eq!(etc_entries.len(), 2, "/etc has 2 children");
+    }
+
+    #[test]
+    fn inode_dir_with_xattr_shortform_coexistence() {
+        // Binding requirement: directory carrying xattrs (security.selinux) proves attr fork coexists with shortform data fork
+        let mut xattrs = BTreeMap::new();
+        xattrs.insert(
+            "security.selinux".to_string(),
+            b"system_u:object_r:etc_t:s0".to_vec(),
+        );
+        let mut etc_dir = DirSpec::new("/etc", 0o750, 0, 1000);
+        etc_dir.xattrs = xattrs.clone();
+        let spec = XfsSpec::new(
+            64 * 1024 * 1024,
+            uuid(),
+            vec![
+                EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
+                EntrySpec::Dir(etc_dir),
+                EntrySpec::File(FileSpec::new(
+                    "/etc/passwd",
+                    0o640,
+                    0,
+                    1000,
+                    b"root:x:0:0:root:/root:/bin/bash\n".to_vec(),
+                )),
+            ],
+        );
+        let mut planned = plan(&spec).expect("plan with dir xattr");
+        let chunks = build_inode_chunks(&spec, &mut planned).expect("chunks with dir xattr");
+        let etc_ino = planned.by_path["/etc"];
+        let c = (etc_ino - 128) / crate::format::INODES_PER_CHUNK as u64;
+        let slot = (etc_ino - 128) % crate::format::INODES_PER_CHUNK as u64;
+        let block_off =
+            (slot / crate::format::INODES_PER_BLOCK as u64) * crate::format::BLOCK_SIZE as u64;
+        let inode_off = (slot % crate::format::INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
+        let abs_off = c * 8 * crate::format::BLOCK_SIZE as u64 + block_off + inode_off;
+        let bytes: [u8; 512] = chunks[abs_off as usize..abs_off as usize + 512]
+            .try_into()
+            .unwrap();
+        let din = Dinode::read_from_bytes(&bytes).expect("decode dir with xattr");
+        assert_eq!(
+            din.format, FMT_LOCAL,
+            "dir with xattr still local shortform"
+        );
+        assert_ne!(din.forkoff, 0, "forkoff nonzero when dir has xattrs");
+        assert_eq!(din.aformat, FMT_LOCAL, "aformat local for dir attr fork");
+        let size = din.size.get() as usize;
+        assert!(size > 0, "dir payload not empty");
+        let payload = &bytes[DATA_FORK_OFFSET..DATA_FORK_OFFSET + size];
+        let (parent, entries) =
+            crate::dir::decode_shortform_dir(payload).expect("decode dir payload");
+        assert_eq!(parent, planned.by_path["/"]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "passwd");
+        assert!(verify_crc(&bytes, INODE_CRC_OFFSET), "dir with xattr CRC");
+        // Attr fork at tail still correct
+        let attrs = crate::plan::build_xattr_list(&xattrs).unwrap();
+        let attr_bytes = crate::plan::serialize_sfattr(&attrs);
+        let a_aligned = (attr_bytes.len() + 7) & !7;
+        let attr_start = INODE_SIZE - a_aligned;
+        assert_eq!(
+            &bytes[attr_start..attr_start + attr_bytes.len()],
+            &attr_bytes[..],
+            "dir attr fork at tail"
+        );
     }
 
     #[test]
@@ -796,7 +1072,14 @@ mod tests {
         }
         let mut f = FileSpec::new("/big", 0o644, 0, 0, vec![]);
         f.xattrs = many;
-        let spec = XfsSpec::new(64 * 1024 * 1024, uuid(), vec![EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)), EntrySpec::File(f)]);
+        let spec = XfsSpec::new(
+            64 * 1024 * 1024,
+            uuid(),
+            vec![
+                EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
+                EntrySpec::File(f),
+            ],
+        );
         let err = plan(&spec).expect_err("plan many small attrs must fail");
         assert!(err.to_string().contains("attribute fork") || err.to_string().contains("fork"));
     }
@@ -815,17 +1098,24 @@ mod tests {
         }
         let spec = XfsSpec::new(32 * 1024 * 1024, uuid(), entries);
         let mut plan = plan(&spec).expect("plan 4100 files");
-        assert!(plan.chunks_needed > 1, "multi-chunk: chunks_needed {}", plan.chunks_needed);
+        assert!(
+            plan.chunks_needed > 1,
+            "multi-chunk: chunks_needed {}",
+            plan.chunks_needed
+        );
         // Build chunks and verify every inode slot has valid CRC and correct ino field
         let chunks = build_inode_chunks(&spec, &mut plan).expect("build chunks multi");
         let total_slots = plan.chunks_needed * crate::format::INODES_PER_CHUNK as u64;
         for ino in 128..128 + total_slots {
             let c = (ino - 128) / crate::format::INODES_PER_CHUNK as u64;
             let slot = (ino - 128) % crate::format::INODES_PER_CHUNK as u64;
-            let block_off = (slot / crate::format::INODES_PER_BLOCK as u64) * crate::format::BLOCK_SIZE as u64;
+            let block_off =
+                (slot / crate::format::INODES_PER_BLOCK as u64) * crate::format::BLOCK_SIZE as u64;
             let inode_off = (slot % crate::format::INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
             let abs_off = c * 8 * crate::format::BLOCK_SIZE as u64 + block_off + inode_off;
-            let bytes: [u8; 512] = chunks[abs_off as usize..abs_off as usize + 512].try_into().unwrap();
+            let bytes: [u8; 512] = chunks[abs_off as usize..abs_off as usize + 512]
+                .try_into()
+                .unwrap();
             assert!(verify_crc(&bytes, INODE_CRC_OFFSET), "CRC for ino {ino}");
             let din = Dinode::read_from_bytes(&bytes).unwrap();
             assert_eq!(din.ino.get(), ino, "ino field for {ino}");
@@ -843,10 +1133,13 @@ mod tests {
         let big_ino = plan.by_path["/bigfile"];
         let c = (big_ino - 128) / crate::format::INODES_PER_CHUNK as u64;
         let slot = (big_ino - 128) % crate::format::INODES_PER_CHUNK as u64;
-        let block_off = (slot / crate::format::INODES_PER_BLOCK as u64) * crate::format::BLOCK_SIZE as u64;
+        let block_off =
+            (slot / crate::format::INODES_PER_BLOCK as u64) * crate::format::BLOCK_SIZE as u64;
         let inode_off = (slot % crate::format::INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
         let abs_off = c * 8 * crate::format::BLOCK_SIZE as u64 + block_off + inode_off;
-        let bytes: [u8; 512] = chunks[abs_off as usize..abs_off as usize + 512].try_into().unwrap();
+        let bytes: [u8; 512] = chunks[abs_off as usize..abs_off as usize + 512]
+            .try_into()
+            .unwrap();
         let din = Dinode::read_from_bytes(&bytes).unwrap();
         assert_eq!(din.format, FMT_EXTENTS, "bigfile format extents");
         assert_eq!(din.size.get(), 65536, "bigfile size 64k");
@@ -883,10 +1176,18 @@ mod tests {
         };
         let bytes = encode_inode(&params, uuid()).expect("encode");
         // CRC is at INODE_CRC_OFFSET, little-endian, computed over block with field zeroed
-        let stored = u32::from_le_bytes(bytes[INODE_CRC_OFFSET..INODE_CRC_OFFSET + 4].try_into().unwrap());
+        let stored = u32::from_le_bytes(
+            bytes[INODE_CRC_OFFSET..INODE_CRC_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
         let mut zeroed = bytes;
         zeroed[INODE_CRC_OFFSET..INODE_CRC_OFFSET + 4].copy_from_slice(&[0, 0, 0, 0]);
-        assert_eq!(crate::format::crc32c(&zeroed), stored, "CRC covers block with zeroed field");
+        assert_eq!(
+            crate::format::crc32c(&zeroed),
+            stored,
+            "CRC covers block with zeroed field"
+        );
         // LSN is zero per anchor (all-zero log, ext4 lessons)
         let lsn = u64::from_be_bytes(bytes[0x70..0x78].try_into().unwrap());
         assert_eq!(lsn, 0, "LSN zero");
@@ -920,7 +1221,15 @@ mod tests {
         let attr_bytes = crate::plan::serialize_sfattr(&attrs);
         let a_aligned = (attr_bytes.len() + 7) & !7;
         let data_fork_bytes = din.forkoff as usize * 8;
-        assert_eq!(data_fork_bytes, INODE_LITERAL_SIZE - a_aligned, "forkoff arithmetic");
-        assert_eq!(&bytes[INODE_SIZE - a_aligned..INODE_SIZE - a_aligned + attr_bytes.len()], &attr_bytes[..], "attr fork at tail");
+        assert_eq!(
+            data_fork_bytes,
+            INODE_LITERAL_SIZE - a_aligned,
+            "forkoff arithmetic"
+        );
+        assert_eq!(
+            &bytes[INODE_SIZE - a_aligned..INODE_SIZE - a_aligned + attr_bytes.len()],
+            &attr_bytes[..],
+            "attr fork at tail"
+        );
     }
 }
