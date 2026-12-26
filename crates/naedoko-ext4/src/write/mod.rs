@@ -12,6 +12,7 @@ use crate::superblock::{
 };
 use crate::write::inode::{InodeRecord, NewInode};
 use crate::{Block, Ext4Error, Inode, MODE_DIR, MODE_REG, MODE_SYMLINK, XattrList};
+use std::collections::BTreeMap;
 use zerocopy::IntoBytes;
 
 pub(crate) mod alloc;
@@ -143,6 +144,10 @@ pub struct SymlinkSpec {
     pub target: String,
 }
 
+/// The buffered directories: inode number to the directory's
+/// children, each name mapped to its inode in bytewise name order.
+type Dirs = BTreeMap<Inode, BTreeMap<Vec<u8>, Inode>>;
+
 /// The writer: the typestate builder that formats a filesystem and
 /// materializes its entries.
 ///
@@ -158,10 +163,10 @@ pub struct Writer<'a> {
     /// emits continues from this one value.
     checksum: Option<u32>,
     inodes: inode::InodeTable,
-    dirs: std::collections::BTreeMap<Inode, std::collections::BTreeMap<Vec<u8>, Inode>>,
-    parent_of: std::collections::BTreeMap<Inode, Inode>,
-    dir_blocks: std::collections::BTreeMap<Inode, Vec<Block>>,
-    path_to_inode: std::collections::BTreeMap<String, Inode>,
+    dirs: Dirs,
+    parent_of: BTreeMap<Inode, Inode>,
+    dir_blocks: BTreeMap<Inode, Vec<Block>>,
+    path_to_inode: BTreeMap<String, Inode>,
 }
 
 /// Derives the htree hash seed from the filesystem UUID.
@@ -290,7 +295,7 @@ impl<'a> Writer<'a> {
         }
 
         let mut inodes = inode::InodeTable::new();
-        let mut dirs = std::collections::BTreeMap::new();
+        let mut dirs = BTreeMap::new();
 
         // Journal: allocate, zero, write superblock, write inode 8.
         if params.has_journal {
@@ -311,16 +316,12 @@ impl<'a> Writer<'a> {
                     .map_err(|_| Ext4Error::BadGeometry)?
             ];
             let blocks_usize = usize::try_from(j_blocks).map_err(|_| Ext4Error::BadGeometry)?;
-            for i in 0..blocks_usize {
-                let off = j_off
-                    .checked_add(
-                        u64::try_from(i)
-                            .map_err(|_| Ext4Error::BadGeometry)?
-                            .checked_mul(u64::from(geometry.block_size))
-                            .ok_or(Ext4Error::BadGeometry)?,
-                    )
-                    .ok_or(Ext4Error::BadGeometry)?;
+            let mut off = j_off;
+            for _ in 0..blocks_usize {
                 device.write_at(off, &chunk)?;
+                off = off
+                    .checked_add(u64::from(geometry.block_size))
+                    .ok_or(Ext4Error::BadGeometry)?;
             }
             let jsb = journal::build_journal_superblock(params, j_blocks)?;
             device.write_at(j_off, &jsb)?;
@@ -388,20 +389,20 @@ impl<'a> Writer<'a> {
         inodes.insert(Inode(11), InodeRecord::from_spec(&lf_spec, None, 0));
 
         // The root holds lost+found; lost+found holds nothing.
-        let mut root_entries = std::collections::BTreeMap::new();
+        let mut root_entries = BTreeMap::new();
         root_entries.insert(b"lost+found".to_vec(), Inode(11));
         dirs.insert(Inode(2), root_entries);
-        dirs.insert(Inode(11), std::collections::BTreeMap::new());
+        dirs.insert(Inode(11), BTreeMap::new());
 
-        let mut parent_of = std::collections::BTreeMap::new();
+        let mut parent_of = BTreeMap::new();
         parent_of.insert(Inode(2), Inode(2));
         parent_of.insert(Inode(11), Inode(2));
 
-        let mut dir_blocks = std::collections::BTreeMap::new();
+        let mut dir_blocks = BTreeMap::new();
         dir_blocks.insert(Inode(2), vec![r_start]);
         dir_blocks.insert(Inode(11), vec![lf_start]);
 
-        let mut path_to_inode = std::collections::BTreeMap::new();
+        let mut path_to_inode = BTreeMap::new();
         path_to_inode.insert("/".to_string(), Inode(2));
         path_to_inode.insert("/lost+found".to_string(), Inode(11));
 
@@ -480,12 +481,19 @@ impl<'a> Writer<'a> {
     /// counts 512-byte sectors of the allocated data blocks. An empty
     /// file writes the empty extent header in `i_block`.
     pub fn write_file(&mut self, path: &str, file: FileSpec) -> Result<Inode, Ext4Error> {
-        // Every allocation the populate step makes is tracked and
-        // freed when a later step fails, so a NoSpace part-way
-        // through leaves no orphaned blocks or inodes for `finish`
-        // to serialize.
+        self.with_rollback(|writer, undo| writer.write_file_populate(path, &file, undo))
+    }
+
+    /// Runs one populate step with a fresh allocation log, freeing
+    /// every allocation the step made when it fails: a NoSpace
+    /// part-way through leaves no orphaned blocks or inodes for
+    /// `finish` to serialize.
+    fn with_rollback<F>(&mut self, step: F) -> Result<Inode, Ext4Error>
+    where
+        F: FnOnce(&mut Self, &mut alloc::Allocations) -> Result<Inode, Ext4Error>,
+    {
         let mut undo = alloc::Allocations::default();
-        let result = self.write_file_populate(path, &file, &mut undo);
+        let result = step(self, &mut undo);
         if result.is_err() {
             undo.rollback(&mut self.alloc);
         }
@@ -504,21 +512,17 @@ impl<'a> Writer<'a> {
         crate::write::xattr::check_fits(&file.xattrs, &self.geometry)?;
 
         // Validate runs are ordered and non-overlapping, before
-        // clipping.
-        let mut prev_end: Option<u64> = None;
+        // clipping. Each run's end bounds the next one; the first run
+        // has no predecessor and never fails.
+        let mut prev_end = 0u64;
         for (off, data) in &file.content.runs {
             let end = off
                 .checked_add(data.len() as u64)
                 .ok_or(Ext4Error::BadPath)?;
-            if let Some(pe) = prev_end
-                && *off < pe
-            {
+            if *off < prev_end {
                 return Err(Ext4Error::BadPath);
             }
-            prev_end = Some(match prev_end {
-                Some(pe) => pe.max(end),
-                None => end,
-            });
+            prev_end = end;
         }
 
         let block_size = u64::from(self.geometry.block_size);
@@ -633,14 +637,11 @@ impl<'a> Writer<'a> {
         )?;
         write_nodes(self.device, self.geometry.block_size, &tree.nodes)?;
         // i_blocks counts the data blocks and the tree's index blocks.
-        let nodes_512 = u64::try_from(tree.nodes.len())
-            .map_err(|_| Ext4Error::BadGeometry)?
-            .checked_mul(block_size / 512)
-            .ok_or(Ext4Error::BadGeometry)?;
-        let blocks_512 = total_data_blocks
-            .checked_mul(block_size / 512)
-            .and_then(|v| v.checked_add(nodes_512))
-            .ok_or(Ext4Error::BadGeometry)?;
+        let blocks_512 = extent::blocks_512(
+            total_data_blocks,
+            tree.nodes.len(),
+            self.geometry.block_size,
+        )?;
 
         let spec = NewInode {
             mode: MODE_REG | ((file.mode & 0o7777) as u16),
@@ -679,14 +680,7 @@ impl<'a> Writer<'a> {
     /// and one data block; the parent's link count grows by one for
     /// the child's `..` entry.
     pub fn mkdir(&mut self, path: &str, dir: DirSpec) -> Result<Inode, Ext4Error> {
-        // The populate step's allocations are tracked and freed when a
-        // later step fails, the [`Writer::write_file`] pattern.
-        let mut undo = alloc::Allocations::default();
-        let result = self.mkdir_populate(path, &dir, &mut undo);
-        if result.is_err() {
-            undo.rollback(&mut self.alloc);
-        }
-        result
+        self.with_rollback(|writer, undo| writer.mkdir_populate(path, &dir, undo))
     }
 
     /// Populates the directory at `path`, tracking every allocation in
@@ -738,7 +732,7 @@ impl<'a> Writer<'a> {
         // Register in the directory structures.
         let parent_map = self.dirs.get_mut(&parent).ok_or(Ext4Error::BadPath)?;
         parent_map.insert(name, ino);
-        self.dirs.insert(ino, std::collections::BTreeMap::new());
+        self.dirs.insert(ino, BTreeMap::new());
         self.parent_of.insert(ino, parent);
         self.dir_blocks.insert(ino, vec![blk_start]);
         self.path_to_inode.insert(path.to_string(), ino);
@@ -758,14 +752,7 @@ impl<'a> Writer<'a> {
     /// through the extent path, one extent, `i_size` equal to the
     /// target length. The parent dirent's file type is 7.
     pub fn symlink(&mut self, path: &str, spec: SymlinkSpec) -> Result<Inode, Ext4Error> {
-        // The populate step's allocations are tracked and freed when a
-        // later step fails, the [`Writer::write_file`] pattern.
-        let mut undo = alloc::Allocations::default();
-        let result = self.symlink_populate(path, &spec, &mut undo);
-        if result.is_err() {
-            undo.rollback(&mut self.alloc);
-        }
-        result
+        self.with_rollback(|writer, undo| writer.symlink_populate(path, &spec, undo))
     }
 
     /// Populates the symlink at `path`, tracking every allocation in
@@ -864,14 +851,8 @@ impl<'a> Writer<'a> {
                 undo,
             )?;
             write_nodes(self.device, self.geometry.block_size, &tree.nodes)?;
-            let nodes_512 = u64::try_from(tree.nodes.len())
-                .map_err(|_| Ext4Error::BadGeometry)?
-                .checked_mul(block_size / 512)
-                .ok_or(Ext4Error::BadGeometry)?;
-            let blocks_512 = blocks_needed
-                .checked_mul(block_size / 512)
-                .and_then(|v| v.checked_add(nodes_512))
-                .ok_or(Ext4Error::BadGeometry)?;
+            let blocks_512 =
+                extent::blocks_512(blocks_needed, tree.nodes.len(), self.geometry.block_size)?;
             let rec = NewInode {
                 mode: MODE_SYMLINK | ((spec.mode & 0o7777) as u16),
                 uid: spec.uid,
@@ -1187,7 +1168,7 @@ fn materialize_directory(
     inodes: &mut inode::InodeTable,
     dir_ino: Inode,
     parent_ino: Inode,
-    children: &std::collections::BTreeMap<Vec<u8>, Inode>,
+    children: &BTreeMap<Vec<u8>, Inode>,
     blocks: &mut Vec<Block>,
     undo: &mut alloc::Allocations,
 ) -> Result<(), Ext4Error> {
@@ -1225,14 +1206,7 @@ fn materialize_directory(
         .checked_mul(u64::from(ctx.geometry.block_size))
         .ok_or(Ext4Error::BadGeometry)?;
     // i_blocks counts the data blocks and the tree's index blocks.
-    let nodes_512 = u64::try_from(tree.nodes.len())
-        .map_err(|_| Ext4Error::BadGeometry)?
-        .checked_mul(u64::from(ctx.geometry.block_size) / 512)
-        .ok_or(Ext4Error::BadGeometry)?;
-    let blocks_512 = needed
-        .checked_mul(u64::from(ctx.geometry.block_size) / 512)
-        .and_then(|v| v.checked_add(nodes_512))
-        .ok_or(Ext4Error::BadGeometry)?;
+    let blocks_512 = extent::blocks_512(needed, tree.nodes.len(), ctx.geometry.block_size)?;
 
     // Update the record with the final size, blocks and i_block; the
     // checksum is computed at flush.
@@ -1268,7 +1242,7 @@ struct GroupCounts {
 fn group_counts(
     geometry: &layout::Geometry,
     alloc: &alloc::Alloc,
-    dirs: &std::collections::BTreeMap<Inode, std::collections::BTreeMap<Vec<u8>, Inode>>,
+    dirs: &Dirs,
     checksum: Option<u32>,
 ) -> Result<GroupCounts, Ext4Error> {
     let groups = geometry.groups as usize;
@@ -1346,6 +1320,7 @@ fn build_gdt(
     let desc_size = usize::from(geometry.desc_size);
     let wide = desc_size == usize::from(MIN_DESC_SIZE_64BIT);
     let mut out = vec![0u8; geometry.groups as usize * desc_size];
+    let counts = counts.as_ref();
 
     for g in 0..geometry.groups {
         let offset = g as usize * desc_size;
@@ -1361,11 +1336,11 @@ fn build_gdt(
         put_desc32(desc, 0x0, 0x20, positions.block_bitmap.0, wide)?;
         put_desc32(desc, 0x4, 0x24, positions.inode_bitmap.0, wide)?;
         put_desc32(desc, 0x8, 0x28, positions.inode_table.0, wide)?;
-        let free_blocks = counts.as_ref().map_or(0, |c| c.free_blocks[g as usize]);
-        let free_inodes = counts.as_ref().map_or(0, |c| c.free_inodes[g as usize]);
-        let used_dirs = counts.as_ref().map_or(0, |c| c.used_dirs[g as usize]);
-        let block_csum = counts.as_ref().map_or(0, |c| c.block_csums[g as usize]);
-        let inode_csum = counts.as_ref().map_or(0, |c| c.inode_csums[g as usize]);
+        let free_blocks = counts.map_or(0, |c| c.free_blocks[g as usize]);
+        let free_inodes = counts.map_or(0, |c| c.free_inodes[g as usize]);
+        let used_dirs = counts.map_or(0, |c| c.used_dirs[g as usize]);
+        let block_csum = counts.map_or(0, |c| c.block_csums[g as usize]);
+        let inode_csum = counts.map_or(0, |c| c.inode_csums[g as usize]);
         put_desc16(desc, 0xc, 0x2c, free_blocks, wide)?;
         put_desc16(desc, 0xe, 0x2e, free_inodes, wide)?;
         put_desc16(desc, 0x10, 0x30, used_dirs, wide)?;
