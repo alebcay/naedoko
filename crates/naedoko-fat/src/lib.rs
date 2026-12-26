@@ -51,7 +51,9 @@ pub enum FatError {
         available_bytes: u64,
     },
     /// Directory entry overflow: a single directory does not fit in one cluster.
-    #[error("directory {path:?} needs {needed_bytes} bytes but only {available_bytes} available in one cluster")]
+    #[error(
+        "directory {path:?} needs {needed_bytes} bytes but only {available_bytes} available in one cluster"
+    )]
     DirectoryTooLarge {
         /// The directory path.
         path: String,
@@ -427,12 +429,18 @@ mod tests {
     fn depth_limit_64_succeeds_and_65_fails() {
         // 64 components (63 dirs + file) should succeed.
         let mut img = Fat32Image::new(512 * 1024 * 1024, 0).unwrap();
-        let deep_64 = (0..63).map(|i| format!("D{i}")).collect::<Vec<_>>().join("/");
+        let deep_64 = (0..63)
+            .map(|i| format!("D{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
         let path_64 = format!("{deep_64}/FILE.TXT");
         img.add_file(&path_64, b"ok").unwrap();
         // 65 components (64 dirs + file) must fail with BadPath.
         let mut img2 = Fat32Image::new(512 * 1024 * 1024, 0).unwrap();
-        let deep_65 = (0..64).map(|i| format!("D{i}")).collect::<Vec<_>>().join("/");
+        let deep_65 = (0..64)
+            .map(|i| format!("D{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
         let path_65 = format!("{deep_65}/FILE.TXT");
         let err = img2.add_file(&path_65, b"fail").unwrap_err();
         assert!(matches!(err, FatError::BadPath { .. }), "got {err:?}");

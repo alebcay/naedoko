@@ -83,7 +83,9 @@ impl Fat32Image {
         // Early check: each directory must fit in one cluster.
         for path in &bfs_paths {
             let dir = dir_ref(&self.root, path).ok_or_else(|| {
-                FatError::Io(std::io::Error::other("internal: dir not found for size check"))
+                FatError::Io(std::io::Error::other(
+                    "internal: dir not found for size check",
+                ))
             })?;
             let entries = if path.is_empty() {
                 1usize

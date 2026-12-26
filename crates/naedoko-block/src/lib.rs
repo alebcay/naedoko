@@ -89,7 +89,9 @@ impl BlockDevice for InMemory {
         let end_usize = usize_from_u64(end)?;
         if end > self.size() {
             let additional = end_usize - self.data.len();
-            self.data.try_reserve(additional).map_err(allocation_error)?;
+            self.data
+                .try_reserve(additional)
+                .map_err(allocation_error)?;
             self.data.resize(end_usize, 0);
         }
         self.data[start..end_usize].copy_from_slice(buf);
