@@ -2845,6 +2845,56 @@ mod tests {
     }
 
     #[test]
+    fn inline_xattr_past_ibody_rejected() {
+        // The last inline xattr entry declares a name and value that
+        // run past the inode body but stay inside the image; the kernel
+        // bounds xattr iteration by the inode's xattr_isize, and so does
+        // the shared xattr reader, instead of sourcing the value from
+        // the adjacent inode slots.
+        let file_nid = 37u64;
+        let mut img = craft_skeleton(2, 2);
+        put_root_and_dirent(&mut img, 1, &[("file", file_nid, 1)]);
+        let off = (file_nid * 32) as usize;
+        // FLAT_INLINE regular file, icount 5 -> ibody 12 + 4*4 = 28
+        // bytes, so the inline area is 16 bytes.
+        u16le(&mut img, off, (LAYOUT_FLAT_INLINE as u16) << 1);
+        u16le(&mut img, off + 2, 5);
+        u16le(&mut img, off + 4, 0x81A4);
+        u16le(&mut img, off + 6, 1);
+        u32le(&mut img, off + 8, 0); // size 0
+        u32le(&mut img, off + 16, 0);
+        u32le(&mut img, off + 20, file_nid as u32);
+        u16le(&mut img, off + 24, 0);
+        u16le(&mut img, off + 26, 0);
+        let ib = off + 32;
+        // ibody header: h_name_filter 0, shared_count 0, reserved zero.
+        u32le(&mut img, ib, 0);
+        img[ib + 4] = 0;
+        // Entry at the inline start: name_len 4, index 4 (trusted.),
+        // value_size 100, overrunning the ibody end at ib + 28.
+        img[ib + 12] = 4;
+        img[ib + 13] = 4;
+        u16le(&mut img, ib + 14, 100);
+        img[ib + 16..ib + 20].copy_from_slice(b"test");
+
+        let mut resolve = no_backing();
+        let err = walk(&img, "/", &mut resolve).expect_err("overlong inline xattr must fail");
+        assert!(
+            matches!(err, ErofsError::InvalidStructure { .. }),
+            "want InvalidStructure, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("corrupt inline xattr"),
+            "error must name the inline xattr, got {err}"
+        );
+        let err = crate::verify::validate(&img).expect_err("validate must reject it too");
+        assert!(
+            matches!(err, ErofsError::InvalidStructure { .. }),
+            "want InvalidStructure from validate, got {err:?}"
+        );
+    }
+
+    #[test]
     fn compressed_size_mismatch_fails() {
         let original = b"size mismatch payload ".repeat(20);
         let mut img = craft_compressed_image(&original, 0, false, false);
