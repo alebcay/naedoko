@@ -17,6 +17,7 @@ expect_used = "deny"
 bitflags = "2"
 crc = "3"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 gptman = { version = "3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"

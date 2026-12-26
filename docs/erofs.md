@@ -1,0 +1,79 @@
+# EROFS format note
+
+The EROFS on-disk layout is defined in the kernel at
+`fs/erofs/erofs_fs.h`. This document records the facts the
+`naedoko-erofs` crate relies on and how the crate emits images.
+
+## Provenance
+
+The primary format reference is `fs/erofs/erofs_fs.h` from the
+Linux kernel tree (torvalds/linux, `EROFS_SUPER_OFFSET` at line 13,
+`struct erofs_super_block` at line 54, `struct erofs_inode_compact`
+at line 161, `struct erofs_inode_extended` at line 177,
+`struct erofs_xattr_ibody_header` at line 205,
+`struct erofs_xattr_entry` at line 232, `struct erofs_dirent` at line
+281). The Go code in `internal/composefs/xattr.go` lines 8-48 and
+`internal/composefs/erofs.go` already cite this header for the same
+facts; those comments were used as the first-pass anchor and checked
+against the header source.
+
+The libcomposefs project (containers/composefs, Apache-2.0) provides
+additional cross-checks for composefs-specific behavior such as the
+`0xd078629a` composefs header magic and the
+`trusted.overlay.redirect`/`trusted.overlay.metacopy` xattr
+conventions. That repository is the external corpus for fixture
+verification, not a format authority.
+
+## Pinned on-disk facts
+
+- Superblock base size 128 bytes at offset 1024
+  (`EROFS_SUPER_OFFSET` 1024, `sb_extslots == 0` gives
+  `128 + sb_extslots * 16`). The kernel `BUILD_BUG_ON` pins 144 as the
+  maximum with one extension slot.
+- Block size 4096 (`BLOCK_SIZE_BITS` 12).
+- Compact inode 32 bytes, extended inode 64 bytes.
+- Dirent 12 bytes (`__le64 nid`, `__le16 nameoff`, `__u8 file_type`,
+  `__u8 reserved`).
+- Xattr ibody header 12 bytes (`__le32 h_name_filter`,
+  `__u8 h_shared_count`, `__u8 h_reserved2[7]`, then
+  `__le32 h_shared_xattrs[]`).
+- Xattr entry 4 bytes (`__u8 e_name_len`, `__u8 e_name_index`,
+  `__le16 e_value_size`).
+- Xattr name indexes 1-7: 1 `user.`, 2 `system.posix_acl_access`, 3
+  `system.posix_acl_default`, 4 `trusted.`, 5 `lustre.`, 6 `security.`,
+  7 `system.`. Indexes 2 and 3 are full names with no prefix.
+- Long-name prefix bit `0x80` and mask `0x7f` on `e_name_index`
+  (header lines 224-225).
+- Ibody header layout is `h_name_filter` u32, `h_shared_count` u8, 7
+  reserved bytes, then u32 shared ids. Inline entries are 4-aligned
+  after the shared array. Shared entries live at
+  `xattr_blkaddr * blocksize + id * 4` with the same entry layout.
+
+## Emitted feature set
+
+The crate emits only the subset that composefs needs:
+
+- Regular files are `EROFS_INODE_CHUNK_BASED` with a 4-byte block array
+  where every entry is `EROFS_NULL_ADDR` (`0xffffffff`): the file
+  carries no data, the content lives in the OSTree repository and is
+  referenced by `trusted.overlay.redirect` and an empty
+  `trusted.overlay.metacopy`.
+- Directories are `FLAT_INLINE` when the dirent data fits in one block
+  alongside the inode, otherwise `FLAT_PLAIN` with a separate dirent
+  block. Entries are bytewise sorted and include `.` and `..`.
+- Symlinks are `FLAT_INLINE`.
+- Whiteouts are 256 char devices (rdev 0/0, mode 020644, selinux
+  `system_u:object_r:root_t:s0`) named `00`..`ff` at the root, plus
+  `trusted.overlay.opaque` on the root directory.
+- Extended attributes are inline only. The shared xattr area is unused
+  (`xattr_blkaddr == 0`). No xattr name filter bitmap is emitted and
+  the `XATTR_FILTER` feature is not set, so `h_name_filter` is zero.
+- UIDs and GIDs are 16-bit compact values. All mtimes are the epoch.
+
+## Coverage gap
+
+LZO compression is not supported. A foreign artifact that uses LZO
+fails with `ErofsError::UnsupportedCompression { algo }`. LZ4 is
+decoded through `lz4_flex::block` and deflate through `flate2` with
+the `rust_backend` feature, matching the coverage of the go-diskfs
+reader that this crate replaces.
