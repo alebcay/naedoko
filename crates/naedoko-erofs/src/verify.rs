@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use crate::format::{
-    BLOCK_SIZE, COMPACT_INODE_SIZE, COMPOSEFS_MAGIC, DIRENT_SIZE, EROFS_SUPER_MAGIC,
-    SUPERBLOCK_OFFSET,
+    BLOCK_SIZE, BLOCK_SIZE_BITS, COMPACT_INODE_SIZE, COMPOSEFS_MAGIC, DIRENT_SIZE,
+    EROFS_SUPER_MAGIC, SUPERBLOCK_OFFSET,
 };
 use crate::{ErofsError, Nid};
 
@@ -593,12 +593,11 @@ fn parse_with_budget(
                                     .ok_or_else(|| ErofsError::InvalidStructure {
                                         detail: format!("file {path} chunk mul overflow"),
                                     })?;
-                            let off =
-                                start
-                                    .checked_add(mul)
-                                    .ok_or_else(|| ErofsError::InvalidStructure {
-                                        detail: format!("file {path} chunk add overflow"),
-                                    })? as usize;
+                            let off = start.checked_add(mul).ok_or_else(|| {
+                                ErofsError::InvalidStructure {
+                                    detail: format!("file {path} chunk add overflow"),
+                                }
+                            })? as usize;
                             let val = read_u32_le(image, off).unwrap_or(0);
                             if val != 0xffffffff {
                                 return Err(ErofsError::BadName {
@@ -751,6 +750,16 @@ pub(crate) fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
     ]))
 }
 
+/// Parses the superblock.
+///
+/// The geometry is pinned to `blkszbits == 12` and `meta_blkaddr == 0`:
+/// naedoko's emitter and the mkfs.erofs corpus write 4096-byte blocks
+/// with the inode area at offset 0, and the walk's inode-position,
+/// image-size and chunk arithmetic hardcode that geometry while the
+/// xattr reader honors the on-disk fields. Accepting any other geometry
+/// would decode one walk with two inconsistent views of the image, so
+/// a foreign geometry fails with `InvalidStructure` instead of
+/// mis-decoding silently.
 pub(crate) fn parse_superblock(image: &[u8]) -> Result<SuperblockInfo, ErofsError> {
     if (image.len() as u64) < SUPERBLOCK_OFFSET + 128 {
         return Err(ErofsError::Truncated {
@@ -765,9 +774,12 @@ pub(crate) fn parse_superblock(image: &[u8]) -> Result<SuperblockInfo, ErofsErro
         return Err(ErofsError::BadMagic);
     }
     let blkszbits = sb[0x0c];
-    if !(9..=16).contains(&blkszbits) {
+    if blkszbits != BLOCK_SIZE_BITS {
         return Err(ErofsError::InvalidStructure {
-            detail: format!("implausible blkszbits {}", blkszbits),
+            detail: format!(
+                "blkszbits {blkszbits}, want {} (pinned 4096-byte blocks)",
+                BLOCK_SIZE_BITS
+            ),
         });
     }
     let root_nid = read_u16_le(sb, 0x0e).ok_or(ErofsError::Truncated {
@@ -777,6 +789,11 @@ pub(crate) fn parse_superblock(image: &[u8]) -> Result<SuperblockInfo, ErofsErro
     let inos = read_u64_le(sb, 0x10).unwrap_or(0);
     let blocks_lo = read_u32_le(sb, 0x24).unwrap_or(0);
     let meta_blkaddr = read_u32_le(sb, 0x28).unwrap_or(0);
+    if meta_blkaddr != 0 {
+        return Err(ErofsError::InvalidStructure {
+            detail: format!("meta_blkaddr {meta_blkaddr}, want 0 (pinned inode base)"),
+        });
+    }
     let xattr_blkaddr = read_u32_le(sb, 0x2c).unwrap_or(0);
 
     Ok(SuperblockInfo {
