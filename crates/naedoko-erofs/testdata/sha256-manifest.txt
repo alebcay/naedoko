@@ -1,3 +1,10 @@
+# naedoko-erofs testdata provenance
+# Upstream composefs assets from https://github.com/containers/composefs
+# Retrieved 2026-12-25 from main branch HEAD (cloned 2026-12-25 as recorded in prior report).
+# If commit is determinable, replace this line with the exact SHA; otherwise this date+repo is the authority.
+# Central manifest sha256-manifest.txt is the authority; stale per-file .sha256 sidecars have been removed.
+# mkfs-erofs fixtures generated via hack/erofs-gen.sh (fedora:41, erofs-utils 1.8, mkfs.erofs --all-root -T0).
+# Exclusions: sha256-manifest.txt itself and symlinks (e.g., mkfs-erofs/xattr-basic/tree/link-to-hello) documented in oracle.rs.
 c6214bd9d56dc566d32944452a1b205b9daf3f77d2fcc67bd0db01ba29483827  composefs/assets/bigfile-xattr.dump
 251520856699b3702026ac00b5dc86ce01641dc1ed84fff45c08a759cfa3bfc0  composefs/assets/bigfile.dump
 97eac51d1b6c54760c39d13456aca0b91addf814e4f2156505e908c1ae515f05  composefs/assets/config-with-hard-link.dump.gz

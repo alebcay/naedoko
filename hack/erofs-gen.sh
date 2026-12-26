@@ -35,6 +35,10 @@
 # mkfs.erofs flags: -b, -z, --chunksize, -x. Long names, chunk-based and
 # cross-block xattr scenarios are all expressed through the manifest and
 # the staged tree.
+#
+# xattr coverage gap: setfattr in the container only handles user.* on
+# overlayfs; trusted.* and security.* xattrs cannot be set there and are
+# covered by the emitter's unit tests instead.
 
 set -eu
 
@@ -221,7 +225,10 @@ case $block_size in
 	*) die "[erofs] block_size must be 1024, 2048 or 4096: $block_size" ;;
 esac
 case $chunksize in ''|*[!0-9]*) die "[erofs] chunksize must be an integer: $chunksize" ;; esac
-case $xattr_tolerance in -1|''|*[!0-9-]*) ;; *) ;; esac
+case $xattr_tolerance in
+	-1) ;;
+	''|*[!0-9]*) die "[erofs] xattr_tolerance must be -1 or a non-negative integer: $xattr_tolerance" ;;
+esac
 # attr package needed for setfattr; erofs-utils for mkfs/fsck
 
 gawk -f /tmp/fixups.awk "$manifest" >/tmp/fixups
