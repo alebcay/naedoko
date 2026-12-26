@@ -1905,8 +1905,21 @@ impl<'a> Walker<'a> {
                     // check file size vs extents
                     let mut total_bytes: u64 = 0;
                     for ex in &rec.extents {
-                        total_bytes = total_bytes
-                            .saturating_add(ex.block_count * u64::from(self.geom.blocksize));
+                        let extent_bytes = ex
+                            .block_count
+                            .checked_mul(u64::from(self.geom.blocksize))
+                            .ok_or_else(|| XfsError::InvalidGeometry {
+                                detail: format!(
+                                    "{full_path}: extent byte size overflows ({} * {})",
+                                    ex.block_count,
+                                    u64::from(self.geom.blocksize)
+                                ),
+                            })?;
+                        total_bytes = total_bytes.checked_add(extent_bytes).ok_or_else(|| {
+                            XfsError::InvalidGeometry {
+                                detail: format!("{full_path}: total file extent bytes overflow"),
+                            }
+                        })?;
                     }
                     if total_bytes < rec.size {
                         return Err(XfsError::InvalidGeometry {
@@ -2833,6 +2846,9 @@ mod tests {
     // Only supports shortform dirs (no directory blocks) so the data fork
     // stays inside the inode. This proves the reader parametrizes
     // blocksize/inodesize/agcount from the superblock.
+    // These fixtures exercise shortform dirs and AG header geometry only,
+    // NOT directory-btree foreign geometry — task 9's mkfs fixtures carry that.
+    // Inobt masks are minimal synthetic holes, not full mkfs replicas.
     fn foreign_geom_image(blocksize: u32, inodesize: u16, agcount: u32) -> InMemory {
         assert_eq!(blocksize, 4096, "foreign_geom_image only supports 4096 for full walk; 1024 is decoder-level");
         let size: u64 = 64 * 1024 * 1024;
@@ -3065,6 +3081,10 @@ mod tests {
             let startino: u32 = 16 * u32::from(inopb);
             inobt[56..60].copy_from_slice(&startino.to_be_bytes());
             inobt[60..64].copy_from_slice(&freecount.to_be_bytes());
+            // Minimal synthetic inobt mask for the hand-crafted AG2/AG4
+            // fixtures: exercises shortform dirs and AG header geometry,
+            // not directory-btree foreign geometry (mkfs fixtures in task 9
+            // cover the btree cases).
             let mask: u64 = if ag == 0 { !0u64 >> 4 } else { !0u64 };
             inobt[64..72].copy_from_slice(&mask.to_be_bytes());
             let crc = crate::format::crc32c(&inobt);
@@ -3280,28 +3300,41 @@ mod tests {
 
     #[test]
     fn decoder_uses_blocksize_param() {
-        // Build a block-format directory block at 1024 bytes and ensure
-        // decoder respects blocksize param (would fail with 4096 param)
+        // Proves the decoder flows the blocksize parameter: a 1024-byte DA3
+        // leaf block decodes with blocksize 1024 and fails with 4096 due to
+        // the blk.len() < blocksize check, showing the param is not hard-coded.
         let blocksize: usize = 1024;
-        let owner: u64 = 128;
-        let uuid = uuid();
-        // Manually build block bytes with blocksize 1024
-        // We will use the same logic as encode_dir_block_format but with param blocksize
-        // For test, we directly construct using the existing function that assumes 4096,
-        // but we can simulate by checking that our future decoder function decodes correctly
-        // when given blocksize 1024 buffer.
-        // To keep test simple, we test that verify.rs's helper respects blocksize:
-        // Create a 1024 buffer with XDB3 magic and count at 1024-8
         let mut blk = vec![0u8; blocksize];
-        blk[0..4].copy_from_slice(&crate::format::DIR3_BLOCK_MAGIC.to_be_bytes());
-        // CRC at 4 zero for now
-        blk[8..16].copy_from_slice(&(8u64).to_be_bytes()); // blkno 1*8
-        blk[24..40].copy_from_slice(uuid.as_bytes());
-        blk[40..48].copy_from_slice(&owner.to_be_bytes());
-        // Need to fill entries and leaf; we will not fully validate here, just check that
-        // decoder uses blocksize to find count field at correct offset.
-        // For this test we simply ensure the decoder function exists and handles blocksize param.
-        // The actual validation is that foreign images walked earlier succeed, proving param usage.
-        assert_eq!(blocksize, 1024);
+        // DA3 leaf header: forw/back, magic at 8, count at 56
+        blk[0..4].copy_from_slice(&0xffffffffu32.to_be_bytes());
+        blk[4..8].copy_from_slice(&0xffffffffu32.to_be_bytes());
+        blk[8..10].copy_from_slice(&crate::format::DIR3_LEAF1_MAGIC.to_be_bytes());
+        let uuid = uuid();
+        blk[32..48].copy_from_slice(uuid.as_bytes());
+        blk[48..56].copy_from_slice(&128u64.to_be_bytes());
+        blk[56..58].copy_from_slice(&1u16.to_be_bytes());
+        blk[58..60].copy_from_slice(&0u16.to_be_bytes());
+        // One leaf entry at 64: hash + addr
+        let hash = crate::dir::dir_hash("alpha");
+        let addr: u32 = 8; // (0*1024+64)>>3
+        blk[64..68].copy_from_slice(&hash.to_be_bytes());
+        blk[68..72].copy_from_slice(&addr.to_be_bytes());
+        // CRC at 12
+        blk[12..16].copy_from_slice(&[0, 0, 0, 0]);
+        let crc = crate::format::crc32c(&blk);
+        blk[12..16].copy_from_slice(&crc.to_le_bytes());
+        // Decoding with correct blocksize must succeed and return the entry.
+        let (ents, _) =
+            decode_dir_index_block(&blk, "leaf", blocksize).expect("decode with 1024 must succeed");
+        assert_eq!(ents.len(), 1);
+        assert_eq!(ents[0].hash, hash);
+        assert_eq!(ents[0].addr, addr);
+        // Same buffer with blocksize 4096 must fail (truncated: have 1024, need 4096).
+        let err = decode_dir_index_block(&blk, "leaf", 4096).expect_err("decode with 4096 must fail");
+        let msg = format!("{err}").to_ascii_lowercase();
+        assert!(
+            msg.contains("truncated") || msg.contains("need 4096") || msg.contains("4096"),
+            "wrong-blocksize error must mention truncated/4096, got: {err}"
+        );
     }
 }
