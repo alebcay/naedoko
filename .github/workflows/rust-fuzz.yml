@@ -46,6 +46,10 @@ jobs:
         working-directory: crates/naedoko-qcow2
         run: cargo fuzz run reader -- -max_total_time=300
 
+      - name: Fuzz erofs reader
+        working-directory: crates/naedoko-erofs
+        run: cargo fuzz run reader -- -max_total_time=300
+
       - name: Upload the crash artifacts
         # Always upload, so a crash that fails the job above still
         # leaves its reproducer attached to the run. The directory
@@ -57,4 +61,5 @@ jobs:
           path: |
             crates/naedoko-gvariant/fuzz/artifacts
             crates/naedoko-qcow2/fuzz/artifacts
+            crates/naedoko-erofs/fuzz/artifacts
           if-no-files-found: warn
