@@ -118,6 +118,10 @@ pub fn validate_name(name: &str) -> Result<(), ErofsError> {
 /// implemented; prefixes other than `"/"` are intentionally unimplemented in
 /// this phase and fail as missing-root; real deployment prefixes arrive in
 /// phase 5 with stage-tree lookup.
+///
+/// Divergence from the Go anchor: `EmitImage` (emit.go:45-47) rewrites an
+/// empty prefix to `"/"` before validating; this emitter keeps rejecting
+/// `""` with `BadName`, mirroring the reader's divergence note.
 fn validate_prefix(prefix: &str) -> Result<String, ErofsError> {
     if !prefix.starts_with('/') {
         return Err(ErofsError::BadName {
@@ -1079,6 +1083,17 @@ mod tests {
             root: empty_root(),
         };
         assert!(collect(&spec).is_err());
+    }
+
+    // Divergence from Go emit.go:45-47, which rewrites "" to "/": the
+    // emitter keeps rejecting the empty prefix.
+    #[test]
+    fn empty_prefix_is_rejected() {
+        let spec = ImageSpec {
+            prefix: String::new(),
+            root: empty_root(),
+        };
+        assert!(matches!(collect(&spec), Err(ErofsError::BadName { .. })));
     }
 
     #[test]
