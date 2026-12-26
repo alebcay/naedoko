@@ -154,6 +154,16 @@ fn check_uid_gid(uid: u32, gid: u32, path: &str) -> Result<(), ErofsError> {
     Ok(())
 }
 
+/// Masks a spec mode to the permission and special bits (`0o7777`).
+///
+/// Go anchor parity: the emitter's `permBits` (`emit.go:159`) masks
+/// before ORing the mode into `i_mode`, so file-type bits set in a spec
+/// mode cannot corrupt the rendered inode's type bits; the mask is
+/// applied at collect, not rejected.
+fn perm_bits(mode: u16) -> u16 {
+    mode & 0o7777
+}
+
 fn check_no_overlay_xattrs(
     xattrs: &BTreeMap<String, Vec<u8>>,
     path: &str,
@@ -266,7 +276,7 @@ pub fn collect(spec: &ImageSpec) -> Result<Vec<CollectedNode>, ErofsError> {
     let root_node = CollectedNode {
         path: "/".to_string(),
         kind: CollectedKind::Dir,
-        mode: spec.root.mode,
+        mode: perm_bits(spec.root.mode),
         uid: spec.root.uid,
         gid: spec.root.gid,
         xattrs: spec.root.xattrs.clone(),
@@ -424,7 +434,7 @@ fn collect_entries(
                     let node = CollectedNode {
                         path: path.clone(),
                         kind: CollectedKind::File,
-                        mode: f.mode,
+                        mode: perm_bits(f.mode),
                         uid: f.uid,
                         gid: f.gid,
                         xattrs: f.xattrs.clone(),
@@ -457,7 +467,7 @@ fn collect_entries(
                     let node = CollectedNode {
                         path: path.clone(),
                         kind: CollectedKind::Dir,
-                        mode: d.mode,
+                        mode: perm_bits(d.mode),
                         uid: d.uid,
                         gid: d.gid,
                         xattrs: d.xattrs.clone(),
@@ -496,7 +506,7 @@ fn collect_entries(
                     let node = CollectedNode {
                         path: path.clone(),
                         kind: CollectedKind::Symlink,
-                        mode: s.mode,
+                        mode: perm_bits(s.mode),
                         uid: s.uid,
                         gid: s.gid,
                         xattrs: s.xattrs.clone(),
@@ -894,6 +904,37 @@ mod tests {
             root,
         };
         assert!(collect(&spec).is_err());
+    }
+
+    #[test]
+    fn collect_masks_mode_type_bits() {
+        // Go permBits parity (emit.go:159): modes above 0o7777 are
+        // masked at collect. Before the mask these specs failed the
+        // emitter's self-check with SelfCheckFailed, misreporting a
+        // spec problem as a rendered-image defect.
+        for mode in [0o40755u16, 0o17644, 0o20777, 0o100644] {
+            let mut root = empty_root();
+            root.children.push(EntrySpec::File(FileSpec::new(
+                "f",
+                mode,
+                0,
+                0,
+                selinux_root(),
+                FileContent::Bytes(b"x".to_vec()),
+            )));
+            let spec = ImageSpec {
+                prefix: "/".to_string(),
+                root,
+            };
+            let nodes = collect(&spec).unwrap_or_else(|e| panic!("collect mode {mode:#07o}: {e}"));
+            let node = nodes.iter().find(|n| n.path == "/f").unwrap();
+            assert_eq!(node.mode, mode & 0o7777, "mode {mode:#07o} not masked");
+            // The masked mode renders and self-checks, and the parsed
+            // inode keeps the file's own type bits.
+            let img = crate::emit::emit(&spec).unwrap_or_else(|e| panic!("emit {mode:#07o}: {e}"));
+            let parsed = crate::verify::parse(&img).unwrap_or_else(|e| panic!("parse: {e}"));
+            assert_eq!(parsed["/f"].mode, 0x8000 | (mode & 0o7777));
+        }
     }
 
     #[test]
