@@ -482,6 +482,14 @@ const _: () = assert!(core::mem::size_of::<Agi>() == 512);
 const _: () = assert!(core::mem::size_of::<Agfl>() == 512);
 const _: () = assert!(core::mem::size_of::<BtreeHeader>() == 56);
 
+// CRC field offsets — single owner for ag.rs. Derived from `offset_of!`
+// so drift against the structs is impossible.
+pub(crate) const SUPERBLOCK_CRC_OFFSET: usize = core::mem::offset_of!(Superblock, crc);
+pub(crate) const AGF_CRC_OFFSET: usize = core::mem::offset_of!(Agf, crc);
+pub(crate) const AGI_CRC_OFFSET: usize = core::mem::offset_of!(Agi, crc);
+pub(crate) const AGFL_CRC_OFFSET: usize = core::mem::offset_of!(Agfl, crc);
+pub(crate) const BTREE_CRC_OFFSET: usize = core::mem::offset_of!(BtreeHeader, crc);
+
 // ---------------------------------------------------------------------------
 // Offset-pinning tests
 // ---------------------------------------------------------------------------
