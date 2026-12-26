@@ -273,7 +273,11 @@ impl<'a> FileSystem<'a> {
     /// [`Ext4Error::Truncated`], under `metadata_csum` a checksum that
     /// does not match the inode's record fails with
     /// [`Ext4Error::ChecksumMismatch`], and a device read failure fails
-    /// with [`Ext4Error::Io`].
+    /// with [`Ext4Error::Io`]. The whole file is materialized in
+    /// memory, and a size the host cannot allocate fails with
+    /// [`Ext4Error::MaterializeFailed`] instead of aborting the
+    /// process: a sparse file may be far larger than the device, so
+    /// the size alone is never a bound.
     pub fn read_file(&self, ino: Inode) -> Result<Vec<u8>, Ext4Error> {
         let inode = self.read_inode(ino)?;
         let map = ExtentMap::from_inode(self, ino, &inode)?;
@@ -287,12 +291,18 @@ impl<'a> FileSystem<'a> {
         // the allocation never passes the image's own size.
         let block_capacity = usize::try_from(block_size).map_err(|_| Ext4Error::BadGeometry)?;
         let mut block = Vec::new();
-        // The eager allocation is capped at the device's size: a
+        // The eager reservation is capped at the device's size: a
         // sparse file can be far larger than the image, and the Vec
-        // grows on demand past the cap.
-        let mut content = Vec::with_capacity(
-            usize::try_from(size.min(self.device.size())).map_err(|_| Ext4Error::BadInode)?,
-        );
+        // grows on demand past the cap. try_reserve keeps a huge
+        // claim from aborting the process: the reservation fails
+        // with MaterializeFailed instead.
+        let mut content = Vec::new();
+        content
+            .try_reserve(
+                usize::try_from(size.min(self.device.size()))
+                    .map_err(|_| Ext4Error::MaterializeFailed)?,
+            )
+            .map_err(|_| Ext4Error::MaterializeFailed)?;
         for logical in 0..size.div_ceil(block_size) {
             // The bytes this block contributes: the whole block, or
             // the size's remainder in the last one.
@@ -314,11 +324,26 @@ impl<'a> FileSystem<'a> {
                         block.resize(block_capacity, 0);
                     }
                     self.device.read_at(offset, &mut block)?;
+                    content
+                        .try_reserve(take)
+                        .map_err(|_| Ext4Error::MaterializeFailed)?;
                     content.extend_from_slice(&block[..take]);
                 }
                 // A hole in a sparse file and a block inside an
-                // unwritten extent both read as zeros.
-                _ => content.resize(content.len() + take, 0),
+                // unwritten extent both read as zeros. The length is
+                // reserved first: try_reserve fails with
+                // MaterializeFailed instead of letting the resize
+                // abort the process.
+                _ => {
+                    let new_len = content
+                        .len()
+                        .checked_add(take)
+                        .ok_or(Ext4Error::MaterializeFailed)?;
+                    content
+                        .try_reserve(take)
+                        .map_err(|_| Ext4Error::MaterializeFailed)?;
+                    content.resize(new_len, 0);
+                }
             }
         }
         Ok(content)
