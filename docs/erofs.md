@@ -112,6 +112,14 @@ nested deeper fails with `DepthCapExceeded`. The Go collector
 recurses and survives on growable Go stacks; Rust cannot, and the
 cap keeps a hostile spec from aborting the process.
 
+The superblock geometry is pinned: `blkszbits` must be 12 and
+`meta_blkaddr` must be 0, or `parse` and `walk` fail with
+`InvalidStructure`. This crate's emitter and every mkfs.erofs
+fixture in the corpus write 12/0, but the Go walk accepted 9..=16
+and any `meta_blkaddr` while hardcoding 4096-byte geometry in its
+inode, image-size and chunk math, so a foreign geometry
+mis-decoded silently; the rejection is deliberate.
+
 ## Coverage gap
 
 LZMA (algorithm id 1) and ZSTD (algorithm id 3) are not supported:
