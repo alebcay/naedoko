@@ -6,6 +6,8 @@
 //! the later writer and verification reader share.
 
 pub mod format;
+pub mod plan;
+pub mod spec;
 
 pub use format::{
     Agf, Agfl, Agi, BLOCK_SIZE, BLOCK_SIZE_BITS, BtreeHeader, DIR_ADDR_SHIFT, INODE_SIZE,
@@ -281,11 +283,7 @@ impl Fsb {
         }
         let shift = agblklog as u64;
         let agno = (self.0 >> shift) as u32;
-        let mask = if shift == 0 {
-            0
-        } else {
-            (1u64 << shift) - 1
-        };
+        let mask = if shift == 0 { 0 } else { (1u64 << shift) - 1 };
         let agbno = (self.0 & mask) as u32;
         // Verify round-trip would be exact (agbno must fit in shift bits).
         // Already masked, so always valid when agblklog < 64.
