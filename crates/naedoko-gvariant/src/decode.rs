@@ -79,6 +79,17 @@ pub fn decode<'a>(ty: &Type, bytes: &'a [u8]) -> Result<Value<'a>, DecodeError> 
     decode_at(ty, bytes, 0)
 }
 
+/// Rejects element counts that would allocate wildly on hostile framing.
+///
+/// The bound fires before `Vec::with_capacity` so hostile sizes never
+/// allocate; see `MAX_ELEMENTS`.
+fn ensure_not_too_large(count: usize) -> Result<(), DecodeError> {
+    if count > MAX_ELEMENTS {
+        return Err(DecodeError::TooLarge);
+    }
+    Ok(())
+}
+
 /// Decodes the value at nesting level `depth`; the outermost value is
 /// depth 0.
 fn decode_at<'a>(ty: &Type, bytes: &'a [u8], depth: usize) -> Result<Value<'a>, DecodeError> {
@@ -137,9 +148,7 @@ fn decode_tuple_members<'a>(
     depth: usize,
 ) -> Result<Vec<Value<'a>>, DecodeError> {
     let members = ty.members();
-    if members.len() > MAX_ELEMENTS {
-        return Err(DecodeError::TooLarge);
-    }
+    ensure_not_too_large(members.len())?;
     if let Some((layout, total)) = crate::ty::fixed_member_layout(members, ty.alignment()) {
         check_exact_size(bytes, total)?;
         let mut items = Vec::with_capacity(members.len());
@@ -177,9 +186,7 @@ fn decode_table_tuple<'a>(
     depth: usize,
 ) -> Result<Vec<Value<'a>>, DecodeError> {
     let members = ty.members();
-    if members.len() > MAX_ELEMENTS {
-        return Err(DecodeError::TooLarge);
-    }
+    ensure_not_too_large(members.len())?;
     let size = bytes.len();
     let os = offset_size(size);
     let infos = member_infos(members);
@@ -276,23 +283,20 @@ fn decode_array<'a>(ty: &Type, bytes: &'a [u8], depth: usize) -> Result<Value<'a
             return Err(DecodeError::BadFraming);
         }
         let n = (len / elem_size) as usize;
-        if n > MAX_ELEMENTS {
-            return Err(DecodeError::TooLarge);
-        }
+        ensure_not_too_large(n)?;
         let mut items = Vec::with_capacity(n);
         let mut offset: u64 = 0;
         for _ in 0..n {
             let start = offset as usize;
-            let end = offset
+            let next = offset
                 .checked_add(elem_size)
-                .ok_or(DecodeError::BadFraming)? as usize;
+                .ok_or(DecodeError::BadFraming)?;
+            let end = next as usize;
             let Some(element_bytes) = bytes.get(start..end) else {
                 return Err(DecodeError::BadFraming);
             };
             items.push(decode_at(elem, element_bytes, depth + 1)?);
-            offset = offset
-                .checked_add(elem_size)
-                .ok_or(DecodeError::BadFraming)?;
+            offset = next;
         }
         return Ok(Value::Array {
             element: elem.clone(),
@@ -326,9 +330,7 @@ fn decode_array<'a>(ty: &Type, bytes: &'a [u8], depth: usize) -> Result<Value<'a
         return Err(DecodeError::BadFraming);
     }
     let n_offsets = table_size / os;
-    if n_offsets > MAX_ELEMENTS {
-        return Err(DecodeError::TooLarge);
-    }
+    ensure_not_too_large(n_offsets)?;
     let align = elem.alignment();
     let mut items = Vec::with_capacity(n_offsets);
     let mut start: u64 = 0;
