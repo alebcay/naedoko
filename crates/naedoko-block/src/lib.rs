@@ -129,7 +129,7 @@ impl BlockDevice for SparseFile {
         if buf.is_empty() {
             return Ok(());
         }
-        let end = read_end(self.size, offset, buf.len())?;
+        read_end(self.size, offset, buf.len())?;
         // The file offset lives in the kernel, and std implements
         // Read and Seek for &File, so reading needs no exclusive borrow.
         let mut file = &self.file;

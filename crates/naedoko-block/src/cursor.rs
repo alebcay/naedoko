@@ -36,16 +36,13 @@ impl<D: BlockDevice + ?Sized> Read for BlockCursor<'_, D> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let size = self.dev.size();
-        if self.pos >= size {
+        let Some(available) = remaining(self.pos, self.dev.size()) else {
             return Ok(0);
-        }
-        let available = size - self.pos;
-        // `buf.len() as u64` is always lossless because `usize` fits in `u64`; the minimum clamps the read to what remains.
-        let to_read = std::cmp::min(buf.len() as u64, available) as usize;
-        self.dev.read_at(self.pos, &mut buf[..to_read])?;
-        self.pos += to_read as u64;
-        Ok(to_read)
+        };
+        let n = clamped_len(buf.len(), available);
+        self.dev.read_at(self.pos, &mut buf[..n])?;
+        self.pos += n as u64;
+        Ok(n)
     }
 }
 
@@ -54,18 +51,13 @@ impl<D: BlockDevice + ?Sized> Write for BlockCursor<'_, D> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let size = self.dev.size();
-        if self.pos >= size {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "write past the end of the device",
-            ));
-        }
-        let available = size - self.pos;
-        let to_write = std::cmp::min(buf.len() as u64, available) as usize;
-        self.dev.write_at(self.pos, &buf[..to_write])?;
-        self.pos += to_write as u64;
-        Ok(to_write)
+        let Some(available) = remaining(self.pos, self.dev.size()) else {
+            return Err(write_zero_error());
+        };
+        let n = clamped_len(buf.len(), available);
+        self.dev.write_at(self.pos, &buf[..n])?;
+        self.pos += n as u64;
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -82,20 +74,35 @@ impl<D: BlockDevice + ?Sized> Seek for BlockCursor<'_, D> {
             SeekFrom::Current(n) => self.pos as i128 + n as i128,
         };
         if new_pos < 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "seek to negative position",
-            ));
+            return Err(invalid_input("seek to negative position"));
         }
         if new_pos > u64::MAX as i128 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "seek position overflow",
-            ));
+            return Err(invalid_input("seek position overflow"));
         }
         self.pos = new_pos as u64;
         Ok(self.pos)
     }
+}
+
+fn remaining(pos: u64, size: u64) -> Option<u64> {
+    if pos >= size { None } else { Some(size - pos) }
+}
+
+fn clamped_len(buf_len: usize, available: u64) -> usize {
+    // `buf_len as u64` is lossless because `usize` fits in `u64`; the min
+    // clamps the operation to what remains in the device.
+    std::cmp::min(buf_len as u64, available) as usize
+}
+
+fn write_zero_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WriteZero,
+        "write past the end of the device",
+    )
+}
+
+fn invalid_input(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
 #[cfg(test)]
