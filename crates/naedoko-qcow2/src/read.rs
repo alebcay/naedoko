@@ -137,42 +137,52 @@ impl<B: BlockDevice> Qcow2Reader<B> {
         }
 
         // Read L1 table.
-        let mut l1_raw = Vec::new();
-        l1_raw.try_reserve(l1_bytes as usize).map_err(|e| {
+        let l1_size_usize = usize::try_from(l1_size).map_err(|e| {
             Qcow2Error::Io(io::Error::new(
                 io::ErrorKind::OutOfMemory,
                 format!("l1 table allocation failed: {e}"),
             ))
         })?;
-        l1_raw.resize(l1_bytes as usize, 0);
-        // Empty L1 (should not happen for valid lay, but guard).
-        if !l1_raw.is_empty() {
-            src.read_at(l1_offset, &mut l1_raw)
-                .map_err(Qcow2Error::Io)?;
-        }
-        let mut l1_table = Vec::with_capacity(l1_size as usize);
-        #[allow(clippy::chunks_exact_to_as_chunks)]
-        for chunk in l1_raw.chunks_exact(8) {
-            let entry = u64::from_be_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]);
-            let masked = entry & OFFSET_MASK;
-            if masked != 0 {
-                if let Some(end) = masked.checked_add(cluster_size) {
-                    if end > file_size {
+        let l1_bytes_usize = usize::try_from(l1_bytes).map_err(|e| {
+            Qcow2Error::Io(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!("l1 table allocation failed: {e}"),
+            ))
+        })?;
+        let mut l1_table = Vec::new();
+        l1_table.try_reserve(l1_size_usize).map_err(|e| {
+            Qcow2Error::Io(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!("l1 table allocation failed: {e}"),
+            ))
+        })?;
+        l1_table.resize(l1_size_usize, 0);
+        if !l1_table.is_empty() {
+            let byte_slice = unsafe {
+                std::slice::from_raw_parts_mut(l1_table.as_mut_ptr() as *mut u8, l1_bytes_usize)
+            };
+            src.read_at(l1_offset, byte_slice).map_err(Qcow2Error::Io)?;
+            for entry in &mut l1_table {
+                *entry = u64::from_be(*entry);
+            }
+            for &entry in &l1_table {
+                let masked = entry & OFFSET_MASK;
+                if masked != 0 {
+                    if let Some(end) = masked.checked_add(cluster_size) {
+                        if end > file_size {
+                            return Err(Qcow2Error::L2TableOutOfRange {
+                                offset: masked,
+                                file_size,
+                            });
+                        }
+                    } else {
                         return Err(Qcow2Error::L2TableOutOfRange {
                             offset: masked,
                             file_size,
                         });
                     }
-                } else {
-                    return Err(Qcow2Error::L2TableOutOfRange {
-                        offset: masked,
-                        file_size,
-                    });
                 }
             }
-            l1_table.push(entry);
         }
 
         let l2_entries_per_cluster = cluster_size / 8;
