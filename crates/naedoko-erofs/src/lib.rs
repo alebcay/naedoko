@@ -75,6 +75,23 @@ pub enum ErofsError {
         name: String,
     },
 
+    /// An owner UID or GID is out of range for compact inodes.
+    ///
+    /// EROFS compact inodes store UID and GID as 16-bit fields (32-byte
+    /// compact inode, `erofs_inode_compact` in `erofs_fs.h`; the pinned format
+    /// fact that this emitter targets). Values above 65535 cannot be
+    /// represented, so this distinct variant is used instead of `BadName` to
+    /// keep the error honest.
+    #[error("bad owner for {path:?}: uid {uid} gid {gid} exceeds 65535 (compact inode 16-bit)")]
+    BadOwner {
+        /// The path whose owner is out of range.
+        path: String,
+        /// The UID that exceeded the limit.
+        uid: u32,
+        /// The GID that exceeded the limit.
+        gid: u32,
+    },
+
     /// An object hash path is malformed.
     #[error("bad object hash {hash:?}")]
     BadObjectHash {

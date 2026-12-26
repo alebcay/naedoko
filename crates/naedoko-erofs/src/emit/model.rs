@@ -14,9 +14,17 @@ use std::collections::BTreeMap;
 /// `"/ostree/deploy/.../0"`. It is validated like `validatePrefix` in
 /// `internal/composefs/composefs.go:120`. `root` is the directory at that
 /// prefix; its children are the deployment files.
+///
+/// In this phase only `"/"` is implemented; prefixes other than `"/"` are
+/// intentionally unimplemented in this phase and fail as missing-root. Real
+/// deployment prefixes arrive in phase 5 with stage-tree lookup.
 #[derive(Clone, Debug)]
 pub struct ImageSpec {
     /// Deployment prefix (absolute path).
+    ///
+    /// Prefixes other than `"/"` are intentionally unimplemented in this phase
+    /// and fail as missing-root; real deployment prefixes arrive in phase 5
+    /// with stage-tree lookup.
     pub prefix: String,
     /// Root directory of the deployment (always at `"/"` in the emitted image).
     pub root: DirSpec,
@@ -29,6 +37,9 @@ pub struct ImageSpec {
 #[derive(Clone, Debug)]
 pub struct DirSpec {
     /// Single path component (no `"/"`, not empty, `<= 255` bytes).
+    ///
+    /// For `ImageSpec::root` this field is ignored and the root is always
+    /// emitted as `"/"`.
     pub name: String,
     /// Permission and special bits (`0o7777` mask).
     pub mode: u16,
