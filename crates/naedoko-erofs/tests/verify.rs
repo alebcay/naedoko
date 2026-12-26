@@ -255,50 +255,33 @@ fn foreign_geometry_is_rejected() {
     // two inconsistent views, so both reader and verifier reject it.
     let spec = fixture_spec();
     let img = naedoko_erofs::emit::emit(&spec).expect("emit fixture");
-
-    let mut bad_blkszbits = img.clone();
-    bad_blkszbits[1024 + 0x0c] = 13;
-    for (label, image) in [("blkszbits", &bad_blkszbits)] {
-        let err = verify::parse(image).expect_err("foreign blkszbits must be rejected");
-        let msg = format!("{err}").to_lowercase();
-        assert!(
-            matches!(err, naedoko_erofs::ErofsError::InvalidStructure { .. })
-                && msg.contains(label),
-            "parse must reject {label} with InvalidStructure naming it, got {err:?}"
-        );
-        let mut resolve = |_p: &str| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "no backing",
-            ))
-        };
-        let err = naedoko_erofs::reader::walk(image, "/", &mut resolve)
-            .expect_err("walk must reject foreign blkszbits");
-        assert!(
-            matches!(err, naedoko_erofs::ErofsError::InvalidStructure { .. }),
-            "walk must reject foreign blkszbits with InvalidStructure, got {err:?}"
-        );
-    }
-
-    let mut bad_meta = img.clone();
-    bad_meta[1024 + 0x28..1024 + 0x2c].copy_from_slice(&1u32.to_le_bytes());
-    let err = verify::parse(&bad_meta).expect_err("foreign meta_blkaddr must be rejected");
-    let msg = format!("{err}").to_lowercase();
-    assert!(
-        matches!(err, naedoko_erofs::ErofsError::InvalidStructure { .. })
-            && msg.contains("meta_blkaddr"),
-        "parse must reject meta_blkaddr with InvalidStructure naming it, got {err:?}"
-    );
     let mut resolve = |_p: &str| {
         Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "no backing",
         ))
     };
-    let err = naedoko_erofs::reader::walk(&bad_meta, "/", &mut resolve)
-        .expect_err("walk must reject foreign meta_blkaddr");
-    assert!(
-        matches!(err, naedoko_erofs::ErofsError::InvalidStructure { .. }),
-        "walk must reject foreign meta_blkaddr with InvalidStructure, got {err:?}"
-    );
+    let mut assert_rejected = |label: &str, image: &[u8]| {
+        let err = verify::parse(image).expect_err("foreign geometry must be rejected");
+        let msg = format!("{err}").to_lowercase();
+        assert!(
+            matches!(err, naedoko_erofs::ErofsError::InvalidStructure { .. })
+                && msg.contains(label),
+            "parse must reject {label} with InvalidStructure naming it, got {err:?}"
+        );
+        let err = naedoko_erofs::reader::walk(image, "/", &mut resolve)
+            .expect_err("walk must reject foreign geometry");
+        assert!(
+            matches!(err, naedoko_erofs::ErofsError::InvalidStructure { .. }),
+            "walk must reject foreign {label} with InvalidStructure, got {err:?}"
+        );
+    };
+
+    let mut bad_blkszbits = img.clone();
+    bad_blkszbits[1024 + 0x0c] = 13;
+    assert_rejected("blkszbits", &bad_blkszbits);
+
+    let mut bad_meta = img;
+    bad_meta[1024 + 0x28..1024 + 0x2c].copy_from_slice(&1u32.to_le_bytes());
+    assert_rejected("meta_blkaddr", &bad_meta);
 }

@@ -205,7 +205,11 @@ pub fn build_same_nid_chunk_revisit(m: usize, k: usize) -> Vec<u8> {
     u16le(&mut img, root_off + 2, 0);
     u16le(&mut img, root_off + 4, 0x41ED);
     u16le(&mut img, root_off + 6, (m + 2) as u16);
-    u32le(&mut img, root_off + 8, (dir_blocks as u32) * block_size as u32);
+    u32le(
+        &mut img,
+        root_off + 8,
+        (dir_blocks as u32) * block_size as u32,
+    );
     u32le(&mut img, root_off + 0x10, dir_block0 as u32);
     u32le(&mut img, root_off + 0x14, first_nid as u32);
 
