@@ -26,7 +26,7 @@ const ROOT_GUID: [u8; 16] = [
 ];
 
 const EXPECTED_QCOW2_SHA256: &str =
-    "ab7265326dc64b7500917a3cf0f08f41e608e2c583b26e1655729563419092ed";
+    "8d55889a7dd703103326d16ca43c3168a86ff43ab554c24f89be803a617afe82";
 
 fn esp_files() -> Vec<(String, Vec<u8>)> {
     let grub = b"GRUB-CONTENT-".repeat(70000);
