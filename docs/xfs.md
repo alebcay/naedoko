@@ -103,3 +103,43 @@ adapted from composefs walker) and depth cap. Every allocation
 derives from image-bounded quantities, never declared sizes alone.
 Geometry fields validated before trust (bounds, magics, AG window).
 Checked arithmetic everywhere, no unsafe, ordered collections only.
+
+## mkfs corpus
+
+The committed mkfs.xfs fixtures are the 4 feasible cells of the
+matrix under mkfs.xfs 6.9.0 (fedora:41):
+
+- agcount 2, 4
+- blocksize 1024, 4096
+- inodesize 512, CRC on
+
+So 2 × 2 × 1 = 4 images, ag{2,4} × bs{1024,4096} × is512.
+Each image is 400 MiB (mkfs 6.x enforces ≥ 300 MiB) and is stored as
+`<name>.img.gz` produced with `gzip -9n` for deterministic output;
+the sha256-manifest hashes the .gz bytes.
+
+Infeasible cells omitted:
+
+- agcount 1: mkfs.xfs 6.x requires at least 2 AGs.
+- inodesize 256 with CRC: mkfs.xfs 6.x requires 512 when CRC is on.
+
+The staged tree for each fixture exercises empty, small, medium,
+large, huge directories, deep nesting, long names, symlinks, and
+multi-chunk inode counts (≈ 600 inodes).
+
+## xattr staging gap
+
+mkfs.xfs proto files cannot stage xattrs. The mkfs corpus therefore
+carries no xattrs. The reader's xattr decode is covered by writer
+round-trips which emit shortform xattrs and are verified by walk and
+unit tests. Loop-mount generation of xattr-bearing fixtures is future
+work.
+
+## Open requirement: foreign node-format directories
+
+The reader's node-format (leafn) directory decode still assumes the
+writer's consecutive-leaf layout (leaves at `DIR_LEAF_DBLK+1` onward).
+The committed corpus contains no foreign node-format directories, so
+this path has no corpus coverage and would fail foreign images that
+use that format with a named `BadDir`. Covering leafn with corpus
+fixtures or targeted unit tests is an open requirement.

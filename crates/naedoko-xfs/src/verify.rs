@@ -3567,10 +3567,18 @@ mod tests {
                 continue;
             }
             let name = p.file_name().unwrap().to_str().unwrap().to_string();
+            let img_gz = p.join(format!("{name}.img.gz"));
             let img = p.join(format!("{name}.img"));
+            let img_path = if img_gz.is_file() {
+                img_gz
+            } else if img.is_file() {
+                img
+            } else {
+                continue;
+            };
             let tree = p.join("tree");
-            if img.is_file() && tree.is_dir() {
-                out.push((name, img, tree));
+            if tree.is_dir() {
+                out.push((name, img_path, tree));
             }
         }
         out.sort();
@@ -3647,7 +3655,18 @@ mod tests {
     }
 
     fn walk_mkfs_fixture(img: &std::path::Path, tree: &std::path::Path) -> Result<(), String> {
-        let data = std::fs::read(img).unwrap();
+        let raw = std::fs::read(img).unwrap();
+        let data = if img.extension().is_some_and(|e| e == "gz") {
+            use flate2::read::GzDecoder;
+            use std::io::Read;
+            let mut dec = GzDecoder::new(raw.as_slice());
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out)
+                .map_err(|e| format!("decompress {}: {e}", img.display()))?;
+            out
+        } else {
+            raw
+        };
         let dev = InMemory::with_data(data);
         let nodes = walk_image(&dev).map_err(|e| format!("walk_image: {e:?}"))?;
         let expected = staged_expectations(tree);

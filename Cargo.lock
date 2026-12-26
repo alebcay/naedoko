@@ -325,6 +325,7 @@ name = "naedoko-xfs"
 version = "0.1.0"
 dependencies = [
  "crc",
+ "flate2",
  "naedoko-block",
  "sha2",
  "tempfile",

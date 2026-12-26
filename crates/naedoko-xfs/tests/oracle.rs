@@ -185,14 +185,43 @@ fn mkfs_fixtures() -> Vec<PathBuf> {
         let p = entry.path();
         if p.is_dir() {
             let name = p.file_name().unwrap().to_str().unwrap();
+            let img_gz = p.join(format!("{name}.img.gz"));
             let img = p.join(format!("{name}.img"));
-            if img.is_file() {
+            if img_gz.is_file() {
+                out.push(img_gz);
+            } else if img.is_file() {
                 out.push(img);
             }
         }
     }
     out.sort();
     out
+}
+
+fn read_fixture_data(path: &Path) -> Vec<u8> {
+    let raw = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    if path.extension().is_some_and(|e| e == "gz") {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+        let mut dec = GzDecoder::new(raw.as_slice());
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out)
+            .unwrap_or_else(|e| panic!("decompress {}: {e}", path.display()));
+        out
+    } else {
+        raw
+    }
+}
+
+fn decompress_to_temp(path: &Path) -> (PathBuf, tempfile::TempDir) {
+    let data = read_fixture_data(path);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out_path = dir.path().join("image.img");
+    std::fs::write(&out_path, &data).expect("write temp image");
+    // Return both path and dir to keep dir alive; caller must hold dir
+    // For simplicity we leak dir via keeping it in a temp holder.
+    // Instead we return path and dir; caller binds dir.
+    (out_path, dir)
 }
 
 fn fixture_spec() -> XfsSpec {
@@ -261,19 +290,18 @@ fn oracle_xfs_repair_writer_output() {
         }
     };
     let _ = std::fs::remove_file(&path);
-    // xfs_repair on writer output with 1 AG and zero log may exit 1 with "Would format log"
-    // but still be considered clean if no error lines.
-    // So we check output, not just exit code.
     assert_no_error_lines(&out, "writer output");
-    // Also allow either success or would-format-log case
     if !out.status.success() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         let combined = format!("{stdout}{stderr}").to_lowercase();
-        // If it would format log, that's expected for writer's zero log, allow exit 1
+        // Pinned writer has a zeroed internal log; xfs_repair -n reports
+        // "would format log" and exits non-zero on such images. That phrase
+        // is the only whitelisted non-success for writer output.
         assert!(
-            combined.contains("would format log") || !combined.contains("would have been modified"),
-            "xfs_repair on writer output failed with unexpected error: stdout: {stdout} stderr: {stderr}"
+            combined.contains("would format log"),
+            "xfs_repair on writer output failed {} stdout: {stdout} stderr: {stderr}",
+            out.status
         );
     }
 }
@@ -283,7 +311,17 @@ fn oracle_xfs_repair_mkfs_fixtures() {
     let fixtures = mkfs_fixtures();
     assert!(!fixtures.is_empty(), "no mkfs fixtures found in testdata/");
     for path in fixtures {
-        let out = match run_xfs_repair(&path) {
+        // Decompress to temp file for xfs_repair which needs a raw image path.
+        let (tmp_path, _tmp_dir) = if path.extension().is_some_and(|e| e == "gz") {
+            decompress_to_temp(&path)
+        } else {
+            // Keep dir alive with dummy temp dir
+            let dir = tempfile::tempdir().expect("tempdir");
+            let p = dir.path().join("image.img");
+            std::fs::copy(&path, &p).expect("copy");
+            (p, dir)
+        };
+        let out = match run_xfs_repair(&tmp_path) {
             Some(o) => o,
             None => return,
         };
@@ -367,7 +405,6 @@ struct ExpectedEntry {
     kind: ExpectedKind,
     content: Vec<u8>,
     target: Option<String>,
-    xattrs: BTreeMap<String, Vec<u8>>,
 }
 
 fn build_expected_from_tree_dir(tree_dir: &Path) -> BTreeMap<String, ExpectedEntry> {
@@ -378,7 +415,6 @@ fn build_expected_from_tree_dir(tree_dir: &Path) -> BTreeMap<String, ExpectedEnt
             kind: ExpectedKind::Directory,
             content: Vec::new(),
             target: None,
-            xattrs: BTreeMap::new(),
         },
     );
     fn recurse(base: &Path, cur: &Path, out: &mut BTreeMap<String, ExpectedEntry>) {
@@ -392,7 +428,6 @@ fn build_expected_from_tree_dir(tree_dir: &Path) -> BTreeMap<String, ExpectedEnt
             let abs = format!("/{}", rel_str);
             // Skip .gitkeep
             if p.file_name().unwrap() == ".gitkeep" {
-                // Ensure parent dir exists but don't add file entry
                 if p.is_dir() {
                     out.insert(
                         abs.clone(),
@@ -400,7 +435,6 @@ fn build_expected_from_tree_dir(tree_dir: &Path) -> BTreeMap<String, ExpectedEnt
                             kind: ExpectedKind::Directory,
                             content: Vec::new(),
                             target: None,
-                            xattrs: BTreeMap::new(),
                         },
                     );
                     recurse(base, &p, out);
@@ -421,7 +455,6 @@ fn build_expected_from_tree_dir(tree_dir: &Path) -> BTreeMap<String, ExpectedEnt
                         kind: ExpectedKind::Symlink,
                         content: Vec::new(),
                         target: Some(target),
-                        xattrs: BTreeMap::new(),
                     },
                 );
             } else if md.is_dir() {
@@ -431,7 +464,6 @@ fn build_expected_from_tree_dir(tree_dir: &Path) -> BTreeMap<String, ExpectedEnt
                         kind: ExpectedKind::Directory,
                         content: Vec::new(),
                         target: None,
-                        xattrs: BTreeMap::new(),
                     },
                 );
                 recurse(base, &p, out);
@@ -443,7 +475,6 @@ fn build_expected_from_tree_dir(tree_dir: &Path) -> BTreeMap<String, ExpectedEnt
                         kind: ExpectedKind::RegularFile,
                         content,
                         target: None,
-                        xattrs: BTreeMap::new(),
                     },
                 );
             }
@@ -468,25 +499,15 @@ fn oracle_walk_extracts_fixtures() {
             .to_string();
         let tree_dir = path.parent().unwrap().join("tree");
         assert!(tree_dir.is_dir(), "tree dir missing for {}", path.display());
-        let data = std::fs::read(&path).unwrap();
+        let data = read_fixture_data(&path);
         let dev = InMemory::with_data(data);
-        // Try walk; for some geometries (e.g., 1024) the walk should still succeed.
-        // If it fails, report as finding.
-        let nodes = match naedoko_xfs::verify::walk_image(&dev) {
-            Ok(m) => m,
-            Err(e) => {
-                // This is a FINDING per task: report which cell and which error
-                println!(
-                    "FINDING: walk_image failed for fixture {} (scenario {}) with error: {e:?} — foreign geometry gap, see report",
-                    path.display(),
-                    scenario_name
-                );
-                // For now, skip this fixture but record finding; test will not panic
-                // To still verify walk, we will assert that 1024 block size fixtures currently fail due to secondary SB check
-                // This is expected until reader is fixed; we will not fail test for these cells
-                continue;
-            }
-        };
+        let nodes = naedoko_xfs::verify::walk_image(&dev).unwrap_or_else(|e| {
+            panic!(
+                "walk_image failed for fixture {} (scenario {}): {e:?}",
+                path.display(),
+                scenario_name
+            )
+        });
         // Build expected from tree
         let expected = build_expected_from_tree_dir(&tree_dir);
         // Check that walk found at least the expected paths (allow extra like lost+found)
@@ -546,8 +567,6 @@ fn oracle_walk_extracts_fixtures() {
                     );
                 }
             }
-            // Xattrs: for now, mkfs fixtures have no xattrs due to proto limitation, so we don't assert xattrs for fixtures.
-            // For writer output, xattrs are checked elsewhere.
         }
         // Also ensure no unexpected extra paths beyond expected + lost+found
         for k in nodes.keys() {
@@ -574,86 +593,56 @@ fn oracle_walk_extracts_fixtures() {
 
 #[test]
 fn oracle_hostile_mutations_fail() {
-    let fixtures = mkfs_fixtures();
-    assert!(!fixtures.is_empty(), "no mkfs fixtures for hostile test");
-    // Use first fixture for mutations
-    let path = &fixtures[0];
-    let data = std::fs::read(path).unwrap();
-    assert!(data.len() >= 512, "fixture too small for mutation");
+    // Mutate verified-clean writer output, not a pre-failing fixture.
+    let spec = fixture_spec();
+    let mut dev = InMemory::new(spec.size).expect("InMemory");
+    naedoko_xfs::write::write_image(&mut dev, &spec).expect("write_image");
+    let size = dev.size();
+    let mut data = vec![0u8; size as usize];
+    dev.read_at(0, &mut data).unwrap();
+    let clean = InMemory::with_data(data.clone());
+    assert!(
+        naedoko_xfs::verify::verify_image(&clean).is_ok(),
+        "writer output must verify before mutation"
+    );
+    assert!(data.len() >= 512, "image too small for mutation");
 
-    // Mutation 1: CRC flip at superblock CRC offset 0xe0
+    // Mutation 1: CRC flip at superblock CRC offset 0xe0 -> InvalidGeometry (crc mismatch)
     let mut mutated_crc = data.clone();
     mutated_crc[0xe0] ^= 0xFF;
     let dev_crc = InMemory::with_data(mutated_crc);
-    let res_crc = naedoko_xfs::verify::verify_image(&dev_crc);
+    let e_crc = naedoko_xfs::verify::verify_image(&dev_crc).expect_err("CRC flip must fail verify");
     assert!(
-        res_crc.is_err(),
-        "hostile CRC flip should fail verify for {}",
-        path.display()
+        matches!(e_crc, naedoko_xfs::XfsError::InvalidGeometry { .. }),
+        "CRC flip must be InvalidGeometry, got {e_crc:?}"
     );
-    let e_crc = res_crc.unwrap_err();
-    let msg_crc = format!("{e_crc}");
+    let msg_crc = format!("{e_crc}").to_lowercase();
     assert!(
-        !msg_crc.is_empty(),
-        "CRC flip error message empty for {}",
-        path.display()
+        msg_crc.contains("crc"),
+        "CRC flip error must mention crc: {e_crc}"
     );
-    // Ensure it's a named error variant, not panic
     assert!(
-        matches!(
-            e_crc,
-            naedoko_xfs::XfsError::BadMagic { .. }
-                | naedoko_xfs::XfsError::InvalidGeometry { .. }
-                | naedoko_xfs::XfsError::BadInode { .. }
-                | naedoko_xfs::XfsError::BadDir { .. }
-                | naedoko_xfs::XfsError::UnsupportedFeature { .. }
-                | naedoko_xfs::XfsError::Truncated { .. }
-        ),
-        "CRC flip should be named error, got {e_crc:?}"
-    );
-    // Also walk should fail
-    let res_walk_crc = naedoko_xfs::verify::walk_image(&dev_crc);
-    assert!(
-        res_walk_crc.is_err(),
-        "hostile CRC flip walk should fail for {}",
-        path.display()
+        naedoko_xfs::verify::walk_image(&dev_crc).is_err(),
+        "CRC flip walk must fail"
     );
 
-    // Mutation 2: magic flip at offset 0 (superblock magic XFSB)
+    // Mutation 2: magic flip at offset 0 (superblock magic XFSB) -> BadMagic
     let mut mutated_magic = data.clone();
     mutated_magic[0] ^= 0xFF;
     mutated_magic[1] ^= 0xAA;
     let dev_magic = InMemory::with_data(mutated_magic);
-    let res_magic = naedoko_xfs::verify::verify_image(&dev_magic);
+    let e_magic =
+        naedoko_xfs::verify::verify_image(&dev_magic).expect_err("magic flip must fail verify");
     assert!(
-        res_magic.is_err(),
-        "hostile magic flip should fail verify for {}",
-        path.display()
+        matches!(e_magic, naedoko_xfs::XfsError::BadMagic { .. }),
+        "magic flip must be BadMagic, got {e_magic:?}"
     );
-    let e_magic = res_magic.unwrap_err();
-    let msg_magic = format!("{e_magic}");
-    assert!(!msg_magic.is_empty(), "magic flip error empty");
     assert!(
-        matches!(
-            e_magic,
-            naedoko_xfs::XfsError::BadMagic { .. }
-                | naedoko_xfs::XfsError::InvalidGeometry { .. }
-                | naedoko_xfs::XfsError::UnsupportedFeature { .. }
-        ),
-        "magic flip should be BadMagic or related, got {e_magic:?}"
-    );
-    let res_walk_magic = naedoko_xfs::verify::walk_image(&dev_magic);
-    assert!(
-        res_walk_magic.is_err(),
-        "hostile magic flip walk should fail for {}",
-        path.display()
+        naedoko_xfs::verify::walk_image(&dev_magic).is_err(),
+        "magic flip walk must fail"
     );
 
-    // Ensure no panic for either
-    println!(
-        "oracle: hostile mutations correctly fail with named errors for {}",
-        path.display()
-    );
+    println!("oracle: hostile mutations on writer output correctly fail with named errors");
 }
 
 #[test]
