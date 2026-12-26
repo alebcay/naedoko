@@ -372,6 +372,19 @@ pub(crate) struct RawSuperblock {
 /// (<https://docs.kernel.org/filesystems/ext4/super.html>).
 const _: () = assert!(core::mem::size_of::<RawSuperblock>() == 1024);
 
+impl RawSuperblock {
+    /// Returns `s_blocks_count`: the low half, plus the high half
+    /// shifted up 32 bits when the 64bit feature is set.
+    fn blocks_count(&self, wide: bool) -> u64 {
+        let lo = u64::from(self.s_blocks_count_lo.get());
+        if wide {
+            lo | (u64::from(self.s_blocks_count_hi.get()) << 32)
+        } else {
+            lo
+        }
+    }
+}
+
 /// An ext4 superblock, parsed and validated.
 ///
 /// [`Superblock::parse`] checks the magic, the feature sets and the
@@ -456,11 +469,7 @@ impl Superblock {
         {
             return Err(Ext4Error::BadGeometry);
         }
-        let blocks_count = if features.incompat.contains(FeaturesIncompat::_64BIT) {
-            u64::from(raw.s_blocks_count_lo.get()) | (u64::from(raw.s_blocks_count_hi.get()) << 32)
-        } else {
-            u64::from(raw.s_blocks_count_lo.get())
-        };
+        let blocks_count = raw.blocks_count(features.incompat.contains(FeaturesIncompat::_64BIT));
         if blocks_count == 0 {
             return Err(Ext4Error::BadGeometry);
         }
@@ -536,12 +545,8 @@ impl Superblock {
     /// `s_blocks_count_hi` shifted up 32 bits when the 64bit feature
     /// is set.
     pub fn blocks_count(&self) -> u64 {
-        let lo = u64::from(self.raw.s_blocks_count_lo.get());
-        if self.features().incompat.contains(FeaturesIncompat::_64BIT) {
-            lo | (u64::from(self.raw.s_blocks_count_hi.get()) << 32)
-        } else {
-            lo
-        }
+        self.raw
+            .blocks_count(self.features().incompat.contains(FeaturesIncompat::_64BIT))
     }
 
     /// Returns the total inode count: `s_inodes_count`.

@@ -213,8 +213,7 @@ impl<'a> FileSystem<'a> {
     /// [`Ext4Error::BadGeometry`], and a device read failure fails
     /// with [`Ext4Error::Io`].
     pub fn read_inode(&self, ino: Inode) -> Result<InodeData, Ext4Error> {
-        let record = self.inode_record(ino)?;
-        InodeData::parse(&self.superblock, ino, &record)
+        self.inode_and_record(ino).map(|(inode, _)| inode)
     }
 
     /// Reads the raw `s_inode_size` record of the inode `ino`.
@@ -249,6 +248,15 @@ impl<'a> FileSystem<'a> {
         let mut record = vec![0u8; usize::from(sb.inode_size())];
         self.device.read_at(offset, &mut record)?;
         Ok(record)
+    }
+
+    /// Reads the inode `ino` with its raw record: the parsed data and
+    /// the `s_inode_size` bytes it came from, for the callers that
+    /// read both the fields and the bytes behind them.
+    fn inode_and_record(&self, ino: Inode) -> Result<(InodeData, Vec<u8>), Ext4Error> {
+        let record = self.inode_record(ino)?;
+        let inode = InodeData::parse(&self.superblock, ino, &record)?;
+        Ok((inode, record))
     }
 
     /// Reads the data of the inode numbered `ino`.
@@ -320,9 +328,7 @@ impl<'a> FileSystem<'a> {
                     if end > self.device.size() {
                         return Err(Ext4Error::Truncated);
                     }
-                    if block.len() != block_capacity {
-                        block.resize(block_capacity, 0);
-                    }
+                    block.resize(block_capacity, 0);
                     self.device.read_at(offset, &mut block)?;
                     content
                         .try_reserve(take)
@@ -527,8 +533,7 @@ impl<'a> FileSystem<'a> {
     /// external block fails with [`Ext4Error::Truncated`], and the
     /// errors of [`FileSystem::read_inode`] pass through.
     pub fn xattrs(&self, ino: Inode) -> Result<XattrList, Ext4Error> {
-        let record = self.inode_record(ino)?;
-        let inode = InodeData::parse(&self.superblock, ino, &record)?;
+        let (inode, record) = self.inode_and_record(ino)?;
         let mut out = Vec::new();
         xattr::list_ibody(&inode, &record, &mut out)?;
         xattr::list_block(&self.superblock, self.device, inode.file_acl, &mut out)?;

@@ -119,6 +119,42 @@ struct IndexEntry {
     physical: Block,
 }
 
+/// Decodes one leaf entry into an extent: the unwritten encoding of
+/// `ee_len` resolved, the bounds the kernel's `ext4_valid_extent`
+/// refuses ("We allow neither: zero length, overflow/wrap-around",
+/// kernel fs/ext4/extents.c), and the physical block widened from
+/// `ee_start_lo` and `ee_start_hi` as the kernel's `ext4_ext_pblock`
+/// does.
+fn decode_extent(raw: &RawExtent) -> Result<Extent, Ext4Error> {
+    let logical = raw.ee_block.get();
+    // An ee_len above INIT_MAX_LEN names an unwritten extent of
+    // ee_len - INIT_MAX_LEN blocks; ee_len itself is the initialized
+    // length otherwise.
+    let (len, unwritten) = if raw.ee_len.get() > INIT_MAX_LEN {
+        (raw.ee_len.get() - INIT_MAX_LEN, true)
+    } else {
+        (raw.ee_len.get(), false)
+    };
+    if len == 0 || u64::from(logical) + u64::from(len) > u64::from(u32::MAX) {
+        return Err(Ext4Error::BadExtent);
+    }
+    let physical = u64::from(raw.ee_start_lo.get()) | (u64::from(raw.ee_start_hi.get()) << 32);
+    Ok(Extent {
+        logical,
+        len: u32::from(len),
+        physical: Block(physical),
+        unwritten,
+    })
+}
+
+/// Decodes one index entry.
+fn decode_index(raw: &RawExtentIndex) -> IndexEntry {
+    IndexEntry {
+        logical: raw.ei_block.get(),
+        physical: Block(u64::from(raw.ei_leaf_lo.get()) | (u64::from(raw.ei_leaf_hi.get()) << 32)),
+    }
+}
+
 /// The identity a node-block checksum folds in: the superblock's
 /// checksum seed and the inode's number and generation, as the
 /// kernel's `ext4_inode_csum_seed` precomputes them at inode read
@@ -229,36 +265,14 @@ impl<'a> ExtentMap<'a> {
             // extent must start at or after it, which rules out
             // extents that are out of order and extents that overlap.
             let mut end = 0u64;
-            for entry in &chunks[..usize::from(entries)] {
-                let raw = RawExtent::read_from_bytes(entry).map_err(|_| Ext4Error::BadExtent)?;
-                let ee_block = raw.ee_block.get();
-                // An ee_len above INIT_MAX_LEN names an unwritten
-                // extent of ee_len - INIT_MAX_LEN blocks; ee_len
-                // itself is the initialized length otherwise.
-                let (len, unwritten) = if raw.ee_len.get() > INIT_MAX_LEN {
-                    (raw.ee_len.get() - INIT_MAX_LEN, true)
-                } else {
-                    (raw.ee_len.get(), false)
-                };
-                // "We allow neither: zero length, overflow/wrap-around"
-                // (kernel fs/ext4/extents.c, ext4_valid_extent).
-                if len == 0 || u64::from(ee_block) + u64::from(len) > u64::from(u32::MAX) {
+            for chunk in &chunks[..usize::from(entries)] {
+                let raw = RawExtent::read_from_bytes(chunk).map_err(|_| Ext4Error::BadExtent)?;
+                let extent = decode_extent(&raw)?;
+                if u64::from(extent.logical) < end {
                     return Err(Ext4Error::BadExtent);
                 }
-                if u64::from(ee_block) < end {
-                    return Err(Ext4Error::BadExtent);
-                }
-                end = u64::from(ee_block) + u64::from(len);
-                // The physical block widens from ee_start_lo and
-                // ee_start_hi as the kernel's ext4_ext_pblock does.
-                let physical =
-                    u64::from(raw.ee_start_lo.get()) | (u64::from(raw.ee_start_hi.get()) << 32);
-                extents.push(Extent {
-                    logical: ee_block,
-                    len: u32::from(len),
-                    physical: Block(physical),
-                    unwritten,
-                });
+                end = u64::from(extent.logical) + u64::from(extent.len);
+                extents.push(extent);
             }
         } else {
             // An interior node must name at least one child: the
@@ -273,22 +287,15 @@ impl<'a> ExtentMap<'a> {
             // ext4_valid_extent_entries: "Check for overlapping index
             // extents").
             let mut end = 0u64;
-            for entry in &chunks[..usize::from(entries)] {
+            for chunk in &chunks[..usize::from(entries)] {
                 let raw =
-                    RawExtentIndex::read_from_bytes(entry).map_err(|_| Ext4Error::BadExtent)?;
-                let ei_block = raw.ei_block.get();
-                if u64::from(ei_block) < end {
+                    RawExtentIndex::read_from_bytes(chunk).map_err(|_| Ext4Error::BadExtent)?;
+                let index = decode_index(&raw);
+                if u64::from(index.logical) < end {
                     return Err(Ext4Error::BadExtent);
                 }
-                end = u64::from(ei_block) + 1;
-                // The child block widens from ei_leaf_lo and ei_leaf_hi
-                // as the kernel's ext4_idx_pblock does.
-                let physical =
-                    u64::from(raw.ei_leaf_lo.get()) | (u64::from(raw.ei_leaf_hi.get()) << 32);
-                indexes.push(IndexEntry {
-                    logical: ei_block,
-                    physical: Block(physical),
-                });
+                end = u64::from(index.logical) + 1;
+                indexes.push(index);
             }
         }
 
@@ -391,46 +398,38 @@ impl<'a> ExtentMap<'a> {
             let (chunks, _) = entry_bytes.as_chunks::<ENTRY_SIZE>();
 
             if child_depth == 0 {
-                // A leaf: the task-6 rules, plus the parent index's
-                // logical block on the first entry (kernel
-                // fs/ext4/extents.c, ext4_valid_extent_entries: "The
-                // logical block in the first entry should equal to the
-                // number in the index block").
+                // A leaf: the same rules the root's leaf entries
+                // follow, plus the parent index's logical block on the
+                // first entry (kernel fs/ext4/extents.c,
+                // ext4_valid_extent_entries: "The logical block in the
+                // first entry should equal to the number in the index
+                // block").
                 let mut found = None;
                 let mut end = 0u64;
                 for (i, chunk) in chunks[..usize::from(entries)].iter().enumerate() {
                     let raw =
                         RawExtent::read_from_bytes(chunk).map_err(|_| Ext4Error::BadExtent)?;
-                    let ee_block = raw.ee_block.get();
-                    if i == 0 && ee_block != chosen.logical {
+                    let extent = decode_extent(&raw)?;
+                    if i == 0 && extent.logical != chosen.logical {
                         return Err(Ext4Error::BadExtent);
                     }
-                    let (len, unwritten) = if raw.ee_len.get() > INIT_MAX_LEN {
-                        (raw.ee_len.get() - INIT_MAX_LEN, true)
-                    } else {
-                        (raw.ee_len.get(), false)
-                    };
-                    if len == 0 || u64::from(ee_block) + u64::from(len) > u64::from(u32::MAX) {
+                    if u64::from(extent.logical) < end {
                         return Err(Ext4Error::BadExtent);
                     }
-                    if u64::from(ee_block) < end {
-                        return Err(Ext4Error::BadExtent);
-                    }
-                    end = u64::from(ee_block) + u64::from(len);
-                    let physical =
-                        u64::from(raw.ee_start_lo.get()) | (u64::from(raw.ee_start_hi.get()) << 32);
+                    end = u64::from(extent.logical) + u64::from(extent.len);
                     // The logical block lies in this extent when it
                     // starts at or after the extent's first block and
                     // before its end; a block below the first entry is
                     // a hole.
-                    if let Some(within) = logical.checked_sub(u64::from(ee_block))
-                        && within < u64::from(len)
+                    if let Some(within) = logical.checked_sub(u64::from(extent.logical))
+                        && within < u64::from(extent.len)
                     {
                         found = Some((
-                            Block(physical)
+                            extent
+                                .physical
                                 .checked_add(within)
                                 .ok_or(Ext4Error::BadGeometry)?,
-                            unwritten,
+                            extent.unwritten,
                         ));
                     }
                 }
@@ -446,24 +445,18 @@ impl<'a> ExtentMap<'a> {
             for (i, chunk) in chunks[..usize::from(entries)].iter().enumerate() {
                 let raw =
                     RawExtentIndex::read_from_bytes(chunk).map_err(|_| Ext4Error::BadExtent)?;
-                let ei_block = raw.ei_block.get();
-                if i == 0 && ei_block != chosen.logical {
+                let entry = decode_index(&raw);
+                if i == 0 && entry.logical != chosen.logical {
                     return Err(Ext4Error::BadExtent);
                 }
-                if u64::from(ei_block) < end {
+                if u64::from(entry.logical) < end {
                     return Err(Ext4Error::BadExtent);
                 }
-                end = u64::from(ei_block) + 1;
-                let physical =
-                    u64::from(raw.ei_leaf_lo.get()) | (u64::from(raw.ei_leaf_hi.get()) << 32);
-                let entry = IndexEntry {
-                    logical: ei_block,
-                    physical: Block(physical),
-                };
+                end = u64::from(entry.logical) + 1;
                 if i == 0 {
                     first = Some(entry);
                 }
-                if u64::from(ei_block) <= logical {
+                if u64::from(entry.logical) <= logical {
                     next = Some(entry);
                 }
             }
