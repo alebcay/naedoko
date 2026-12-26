@@ -166,6 +166,15 @@ pub fn write_gpt<D: BlockDevice + ?Sized>(
     gpt.write_into(&mut cursor)?;
     gptman::GPT::write_protective_mbr_into(&mut cursor, SECTOR_SIZE)?;
 
+    // pin gptman defaults: these catch a gptman default change
+    debug_assert_eq!(gpt.header.first_usable_lba, 34);
+    debug_assert_eq!(
+        gpt.header.last_usable_lba,
+        total_sectors - BACKUP_SECTORS - 1
+    );
+    debug_assert_eq!(gpt.header.backup_lba, total_sectors - 1);
+    debug_assert_eq!(gpt.header.number_of_partition_entries, 128);
+
     Ok(())
 }
 
