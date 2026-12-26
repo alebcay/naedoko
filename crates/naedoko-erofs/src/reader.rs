@@ -5,17 +5,23 @@
 //! (`composefs.go:120-194`), reusing the verifier's budget, depth and dirent
 //! helpers. The decode layer reads compact and extended inodes, chunk-based
 //! and inline data, and compressed payloads. Inode layouts, chunk formats
-//! and compression algorithm enum facts come from `fs/erofs/erofs_fs.h`
-//! (superblock at 1024, `erofs_inode_compact` at 161, `erofs_inode_extended`
-//! at 177, `erofs_inode_chunk_info`/`erofs_inode_chunk_index` at 195-203,
-//! `z_erofs_compression` at 332-338, `z_erofs_map_header` at 360-383,
-//! `z_erofs_lcluster_index` at 405-416, constants 13, 54, 265, 294, etc.).
-//! LZ4 via `lz4_flex::block`, deflate via `flate2`; LZO and others fail
-//! with `UnsupportedCompression` (recorded coverage gap).
+//! and compression index formats come from `fs/erofs/erofs_fs.h`
+//! (torvalds master; the header moved from `include/uapi/linux/` back to
+//! `fs/erofs/`): superblock at 1024 (line 13), `erofs_inode_compact` at 161,
+//! `erofs_inode_extended` at 177, `erofs_inode_chunk_info`/`chunk_index` at
+//! 195-203, dirent 12 bytes at 281, `z_erofs_map_header` at 360,
+//! `z_erofs_lcluster_index` at 405, advise bits at 347-359, and the index
+//! start macros at 420-422. The lcluster mapping follows the kernel's
+//! `fs/erofs/zmap.c`. LZ4 via `lz4_flex::block`, deflate via `flate2`;
+//! any other algorithm fails with `UnsupportedCompression`, and layout
+//! features the reader does not decode fail with
+//! `UnsupportedCompressedLayout` (no silent mis-decode).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::format::{BLOCK_SIZE, COMPACT_INODE_SIZE, COMPOSEFS_MAGIC};
+use crate::format::{
+    BLOCK_SIZE, COMPACT_INODE_SIZE, COMPOSEFS_MAGIC, EXTENDED_INODE_SIZE, SUPERBLOCK_OFFSET,
+};
 use crate::verify::{
     MAX_WALK_DEPTH, SuperblockInfo, WalkBudget, is_hex_n, join_abs_path, parse_dirent_block,
     parse_superblock, read_inode_xattrs, read_u16_le, read_u32_le, read_u64_le, split_last,
@@ -80,12 +86,50 @@ const LAYOUT_FLAT_INLINE: u8 = 2;
 const LAYOUT_COMPRESSED_COMPACT: u8 = 3;
 const LAYOUT_CHUNK_BASED: u8 = 4;
 
+// i_format bits, erofs_fs.h:120-124.
+const EROFS_I_VERSION_MASK: u16 = 0x01;
+const EROFS_I_DATALAYOUT_BIT: u16 = 1;
+const EROFS_I_DATALAYOUT_MASK: u16 = 0x07;
+
 const ALGO_LZ4: u8 = 0;
 const ALGO_DEFLATE: u8 = 2;
+// Z_EROFS_COMPRESSION_MAX, erofs_fs.h:308.
+const ALGO_MAX: u8 = 4;
 
+const Z_LI_LCLUSTER_TYPE_MASK: u16 = 0x3; // erofs_fs.h:395
+
+// Z_EROFS_ADVISE_* bits, erofs_fs.h:347-354.
 const Z_ADVISE_INLINE_PCLUSTER: u16 = 0x0008;
+const Z_ADVISE_COMPACTED_2B: u16 = 0x0001;
+const Z_ADVISE_EXTENTS: u16 = 0x0001;
+const Z_ADVISE_BIG_PCLUSTER_1: u16 = 0x0002;
+const Z_ADVISE_BIG_PCLUSTER_2: u16 = 0x0004;
+const Z_ADVISE_INTERLACED_PCLUSTER: u16 = 0x0010;
+const Z_ADVISE_FRAGMENT_PCLUSTER: u16 = 0x0020;
+// Z_EROFS_FRAGMENT_INODE_BIT, erofs_fs.h:359: the whole file lives in the
+// packed inode when bit 7 of h_clusterbits is set.
+const Z_FRAGMENT_INODE_BIT: u8 = 7;
+
+// Lcluster types, erofs_fs.h:388-391: PLAIN 0, HEAD1 1, NONHEAD 2,
+// HEAD2 3. HEAD1 and HEAD2 select algos[0]/algos[1].
+const LTYPE_PLAIN: u8 = 0;
+const LTYPE_NONHEAD: u8 = 2;
+const LTYPE_HEAD2: u8 = 3;
+// Z_EROFS_LI_HOLE / Z_EROFS_LI_D0_CBLKCNT, erofs_fs.h:400-403.
+const Z_LI_HOLE: u16 = 1 << 14;
+const Z_LI_D0_CBLKCNT: u16 = 1 << 11;
+// Z_EROFS_PCLUSTER_MAX_DSIZE, erofs_fs.h:300: a decoded pcluster never
+// exceeds 12 MiB, so a larger extent is corrupt.
+const Z_PCLUSTER_MAX_DSIZE: u64 = 12 * 1024 * 1024;
+// EROFS_FEATURE_INCOMPAT_LZ4_0PADDING, erofs_fs.h:26.
+const INCOMPAT_LZ4_0PADDING: u32 = 0x0000_0001;
 
 /// Validates a prefix path (from `composefs.go:120-133`).
+///
+/// Divergence from the Go anchor: `BuildTree` (composefs.go:67-69) rewrites
+/// an empty prefix to `"/"` before validating; this reader keeps rejecting
+/// `""` with `BadName`. The ported walk tests pin `"/"`, so the behavior
+/// stays.
 fn validate_prefix(prefix: &str) -> Result<(), ErofsError> {
     if !prefix.starts_with('/') {
         return Err(ErofsError::BadName {
@@ -165,6 +209,13 @@ struct InodeMeta {
 }
 
 fn read_inode_meta(image: &[u8], sb: &SuperblockInfo, nid: u64) -> Result<InodeMeta, ErofsError> {
+    // Inode addressing follows the kernel: `erofs_iloc` is
+    // `meta_blkaddr << blkszbits + nid << islotbits` with
+    // `islotbits = ilog2(sizeof(struct erofs_inode_compact))` = 5
+    // (fs/erofs/internal.h:300-308, fs/erofs/super.c:330), so every nid
+    // advances 32 bytes. An extended inode occupies TWO consecutive slots
+    // (`erofs_inode_extended`, erofs_fs.h:177, 64 bytes), so consecutive
+    // extended inodes have nids two slots apart.
     let block_size = 1u64 << sb.blkszbits;
     let iloc = (sb.meta_blkaddr as u64)
         .checked_mul(block_size)
@@ -180,9 +231,16 @@ fn read_inode_meta(image: &[u8], sb: &SuperblockInfo, nid: u64) -> Result<InodeM
     }
     let off = iloc as usize;
     let i_format = read_u16_le(image, off).unwrap_or(0);
-    let version = (i_format & 0x1) as u8;
-    let layout = ((i_format >> 1) & 0x7) as u8;
-    let isize: u64 = if version == 1 { 64 } else { 32 };
+    let version = (i_format & EROFS_I_VERSION_MASK) as u8;
+    let layout = ((i_format >> EROFS_I_DATALAYOUT_BIT) & EROFS_I_DATALAYOUT_MASK) as u8;
+    // The on-disk size follows the version bit: 32 for compact
+    // (`erofs_inode_compact`, erofs_fs.h:161), 64 for extended
+    // (`erofs_inode_extended`, erofs_fs.h:177).
+    let isize: u64 = if version == 1 {
+        EXTENDED_INODE_SIZE as u64
+    } else {
+        COMPACT_INODE_SIZE as u64
+    };
     // Ensure extended inode fits
     if iloc + isize > image.len() as u64 {
         return Err(ErofsError::Truncated {
@@ -289,6 +347,11 @@ fn read_symlink_target(image: &[u8], meta: &InodeMeta) -> Result<String, ErofsEr
 }
 
 /// Reads flat file/dir data for uncompressed inodes.
+///
+/// For flat layouts the data lives inside the image, so `meta.size` is
+/// bounded by `image.len()` before any allocation: a hostile inode
+/// declaring `u32::MAX` or `u64::MAX` bytes fails with `Truncated`
+/// without allocating.
 fn read_flat_data(
     image: &[u8],
     sb: &SuperblockInfo,
@@ -303,11 +366,7 @@ fn read_flat_data(
                 .ok_or_else(|| ErofsError::BadName {
                     name: "flat inline data_off overflow".to_string(),
                 })?;
-            let end = data_off
-                .checked_add(meta.size)
-                .ok_or_else(|| ErofsError::BadName {
-                    name: "flat inline end overflow".to_string(),
-                })?;
+            let end = data_off.saturating_add(meta.size);
             if end > image.len() as u64 {
                 return Err(ErofsError::Truncated {
                     needed: end,
@@ -319,6 +378,17 @@ fn read_flat_data(
         LAYOUT_FLAT_PLAIN => {
             let block_size = 1u64 << sb.blkszbits;
             let base = meta.i_u as u64;
+            // The bytes live in the image starting at the first data
+            // block, so the declared size is bounded by the image before
+            // the block loop touches anything.
+            let start = base.saturating_mul(block_size);
+            let needed = start.saturating_add(meta.size);
+            if needed > image.len() as u64 {
+                return Err(ErofsError::Truncated {
+                    needed,
+                    have: image.len() as u64,
+                });
+            }
             // For directories, i_size is total dirent bytes.
             let mut out = Vec::new();
             let nblocks = if meta.size == 0 {
@@ -359,17 +429,12 @@ fn read_flat_data(
             }
             Ok(out)
         }
-        LAYOUT_CHUNK_BASED => {
-            // Chunk-based files in naedoko emitter are holes (0xffffffff chunks)
-            // without data. Return empty for now; caller will use redirect if present.
-            // If no redirect and size>0, treat as zeros (sparse).
-            if meta.size == 0 {
-                Ok(Vec::new())
-            } else {
-                // For foreign chunk-based without redirect, return zeros.
-                Ok(vec![0u8; meta.size as usize])
-            }
-        }
+        LAYOUT_CHUNK_BASED => Err(ErofsError::BadName {
+            name: format!(
+                "flat data: chunk-based layout {} for nid {} carries no flat data",
+                meta.layout, meta.i_ino
+            ),
+        }),
         _ => Err(ErofsError::BadName {
             name: format!(
                 "flat data: unexpected layout {} for nid {}",
@@ -379,224 +444,699 @@ fn read_flat_data(
     }
 }
 
-/// Decompresses a compressed inode's payload.
+/// How a compressed payload is padded inside its extent.
 ///
-/// Facts from `fs/erofs/erofs_fs.h`:
-/// - `z_erofs_map_header` at line 360 (8 bytes): fragmentoff/extents_lo (4),
-///   advise (2), algorithmtype (1), clusterbits (1).
-/// - Compression enum at 332-338: 0 LZ4, 1 LZMA, 2 DEFLATE, 3 ZSTD.
-/// - `z_erofs_lcluster_index` at 405-416 (8 bytes) for FULL.
-/// - Macros `Z_EROFS_MAP_HEADER_END` (line 420) and `Z_EROFS_FULL_INDEX_START` (422).
+/// With `EROFS_FEATURE_INCOMPAT_LZ4_0PADDING` (erofs_fs.h:26) mkfs.erofs
+/// right-aligns each LZ4 pcluster in its block, so zero bytes precede the
+/// stream; the kernel strips them (`z_erofs_fixup_insize`,
+/// fs/erofs/decompressor.c). Without the feature the stream is
+/// left-aligned and the block tail is zero-padded. Inline (ztailpacking)
+/// payloads are exact.
+#[derive(Clone, Copy)]
+enum Padding {
+    /// Exact payload, no padding.
+    None,
+    /// Zero padding before the stream (LZ4_0PADDING images).
+    LeadingZeros,
+    /// Zero padding after the stream (legacy non-0padding images).
+    TrailingZeros,
+}
+
+fn strip_leading_zeros(s: &[u8]) -> &[u8] {
+    let off = s.iter().position(|&b| b != 0).unwrap_or(s.len());
+    &s[off..]
+}
+
+fn trim_trailing_zeros(mut s: &[u8]) -> &[u8] {
+    while s.last() == Some(&0) {
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
+/// Decodes one compressed payload payload-driven: the decoder grows from
+/// the payload's actual expansion, never from the declared file size, and
+/// the caller compares the decoded length against the expected extent
+/// length (`DecompressFailed` on mismatch).
+fn decode_stream(
+    algo: u8,
+    payload: &[u8],
+    expected: usize,
+    padding: Padding,
+    ino: u32,
+) -> Result<Vec<u8>, ErofsError> {
+    let nid = Nid::new(ino);
+    match algo {
+        ALGO_LZ4 => {
+            let s = match padding {
+                Padding::None => payload,
+                Padding::LeadingZeros => strip_leading_zeros(payload),
+                // A valid LZ4 stream cannot begin with a zero byte (a
+                // zero token demands a match before any output exists),
+                // so stripping leading zeros is always safe. Trailing
+                // zero literals of an unpadded stream are
+                // indistinguishable from padding; over-trimming then
+                // fails the length check loudly instead of mis-decoding.
+                Padding::TrailingZeros => trim_trailing_zeros(payload),
+            };
+            lz4_flex::block::decompress(s, expected)
+                .map_err(|_| ErofsError::DecompressFailed { nid })
+        }
+        ALGO_DEFLATE => {
+            use std::io::Read as _;
+            let mut out = Vec::new();
+            flate2::read::DeflateDecoder::new(payload)
+                .read_to_end(&mut out)
+                .map_err(|_| ErofsError::DecompressFailed { nid })?;
+            Ok(out)
+        }
+        algo => Err(ErofsError::UnsupportedCompression { algo }),
+    }
+}
+
+/// One lcluster index entry (`z_erofs_lcluster_index`, erofs_fs.h:405, for
+/// COMPRESSED_FULL, and the compacted bit packing for
+/// COMPRESSED_COMPACT).
+struct ZLclu {
+    ltype: u8,
+    /// `di_clusterofs` for heads, `cluster_size` sentinel for nonheads.
+    clusterofs: u64,
+    /// Distance to the head lcluster (nonheads only).
+    delta0: u64,
+    /// Physical block of the pcluster (heads only).
+    pblk: u64,
+    /// `Z_EROFS_LI_HOLE` marks a zero extent (erofs_fs.h:400).
+    hole: bool,
+    /// End of the index pack holding this entry; an inline tail payload
+    /// starts there (kernel `nextpackoff`).
+    nextpackoff: u64,
+}
+
+/// One mapped extent of a compressed file (kernel `z_erofs_map_blocks_fo`).
+struct ZExtent {
+    /// Logical start (`m_la`).
+    m_la: u64,
+    /// Logical length (`m_llen`).
+    llen: u64,
+    /// Lcluster type of the head: PLAIN, HEAD1 or HEAD2.
+    headtype: u8,
+    /// Lcn of the head lcluster.
+    head_lcn: u64,
+    /// Physical block of the pcluster.
+    pblk: u64,
+    /// Zero extent.
+    hole: bool,
+}
+
+/// Shared decode state for one compressed inode.
+struct ZCtx<'a> {
+    image: &'a [u8],
+    layout: u8,
+    nid: Nid,
+    /// `Z_EROFS_MAP_HEADER_END` (erofs_fs.h:420): first compacted index byte.
+    ebase: u64,
+    /// `Z_EROFS_FULL_INDEX_START` (erofs_fs.h:422).
+    full_start: u64,
+    cluster_size: u64,
+    lclusterbits: u32,
+    totalidx: u64,
+    /// Compacted-index region sizes (kernel
+    /// `z_erofs_load_compact_lcluster`).
+    compacted_4b_initial: u64,
+    compacted_2b: u64,
+}
+
+/// Reads the little-endian u32 at `off` (bounds-checked).
+fn le32(image: &[u8], off: u64) -> Option<u32> {
+    if off.checked_add(4)? > image.len() as u64 {
+        return None;
+    }
+    read_u32_le(image, off as usize)
+}
+
+impl ZCtx<'_> {
+    fn bad(&self, what: &str) -> ErofsError {
+        ErofsError::BadName {
+            name: what.to_string(),
+        }
+    }
+
+    /// Decodes one compacted index entry at `bitoff` within `pack`
+    /// (kernel `decode_compactedbits`).
+    fn decode_compacted(&self, pack: &[u8], bitoff: u32, lobits: u32) -> (u16, u8) {
+        let byte_off = (bitoff / 8) as usize;
+        let v = u32::from_le_bytes([
+            pack[byte_off],
+            pack[byte_off + 1],
+            pack[byte_off + 2],
+            pack[byte_off + 3],
+        ]) >> (bitoff % 8);
+        let lo = (v & ((1u32 << lobits) - 1)) as u16;
+        let ty = ((v >> lobits) & 3) as u8;
+        (lo, ty)
+    }
+
+    /// Loads the lcluster index entry for `lcn`.
+    fn load_lcluster(&self, lcn: u64) -> Result<ZLclu, ErofsError> {
+        match self.layout {
+            LAYOUT_COMPRESSED_FULL => self.load_full(lcn),
+            _ => self.load_compact(lcn),
+        }
+    }
+
+    /// COMPRESSED_FULL: one 8-byte `z_erofs_lcluster_index` per lcluster
+    /// at `Z_EROFS_FULL_INDEX_START` (kernel
+    /// `z_erofs_load_full_lcluster`).
+    fn load_full(&self, lcn: u64) -> Result<ZLclu, ErofsError> {
+        if lcn >= self.totalidx {
+            return Err(self.bad(&format!("lcluster {lcn} beyond index count")));
+        }
+        let pos = self
+            .full_start
+            .checked_add(
+                lcn.checked_mul(8)
+                    .ok_or_else(|| self.bad("full index pos overflow"))?,
+            )
+            .ok_or_else(|| self.bad("full index pos overflow"))?;
+        if pos
+            .checked_add(8)
+            .ok_or_else(|| self.bad("full index end overflow"))?
+            > self.image.len() as u64
+        {
+            return Err(ErofsError::Truncated {
+                needed: pos + 8,
+                have: self.image.len() as u64,
+            });
+        }
+        let off = pos as usize;
+        let di_advise = read_u16_le(self.image, off).unwrap_or(0);
+        let di_clusterofs = read_u16_le(self.image, off + 2).unwrap_or(0);
+        let ltype = (di_advise & Z_LI_LCLUSTER_TYPE_MASK) as u8;
+        if ltype == LTYPE_NONHEAD {
+            let d0 = read_u16_le(self.image, off + 4).unwrap_or(0);
+            if d0 & Z_LI_D0_CBLKCNT != 0 {
+                // CBLKCNT needs big pclusters, which are rejected.
+                return Err(self.bad("CBLKCNT on a nonhead lcluster without big pclusters"));
+            }
+            return Ok(ZLclu {
+                ltype,
+                clusterofs: self.cluster_size,
+                delta0: u64::from(d0),
+                pblk: 0,
+                hole: false,
+                nextpackoff: pos + 8,
+            });
+        }
+        if u64::from(di_clusterofs) >= self.cluster_size {
+            return Err(self.bad("clusterofs beyond the lcluster size"));
+        }
+        let hole = di_advise & Z_LI_HOLE != 0;
+        Ok(ZLclu {
+            ltype,
+            clusterofs: u64::from(di_clusterofs),
+            delta0: 0,
+            pblk: u64::from(le32(self.image, pos + 4).unwrap_or(0)),
+            hole,
+            nextpackoff: pos + 8,
+        })
+    }
+
+    /// COMPRESSED_COMPACT: bit-packed entries in 8-byte 4B packs and
+    /// 32-byte 2B packs, each pack ending in a base `pblk` u32 that the
+    /// entries' backward walk counts up from (kernel
+    /// `z_erofs_load_compact_lcluster`).
+    fn load_compact(&self, lcn: u64) -> Result<ZLclu, ErofsError> {
+        if lcn >= self.totalidx || self.lclusterbits > 14 {
+            return Err(self.bad(&format!("bad compact index request lcn {lcn}")));
+        }
+        let mut pos = self.ebase;
+        let mut l = lcn;
+        let mut shift: u64 = 2; // bytes per entry in the 4B region
+        if l >= self.compacted_4b_initial {
+            pos = pos
+                .checked_add(self.compacted_4b_initial * 4)
+                .ok_or_else(|| self.bad("compact pos overflow"))?;
+            l -= self.compacted_4b_initial;
+            if l < self.compacted_2b {
+                shift = 1;
+            } else {
+                pos = pos
+                    .checked_add(self.compacted_2b * 2)
+                    .ok_or_else(|| self.bad("compact pos overflow"))?;
+                l -= self.compacted_2b;
+            }
+        }
+        // Entry stride is `1 << shift` bytes (4 in the 4B region, 2 in 2B).
+        pos = pos
+            .checked_add(
+                l.checked_mul(1u64 << shift)
+                    .ok_or_else(|| self.bad("compact pos overflow"))?,
+            )
+            .ok_or_else(|| self.bad("compact pos overflow"))?;
+
+        let (vcnt, packlen, encodebits) = if shift == 2 {
+            (2u64, 8u64, 16u32)
+        } else if self.lclusterbits <= 12 {
+            (16u64, 32u64, 14u32)
+        } else {
+            return Err(ErofsError::UnsupportedCompressedLayout {
+                feature: "compact-2b",
+                nid: self.nid,
+            });
+        };
+        let lobits = self.lclusterbits.max(12);
+        let pack_start = pos - pos % packlen;
+        if pack_start
+            .checked_add(packlen)
+            .ok_or_else(|| self.bad("compact pack overflow"))?
+            > self.image.len() as u64
+        {
+            return Err(ErofsError::Truncated {
+                needed: pack_start + packlen,
+                have: self.image.len() as u64,
+            });
+        }
+        let pack = &self.image[pack_start as usize..(pack_start + packlen) as usize];
+        let i = (pos - pack_start) >> shift;
+        let nextpackoff = pack_start + packlen;
+
+        let (lo, ty) = self.decode_compacted(pack, encodebits * i as u32, lobits);
+        if ty == LTYPE_NONHEAD {
+            if lo & Z_LI_D0_CBLKCNT != 0 {
+                return Err(self.bad("CBLKCNT on a nonhead lcluster without big pclusters"));
+            }
+            let delta0 = if i + 1 != vcnt {
+                u64::from(lo)
+            } else {
+                // The last entry of a pack stores delta[1] in lo;
+                // delta[0] comes from the previous entry (kernel note).
+                let (plo, pty) = self.decode_compacted(pack, encodebits * (i - 1) as u32, lobits);
+                let d = if pty != LTYPE_NONHEAD {
+                    0
+                } else if plo & Z_LI_D0_CBLKCNT != 0 {
+                    1
+                } else {
+                    u64::from(plo)
+                };
+                d + 1
+            };
+            return Ok(ZLclu {
+                ltype: ty,
+                clusterofs: self.cluster_size,
+                delta0,
+                pblk: 0,
+                hole: false,
+                nextpackoff,
+            });
+        }
+
+        // Backward walk counting the blocks this pack's earlier heads
+        // consumed; the base u32 sits in the pack's last 4 bytes and
+        // starts one block below the first head (mkfs's dummy head).
+        let mut nblk: i64 = 1;
+        let mut ii = i as i64;
+        while ii > 0 {
+            ii -= 1;
+            let (lo2, ty2) = self.decode_compacted(pack, encodebits * ii as u32, lobits);
+            if ty2 == LTYPE_NONHEAD {
+                ii -= i64::from(lo2);
+            }
+            if ii >= 0 {
+                nblk += 1;
+            }
+        }
+        let base = u64::from(le32(self.image, pack_start + packlen - 4).unwrap_or(0));
+        if u64::from(lo) >= self.cluster_size {
+            return Err(self.bad("clusterofs beyond the lcluster size"));
+        }
+        Ok(ZLclu {
+            ltype: ty,
+            clusterofs: u64::from(lo),
+            delta0: 0,
+            pblk: base.checked_add(nblk.max(0) as u64).unwrap_or(0),
+            hole: false,
+            nextpackoff,
+        })
+    }
+
+    /// Maps the extent covering logical offset `la` (kernel
+    /// `z_erofs_map_blocks_fo`, `z_erofs_extent_lookback` and
+    /// `z_erofs_get_extent_decompressedlen`).
+    ///
+    /// The extent runs from its head to the next head lcluster (or to EOF),
+    /// which is the length mkfs compressed the pcluster to; querying only
+    /// to the lcluster boundary would truncate extents whose successor
+    /// starts at a nonzero clusterofs.
+    fn map_extent(&self, la: u64, i_size: u64) -> Result<ZExtent, ErofsError> {
+        let lcn = la >> self.lclusterbits;
+        let endoff = la & (self.cluster_size - 1);
+        let l = self.load_lcluster(lcn)?;
+
+        if l.ltype != LTYPE_NONHEAD && endoff >= l.clusterofs {
+            let m_la = lcn
+                .checked_mul(self.cluster_size)
+                .map(|v| v | l.clusterofs)
+                .ok_or_else(|| self.bad("m_la overflow"))?;
+            let llen = self.extent_len(lcn, m_la, i_size)?;
+            return Ok(ZExtent {
+                m_la,
+                llen,
+                headtype: l.ltype,
+                head_lcn: lcn,
+                pblk: l.pblk,
+                hole: l.hole,
+            });
+        }
+
+        // Lookback for the owning head.
+        let mut dist = if l.ltype != LTYPE_NONHEAD {
+            1
+        } else {
+            l.delta0
+        };
+        let mut cur = lcn;
+        loop {
+            if cur < dist || dist == 0 {
+                return Err(self.bad(&format!("bogus lookback distance {dist} at lcn {cur}")));
+            }
+            let target = cur - dist;
+            let li = self.load_lcluster(target)?;
+            cur = target;
+            if li.ltype == LTYPE_NONHEAD {
+                dist = li.delta0;
+                continue;
+            }
+            let m_la = target
+                .checked_mul(self.cluster_size)
+                .map(|v| v | li.clusterofs)
+                .ok_or_else(|| self.bad("m_la overflow"))?;
+            let llen = self.extent_len(target, m_la, i_size)?;
+            return Ok(ZExtent {
+                m_la,
+                llen,
+                headtype: li.ltype,
+                head_lcn: target,
+                pblk: li.pblk,
+                hole: li.hole,
+            });
+        }
+    }
+
+    /// Extent length from the head at `head_lcn`: the distance to the next
+    /// head lcluster, or to EOF when none follows (kernel
+    /// `z_erofs_get_extent_decompressedlen`).
+    fn extent_len(&self, head_lcn: u64, m_la: u64, i_size: u64) -> Result<u64, ErofsError> {
+        for lcn in head_lcn + 1..self.totalidx {
+            let li = self.load_lcluster(lcn)?;
+            if li.ltype != LTYPE_NONHEAD {
+                let end = lcn
+                    .checked_mul(self.cluster_size)
+                    .map(|v| v | li.clusterofs)
+                    .ok_or_else(|| self.bad("extent end overflow"))?;
+                return end
+                    .checked_sub(m_la)
+                    .ok_or_else(|| self.bad("negative extent length"));
+            }
+        }
+        i_size
+            .checked_sub(m_la)
+            .ok_or_else(|| self.bad("negative extent length"))
+    }
+}
+
+/// Decompresses a compressed inode (datalayout COMPRESSED_FULL 1 or
+/// COMPRESSED_COMPACT 3, erofs_fs.h:106-108).
+///
+/// The mapping follows the kernel's `fs/erofs/zmap.c`: the 8-byte map
+/// header at `ALIGN(inode end, 8)` (erofs_fs.h:360-384), lcluster indexes
+/// at `Z_EROFS_MAP_HEADER_END` (compacted, erofs_fs.h:420) or
+/// `Z_EROFS_FULL_INDEX_START` (full, erofs_fs.h:422), and per-extent
+/// decode driven by the payload, never by the declared size: the decoded
+/// length must match the expected extent length and the file size, or the
+/// read fails with `DecompressFailed`.
 fn decompress_file(
     image: &[u8],
     sb: &SuperblockInfo,
     meta: &InodeMeta,
 ) -> Result<Vec<u8>, ErofsError> {
+    if meta.size == 0 {
+        return Ok(Vec::new());
+    }
     let block_size = 1u64 << sb.blkszbits;
-    let header_pos = (meta.iloc + meta.isize + meta.xattr_isize + 7) & !7; // ALIGN to 8
-    if header_pos + 8 > image.len() as u64 {
+    let inode_end = meta
+        .iloc
+        .checked_add(meta.isize)
+        .and_then(|v| v.checked_add(meta.xattr_isize))
+        .ok_or_else(|| ErofsError::BadName {
+            name: format!("compressed inode {} end overflow", meta.i_ino),
+        })?;
+    let header_pos =
+        inode_end
+            .checked_add(7)
+            .map(|v| v & !7)
+            .ok_or_else(|| ErofsError::BadName {
+                name: format!("compressed inode {} map header overflow", meta.i_ino),
+            })?;
+    if header_pos
+        .checked_add(8)
+        .ok_or_else(|| ErofsError::BadName {
+            name: format!("compressed inode {} map header overflow", meta.i_ino),
+        })?
+        > image.len() as u64
+    {
         return Err(ErofsError::Truncated {
             needed: header_pos + 8,
             have: image.len() as u64,
         });
     }
-    let hdr_off = header_pos as usize;
-    let h_fragmentoff = read_u32_le(image, hdr_off).unwrap_or(0);
-    let h_advise = read_u16_le(image, hdr_off + 4).unwrap_or(0);
-    let h_algo = image[hdr_off + 6];
-    let h_clusterbits = image[hdr_off + 7];
+    let hdr = header_pos as usize;
+    let h_advise = read_u16_le(image, hdr + 4).unwrap_or(0);
+    let h_algorithmtype = image[hdr + 6];
+    let h_clusterbits = image[hdr + 7];
 
-    if h_algo != ALGO_LZ4 && h_algo != ALGO_DEFLATE {
-        return Err(ErofsError::UnsupportedCompression { algo: h_algo });
+    let layout_err = |feature: &'static str| ErofsError::UnsupportedCompressedLayout {
+        feature,
+        nid: Nid::new(meta.i_ino),
+    };
+    // Bit 7 of h_clusterbits means the whole file lives in the packed
+    // inode (erofs_fs.h:359, kernel z_erofs_fill_inode).
+    if h_clusterbits >> Z_FRAGMENT_INODE_BIT != 0 {
+        return Err(layout_err("fragment-inode"));
     }
-
-    let clusterbits = sb.blkszbits as u32 + u32::from(h_clusterbits & 0x0F);
-    if clusterbits > 20 {
+    let lclusterbits = u32::from(sb.blkszbits) + u32::from(h_clusterbits & 0x0F);
+    if lclusterbits > 20 {
         return Err(ErofsError::BadName {
-            name: format!("implausible clusterbits {clusterbits}"),
+            name: format!("implausible clusterbits {lclusterbits}"),
         });
     }
-    let cluster_size = 1u64 << clusterbits;
-    let num_clusters = if meta.size == 0 {
-        0
-    } else {
-        meta.size
-            .checked_add(cluster_size - 1)
-            .and_then(|v| v.checked_div(cluster_size))
-            .ok_or_else(|| ErofsError::BadName {
-                name: "num_clusters overflow".to_string(),
-            })?
-    };
-
-    let header_end = ((meta.iloc + meta.isize + meta.xattr_isize + 7) & !7) + 8;
-    let full_start = header_end + 8;
-    let compact_start = header_end;
-
-    let index_start = if meta.layout == LAYOUT_COMPRESSED_FULL {
-        full_start
-    } else {
-        compact_start
-    };
-
-    // For inline pclusters, payload is inline after indexes.
-    let is_inline = (h_advise & Z_ADVISE_INLINE_PCLUSTER) != 0;
-
-    let mut out = Vec::with_capacity(meta.size as usize);
-
-    for lcn in 0..num_clusters {
-        let idx_pos = index_start
-            .checked_add(lcn.checked_mul(8).ok_or_else(|| ErofsError::BadName {
-                name: "idx pos mul overflow".to_string(),
-            })?)
-            .ok_or_else(|| ErofsError::BadName {
-                name: "idx pos overflow".to_string(),
-            })?;
-        if idx_pos + 8 > image.len() as u64 {
-            return Err(ErofsError::Truncated {
-                needed: idx_pos + 8,
-                have: image.len() as u64,
-            });
-        }
-        let idx_off = idx_pos as usize;
-        let di_advise = read_u16_le(image, idx_off).unwrap_or(0);
-        let di_clusterofs = read_u16_le(image, idx_off + 2).unwrap_or(0);
-        let blkaddr = read_u32_le(image, idx_off + 4).unwrap_or(0) as u64;
-
-        let _ltype = di_advise & 0x3;
-        let _clusterofs = di_clusterofs as u64;
-
-        // Determine compressed slice
-        let (comp_off, comp_len) = if is_inline {
-            // Inline payload after indexes; length stored in h_fragmentoff (our craft)
-            // For multi-cluster inline, each cluster's payload follows sequentially?
-            // For simple test with one cluster, payload starts after indexes.
-            let payload_start = index_start + num_clusters * 8;
-            let payload_len = h_fragmentoff as u64;
-            (payload_start, payload_len)
-        } else {
-            // Non-inline: payload at pblk
-            let pblk_off = blkaddr
-                .checked_mul(block_size)
-                .ok_or_else(|| ErofsError::BadName {
-                    name: "pblk off overflow".to_string(),
-                })?;
-            // For single cluster, compressed len is not directly known; use h_fragmentoff
-            // as length if set, otherwise assume until next pblk.
-            let payload_len = if h_fragmentoff != 0 {
-                h_fragmentoff as u64
-            } else {
-                // Try to infer from next index's blkaddr, else 1 block
-                if lcn + 1 < num_clusters {
-                    let next_idx_pos = idx_pos + 8;
-                    if next_idx_pos + 8 <= image.len() as u64 {
-                        let next_blk =
-                            read_u32_le(image, next_idx_pos as usize + 4).unwrap_or(0) as u64;
-                        next_blk
-                            .checked_mul(block_size)
-                            .and_then(|v| v.checked_sub(pblk_off))
-                            .unwrap_or(block_size)
-                    } else {
-                        block_size
-                    }
-                } else {
-                    block_size
-                }
-            };
-            (pblk_off, payload_len)
-        };
-
-        // Slice handling: allow truncated to test DecompressFailed
-        let available = if comp_off >= image.len() as u64 {
-            0
-        } else {
-            (image.len() as u64 - comp_off).min(comp_len) as usize
-        };
-        let have_truncated = available < comp_len as usize;
-        let comp_slice = if comp_off as usize + available <= image.len() {
-            &image[comp_off as usize..comp_off as usize + available]
-        } else {
-            &[][..]
-        };
-
-        // Decompress this cluster's payload.
-        // For LZ4: block decompress; for deflate: flate2.
-        let decompressed = match h_algo {
-            ALGO_LZ4 => {
-                // Use file_size or cluster size as hint? For single cluster small file,
-                // decompressed size is file_size or cluster_size.
-                let want = if num_clusters == 1 {
-                    meta.size as usize
-                } else {
-                    cluster_size as usize
-                };
-                // If truncated, this will fail.
-                match lz4_flex::block::decompress(comp_slice, want) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        return Err(ErofsError::DecompressFailed {
-                            nid: Nid::new(meta.i_ino),
-                        });
-                    }
-                }
-            }
-            ALGO_DEFLATE => {
-                use std::io::Read as _;
-                let mut decoder = flate2::read::DeflateDecoder::new(comp_slice);
-                let mut out_buf = Vec::new();
-                match decoder.read_to_end(&mut out_buf) {
-                    Ok(_) => out_buf,
-                    Err(_) => {
-                        return Err(ErofsError::DecompressFailed {
-                            nid: Nid::new(meta.i_ino),
-                        });
-                    }
-                }
-            }
-            _ => {
-                return Err(ErofsError::UnsupportedCompression { algo: h_algo });
-            }
-        };
-
-        // Handle truncated case: if we had truncated payload, decompress already failed
-        // above; if not, we still need to check if decompressed len matches expectation
-        // for truncated we already returned.
-        if have_truncated && decompressed.len() < comp_len as usize {
-            // The truncated slice would have already caused error, but if decompressor
-            // somehow succeeded with short output, treat as failure.
-            return Err(ErofsError::DecompressFailed {
-                nid: Nid::new(meta.i_ino),
-            });
-        }
-
-        // Append to output, respecting file size
-        let logical_start = lcn * cluster_size;
-        if logical_start >= meta.size {
-            break;
-        }
-        let remaining = meta.size - logical_start;
-        let to_copy = (decompressed.len() as u64).min(remaining).min(cluster_size) as usize;
-        // For clusterofs !=0, we'd need offset handling, but test uses 0.
-        out.extend_from_slice(&decompressed[..to_copy]);
-        // For inline case with single payload containing whole file, we would duplicate
-        // per cluster if we loop; break after first for inline single.
-        if is_inline && num_clusters == 1 {
-            break;
+    let cluster_size = 1u64 << lclusterbits;
+    if h_advise & Z_ADVISE_FRAGMENT_PCLUSTER != 0 {
+        return Err(layout_err("fragment-pcluster"));
+    }
+    if h_advise & (Z_ADVISE_BIG_PCLUSTER_1 | Z_ADVISE_BIG_PCLUSTER_2) != 0 {
+        return Err(layout_err("big-pcluster"));
+    }
+    if meta.layout == LAYOUT_COMPRESSED_FULL && h_advise & Z_ADVISE_EXTENTS != 0 {
+        return Err(layout_err("extents"));
+    }
+    // Kernel z_erofs_fill_inode rejects unknown algorithm nibbles.
+    let algos = [h_algorithmtype & 0x0F, h_algorithmtype >> 4];
+    for &a in &algos {
+        if a >= ALGO_MAX {
+            return Err(ErofsError::UnsupportedCompression { algo: a });
         }
     }
+    let ztailpacking = h_advise & Z_ADVISE_INLINE_PCLUSTER != 0;
+    // h_idata_size (erofs_fs.h:367) overlaps h_fragmentoff.
+    let idata_size = if ztailpacking {
+        u64::from(read_u16_le(image, hdr + 2).unwrap_or(0))
+    } else {
+        0
+    };
+    let zero_padding =
+        le32(image, SUPERBLOCK_OFFSET + 80).unwrap_or(0) & INCOMPAT_LZ4_0PADDING != 0;
 
-    // Ensure output length matches file size; if file had holes etc., pad with zeros.
-    if out.len() as u64 != meta.size {
-        if out.len() as u64 > meta.size {
-            out.truncate(meta.size as usize);
-        } else {
-            out.resize(meta.size as usize, 0);
+    let totalidx = meta.size.div_ceil(cluster_size);
+    let ebase = header_pos + 8; // Z_EROFS_MAP_HEADER_END
+    let full_start = ebase + 8; // Z_EROFS_FULL_INDEX_START
+    let compacted_4b_initial = ((32 - ebase % 32) / 4) & 7;
+    let compacted_2b = if h_advise & Z_ADVISE_COMPACTED_2B != 0 && compacted_4b_initial < totalidx {
+        (totalidx - compacted_4b_initial) / 16 * 16
+    } else {
+        0
+    };
+    let ctx = ZCtx {
+        image,
+        layout: meta.layout,
+        nid: Nid::new(meta.i_ino),
+        ebase,
+        full_start,
+        cluster_size,
+        lclusterbits,
+        totalidx,
+        compacted_4b_initial,
+        compacted_2b,
+    };
+
+    // FINDTAIL: the head lcn of the extent holding the last byte, and the
+    // inline payload position, which is the end of the index pack holding
+    // the LAST lcn (kernel z_fragmentoff, captured before lookback).
+    let (tail_head_lcn, tail_fragmentoff) = if ztailpacking {
+        let m = ctx.map_extent(meta.size - 1, meta.size)?;
+        let last = ctx.load_lcluster((meta.size - 1) >> lclusterbits)?;
+        (m.head_lcn, last.nextpackoff)
+    } else {
+        (u64::MAX, 0)
+    };
+
+    let decompress_failed = || ErofsError::DecompressFailed {
+        nid: Nid::new(meta.i_ino),
+    };
+    let mut out: Vec<u8> = Vec::new();
+    let mut la: u64 = 0;
+    // Each extent covers at least one lcluster, so the walk is bounded by
+    // the lcluster count (and every index read is bounds-checked).
+    let mut iters = totalidx.saturating_add(2);
+    while la < meta.size {
+        if iters == 0 {
+            return Err(ErofsError::BadName {
+                name: format!(
+                    "compressed inode {} extent walk did not converge",
+                    meta.i_ino
+                ),
+            });
         }
+        iters -= 1;
+        let ext = ctx.map_extent(la, meta.size)?;
+        if ext.m_la != out.len() as u64 || ext.llen == 0 {
+            return Err(ErofsError::BadName {
+                name: format!("compressed inode {} extent gap at {}", meta.i_ino, ext.m_la),
+            });
+        }
+        let expected = ext.llen.min(meta.size - ext.m_la);
+        // Z_EROFS_PCLUSTER_MAX_DSIZE (erofs_fs.h:300) bounds a decoded
+        // pcluster; a larger extent is corrupt.
+        if expected > Z_PCLUSTER_MAX_DSIZE {
+            return Err(ErofsError::BadName {
+                name: format!(
+                    "compressed inode {} extent length {expected} exceeds the maximum decoded pcluster size",
+                    meta.i_ino
+                ),
+            });
+        }
+
+        if ztailpacking && ext.head_lcn == tail_head_lcn {
+            // Inline tail pcluster (ztailpacking): exact payload after
+            // the index area.
+            let fragmentoff = tail_fragmentoff;
+            if fragmentoff % block_size + idata_size > block_size {
+                return Err(ErofsError::BadName {
+                    name: format!(
+                        "compressed inode {} inline payload crosses a block boundary",
+                        meta.i_ino
+                    ),
+                });
+            }
+            // A payload cut short by the image maps to DecompressFailed,
+            // pinned by the task-7 plan wording; do not "fix" it to
+            // Truncated.
+            let payload_end = fragmentoff.saturating_add(idata_size);
+            if payload_end > image.len() as u64 || fragmentoff > image.len() as u64 {
+                return Err(decompress_failed());
+            }
+            let payload = &image[fragmentoff as usize..payload_end as usize];
+            if ext.headtype == LTYPE_PLAIN {
+                // Uncompressed inline tail: mkfs patches the EOF lcluster
+                // to PLAIN when it stores the tail raw; the kernel copies
+                // it verbatim (z_erofs_transform_plain).
+                if expected > idata_size {
+                    return Err(decompress_failed());
+                }
+                out.extend_from_slice(&payload[..expected as usize]);
+            } else {
+                let algo = algos[usize::from(ext.headtype == LTYPE_HEAD2)];
+                let decoded =
+                    decode_stream(algo, payload, expected as usize, Padding::None, meta.i_ino)?;
+                if decoded.len() as u64 != expected {
+                    return Err(decompress_failed());
+                }
+                out.extend_from_slice(&decoded);
+            }
+        } else if ext.hole {
+            // Z_EROFS_LI_HOLE: a zero extent.
+            out.resize(out.len() + expected as usize, 0);
+        } else if ext.headtype == LTYPE_PLAIN {
+            // SHIFTED raw data at pblk (kernel z_erofs_transform_plain).
+            if h_advise & Z_ADVISE_INTERLACED_PCLUSTER != 0 {
+                return Err(layout_err("interlaced"));
+            }
+            if expected > block_size {
+                return Err(layout_err("shifted-oversize"));
+            }
+            let pa = ext
+                .pblk
+                .checked_mul(block_size)
+                .ok_or_else(|| ErofsError::BadName {
+                    name: format!("compressed inode {} raw extent pblk overflow", meta.i_ino),
+                })?;
+            // Payload truncation maps to DecompressFailed (task-7 pin).
+            let end_off = pa.saturating_add(expected);
+            if end_off > image.len() as u64 || pa > image.len() as u64 {
+                return Err(decompress_failed());
+            }
+            out.extend_from_slice(&image[pa as usize..end_off as usize]);
+        } else {
+            // Compressed pcluster at pblk; one block per pcluster (big
+            // pclusters are rejected above).
+            let pa = ext
+                .pblk
+                .checked_mul(block_size)
+                .ok_or_else(|| ErofsError::BadName {
+                    name: format!("compressed inode {} pblk overflow", meta.i_ino),
+                })?;
+            // Payload truncation maps to DecompressFailed (task-7 pin).
+            let start_off = pa.min(image.len() as u64);
+            let end_off = pa.saturating_add(block_size).min(image.len() as u64);
+            let payload = &image[start_off as usize..end_off as usize];
+            let algo = algos[usize::from(ext.headtype == LTYPE_HEAD2)];
+            let padding = if algo == ALGO_LZ4 {
+                if zero_padding {
+                    Padding::LeadingZeros
+                } else {
+                    Padding::TrailingZeros
+                }
+            } else {
+                Padding::None
+            };
+            let decoded = decode_stream(algo, payload, expected as usize, padding, meta.i_ino)?;
+            if decoded.len() as u64 != expected {
+                return Err(decompress_failed());
+            }
+            out.extend_from_slice(&decoded);
+        }
+
+        la = ext
+            .m_la
+            .checked_add(ext.llen)
+            .ok_or_else(|| ErofsError::BadName {
+                name: format!("compressed inode {} extent end overflow", meta.i_ino),
+            })?;
+    }
+    // The decoded length must match the declared size exactly.
+    if out.len() as u64 != meta.size {
+        return Err(decompress_failed());
     }
     Ok(out)
 }
 
 /// Reads file content for a regular file, handling redirect, compressed and
 /// plain cases.
+///
+/// Composefs regular files carry no data; their content comes from the
+/// backing store via the redirect xattr (composefs.go:277-282). This
+/// reader additionally decodes flat and compressed content for foreign
+/// artifacts, but keeps the Go error for chunk-based files without a
+/// redirect (naedoko's own chunk-based output always carries one).
 fn read_file_content(
     image: &[u8],
     sb: &SuperblockInfo,
@@ -633,44 +1173,22 @@ fn read_file_content(
     // No redirect: handle based on layout
     match meta.layout {
         LAYOUT_COMPRESSED_FULL | LAYOUT_COMPRESSED_COMPACT => {
-            let data = decompress_file(image, sb, meta).map_err(|e| match e {
-                ErofsError::UnsupportedCompression { algo } => {
-                    ErofsError::UnsupportedCompression { algo }
-                }
-                ErofsError::DecompressFailed { nid } => ErofsError::DecompressFailed { nid },
-                other => other,
-            })?;
+            let data = decompress_file(image, sb, meta)?;
             Ok((data, None))
         }
         LAYOUT_FLAT_PLAIN | LAYOUT_FLAT_INLINE => {
-            let data = read_flat_data(image, sb, meta)?;
-            // Truncate/pad to meta.size
-            let mut out = data;
-            if (out.len() as u64) > meta.size {
-                out.truncate(meta.size as usize);
-            } else if (out.len() as u64) < meta.size {
-                // For flat files where data may be shorter (e.g., hole), pad
-                out.resize(meta.size as usize, 0);
-            }
-            Ok((out, None))
+            // Flat data is image-bounded and covers exactly `meta.size`
+            // bytes (read_flat_data), so no padding from the declared size.
+            Ok((read_flat_data(image, sb, meta)?, None))
         }
-        LAYOUT_CHUNK_BASED => {
-            // Chunk-based without redirect: treat as holes or read chunks if present
-            // For naedoko emitter, chunks are 0xffffffff holes; return zeros.
-            // For foreign chunk-based with data, we could parse chunk indexes but spec says
-            // chunk-based uncompressed output (V1) is what we emit; foreign may be compressed
-            // so this path rarely needed.
-            let _chunks = meta
-                .size
-                .checked_add(BLOCK_SIZE - 1)
-                .map(|v| v / BLOCK_SIZE)
-                .unwrap_or(0);
-            // Check chunk array for holes: if all holes, return zeros
-            // We could verify chunk array but for reader we just return zeros of size.
-            Ok((vec![0u8; meta.size as usize], None))
-        }
+        LAYOUT_CHUNK_BASED => Err(ErofsError::BadName {
+            name: format!(
+                "regular file nid {nid} has no trusted.overlay.redirect xattr \
+                 (chunk-based layout carries no inline data)"
+            ),
+        }),
         _ => Err(ErofsError::BadName {
-            name: format!("file nid {} unexpected layout {}", nid, meta.layout),
+            name: format!("file nid {nid} unexpected layout {}", meta.layout),
         }),
     }
 }
@@ -803,17 +1321,38 @@ pub fn walk(
     prefix: &str,
     resolve: ResolveObject<'_>,
 ) -> Result<ReadTree, ErofsError> {
-    walk_with_floor(image, prefix, resolve, crate::verify::MAX_WALK_ENTRIES)
+    let sb = walk_header(image)?;
+    walk_body(
+        image,
+        &sb,
+        prefix,
+        resolve,
+        crate::verify::walk_budget_for(sb.inos, image.len()),
+    )
 }
 
-/// Walk with explicit budget floor (test helper, mirrors `parse_with_floor`).
+/// Walks with an explicit budget floor: test-local helper for the
+/// hostile-walk tests, mirroring `verify::parse_with_floor`.
+#[cfg(test)]
 pub(crate) fn walk_with_floor(
     image: &[u8],
     prefix: &str,
     resolve: ResolveObject<'_>,
     floor: i64,
 ) -> Result<ReadTree, ErofsError> {
-    validate_prefix(prefix)?;
+    let sb = walk_header(image)?;
+    walk_body(
+        image,
+        &sb,
+        prefix,
+        resolve,
+        crate::verify::walk_budget_for_with_floor(sb.inos, image.len(), floor),
+    )
+}
+
+/// Runs the composefs header and superblock checks shared by `walk` and
+/// `walk_with_floor`.
+fn walk_header(image: &[u8]) -> Result<SuperblockInfo, ErofsError> {
     if image.is_empty() {
         return Err(ErofsError::BadName {
             name: "empty erofs image".to_string(),
@@ -862,6 +1401,19 @@ pub(crate) fn walk_with_floor(
             ),
         });
     }
+    Ok(sb)
+}
+
+/// The walk body over a validated header and a budget limit
+/// (`BuildTree` composefs.go:63-118 plus `walkDir`).
+fn walk_body(
+    image: &[u8],
+    sb: &SuperblockInfo,
+    prefix: &str,
+    resolve: ResolveObject<'_>,
+    budget_limit: i64,
+) -> Result<ReadTree, ErofsError> {
+    validate_prefix(prefix)?;
     let mut tree = ReadTree {
         entries: BTreeMap::new(),
     };
@@ -886,7 +1438,6 @@ pub(crate) fn walk_with_floor(
         }
     }
     let root_nid = sb.root_nid as u64;
-    let budget_limit = crate::verify::walk_budget_for_with_floor(sb.inos, image.len(), floor);
     let mut budget = WalkBudget {
         limit: budget_limit,
         used: 0,
@@ -939,7 +1490,7 @@ pub(crate) fn walk_with_floor(
         }
 
         // Parse inode meta for this directory
-        let meta = read_inode_meta(image, &sb, nid)?;
+        let meta = read_inode_meta(image, sb, nid)?;
         // Validate mode is directory (except root may be directory)
         // For root task, mode should be dir
         // For others, we already validated via parent's dirent?
@@ -949,7 +1500,7 @@ pub(crate) fn walk_with_floor(
         budget.charge(1, &abs_path)?;
 
         // Read xattrs for directory (to later create entry)
-        let dir_xattrs = read_inode_xattrs(image, &sb, nid).map_err(|e| match e {
+        let dir_xattrs = read_inode_xattrs(image, sb, nid).map_err(|e| match e {
             ErofsError::BadName { name } => ErofsError::BadName {
                 name: format!("xattrs of {abs_path} (nid {nid}): {name}"),
             },
@@ -1006,7 +1557,7 @@ pub(crate) fn walk_with_floor(
         }
 
         // Read dirents for this directory
-        let entries = read_dirents(image, &sb, &meta)?;
+        let entries = read_dirents(image, sb, &meta)?;
         // Budget for entries
         budget.charge(entries.len() as i64, &abs_path)?;
 
@@ -1058,8 +1609,8 @@ pub(crate) fn walk_with_floor(
             let child_abs = join_abs_path(&abs_path, &e_name);
 
             // Read child inode meta to determine kind
-            let child_meta = read_inode_meta(image, &sb, e_nid)?;
-            let child_xattrs = read_inode_xattrs(image, &sb, e_nid).map_err(|e| match e {
+            let child_meta = read_inode_meta(image, sb, e_nid)?;
+            let child_xattrs = read_inode_xattrs(image, sb, e_nid).map_err(|e| match e {
                 ErofsError::BadName { name } => ErofsError::BadName {
                     name: format!("xattrs of {child_abs} (nid {e_nid}): {name}"),
                 },
@@ -1117,6 +1668,9 @@ pub(crate) fn walk_with_floor(
                         },
                     );
                     // Push task for child dir with updated ancestors
+                    // The per-edge ancestor-set clone allocates one BTreeSet
+                    // per directory edge; acceptable because the budget caps
+                    // the walked edges.
                     let mut child_ancestors = ancestors.clone();
                     child_ancestors.insert(nid);
                     stack.push(Task {
@@ -1154,7 +1708,7 @@ pub(crate) fn walk_with_floor(
                 0x8000 => {
                     // Regular file
                     let (content, obj_hash) =
-                        read_file_content(image, &sb, e_nid, &child_xattrs, &child_meta, resolve)?;
+                        read_file_content(image, sb, e_nid, &child_xattrs, &child_meta, resolve)?;
                     let filtered = without_composefs_xattrs(&child_xattrs);
                     if tree.entries.contains_key(&child_abs) {
                         return Err(ErofsError::BadName {
@@ -1912,13 +2466,12 @@ mod tests {
             _ => vec![0u8; 10],
         };
         let comp_len = compressed.len() as u32;
-        // total blocks: 1 meta + 1 dir + 1 data (inline) -> but we store inline after indexes, so meta block holds indexes+payload
-        // For simplicity, image 3 blocks: block0 meta (super+inodes+indexes+payload), block1 dir, block2 may be unused
-        // But we will store payload inline in block0 after indexes, so we need enough space.
+        assert!(
+            comp_len <= u16::MAX as u32,
+            "test payload must fit h_idata_size"
+        );
         let num_inodes = 2; // root + file
-        let root_pos = FIRST_NID * 32; //1152
-        // root inode size 32, no xattrs
-        // file inode at 37*32=1184 (since root occupies 32)
+        let root_pos = FIRST_NID * 32;
         let file_nid = 37u64;
         let file_pos = file_nid * 32;
         let file_isize: u64 = if extended { 64 } else { 32 };
@@ -1969,8 +2522,8 @@ mod tests {
             u16le(&mut img, off, 0); // FLAT_PLAIN
             u16le(&mut img, off + 2, 0);
             u16le(&mut img, off + 4, 0x41ED);
-            u16le(&mut img, off + 6, 3); // nlink 2+ subdir? For root with one child file? But we need dir with file, nlink 2
-            // size = dirent bytes: entries ".","..","file" = 12*3 + 1+2+4=43
+            u16le(&mut img, off + 6, 2);
+            // dirent bytes: ".", "..", "file" = 12*3 + 1+2+4
             u32le(&mut img, off + 8, 43);
             u32le(&mut img, off + 16, dir_block as u32);
             u32le(&mut img, off + 20, FIRST_NID as u32);
@@ -1995,12 +2548,7 @@ mod tests {
         // file inode
         {
             let off = file_pos as usize;
-            let layout = if algo == 0 || algo == 2 {
-                LAYOUT_COMPRESSED_FULL
-            } else {
-                LAYOUT_COMPRESSED_FULL
-            };
-            let iformat = (layout as u16) << 1 | if extended { 1 } else { 0 };
+            let iformat = (LAYOUT_COMPRESSED_FULL as u16) << 1 | u16::from(extended);
             u16le(&mut img, off, iformat);
             u16le(&mut img, off + 2, 0);
             u16le(&mut img, off + 4, 0x81A4); // regular file 0644
@@ -2022,11 +2570,13 @@ mod tests {
                 u16le(&mut img, off + 24, 0);
                 u16le(&mut img, off + 26, 0);
             }
-            // map header at header_pos
+            // Map header: h_idata_size (erofs_fs.h:367) carries the exact
+            // inline payload length; the payload follows the index area
+            // (kernel z_fragmentoff).
             let hdr_off = header_pos as usize;
-            // h_fragmentoff = comp_len (our custom)
-            u32le(&mut img, hdr_off, comp_len);
-            u16le(&mut img, hdr_off + 4, 0x0008); // INLINE flag
+            u32le(&mut img, hdr_off, 0);
+            u16le(&mut img, hdr_off + 2, comp_len as u16);
+            u16le(&mut img, hdr_off + 4, Z_ADVISE_INLINE_PCLUSTER);
             img[hdr_off + 6] = algo;
             img[hdr_off + 7] = 0; // clusterbits 0
             // index at full_start
@@ -2036,21 +2586,12 @@ mod tests {
             u32le(&mut img, idx_off + 4, 0); // blkaddr unused for inline
             // payload
             let pay_off = payload_start as usize;
-            if truncate {
-                // Store truncated payload (half)
-                let trunc_len = compressed.len() / 2;
-                img[pay_off..pay_off + trunc_len].copy_from_slice(&compressed[..trunc_len]);
-                // But keep header's comp_len as original len to cause truncated read
-                // Image size already large enough, but truncated payload bytes missing after trunc point (rest zeros)
-                // To simulate truncated image, we will later truncate image bytes
-                // Instead, we will keep image as is but header says comp_len = original len, payload truncated
+            let stored = if truncate {
+                &compressed[..compressed.len() / 2]
             } else {
-                img[pay_off..pay_off + compressed.len()].copy_from_slice(&compressed);
-            }
-        }
-        if truncate {
-            // Already stored only half the payload; header still claims full len,
-            // so decompress will see truncated stream (half real + zeros) and fail.
+                &compressed[..]
+            };
+            img[pay_off..pay_off + stored.len()].copy_from_slice(stored);
         }
         // Ensure image size block aligned
         let aligned = ((img.len() as u64 + BLOCK_SIZE - 1) / BLOCK_SIZE) * BLOCK_SIZE;
@@ -2127,5 +2668,332 @@ mod tests {
         let tree = walk(&img, "/", &mut resolve).expect("extended walk");
         let entry = tree.entries.get("/file").expect("file missing");
         assert_eq!(entry.content, original);
+    }
+
+    fn no_backing() -> impl FnMut(&str) -> Result<Vec<u8>, std::io::Error> {
+        |_: &str| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no backing",
+            ))
+        }
+    }
+
+    fn deflate_bytes(data: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut enc =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn craft_skeleton(total_blocks: u64, inos: u64) -> Vec<u8> {
+        let mut img = vec![0u8; total_blocks as usize * BLOCK_SIZE as usize];
+        u32le(&mut img, 0, COMPOSEFS_MAGIC);
+        u32le(&mut img, 4, 1);
+        u32le(&mut img, 0x0c, 1);
+        let sb = &mut img[SUPER_OFFSET..];
+        u32le(sb, 0, EROFS_MAGIC);
+        sb[0x0c] = 12;
+        u16le(sb, 0x0e, FIRST_NID as u16);
+        sb[0x10..0x18].copy_from_slice(&inos.to_le_bytes());
+        u32le(sb, 0x24, total_blocks as u32);
+        u32le(sb, 0x28, 0);
+        u32le(sb, 0x2c, 0);
+        img
+    }
+
+    /// Root dir (compact, FLAT_PLAIN) at nid 36 with its dirent block.
+    fn put_root_and_dirent(img: &mut [u8], dir_block: u64, children: &[(&str, u64, u8)]) {
+        let off = (FIRST_NID * 32) as usize;
+        u16le(img, off, 0); // FLAT_PLAIN
+        u16le(img, off + 2, 0);
+        u16le(img, off + 4, 0x41ED);
+        u16le(img, off + 6, 2);
+        let mut size = 12 * (children.len() + 2) + 1 + 2; // "." and ".." names
+        for (n, _, _) in children {
+            size += n.len();
+        }
+        u32le(img, off + 8, size as u32);
+        u32le(img, off + 16, dir_block as u32);
+        u32le(img, off + 20, FIRST_NID as u32);
+        u16le(img, off + 24, 0);
+        u16le(img, off + 26, 0);
+
+        let blk = (dir_block * BLOCK_SIZE) as usize;
+        let mut entries: Vec<(&str, u64, u8)> = vec![(".", FIRST_NID, 2), ("..", FIRST_NID, 2)];
+        entries.extend(children.iter().map(|&(n, nid, ft)| (n, nid, ft)));
+        let mut nameoff = 12 * entries.len();
+        for (j, (n, nid, ft)) in entries.iter().enumerate() {
+            u64le(img, blk + j * 12, *nid);
+            u16le(img, blk + j * 12 + 8, nameoff as u16);
+            img[blk + j * 12 + 10] = *ft;
+            img[blk + nameoff..blk + nameoff + n.len()].copy_from_slice(n.as_bytes());
+            nameoff += n.len();
+        }
+    }
+
+    fn put_compact_file_inode(img: &mut [u8], nid: u64, layout: u8, size: u64) -> usize {
+        let off = (nid * 32) as usize;
+        u16le(img, off, (layout as u16) << 1);
+        u16le(img, off + 2, 0);
+        u16le(img, off + 4, 0x81A4);
+        u16le(img, off + 6, 1);
+        u32le(img, off + 8, size as u32);
+        u32le(img, off + 12, 0);
+        u32le(img, off + 16, 0);
+        u32le(img, off + 20, nid as u32);
+        u16le(img, off + 24, 0);
+        u16le(img, off + 26, 0);
+        off
+    }
+
+    /// Hostile flat image: root plus one file whose declared size is far
+    /// beyond the image (u32::MAX compact, u64::MAX extended).
+    fn build_hostile_flat_image(extended: bool) -> Vec<u8> {
+        let file_nid = 37u64;
+        let mut img = craft_skeleton(2, 2);
+        put_root_and_dirent(&mut img, 1, &[("file", file_nid, 1)]);
+        let off = (file_nid * 32) as usize;
+        if extended {
+            u16le(&mut img, off, (LAYOUT_FLAT_INLINE as u16) << 1 | 1);
+            u16le(&mut img, off + 2, 0);
+            u16le(&mut img, off + 4, 0x81A4);
+            u16le(&mut img, off + 6, 1);
+            img[off + 8..off + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+            u32le(&mut img, off + 16, 0);
+            u32le(&mut img, off + 20, file_nid as u32);
+            u32le(&mut img, off + 24, 0);
+            u32le(&mut img, off + 28, 0);
+            img[off + 64..off + 66].copy_from_slice(b"hi");
+        } else {
+            let foff = put_compact_file_inode(&mut img, file_nid, LAYOUT_FLAT_PLAIN, 0);
+            u32le(&mut img, foff + 8, u32::MAX);
+            u32le(&mut img, foff + 16, 1); // startblk: the dir block
+        }
+        img
+    }
+
+    #[test]
+    fn hostile_declared_size_fails_truncated() {
+        for extended in [false, true] {
+            let img = build_hostile_flat_image(extended);
+            let mut resolve = no_backing();
+            let err = walk(&img, "/", &mut resolve).expect_err("hostile size must fail");
+            assert!(
+                matches!(err, ErofsError::Truncated { .. }),
+                "want Truncated, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compressed_size_mismatch_fails() {
+        let original = b"size mismatch payload ".repeat(20);
+        let mut img = craft_compressed_image(&original, 0, false, false);
+        // Declare one byte more than the stream decodes to.
+        u32le(&mut img, 37 * 32 + 8, original.len() as u32 + 1);
+        let mut resolve = no_backing();
+        let err = walk(&img, "/", &mut resolve).expect_err("mismatch must fail");
+        assert!(
+            matches!(err, ErofsError::DecompressFailed { .. }),
+            "want DecompressFailed, got {err:?}"
+        );
+    }
+
+    /// Non-inline COMPRESSED_FULL image: one pcluster block per HEAD
+    /// lcluster, addressed by pblk. LZ4 streams are right-aligned in their
+    /// blocks (LZ4_0PADDING); deflate streams are left-aligned.
+    fn craft_noninline_full_image(
+        file_size: u64,
+        algo: u8,
+        lz4_0padding: bool,
+        indexes: &[(u16, u16, u32)],
+        streams: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let block = BLOCK_SIZE as usize;
+        let file_nid = 37u64;
+        let file_pos = (file_nid * 32) as usize;
+        let header_pos = file_pos + 32; // compact inode, no xattrs
+        let full_start = header_pos + 16; // MAP_HEADER_END + 8
+        let index_end = full_start + indexes.len() * 8;
+        let meta_blocks = (index_end as u64 + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        let dir_block = meta_blocks;
+        let first_data = dir_block + 1;
+        let total_blocks = first_data + streams.len() as u64;
+        let mut img = craft_skeleton(total_blocks, 2);
+        let mut algs: u16 = 0;
+        if algo == ALGO_LZ4 {
+            algs |= 1;
+        }
+        if algo == ALGO_DEFLATE {
+            algs |= 1 << 2;
+        }
+        img[SUPER_OFFSET + 84..SUPER_OFFSET + 86].copy_from_slice(&algs.to_le_bytes());
+        if lz4_0padding {
+            let fi = u32::from_le_bytes(
+                img[SUPER_OFFSET + 80..SUPER_OFFSET + 84]
+                    .try_into()
+                    .unwrap(),
+            );
+            u32le(&mut img, SUPER_OFFSET + 80, fi | INCOMPAT_LZ4_0PADDING);
+        }
+        put_root_and_dirent(&mut img, dir_block, &[("file", file_nid, 1)]);
+        put_compact_file_inode(&mut img, file_nid, LAYOUT_COMPRESSED_FULL, file_size);
+        // Map header: no advise bits, clusterbits 0.
+        u16le(&mut img, header_pos + 4, 0);
+        img[header_pos + 6] = algo;
+        img[header_pos + 7] = 0;
+        let mut data_idx = 0usize;
+        for (k, &(advise, clusterofs, di_u)) in indexes.iter().enumerate() {
+            let off = full_start + k * 8;
+            u16le(&mut img, off, advise);
+            u16le(&mut img, off + 2, clusterofs);
+            if advise & Z_LI_LCLUSTER_TYPE_MASK == u16::from(LTYPE_NONHEAD) {
+                u32le(&mut img, off + 4, di_u);
+            } else {
+                u32le(&mut img, off + 4, (first_data + data_idx as u64) as u32);
+                data_idx += 1;
+            }
+        }
+        for (k, s) in streams.iter().enumerate() {
+            assert!(s.len() <= block, "stream must fit one block");
+            let blk = ((first_data + k as u64) * BLOCK_SIZE) as usize;
+            let at = if lz4_0padding && algo == ALGO_LZ4 {
+                blk + block - s.len()
+            } else {
+                blk
+            };
+            img[at..at + s.len()].copy_from_slice(s);
+        }
+        img
+    }
+
+    #[test]
+    fn noninline_full_multi_cluster_lz4() {
+        // Three single-block pclusters in separate blocks addressed by
+        // pblk, right-aligned with the LZ4_0PADDING feature set.
+        let mut original = Vec::new();
+        let mut streams = Vec::new();
+        for k in 0..3u8 {
+            let cluster = vec![0x41 + k; 4096];
+            streams.push(lz4_flex::block::compress(&cluster));
+            original.extend_from_slice(&cluster);
+        }
+        let indexes = vec![(1u16, 0u16, 0u32), (1, 0, 0), (1, 0, 0)];
+        let img = craft_noninline_full_image(3 * 4096, ALGO_LZ4, true, &indexes, &streams);
+        let mut resolve = no_backing();
+        let tree = walk(&img, "/", &mut resolve).expect("walk");
+        let entry = tree.entries.get("/file").expect("file missing");
+        assert_eq!(entry.content, original);
+    }
+
+    #[test]
+    fn noninline_full_nonhead_extent_lz4() {
+        // One pcluster covering two lclusters: lcn1 is a NONHEAD with
+        // delta0 = 1, and the extent length runs to EOF.
+        let mut original = Vec::new();
+        while original.len() < 8192 {
+            original.extend_from_slice(b"nonhead lookahead ");
+        }
+        original.truncate(8192);
+        let stream = lz4_flex::block::compress(&original);
+        let indexes = vec![
+            (1u16, 0u16, 0u32),
+            (
+                u16::from(LTYPE_NONHEAD),
+                0,
+                (1u32 << 16) | 1, // delta[0] = 1, delta[1] = 1
+            ),
+        ];
+        let img = craft_noninline_full_image(8192, ALGO_LZ4, true, &indexes, &[stream]);
+        let mut resolve = no_backing();
+        let tree = walk(&img, "/", &mut resolve).expect("walk");
+        let entry = tree.entries.get("/file").expect("file missing");
+        assert_eq!(entry.content, original);
+    }
+
+    #[test]
+    fn noninline_compact_deflate() {
+        // COMPRESSED_COMPACT: two 4-byte entries share one 8-byte pack
+        // whose trailing u32 is the base pblk, one below the first HEAD's
+        // pblk (mkfs's dummy head). Deflate streams are left-aligned.
+        let mut c0 = Vec::new();
+        let mut c1 = Vec::new();
+        while c0.len() < 4096 {
+            c0.extend_from_slice(b"compact deflate zero ");
+        }
+        while c1.len() < 4096 {
+            c1.extend_from_slice(b"compact deflate one ");
+        }
+        c0.truncate(4096);
+        c1.truncate(4096);
+        let s0 = deflate_bytes(&c0);
+        let s1 = deflate_bytes(&c1);
+
+        let file_nid = 37u64;
+        let file_pos = (file_nid * 32) as usize; // 1184
+        let header_pos = file_pos + 32; // 1216
+        let ebase = header_pos + 8; // 1224; ebase % 32 = 24 -> 4b initial = 2
+        let first_data = 2u64;
+        let mut img = craft_skeleton(4, 2);
+        img[SUPER_OFFSET + 84..SUPER_OFFSET + 86]
+            .copy_from_slice(&(1u16 << ALGO_DEFLATE).to_le_bytes());
+        put_root_and_dirent(&mut img, 1, &[("file", file_nid, 1)]);
+        put_compact_file_inode(&mut img, file_nid, LAYOUT_COMPRESSED_COMPACT, 8192);
+        u16le(&mut img, header_pos + 4, 0); // advise: no COMPACTED_2B
+        img[header_pos + 6] = ALGO_DEFLATE;
+        img[header_pos + 7] = 0;
+        // One pack: entry0 bits [0,16), entry1 bits [16,32), base u32 at
+        // +4. Entries are (type << lobits) | clusterofs with lobits = 12.
+        let v: u16 = (1u16 << 12) | 0; // HEAD1, clusterofs 0
+        img[ebase] = (v & 0xff) as u8;
+        img[ebase + 1] = (v >> 8) as u8;
+        img[ebase + 2] = (v & 0xff) as u8;
+        img[ebase + 3] = (v >> 8) as u8;
+        u32le(&mut img, ebase + 4, (first_data - 1) as u32);
+        let b0 = (first_data * BLOCK_SIZE) as usize;
+        img[b0..b0 + s0.len()].copy_from_slice(&s0);
+        let b1 = ((first_data + 1) * BLOCK_SIZE) as usize;
+        img[b1..b1 + s1.len()].copy_from_slice(&s1);
+
+        let mut resolve = no_backing();
+        let tree = walk(&img, "/", &mut resolve).expect("walk");
+        let entry = tree.entries.get("/file").expect("file missing");
+        let mut want = Vec::new();
+        want.extend_from_slice(&c0);
+        want.extend_from_slice(&c1);
+        assert_eq!(entry.content, want);
+    }
+
+    #[test]
+    fn extended_inodes_two_slot_spacing() {
+        // An extended inode occupies two 32-byte slots, so three bare
+        // extended inodes sit at nids 37, 39 and 41. Distinct owners prove
+        // each inode decodes from its own 64 bytes without overlap.
+        let mut img = craft_skeleton(2, 4);
+        put_root_and_dirent(&mut img, 1, &[("a", 37, 1), ("b", 39, 1), ("c", 41, 1)]);
+        for (i, nid) in [37u64, 39, 41].iter().enumerate() {
+            let off = (nid * 32) as usize;
+            u16le(&mut img, off, (LAYOUT_FLAT_PLAIN as u16) << 1 | 1);
+            u16le(&mut img, off + 2, 0);
+            u16le(&mut img, off + 4, 0x81A4);
+            u16le(&mut img, off + 6, 1);
+            img[off + 8..off + 16].copy_from_slice(&0u64.to_le_bytes());
+            u32le(&mut img, off + 16, 0);
+            u32le(&mut img, off + 20, *nid as u32);
+            u32le(&mut img, off + 24, (1000 + i as u32 * 1000) as u32);
+            u32le(&mut img, off + 28, i as u32);
+            img[off + 44..off + 48].copy_from_slice(&1u32.to_le_bytes()); // i_nlink
+        }
+        let mut resolve = no_backing();
+        let tree = walk(&img, "/", &mut resolve).expect("walk");
+        for (i, name) in ["a", "b", "c"].iter().enumerate() {
+            let e = tree.entries.get(&format!("/{name}")).expect(name);
+            assert_eq!(e.kind, EntryKind::RegularFile);
+            assert_eq!(e.uid, 1000 + i as u32 * 1000);
+            assert_eq!(e.gid, i as u32);
+            assert!(e.content.is_empty());
+        }
     }
 }
