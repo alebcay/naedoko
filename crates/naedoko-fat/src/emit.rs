@@ -13,6 +13,21 @@ const ATTR_VOLUME_LABEL: u8 = 0x08;
 const ATTR_DIRECTORY: u8 = 0x10;
 const ATTR_ARCHIVE: u8 = 0x20;
 
+fn capacity_exceeded(needed_clusters: u32, max_clusters: u32, bpc: u64) -> FatError {
+    let needed_bytes = u64::from(needed_clusters).saturating_mul(bpc);
+    let available_bytes = u64::from(max_clusters).saturating_mul(bpc);
+    FatError::CapacityExceeded {
+        needed_bytes,
+        available_bytes,
+    }
+}
+
+fn used_clusters(next_cluster: u32) -> Result<u32, FatError> {
+    next_cluster
+        .checked_sub(FAT_CLUSTER0)
+        .ok_or_else(|| FatError::Io(std::io::Error::other("next_cluster underflow")))
+}
+
 impl Fat32Image {
     /// Streams the complete filesystem to `dst`: boot sector, FSInfo,
     /// both FATs, the directory clusters, the file data. Consumes the
@@ -116,27 +131,12 @@ impl Fat32Image {
         }
 
         for path in &bfs_paths {
-            let used = self
-                .next_cluster
-                .checked_sub(FAT_CLUSTER0)
-                .ok_or_else(|| FatError::Io(std::io::Error::other("next_cluster underflow")))?;
+            let used = used_clusters(self.next_cluster)?;
             if used >= self.max_clusters {
                 let needed_clusters = used.checked_add(1).ok_or_else(|| {
                     FatError::Io(std::io::Error::other("needed clusters overflow"))
                 })?;
-                let needed_bytes = u64::from(needed_clusters)
-                    .checked_mul(bpc)
-                    .ok_or_else(|| FatError::Io(std::io::Error::other("needed bytes overflow")))?;
-                let available_bytes =
-                    u64::from(self.max_clusters)
-                        .checked_mul(bpc)
-                        .ok_or_else(|| {
-                            FatError::Io(std::io::Error::other("available bytes overflow"))
-                        })?;
-                return Err(FatError::CapacityExceeded {
-                    needed_bytes,
-                    available_bytes,
-                });
+                return Err(capacity_exceeded(needed_clusters, self.max_clusters, bpc));
             }
             let cluster = self.next_cluster;
             // Mutate dir to assign cluster.
@@ -174,27 +174,12 @@ impl Fat32Image {
                 // Should not happen because div_ceil with non-zero gives >=1, zero case gives 1.
                 continue;
             }
-            let used = self
-                .next_cluster
-                .checked_sub(FAT_CLUSTER0)
-                .ok_or_else(|| FatError::Io(std::io::Error::other("next_cluster underflow")))?;
+            let used = used_clusters(self.next_cluster)?;
             let needed = used
                 .checked_add(count)
                 .ok_or_else(|| FatError::Io(std::io::Error::other("needed overflow")))?;
             if needed > self.max_clusters {
-                let needed_bytes = u64::from(needed)
-                    .checked_mul(bpc)
-                    .ok_or_else(|| FatError::Io(std::io::Error::other("needed bytes overflow")))?;
-                let available_bytes =
-                    u64::from(self.max_clusters)
-                        .checked_mul(bpc)
-                        .ok_or_else(|| {
-                            FatError::Io(std::io::Error::other("available bytes overflow"))
-                        })?;
-                return Err(FatError::CapacityExceeded {
-                    needed_bytes,
-                    available_bytes,
-                });
+                return Err(capacity_exceeded(needed, self.max_clusters, bpc));
             }
             let start = self.next_cluster;
             let fmut = file_mut(&mut self.root, path)
@@ -247,7 +232,7 @@ impl Fat32Image {
     ) -> Result<(), FatError> {
         let mut buf = Vec::new();
         if is_root {
-            let e = make_dir_entry(&pad83("ESP"), ATTR_VOLUME_LABEL, 0, 0);
+            let e = make_dir_entry(&crate::names::padded_11("ESP"), ATTR_VOLUME_LABEL, 0, 0);
             buf.extend_from_slice(&e);
         } else {
             let dot = make_dir_entry(&pad83_dot(1), ATTR_DIRECTORY, dir.cluster, 0);
@@ -256,7 +241,12 @@ impl Fat32Image {
             buf.extend_from_slice(&dotdot);
         }
         for child in dir.children.values() {
-            let e = make_dir_entry(&pad83(&child.name), ATTR_DIRECTORY, child.cluster, 0);
+            let e = make_dir_entry(
+                &crate::names::padded_11(&child.name),
+                ATTR_DIRECTORY,
+                child.cluster,
+                0,
+            );
             buf.extend_from_slice(&e);
         }
         for file in dir.files.values() {
@@ -266,7 +256,12 @@ impl Fat32Image {
                     "file size does not fit u32",
                 ))
             })?;
-            let e = make_dir_entry(&pad83(&file.name), ATTR_ARCHIVE, file.cluster, size);
+            let e = make_dir_entry(
+                &crate::names::padded_11(&file.name),
+                ATTR_ARCHIVE,
+                file.cluster,
+                size,
+            );
             buf.extend_from_slice(&e);
         }
         self.write_cluster(dst, dir.cluster, &buf)?;
@@ -419,15 +414,10 @@ impl Fat32Image {
     }
 }
 
-fn pad83(name: &str) -> [u8; 11] {
-    crate::names::padded_11(name)
-}
-
 fn pad83_dot(dots: usize) -> [u8; 11] {
     let mut out = [b' '; 11];
-    for (i, slot) in out.iter_mut().enumerate().take(dots) {
+    for slot in out.iter_mut().take(dots) {
         *slot = b'.';
-        let _ = i;
     }
     out
 }
