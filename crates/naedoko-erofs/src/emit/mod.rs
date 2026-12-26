@@ -4,6 +4,7 @@
 //! (`collect`). Xattr encoding, layout and rendering are tasks 3-5.
 
 pub mod collect;
+pub mod layout;
 pub mod model;
 pub mod xattrs;
 
