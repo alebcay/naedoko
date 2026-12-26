@@ -1,7 +1,5 @@
-//! Journal size policy and the jbd2 superblock.
-
-//! Implements `journal_blocks` (Go parity) and the 1024-byte jbd2
-//! superblock that `format` writes into the first journal block.
+//! Journal size policy and the 1024-byte jbd2 superblock that
+//! `format` writes into the first journal block.
 
 use crate::Ext4Error;
 use crate::write::FormatParams;

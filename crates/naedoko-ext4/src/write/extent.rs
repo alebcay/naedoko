@@ -255,6 +255,22 @@ pub(crate) fn extent_max_len(written: bool) -> u32 {
     }
 }
 
+/// Returns an inode's `i_blocks` count in 512-byte sectors: the
+/// `data_blocks` plus the index-node blocks of a tree with
+/// `tree_nodes` nodes, every block counted as `block_size` bytes.
+pub(crate) fn blocks_512(
+    data_blocks: u64,
+    tree_nodes: usize,
+    block_size: u32,
+) -> Result<u64, Ext4Error> {
+    let sectors = u64::from(block_size / 512);
+    let nodes = u64::try_from(tree_nodes).map_err(|_| Ext4Error::BadGeometry)?;
+    data_blocks
+        .checked_mul(sectors)
+        .and_then(|v| v.checked_add(nodes.checked_mul(sectors)?))
+        .ok_or(Ext4Error::BadGeometry)
+}
+
 /// Writes the 12-byte extent header at the start of `buf`.
 ///
 /// `buf` is the root's 60-byte `i_block` or a whole node block, both
