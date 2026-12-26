@@ -5,7 +5,7 @@
 
 mod harness;
 
-use harness::kit::{self, SMOKE_SEED, le_u16, le_u32, put};
+use harness::kit::{SMOKE_SEED, le_u16, le_u32, put, reseal_superblock, self};
 use naedoko_block::InMemory;
 use naedoko_ext4::{Ext4Error, FileSystem, Inode, RawDirEntry};
 use std::path::PathBuf;
@@ -514,6 +514,9 @@ fn rejects_a_directory_listing_without_the_filetype_feature() {
     let at = 1024 + 0x60;
     let bits = le_u32(&data, at);
     put(&mut data, at, &(bits & !0x2).to_le_bytes());
+    // The mutation lands inside the superblock checksum's coverage,
+    // so the field is resealed before the image is opened.
+    reseal_superblock(&mut data);
     let dev = InMemory::with_data(data);
     let fs = FileSystem::open(&dev).unwrap();
     assert!(matches!(

@@ -40,6 +40,15 @@ pub fn crc32c(seed: u32, data: &[u8]) -> u32 {
     crc
 }
 
+/// Reseals the superblock checksum of a whole image after a test
+/// mutation: crc32c(!0, sb[..0x3FC]) written at s_checksum, the rule
+/// the parser enforces under metadata_csum. The superblock starts at
+/// byte 1024.
+pub fn reseal_superblock(data: &mut [u8]) {
+    let csum = crc32c(u32::MAX, &data[1024..1024 + 0x3FC]);
+    data[1024 + 0x3FC..1024 + 0x400].copy_from_slice(&csum.to_le_bytes());
+}
+
 /// The checksum the kernel's `ext4_inode_csum` computes under
 /// metadata_csum (fs/ext4/inode.c): crc32c over the seed, the inode
 /// number and the generation as little-endian u32s, then the record's

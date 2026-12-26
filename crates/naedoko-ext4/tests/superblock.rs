@@ -230,6 +230,12 @@ fn offsets_match_kernel_docs() {
         .union(FeaturesRoCompat::VERITY);
     b[0x64..0x68].copy_from_slice(&ro.bits().to_le_bytes());
     b[0x175] = 1;
+    // Under metadata_csum the parser verifies the superblock's own
+    // checksum, so the synthetic block carries the one its bytes
+    // name. The synthetic block is a bare 1024-byte superblock, so
+    // the reseal writes at its start.
+    let csum = harness::kit::crc32c(u32::MAX, &b[..0x3FC]);
+    b[0x3FC..0x400].copy_from_slice(&csum.to_le_bytes());
     let f = Superblock::parse(&b).unwrap().features();
     assert!(f.ro_compat.contains(FeaturesRoCompat::METADATA_CSUM));
     assert!(f.ro_compat.contains(FeaturesRoCompat::VERITY));
@@ -499,5 +505,42 @@ fn rejects_non_crc32c_checksum_type() {
     let ro = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
     data[at..at + 4].copy_from_slice(&(ro & !FeaturesRoCompat::METADATA_CSUM.bits()).to_le_bytes());
     let dev = InMemory::with_data(data);
+    assert!(FileSystem::open(&dev).is_ok());
+}
+
+#[test]
+fn verifies_the_metadata_csum_superblock_checksum() {
+    // Under metadata_csum the superblock carries its own crc32c over
+    // the 1020 bytes before s_checksum, seeded from !0 and not from
+    // the UUID-derived seed: the writer writes exactly that, and a
+    // byte flipped anywhere under the coverage breaks it. The check
+    // runs last, so the flip must land where no earlier gate fires:
+    // s_volume_name, which nothing validates.
+    let mut data = harness::load_fixture("smoke");
+    let unmodified = data.clone();
+    data[1024 + 0x78] ^= 0xFF; // s_volume_name
+    let dev = InMemory::with_data(data);
+    assert!(matches!(
+        FileSystem::open(&dev),
+        Err(Ext4Error::ChecksumMismatch)
+    ));
+
+    // The unmodified image still opens.
+    let dev = InMemory::with_data(unmodified.clone());
+    assert!(FileSystem::open(&dev).is_ok());
+
+    // Recomputing the checksum over the flipped bytes makes the
+    // image parse again: the mismatch, not the flip, is what fails.
+    let mut repaired = unmodified;
+    repaired[1024 + 0x78] ^= 0xFF;
+    harness::kit::reseal_superblock(&mut repaired);
+    let dev = InMemory::with_data(repaired);
+    assert!(FileSystem::open(&dev).is_ok());
+
+    // Without metadata_csum the field names nothing and no
+    // verification runs: the flipped byte parses.
+    let mut plain = harness::load_fixture("no-metacsum");
+    plain[1024 + 0x78] ^= 0xFF;
+    let dev = InMemory::with_data(plain);
     assert!(FileSystem::open(&dev).is_ok());
 }

@@ -4,7 +4,7 @@
 
 mod harness;
 
-use harness::kit::{SMOKE_SEED, crc32c, descriptor_checksum, le_u16, le_u32};
+use harness::kit::{SMOKE_SEED, crc32c, descriptor_checksum, le_u16, le_u32, reseal_superblock};
 use naedoko_block::InMemory;
 use naedoko_ext4::{
     Block, Ext4Error, FeaturesIncompat, FeaturesRoCompat, FileSystem, Group, Superblock,
@@ -155,6 +155,9 @@ fn rejects_desc_size_past_the_kernel_bounds() {
     // 128 is the next valid size: it parses.
     let mut data = harness::load_fixture("smoke");
     data[1024 + 0xFE..1024 + 0x100].copy_from_slice(&128u16.to_le_bytes());
+    // The mutation sits inside the superblock checksum's coverage, so
+    // the field is resealed before the image is opened.
+    reseal_superblock(&mut data);
     let dev = InMemory::with_data(data);
     let fs = FileSystem::open(&dev).unwrap();
     assert_eq!(u64::from(fs.superblock().desc_size()), 128);
@@ -265,6 +268,9 @@ fn checksum_seed_derives_when_not_stored() {
     let incompat = le_u32(&data, 1024 + 0x60);
     data[1024 + 0x60..1024 + 0x64]
         .copy_from_slice(&(incompat & !FeaturesIncompat::CSUM_SEED.bits()).to_le_bytes());
+    // Both mutations sit inside the superblock checksum's coverage,
+    // so the field is resealed before the image is opened.
+    reseal_superblock(&mut data);
 
     let uuid = data[1024 + 0x68..1024 + 0x78].to_vec();
     assert_eq!(crc32c(u32::MAX, &uuid), SMOKE_SEED);
