@@ -8,6 +8,17 @@ const COMPRESSED_FLAG: u64 = 1u64 << 62;
 const OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
 const SECTOR_SIZE: u64 = 512;
 
+fn oom(label: &str, err: impl std::fmt::Display) -> Qcow2Error {
+    Qcow2Error::Io(io::Error::new(
+        io::ErrorKind::OutOfMemory,
+        format!("{label} allocation failed: {err}"),
+    ))
+}
+
+fn to_usize(value: u64, label: &str) -> Result<usize, Qcow2Error> {
+    usize::try_from(value).map_err(|e| oom(label, e))
+}
+
 /// Reads a qcow2 v2 image through a [`BlockDevice`].
 ///
 /// Validates the header and L1 table at open time; L2 entries load on demand
@@ -137,25 +148,12 @@ impl<B: BlockDevice> Qcow2Reader<B> {
         }
 
         // Read L1 table.
-        let l1_size_usize = usize::try_from(l1_size).map_err(|e| {
-            Qcow2Error::Io(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!("l1 table allocation failed: {e}"),
-            ))
-        })?;
-        let _l1_bytes_usize = usize::try_from(l1_bytes).map_err(|e| {
-            Qcow2Error::Io(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!("l1 table allocation failed: {e}"),
-            ))
-        })?;
+        let l1_size_usize = to_usize(l1_size, "l1 table")?;
+        let _l1_bytes_usize = to_usize(l1_bytes, "l1 table")?;
         let mut l1_table = Vec::new();
-        l1_table.try_reserve(l1_size_usize).map_err(|e| {
-            Qcow2Error::Io(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!("l1 table allocation failed: {e}"),
-            ))
-        })?;
+        l1_table
+            .try_reserve(l1_size_usize)
+            .map_err(|e| oom("l1 table", e))?;
         l1_table.resize(l1_size_usize, 0);
         if !l1_table.is_empty() {
             let mut buf = [0u8; 8];

@@ -7,6 +7,40 @@ use std::io;
 const COPIED_FLAG: u64 = 1u64 << 63;
 const OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
 
+fn oom(label: &str, err: impl std::fmt::Display) -> Qcow2Error {
+    Qcow2Error::Io(io::Error::new(
+        io::ErrorKind::OutOfMemory,
+        format!("{label} allocation failed: {err}"),
+    ))
+}
+
+fn to_usize(value: u64, label: &str) -> Result<usize, Qcow2Error> {
+    usize::try_from(value).map_err(|e| oom(label, e))
+}
+
+fn alloc_zeroed(len: usize, label: &str) -> Result<Vec<u8>, Qcow2Error> {
+    let mut v = Vec::new();
+    v.try_reserve(len).map_err(|e| oom(label, e))?;
+    v.resize(len, 0);
+    Ok(v)
+}
+
+fn be_range(index: usize, entry_bytes: usize, label: &str) -> Result<(usize, usize), Qcow2Error> {
+    let start = index.checked_mul(entry_bytes).ok_or_else(|| {
+        Qcow2Error::Io(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("{label} index overflow"),
+        ))
+    })?;
+    let end = start.checked_add(entry_bytes).ok_or_else(|| {
+        Qcow2Error::Io(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("{label} index overflow"),
+        ))
+    })?;
+    Ok((start, end))
+}
+
 /// Converts a raw disk image into a sparse qcow2 v2 image. Reads
 /// `virtual_size` bytes from `src` cluster by cluster; zero clusters
 /// stay unallocated (L2 entry and refcount zero). Memory use: a
@@ -21,62 +55,27 @@ pub fn convert_raw<S: BlockDevice + ?Sized, D: BlockDevice + ?Sized>(
     let lay = layout(virtual_size, cluster_bits)?;
     let cluster_size = lay.cluster_size;
     let clusters = lay.clusters;
+    let too_large = || Qcow2Error::VirtualSizeTooLarge { size: virtual_size };
 
     // Pass 1: find which data clusters are non-zero. Streams one cluster at a time.
-    let clusters_usize = usize::try_from(clusters).map_err(|e| {
-        Qcow2Error::Io(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            format!("allocation bitmap allocation failed: {e}"),
-        ))
-    })?;
-    let cluster_size_usize = usize::try_from(cluster_size).map_err(|e| {
-        Qcow2Error::Io(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            format!("cluster buffer allocation failed: {e}"),
-        ))
-    })?;
+    let clusters_usize = to_usize(clusters, "allocation bitmap")?;
+    let cluster_size_usize = to_usize(cluster_size, "cluster buffer")?;
     let mut allocated = Vec::new();
-    allocated.try_reserve(clusters_usize).map_err(|e| {
-        Qcow2Error::Io(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            format!("allocation bitmap allocation failed: {e}"),
-        ))
-    })?;
+    allocated
+        .try_reserve(clusters_usize)
+        .map_err(|e| oom("allocation bitmap", e))?;
     allocated.resize(clusters_usize, false);
-    let mut buf = Vec::new();
-    buf.try_reserve(cluster_size_usize).map_err(|e| {
-        Qcow2Error::Io(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            format!("cluster buffer allocation failed: {e}"),
-        ))
-    })?;
-    buf.resize(cluster_size_usize, 0);
-    let mut zero = Vec::new();
-    zero.try_reserve(cluster_size_usize).map_err(|e| {
-        Qcow2Error::Io(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            format!("zero buffer allocation failed: {e}"),
-        ))
-    })?;
-    zero.resize(cluster_size_usize, 0);
+    let mut buf = alloc_zeroed(cluster_size_usize, "cluster buffer")?;
+    let zero = alloc_zeroed(cluster_size_usize, "zero buffer")?;
 
     for i in 0..clusters {
-        let offset = i
-            .checked_mul(cluster_size)
-            .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
-        let remaining = virtual_size
-            .checked_sub(offset)
-            .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+        let offset = i.checked_mul(cluster_size).ok_or_else(too_large)?;
+        let remaining = virtual_size.checked_sub(offset).ok_or_else(too_large)?;
         let want = remaining.min(cluster_size);
         if want == 0 {
             continue;
         }
-        let want_usize = usize::try_from(want).map_err(|e| {
-            Qcow2Error::Io(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!("cluster slice allocation failed: {e}"),
-            ))
-        })?;
+        let want_usize = to_usize(want, "cluster slice")?;
         src.read_at(offset, &mut buf[..want_usize])
             .map_err(|e| map_source_error(e, virtual_size, src.size()))?;
         // Zero out the tail beyond the virtual size so comparison is correct.
@@ -84,12 +83,7 @@ pub fn convert_raw<S: BlockDevice + ?Sized, D: BlockDevice + ?Sized>(
             buf[want_usize..].fill(0);
         }
         if buf != zero {
-            let i_usize = usize::try_from(i).map_err(|e| {
-                Qcow2Error::Io(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    format!("allocation bitmap index allocation failed: {e}"),
-                ))
-            })?;
+            let i_usize = to_usize(i, "allocation bitmap index")?;
             allocated[i_usize] = true;
         }
     }
@@ -103,48 +97,20 @@ pub fn convert_raw<S: BlockDevice + ?Sized, D: BlockDevice + ?Sized>(
         let table_bytes = lay
             .refcount_table_clusters
             .checked_mul(cluster_size)
-            .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
-        let table_bytes_usize = usize::try_from(table_bytes).map_err(|e| {
-            Qcow2Error::Io(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!("refcount table allocation failed: {e}"),
-            ))
-        })?;
-        let mut table = Vec::new();
-        table.try_reserve(table_bytes_usize).map_err(|e| {
-            Qcow2Error::Io(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!("refcount table allocation failed: {e}"),
-            ))
-        })?;
-        table.resize(table_bytes_usize, 0);
+            .ok_or_else(too_large)?;
+        let table_bytes_usize = to_usize(table_bytes, "refcount table")?;
+        let mut table = alloc_zeroed(table_bytes_usize, "refcount table")?;
         for block_index in 0..lay.refcount_blocks {
             let off = lay
                 .refcount_block_offset
                 .checked_add(
                     block_index
                         .checked_mul(cluster_size)
-                        .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?,
+                        .ok_or_else(too_large)?,
                 )
-                .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
-            let block_index_usize = usize::try_from(block_index).map_err(|e| {
-                Qcow2Error::Io(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    format!("refcount table index allocation failed: {e}"),
-                ))
-            })?;
-            let start = block_index_usize.checked_mul(8).ok_or_else(|| {
-                Qcow2Error::Io(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "refcount table index overflow",
-                ))
-            })?;
-            let end = start.checked_add(8).ok_or_else(|| {
-                Qcow2Error::Io(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "refcount table index overflow",
-                ))
-            })?;
+                .ok_or_else(too_large)?;
+            let block_index_usize = to_usize(block_index, "refcount table index")?;
+            let (start, end) = be_range(block_index_usize, 8, "refcount table")?;
             table[start..end].copy_from_slice(&off.to_be_bytes());
         }
         dst.write_at(lay.refcount_table_offset, &table)?;
@@ -154,19 +120,12 @@ pub fn convert_raw<S: BlockDevice + ?Sized, D: BlockDevice + ?Sized>(
     let refcounts_per_block = cluster_size / 2;
     let total_clusters = lay.total_size / cluster_size;
     for block_index in 0..lay.refcount_blocks {
-        let mut block = Vec::new();
-        block.try_reserve(cluster_size_usize).map_err(|e| {
-            Qcow2Error::Io(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!("refcount block allocation failed: {e}"),
-            ))
-        })?;
-        block.resize(cluster_size_usize, 0);
+        let mut block = alloc_zeroed(cluster_size_usize, "refcount block")?;
         for idx in 0..refcounts_per_block {
             let cluster_index = block_index
                 .checked_mul(refcounts_per_block)
                 .and_then(|v| v.checked_add(idx))
-                .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+                .ok_or_else(too_large)?;
             if cluster_index >= total_clusters {
                 break;
             }
@@ -175,35 +134,14 @@ pub fn convert_raw<S: BlockDevice + ?Sized, D: BlockDevice + ?Sized>(
             } else {
                 let guest = cluster_index - lay.data_cluster_start;
                 if guest < clusters {
-                    let guest_usize = usize::try_from(guest).map_err(|e| {
-                        Qcow2Error::Io(io::Error::new(
-                            io::ErrorKind::OutOfMemory,
-                            format!("allocation bitmap index allocation failed: {e}"),
-                        ))
-                    })?;
+                    let guest_usize = to_usize(guest, "allocation bitmap index")?;
                     if allocated[guest_usize] { 1 } else { 0 }
                 } else {
                     0
                 }
             };
-            let idx_usize = usize::try_from(idx).map_err(|e| {
-                Qcow2Error::Io(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    format!("refcount block index allocation failed: {e}"),
-                ))
-            })?;
-            let start = idx_usize.checked_mul(2).ok_or_else(|| {
-                Qcow2Error::Io(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "refcount block index overflow",
-                ))
-            })?;
-            let end = start.checked_add(2).ok_or_else(|| {
-                Qcow2Error::Io(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "refcount block index overflow",
-                ))
-            })?;
+            let idx_usize = to_usize(idx, "refcount block index")?;
+            let (start, end) = be_range(idx_usize, 2, "refcount block")?;
             block[start..end].copy_from_slice(&count.to_be_bytes());
         }
         let off = lay
@@ -211,9 +149,9 @@ pub fn convert_raw<S: BlockDevice + ?Sized, D: BlockDevice + ?Sized>(
             .checked_add(
                 block_index
                     .checked_mul(cluster_size)
-                    .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?,
+                    .ok_or_else(too_large)?,
             )
-            .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+            .ok_or_else(too_large)?;
         dst.write_at(off, &block)?;
     }
 
@@ -222,48 +160,17 @@ pub fn convert_raw<S: BlockDevice + ?Sized, D: BlockDevice + ?Sized>(
         let l1_bytes = lay
             .l1_clusters
             .checked_mul(cluster_size)
-            .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
-        let l1_bytes_usize = usize::try_from(l1_bytes).map_err(|e| {
-            Qcow2Error::Io(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!("l1 table allocation failed: {e}"),
-            ))
-        })?;
-        let mut l1 = Vec::new();
-        l1.try_reserve(l1_bytes_usize).map_err(|e| {
-            Qcow2Error::Io(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!("l1 table allocation failed: {e}"),
-            ))
-        })?;
-        l1.resize(l1_bytes_usize, 0);
+            .ok_or_else(too_large)?;
+        let l1_bytes_usize = to_usize(l1_bytes, "l1 table")?;
+        let mut l1 = alloc_zeroed(l1_bytes_usize, "l1 table")?;
         for i in 0..lay.l1_size {
             let l2_off = lay
                 .l2_offset
-                .checked_add(
-                    i.checked_mul(cluster_size)
-                        .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?,
-                )
-                .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+                .checked_add(i.checked_mul(cluster_size).ok_or_else(too_large)?)
+                .ok_or_else(too_large)?;
             let entry = l2_off | COPIED_FLAG;
-            let i_usize = usize::try_from(i).map_err(|e| {
-                Qcow2Error::Io(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    format!("l1 table index allocation failed: {e}"),
-                ))
-            })?;
-            let start = i_usize.checked_mul(8).ok_or_else(|| {
-                Qcow2Error::Io(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "l1 table index overflow",
-                ))
-            })?;
-            let end = start.checked_add(8).ok_or_else(|| {
-                Qcow2Error::Io(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "l1 table index overflow",
-                ))
-            })?;
+            let i_usize = to_usize(i, "l1 table index")?;
+            let (start, end) = be_range(i_usize, 8, "l1 table")?;
             l1[start..end].copy_from_slice(&entry.to_be_bytes());
         }
         dst.write_at(lay.l1_offset, &l1)?;
@@ -272,104 +179,50 @@ pub fn convert_raw<S: BlockDevice + ?Sized, D: BlockDevice + ?Sized>(
     // 5. Write L2 tables. Copied flag set on entries that point at a non-zero cluster.
     let l2_entries_per_cluster = cluster_size / 8;
     for l1_index in 0..lay.l1_size {
-        let mut l2 = Vec::new();
-        l2.try_reserve(cluster_size_usize).map_err(|e| {
-            Qcow2Error::Io(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!("l2 table allocation failed: {e}"),
-            ))
-        })?;
-        l2.resize(cluster_size_usize, 0);
+        let mut l2 = alloc_zeroed(cluster_size_usize, "l2 table")?;
         for l2_index in 0..l2_entries_per_cluster {
             let guest = l1_index
                 .checked_mul(l2_entries_per_cluster)
                 .and_then(|v| v.checked_add(l2_index))
-                .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+                .ok_or_else(too_large)?;
             if guest >= clusters {
                 break;
             }
-            let guest_usize = usize::try_from(guest).map_err(|e| {
-                Qcow2Error::Io(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    format!("allocation bitmap index allocation failed: {e}"),
-                ))
-            })?;
+            let guest_usize = to_usize(guest, "allocation bitmap index")?;
             if allocated[guest_usize] {
                 let raw = lay
                     .data_offset
-                    .checked_add(
-                        guest
-                            .checked_mul(cluster_size)
-                            .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?,
-                    )
-                    .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+                    .checked_add(guest.checked_mul(cluster_size).ok_or_else(too_large)?)
+                    .ok_or_else(too_large)?;
                 let entry = (raw & OFFSET_MASK) | COPIED_FLAG;
-                let l2_index_usize = usize::try_from(l2_index).map_err(|e| {
-                    Qcow2Error::Io(io::Error::new(
-                        io::ErrorKind::OutOfMemory,
-                        format!("l2 table index allocation failed: {e}"),
-                    ))
-                })?;
-                let start = l2_index_usize.checked_mul(8).ok_or_else(|| {
-                    Qcow2Error::Io(io::Error::new(
-                        io::ErrorKind::OutOfMemory,
-                        "l2 table index overflow",
-                    ))
-                })?;
-                let end = start.checked_add(8).ok_or_else(|| {
-                    Qcow2Error::Io(io::Error::new(
-                        io::ErrorKind::OutOfMemory,
-                        "l2 table index overflow",
-                    ))
-                })?;
+                let l2_index_usize = to_usize(l2_index, "l2 table index")?;
+                let (start, end) = be_range(l2_index_usize, 8, "l2 table")?;
                 l2[start..end].copy_from_slice(&entry.to_be_bytes());
             }
         }
         let off = lay
             .l2_offset
-            .checked_add(
-                l1_index
-                    .checked_mul(cluster_size)
-                    .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?,
-            )
-            .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+            .checked_add(l1_index.checked_mul(cluster_size).ok_or_else(too_large)?)
+            .ok_or_else(too_large)?;
         dst.write_at(off, &l2)?;
     }
 
     // 6. Write data region (only non-zero clusters).
     for guest in 0..clusters {
-        let guest_usize = usize::try_from(guest).map_err(|e| {
-            Qcow2Error::Io(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!("allocation bitmap index allocation failed: {e}"),
-            ))
-        })?;
+        let guest_usize = to_usize(guest, "allocation bitmap index")?;
         if !allocated[guest_usize] {
             continue;
         }
-        let src_off = guest
-            .checked_mul(cluster_size)
-            .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
-        let remaining = virtual_size
-            .checked_sub(src_off)
-            .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+        let src_off = guest.checked_mul(cluster_size).ok_or_else(too_large)?;
+        let remaining = virtual_size.checked_sub(src_off).ok_or_else(too_large)?;
         let want = remaining.min(cluster_size);
-        let want_usize = usize::try_from(want).map_err(|e| {
-            Qcow2Error::Io(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!("cluster slice allocation failed: {e}"),
-            ))
-        })?;
+        let want_usize = to_usize(want, "cluster slice")?;
         src.read_at(src_off, &mut buf[..want_usize])
             .map_err(|e| map_source_error(e, virtual_size, src.size()))?;
         let dst_off = lay
             .data_offset
-            .checked_add(
-                guest
-                    .checked_mul(cluster_size)
-                    .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?,
-            )
-            .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+            .checked_add(guest.checked_mul(cluster_size).ok_or_else(too_large)?)
+            .ok_or_else(too_large)?;
         dst.write_at(dst_off, &buf[..want_usize])?;
     }
 
