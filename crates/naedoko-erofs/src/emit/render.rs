@@ -5,20 +5,23 @@
 
 use crate::ErofsError;
 use crate::emit::collect::CollectedKind;
-use crate::emit::layout::{Layout, LAYOUT_FLAT_PLAIN};
-use crate::format::{BLOCK_SIZE, COMPACT_INODE_SIZE, COMPOSEFS_MAGIC, EROFS_SUPER_MAGIC, SUPERBLOCK_OFFSET};
+use crate::emit::layout::{LAYOUT_FLAT_PLAIN, Layout};
+use crate::format::{
+    BLOCK_SIZE, COMPACT_INODE_SIZE, COMPOSEFS_MAGIC, EROFS_SUPER_MAGIC, SUPERBLOCK_OFFSET,
+};
 
 /// Renders the image for the given layout.
 ///
 /// Deterministic and pure: the output depends only on the layout.
 pub fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
     // total image size in bytes, checked
-    let total_bytes = layout
-        .total_blocks
-        .checked_mul(BLOCK_SIZE)
-        .ok_or_else(|| ErofsError::BadName {
-            name: "image size overflow".to_string(),
-        })?;
+    let total_bytes =
+        layout
+            .total_blocks
+            .checked_mul(BLOCK_SIZE)
+            .ok_or_else(|| ErofsError::BadName {
+                name: "image size overflow".to_string(),
+            })?;
     if total_bytes > usize::MAX as u64 {
         return Err(ErofsError::BadName {
             name: "image too large for address space".to_string(),
@@ -56,13 +59,14 @@ pub fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
         sb[12] = 12;
         sb[13] = 0;
         // root nid: find "/"
-        let root = layout
-            .order
-            .iter()
-            .find(|n| n.path == "/")
-            .ok_or_else(|| ErofsError::BadName {
-                name: "root not found in layout".to_string(),
-            })?;
+        let root =
+            layout
+                .order
+                .iter()
+                .find(|n| n.path == "/")
+                .ok_or_else(|| ErofsError::BadName {
+                    name: "root not found in layout".to_string(),
+                })?;
         let root_nid = root.nid.get();
         if root_nid > u16::MAX as u32 {
             return Err(ErofsError::BadName {
@@ -157,14 +161,17 @@ pub fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
                     name: format!("inline data overflow for {}", node.path),
                 });
             }
-            img[inline_off..inline_off + node.inline_data.len()]
-                .copy_from_slice(&node.inline_data);
+            img[inline_off..inline_off + node.inline_data.len()].copy_from_slice(&node.inline_data);
         }
 
         // chunk array
         if node.ichunks > 0 {
             let base = pos + COMPACT_INODE_SIZE as u64 + node.ibody.len() as u64;
-            let aligned = if base.is_multiple_of(4) { base } else { base + (4 - base % 4) };
+            let aligned = if base.is_multiple_of(4) {
+                base
+            } else {
+                base + (4 - base % 4)
+            };
             for idx in 0..node.ichunks {
                 let off = aligned
                     .checked_add(idx.checked_mul(4).ok_or_else(|| ErofsError::BadName {

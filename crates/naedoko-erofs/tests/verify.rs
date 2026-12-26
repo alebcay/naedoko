@@ -4,7 +4,15 @@
 //! `TestParseRejectsTamperedDotDot` (`dotdot_nid_test.go:133`), and the
 //! budget suite from `walk_budget_test.go`.
 
-#![allow(clippy::all, clippy::unwrap_used, clippy::expect_used, clippy::manual_div_ceil, clippy::needless_range_loop, clippy::unnecessary_cast, unused)]
+#![allow(
+    clippy::all,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::manual_div_ceil,
+    clippy::needless_range_loop,
+    clippy::unnecessary_cast,
+    unused
+)]
 
 mod support;
 
@@ -32,7 +40,10 @@ fn fixture_spec() -> ImageSpec {
         0o755,
         0,
         0,
-        BTreeMap::from([("security.selinux".to_string(), b"system_u:object_r:lib_t:s0\x00".to_vec())]),
+        BTreeMap::from([(
+            "security.selinux".to_string(),
+            b"system_u:object_r:lib_t:s0\x00".to_vec(),
+        )]),
         vec![EntrySpec::Dir(DirSpec::new(
             "bin",
             0o755,
@@ -128,7 +139,8 @@ fn find_dotdot(img: &[u8], dir_nid: u64) -> (u64, Vec<u8>, usize) {
             let nid = u64::from_le_bytes(blk[eoff..eoff + 8].try_into().unwrap());
             let nameoff = u16::from_le_bytes(blk[eoff + 8..eoff + 10].try_into().unwrap()) as usize;
             let next_off = if i + 1 < ndirents {
-                u16::from_le_bytes(blk[(i + 1) * 12 + 8..(i + 1) * 12 + 10].try_into().unwrap()) as usize
+                u16::from_le_bytes(blk[(i + 1) * 12 + 8..(i + 1) * 12 + 10].try_into().unwrap())
+                    as usize
             } else {
                 blk.len()
             };
@@ -141,7 +153,9 @@ fn find_dotdot(img: &[u8], dir_nid: u64) -> (u64, Vec<u8>, usize) {
                     }
                 }
             }
-            if nameoff >= pend { continue; }
+            if nameoff >= pend {
+                continue;
+            }
             let name = String::from_utf8_lossy(&blk[nameoff..pend]);
             if name == ".." {
                 return (nid, blk.clone(), i);
@@ -167,7 +181,11 @@ fn parse_rejects_tampered_dotdot() {
     // Instead, manually locate root inode's dir block and patch.
     // Reuse find_dotdot logic but we need direct offset in img.
     let i_xattr_icount = u16::from_le_bytes(img[pos + 2..pos + 4].try_into().unwrap());
-    let ibody_len = if i_xattr_icount == 0 { 0 } else { 12 + (i_xattr_icount as usize - 1) * 4 };
+    let ibody_len = if i_xattr_icount == 0 {
+        0
+    } else {
+        12 + (i_xattr_icount as usize - 1) * 4
+    };
     let i_size = u32::from_le_bytes(img[pos + 8..pos + 12].try_into().unwrap()) as u64;
     let i_u = u32::from_le_bytes(img[pos + 16..pos + 20].try_into().unwrap()) as u64;
     // For this fixture, root is likely FLAT_INLINE or FLAT_PLAIN; handle both.
@@ -183,18 +201,25 @@ fn parse_rejects_tampered_dotdot() {
             let eoff = i * 12;
             let nameoff = u16::from_le_bytes(blk[eoff + 8..eoff + 10].try_into().unwrap()) as usize;
             let next_off = if i + 1 < ndirents {
-                u16::from_le_bytes(blk[(i + 1) * 12 + 8..(i + 1) * 12 + 10].try_into().unwrap()) as usize
+                u16::from_le_bytes(blk[(i + 1) * 12 + 8..(i + 1) * 12 + 10].try_into().unwrap())
+                    as usize
             } else {
                 blk.len()
             };
             let mut pend = next_off;
             if i + 1 == ndirents {
                 for p in nameoff..blk.len() {
-                    if blk[p] == 0 { pend = p; break; }
+                    if blk[p] == 0 {
+                        pend = p;
+                        break;
+                    }
                 }
             }
             let name = String::from_utf8_lossy(&blk[nameoff..pend]);
-            if name == ".." { idx = Some(i); break; }
+            if name == ".." {
+                idx = Some(i);
+                break;
+            }
         }
         (data_off as usize, idx.expect("no .."))
     } else {
@@ -208,24 +233,40 @@ fn parse_rejects_tampered_dotdot() {
             let end = if b + 1 == nblocks {
                 let rem = i_size - b * 4096;
                 if rem < 4096 { off + rem } else { end }
-            } else { end };
+            } else {
+                end
+            };
             let blk = &img[off as usize..end as usize];
             let first_nameoff = u16::from_le_bytes(blk[8..10].try_into().unwrap()) as usize;
             let ndirents = first_nameoff / 12;
             for i in 0..ndirents {
                 let eoff = i * 12;
-                let nameoff = u16::from_le_bytes(blk[eoff + 8..eoff + 10].try_into().unwrap()) as usize;
+                let nameoff =
+                    u16::from_le_bytes(blk[eoff + 8..eoff + 10].try_into().unwrap()) as usize;
                 let next_off = if i + 1 < ndirents {
-                    u16::from_le_bytes(blk[(i + 1) * 12 + 8..(i + 1) * 12 + 10].try_into().unwrap()) as usize
-                } else { blk.len() };
+                    u16::from_le_bytes(blk[(i + 1) * 12 + 8..(i + 1) * 12 + 10].try_into().unwrap())
+                        as usize
+                } else {
+                    blk.len()
+                };
                 let mut pend = next_off;
                 if i + 1 == ndirents {
-                    for p in nameoff..blk.len() { if blk[p]==0 { pend=p; break; } }
+                    for p in nameoff..blk.len() {
+                        if blk[p] == 0 {
+                            pend = p;
+                            break;
+                        }
+                    }
                 }
                 let name = String::from_utf8_lossy(&blk[nameoff..pend]);
-                if name == ".." { found = Some((off as usize, i)); break; }
+                if name == ".." {
+                    found = Some((off as usize, i));
+                    break;
+                }
             }
-            if found.is_some() { break; }
+            if found.is_some() {
+                break;
+            }
         }
         found.expect("no .. in plain")
     };
@@ -295,5 +336,8 @@ fn parse_depth_cap_stops_root_loop() {
     let img = support::build_root_loop();
     let err = verify::parse(&img).expect_err("root loop must hit depth cap");
     let msg = format!("{err}").to_lowercase();
-    assert!(msg.contains("deeper than"), "error {err:?} must mention depth cap");
+    assert!(
+        msg.contains("deeper than"),
+        "error {err:?} must mention depth cap"
+    );
 }
