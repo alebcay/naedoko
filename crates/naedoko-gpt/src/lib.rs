@@ -101,6 +101,14 @@ pub enum GptError {
         /// The total size that was too small.
         total_bytes: u64,
     },
+    /// The device size does not match the layout.
+    #[error("device size {device_bytes} does not match layout total_bytes {layout_bytes}")]
+    DeviceSizeMismatch {
+        /// The layout's total size.
+        layout_bytes: u64,
+        /// The device's actual size.
+        device_bytes: u64,
+    },
     /// An error from `gptman`.
     #[error(transparent)]
     Gptman(#[from] gptman::Error),
@@ -115,6 +123,17 @@ pub fn write_gpt<D: BlockDevice + ?Sized>(
     dst: &mut D,
     layout: &DiskLayout,
 ) -> Result<(), GptError> {
+    if !layout.total_bytes.is_multiple_of(SECTOR_SIZE) {
+        return Err(GptError::DiskTooSmall {
+            total_bytes: layout.total_bytes,
+        });
+    }
+    if dst.size() != layout.total_bytes {
+        return Err(GptError::DeviceSizeMismatch {
+            layout_bytes: layout.total_bytes,
+            device_bytes: dst.size(),
+        });
+    }
     let total_sectors = layout.total_bytes / SECTOR_SIZE;
     // root size = total_sectors - (ESP_START + ESP_SIZE) - BACKUP
     let root_start = ESP_START_LBA + ESP_SIZE_SECTORS;
@@ -502,5 +521,54 @@ mod tests {
         let mut buf2 = vec![0u8; total_bytes as usize];
         dev2.read_at(0, &mut buf2).unwrap();
         assert_eq!(buf1, buf2);
+    }
+
+    #[test]
+    fn device_size_mismatch_errors() {
+        struct Dummy {
+            size: u64,
+        }
+        impl naedoko_block::BlockDevice for Dummy {
+            fn size(&self) -> u64 {
+                self.size
+            }
+            fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let total_bytes = 1024 * 1024 * 1024u64;
+        let layout = DiskLayout {
+            total_bytes,
+            disk_guid: [1u8; 16],
+            esp_guid: [2u8; 16],
+            root_guid: [3u8; 16],
+            root_type_guid: type_guid::LINUX_FILESYSTEM,
+        };
+        // Device larger than layout.
+        let mut dev_large = Dummy {
+            size: total_bytes + SECTOR_SIZE,
+        };
+        let err = write_gpt(&mut dev_large, &layout).unwrap_err();
+        assert!(matches!(err, GptError::DeviceSizeMismatch { .. }));
+        // Device smaller than layout.
+        let mut dev_small = Dummy {
+            size: total_bytes - SECTOR_SIZE,
+        };
+        let err = write_gpt(&mut dev_small, &layout).unwrap_err();
+        assert!(matches!(err, GptError::DeviceSizeMismatch { .. }));
+        // Unaligned layout size.
+        let mut dev = Dummy { size: total_bytes };
+        let unaligned = DiskLayout {
+            total_bytes: total_bytes + 1,
+            disk_guid: [1u8; 16],
+            esp_guid: [2u8; 16],
+            root_guid: [3u8; 16],
+            root_type_guid: type_guid::LINUX_FILESYSTEM,
+        };
+        let err = write_gpt(&mut dev, &unaligned).unwrap_err();
+        assert!(matches!(err, GptError::DiskTooSmall { .. }));
     }
 }
