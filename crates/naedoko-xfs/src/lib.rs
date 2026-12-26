@@ -3,8 +3,7 @@
 //!
 //! The on-disk types come from the first-party Go writer
 //! (`internal/disk/xfs_format.go`, `xfs_ag.go`, `xfs_inode.go`) and
-//! the kernel XFS headers. The entry point is [`write_image`]; the
-//! verification reader lands with the later tasks.
+//! the kernel XFS headers. The entry point is [`write_image`].
 
 pub mod ag;
 pub mod dir;
@@ -296,14 +295,6 @@ impl Fsb {
         let agno = (self.0 >> shift) as u32;
         let mask = if shift == 0 { 0 } else { (1u64 << shift) - 1 };
         let agbno = (self.0 & mask) as u32;
-        // Verify round-trip would be exact (agbno must fit in shift bits).
-        // Already masked, so always valid when agblklog < 64.
         Some((AgNo(agno), AgBlock(agbno)))
-    }
-
-    /// Checked byte offset of this block (`block * BLOCK_SIZE`).
-    #[must_use]
-    pub fn checked_byte_offset(self) -> Option<u64> {
-        self.0.checked_mul(BLOCK_SIZE as u64)
     }
 }

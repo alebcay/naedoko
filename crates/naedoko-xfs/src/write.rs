@@ -84,7 +84,16 @@ pub fn write_image<D: BlockDevice + ?Sized>(dev: &mut D, spec: &XfsSpec) -> Resu
             }
             let cap = x.block_count * BLOCK_SIZE as u64;
             let take = cap.min((content.len() - off) as u64) as usize;
-            dev.write_at(x.start_block * BLOCK_SIZE as u64, &content[off..off + take])?;
+            let byte_off = x
+                .start_block
+                .checked_mul(BLOCK_SIZE as u64)
+                .ok_or_else(|| XfsError::InvalidGeometry {
+                    detail: format!(
+                        "file {:?}: byte offset overflows for block {}",
+                        entry.path, x.start_block
+                    ),
+                })?;
+            dev.write_at(byte_off, &content[off..off + take])?;
             off += take;
         }
     }
@@ -120,7 +129,24 @@ pub fn write_image<D: BlockDevice + ?Sized>(dev: &mut D, spec: &XfsSpec) -> Resu
         let mut pos = 0usize;
         for x in &le.extents {
             for j in 0..x.block_count {
-                dev.write_at((x.start_block + j) * BLOCK_SIZE as u64, &le.dir_blocks[pos])?;
+                let fsb =
+                    x.start_block
+                        .checked_add(j)
+                        .ok_or_else(|| XfsError::InvalidGeometry {
+                            detail: format!(
+                                "directory {:?}: block number overflows for {} + {j}",
+                                entry.path, x.start_block
+                            ),
+                        })?;
+                let byte_off = fsb.checked_mul(BLOCK_SIZE as u64).ok_or_else(|| {
+                    XfsError::InvalidGeometry {
+                        detail: format!(
+                            "directory {:?}: byte offset overflows for block {fsb}",
+                            entry.path
+                        ),
+                    }
+                })?;
+                dev.write_at(byte_off, &le.dir_blocks[pos])?;
                 pos += 1;
             }
         }
