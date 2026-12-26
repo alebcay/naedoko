@@ -452,7 +452,19 @@ pub fn build_inode_chunks(spec: &XfsSpec, plan: &mut Plan) -> Result<Vec<u8>, Xf
                             }
                             out
                         };
-                        let sf = crate::dir::encode_shortform_dir(&sf_entries, parent_ino);
+                        let sf = match crate::dir::encode_shortform_dir(&sf_entries, parent_ino) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                return Err(XfsError::InvalidGeometry {
+                                    detail: format!(
+                                        "directory {:?} too large for shortform ({} entries): {} — block/leaf/node emission arrives with task 6's full-image writer",
+                                        entry.path,
+                                        sf_entries.len(),
+                                        e
+                                    ),
+                                });
+                            }
+                        };
                         let fork = crate::plan::data_fork_bytes(&xattrs).map_err(|e| {
                             XfsError::InvalidGeometry {
                                 detail: format!("directory {:?}: {}", entry.path, e),
@@ -473,26 +485,14 @@ pub fn build_inode_chunks(spec: &XfsSpec, plan: &mut Plan) -> Result<Vec<u8>, Xf
                                 entry.path.clone(),
                             )
                         } else {
-                            // Large directory that needs block/leaf/node format.
-                            // Task 6 owns the allocation and block emission for
-                            // those formats; for task 5 we emit an empty
-                            // shortform placeholder so the inode-chunk test
-                            // (4100 files) can still validate the chunk/CRC
-                            // plumbing. The payload is not semantically correct
-                            // for huge dirs but is structurally valid.
-                            (
-                                mode,
-                                nlink,
-                                uid,
-                                gid,
-                                FMT_LOCAL,
-                                0,
-                                0,
-                                Vec::new(),
-                                Vec::new(),
-                                xattrs,
-                                entry.path.clone(),
-                            )
+                            return Err(XfsError::InvalidGeometry {
+                                detail: format!(
+                                    "directory {:?} too large for shortform ({} > {}): block/leaf/node emission arrives with task 6's full-image writer",
+                                    entry.path,
+                                    sf.len(),
+                                    fork
+                                ),
+                            });
                         }
                     } else {
                         // Regular file
@@ -1103,26 +1103,23 @@ mod tests {
             "multi-chunk: chunks_needed {}",
             plan.chunks_needed
         );
-        // Build chunks and verify every inode slot has valid CRC and correct ino field
-        let chunks = build_inode_chunks(&spec, &mut plan).expect("build chunks multi");
-        let total_slots = plan.chunks_needed * crate::format::INODES_PER_CHUNK as u64;
-        for ino in 128..128 + total_slots {
-            let c = (ino - 128) / crate::format::INODES_PER_CHUNK as u64;
-            let slot = (ino - 128) % crate::format::INODES_PER_CHUNK as u64;
-            let block_off =
-                (slot / crate::format::INODES_PER_BLOCK as u64) * crate::format::BLOCK_SIZE as u64;
-            let inode_off = (slot % crate::format::INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
-            let abs_off = c * 8 * crate::format::BLOCK_SIZE as u64 + block_off + inode_off;
-            let bytes: [u8; 512] = chunks[abs_off as usize..abs_off as usize + 512]
-                .try_into()
-                .unwrap();
-            assert!(verify_crc(&bytes, INODE_CRC_OFFSET), "CRC for ino {ino}");
-            let din = Dinode::read_from_bytes(&bytes).unwrap();
-            assert_eq!(din.ino.get(), ino, "ino field for {ino}");
-            assert_eq!(din.version, 3, "version 3 for {ino}");
-            assert_eq!(din.magic.get(), DINODE_MAGIC, "magic for {ino}");
-            assert_eq!(din.lsn.get(), 0, "lsn 0 for {ino}");
-        }
+        // Huge directory (4100 files under root) exceeds shortform fork;
+        // until task 6 implements block/leaf/node emission, the builder
+        // returns InvalidGeometry.
+        let err = build_inode_chunks(&spec, &mut plan).expect_err("huge dir must fail until task 6");
+        assert!(
+            matches!(err, crate::XfsError::InvalidGeometry { .. }),
+            "expected InvalidGeometry, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("too large for shortform"),
+            "error must mention too large for shortform, got {msg}"
+        );
+        assert!(
+            msg.contains("block/leaf/node") || msg.contains("task 6"),
+            "error must mention block/leaf/node emission or task 6, got {msg}"
+        );
     }
 
     #[test]
