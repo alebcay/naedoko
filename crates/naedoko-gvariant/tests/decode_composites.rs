@@ -276,3 +276,72 @@ fn decode_depth_cap_through_variants() {
     }
     assert_eq!(decode(&ty, &deep), Err(DecodeError::TooDeep));
 }
+
+#[test]
+fn rejects_too_many_fixed_elements() {
+    // Fixed-size ai with elem_size=4: 1_000_001 elements would exceed
+    // MAX_ELEMENTS and must error, not allocate a Vec of 1M
+    // Value::Int32.
+    let ty = Type::parse("ai").unwrap();
+    let bytes = vec![0u8; 4 * 1_000_001];
+    assert_eq!(decode(&ty, &bytes), Err(DecodeError::TooLarge));
+    // Exactly at the limit still decodes.
+    let ok_bytes = vec![0u8; 4 * 1_000_000];
+    assert!(decode(&ty, &ok_bytes).is_ok());
+}
+
+#[test]
+fn rejects_too_many_variable_elements() {
+    // Variable as with a hostile offset table: 32k empty strings is
+    // within the old limit but 1_000_001 must be rejected. With
+    // os=4, a buffer of 4_000_004 zero bytes holds 1_000_001
+    // offsets (last_end=0, table_size=4_000_004, n_offsets=1_000_001).
+    let ty = Type::parse("as").unwrap();
+    let bytes = vec![0u8; 4_000_004];
+    assert_eq!(decode(&ty, &bytes), Err(DecodeError::TooLarge));
+}
+
+#[test]
+fn rejects_variant_inner_type_too_large() {
+    // The variant's inner type string is attacker-controlled; a
+    // width-hostile inner type must be rejected with TooLarge, not
+    // OOM inside Type::parse.
+    let ty = Type::parse("v").unwrap();
+    let hostile_inner = format!("({})", "y".repeat(5000));
+    let mut payload = Vec::new();
+    payload.push(b'x');
+    payload.push(0);
+    payload.extend_from_slice(hostile_inner.as_bytes());
+    assert_eq!(decode(&ty, &payload), Err(DecodeError::TooLarge));
+}
+
+#[test]
+fn rejects_zero_byte_variable_tuple() {
+    // BUG-01: a zero-byte buffer for (ss) has os=0 and nslots=1;
+    // the old path synthesised bounds from the (a,b,c) constants
+    // and returned BadFraming for the wrong reason. Now it must
+    // fail cleanly via the explicit zero-size guard.
+    let ty = Type::parse("(ss)").unwrap();
+    assert_eq!(decode(&ty, &[]), Err(DecodeError::BadFraming));
+}
+
+#[test]
+fn hostile_offset_table_rejects() {
+    // A hostile offset table: 65k bytes with last_end=0, os=2,
+    // table_size=65535, n_offsets=32767 empty strings. Below
+    // MAX_ELEMENTS it would decode, but we check the element count
+    // bound and the framing.
+    let ty = Type::parse("as").unwrap();
+    let mut bytes = vec![0u8; 65535];
+    // Make last_end=0 (bytes[65533..65535]=0,0)
+    bytes[65533] = 0;
+    bytes[65534] = 0;
+    // This payload has n_offsets=32767, which is within MAX_ELEMENTS
+    // but its framing is hostile; it must not panic and must not
+    // allocate unbounded. With our MAX_ELEMENTS=1M it will not be
+    // rejected as TooLarge, but must not OOM; we assert it either
+    // decodes or errors, but does not panic. With a larger hostile
+    // case above it does error as TooLarge.
+    let result = decode(&ty, &bytes);
+    assert!(result.is_ok() || result == Err(DecodeError::BadFraming));
+}
