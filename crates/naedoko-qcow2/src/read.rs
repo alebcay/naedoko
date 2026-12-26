@@ -452,7 +452,7 @@ mod tests {
         raw[last] = 0x5A;
 
         let src = InMemory::with_data(raw.clone());
-        let mut qcow2 = InMemory::new(0);
+        let mut qcow2 = InMemory::new(0).unwrap();
         crate::write::convert_raw(&mut qcow2, &src, virtual_size, DEFAULT_CLUSTER_BITS).unwrap();
         let reader = Qcow2Reader::open(qcow2).unwrap();
         assert_eq!(reader.virtual_size(), virtual_size);
@@ -531,7 +531,7 @@ mod tests {
         raw[2 * cluster_size as usize..].fill(0xD4);
 
         let src = InMemory::with_data(raw.clone());
-        let mut qcow2 = InMemory::new(0);
+        let mut qcow2 = InMemory::new(0).unwrap();
         crate::write::convert_raw(&mut qcow2, &src, virtual_size, DEFAULT_CLUSTER_BITS).unwrap();
         let lay = crate::layout(virtual_size, DEFAULT_CLUSTER_BITS).unwrap();
 
@@ -588,7 +588,7 @@ mod tests {
             *b = (i % 251) as u8;
         }
         let src = InMemory::with_data(raw);
-        let mut qcow2 = InMemory::new(0);
+        let mut qcow2 = InMemory::new(0).unwrap();
         crate::write::convert_raw(&mut qcow2, &src, virtual_size, DEFAULT_CLUSTER_BITS).unwrap();
         let lay = crate::layout(virtual_size, DEFAULT_CLUSTER_BITS).unwrap();
 
@@ -635,7 +635,7 @@ mod tests {
                 raw[c as usize..end].fill(0);
             }
             let src = InMemory::with_data(raw.clone());
-            let mut qcow2 = InMemory::new(0);
+            let mut qcow2 = InMemory::new(0).unwrap();
             crate::write::convert_raw(&mut qcow2, &src, virtual_size, DEFAULT_CLUSTER_BITS)
                 .unwrap();
             let reader = Qcow2Reader::open(qcow2).unwrap();
@@ -679,7 +679,7 @@ mod tests {
                 *b = next();
             }
             let src = InMemory::with_data(raw.clone());
-            let mut qcow2 = InMemory::new(0);
+            let mut qcow2 = InMemory::new(0).unwrap();
             crate::write::convert_raw(&mut qcow2, &src, size, DEFAULT_CLUSTER_BITS).unwrap();
             let reader = Qcow2Reader::open(qcow2).unwrap();
             let mut out = vec![0u8; size as usize];

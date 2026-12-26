@@ -65,7 +65,7 @@ fn build_image(name: &str) -> InMemory {
         .blocks
         .checked_mul(u64::from(params.block_size))
         .unwrap();
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut writer = naedoko_ext4::write::Writer::format(&mut dev, &params, writable.root).unwrap();
 
     let mut entries = writable.entries;
@@ -471,7 +471,7 @@ fn build_fragmented_image() -> (InMemory, Inode, Vec<u8>) {
         has_journal: true,
     };
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let root = DirSpec {
         mode: 0o755,
         uid: 0,

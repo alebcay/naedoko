@@ -47,7 +47,7 @@ fn le_u16(b: &[u8], at: usize) -> u16 {
 fn reader_opens_formatted_image() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let writer = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     writer.finish().unwrap();
     let fs = FileSystem::open(&dev).unwrap();
@@ -58,7 +58,7 @@ fn reader_opens_formatted_image() {
 fn superblock_fields_match_policy() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     w.finish().unwrap();
 
@@ -166,7 +166,7 @@ fn le_u64(b: &[u8], at: usize) -> u64 {
 fn checksum_seed_matches_rule() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     w.finish().unwrap();
 
@@ -197,7 +197,7 @@ fn backup_copies_written() {
     params.ext64bit = true;
     params.metadata_csum = true;
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     w.finish().unwrap();
 
@@ -254,7 +254,7 @@ fn no_64bit_zeroes_hi_fields() {
     params.ext64bit = false;
     params.metadata_csum = true;
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     w.finish().unwrap();
 
@@ -278,7 +278,7 @@ fn backup_copies_written_4k() {
     params.blocks = 65536;
     params.inode_size = 512;
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     w.finish().unwrap();
 
@@ -296,7 +296,7 @@ fn backup_copies_written_4k() {
     params2.block_size = 4096;
     params2.blocks = 98304; // 3 * 32768
     let total2 = params2.blocks * u64::from(params2.block_size);
-    let mut dev2 = InMemory::new(total2);
+    let mut dev2 = InMemory::new(total2).unwrap();
     let w2 = naedoko_ext4::write::Writer::format(&mut dev2, &params2, smoke_root()).unwrap();
     w2.finish().unwrap();
     // Group 2 is not a backup group (powers of 3,5,7: 1,3,5,7,9...).
@@ -324,14 +324,14 @@ fn format_fails_on_small_device() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
     // Device one block too small.
-    let mut dev = InMemory::new(total - u64::from(params.block_size));
+    let mut dev = InMemory::new(total - u64::from(params.block_size)).unwrap();
     let err = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root())
         .err()
         .unwrap();
     assert!(matches!(err, naedoko_ext4::Ext4Error::BadGeometry));
 
     // Zero-size device also fails.
-    let mut dev0 = InMemory::new(0);
+    let mut dev0 = InMemory::new(0).unwrap();
     let err0 = naedoko_ext4::write::Writer::format(&mut dev0, &params, smoke_root())
         .err()
         .unwrap();
@@ -343,7 +343,7 @@ fn format_fails_on_long_volume_name() {
     let mut params = smoke_params();
     params.volume_name = "a".repeat(17);
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let err = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root())
         .err()
         .unwrap();
@@ -358,7 +358,7 @@ fn group_zero_is_not_backup() {
     params.block_size = 4096;
     params.blocks = 65536; // 2 * 32768
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     w.finish().unwrap();
 

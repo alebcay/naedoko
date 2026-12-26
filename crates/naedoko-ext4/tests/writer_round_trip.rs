@@ -63,7 +63,7 @@ fn build_image(name: &str) -> InMemory {
         .blocks
         .checked_mul(u64::from(params.block_size))
         .unwrap();
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut writer = naedoko_ext4::write::Writer::format(&mut dev, &params, writable.root).unwrap();
 
     let mut entries = writable.entries;
@@ -326,7 +326,7 @@ fn rejects_duplicate_path() {
     let writable = writable_tree(&manifest, "smoke");
     let params = writer_params(&manifest, &writable);
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, writable.root).unwrap();
     let entries = &writable.entries;
     let (first_path, first_entry) = &entries[0];
@@ -431,7 +431,7 @@ fn rejects_tree_too_large() {
         has_journal: true,
     };
     let total = small_params.blocks * u64::from(small_params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let root = DirSpec {
         mode: 0o755,
         uid: 0,

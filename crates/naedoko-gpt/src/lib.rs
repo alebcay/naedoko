@@ -306,7 +306,7 @@ mod tests {
             root_guid,
             root_type_guid: root_type,
         };
-        let mut dev = InMemory::new(total_bytes);
+        let mut dev = InMemory::new(total_bytes).unwrap();
         write_gpt(&mut dev, &layout).unwrap();
 
         let mut cursor = BlockCursor::new(&mut dev);
@@ -350,7 +350,7 @@ mod tests {
             root_guid: [12u8; 16],
             root_type_guid: type_guid::LINUX_FILESYSTEM,
         };
-        let mut dev = InMemory::new(total_bytes);
+        let mut dev = InMemory::new(total_bytes).unwrap();
         write_gpt(&mut dev, &layout).unwrap();
 
         let mut mbr = [0u8; 512];
@@ -410,7 +410,7 @@ mod tests {
             root_guid: [22u8; 16],
             root_type_guid: type_guid::LINUX_ROOT_ARM64,
         };
-        let mut dev = InMemory::new(total_bytes);
+        let mut dev = InMemory::new(total_bytes).unwrap();
         write_gpt(&mut dev, &layout).unwrap();
 
         // Primary header at LBA1
@@ -444,7 +444,7 @@ mod tests {
             root_guid: [3u8; 16],
             root_type_guid: type_guid::LINUX_FILESYSTEM,
         };
-        let mut dev = InMemory::new(small_bytes);
+        let mut dev = InMemory::new(small_bytes).unwrap();
         let err = write_gpt(&mut dev, &layout).unwrap_err();
         match err {
             GptError::DiskTooSmall { total_bytes } => assert_eq!(total_bytes, small_bytes),
@@ -462,7 +462,7 @@ mod tests {
             root_guid: [3u8; 16],
             root_type_guid: type_guid::LINUX_FILESYSTEM,
         };
-        let mut dev_min = InMemory::new(minimal_bytes);
+        let mut dev_min = InMemory::new(minimal_bytes).unwrap();
         write_gpt(&mut dev_min, &layout_min).unwrap();
 
         // One byte less should fail (root_sectors ==0)
@@ -474,7 +474,7 @@ mod tests {
             root_guid: [3u8; 16],
             root_type_guid: type_guid::LINUX_FILESYSTEM,
         };
-        let mut dev_small = InMemory::new(too_small_bytes);
+        let mut dev_small = InMemory::new(too_small_bytes).unwrap();
         assert!(matches!(
             write_gpt(&mut dev_small, &layout_small).unwrap_err(),
             GptError::DiskTooSmall { .. }
@@ -491,9 +491,9 @@ mod tests {
             root_guid: [0xCC; 16],
             root_type_guid: type_guid::LINUX_ROOT_X86_64,
         };
-        let mut dev1 = InMemory::new(total_bytes);
+        let mut dev1 = InMemory::new(total_bytes).unwrap();
         write_gpt(&mut dev1, &layout).unwrap();
-        let mut dev2 = InMemory::new(total_bytes);
+        let mut dev2 = InMemory::new(total_bytes).unwrap();
         write_gpt(&mut dev2, &layout).unwrap();
 
         // Byte-identical output

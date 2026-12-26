@@ -47,7 +47,7 @@ fn read_past_end_errors() {
 
 #[test]
 fn write_extends_size() {
-    let mut dev = InMemory::new(4);
+    let mut dev = InMemory::new(4).unwrap();
     dev.write_at(8, &[0xA5; 2]).unwrap();
 
     assert_eq!(dev.size(), 10);
@@ -71,7 +71,7 @@ fn write_extends_size() {
 
 #[test]
 fn hole_reads_zero() {
-    let dev = InMemory::new(64);
+    let dev = InMemory::new(64).unwrap();
     assert_eq!(dev.size(), 64);
 
     // A fresh device reads as zeros; the read spans the whole device,
@@ -83,7 +83,7 @@ fn hole_reads_zero() {
 
 #[test]
 fn zero_length_ops_are_noops() {
-    let mut dev = InMemory::new(4);
+    let mut dev = InMemory::new(4).unwrap();
 
     // Zero-length reads succeed at any offset, even past the end.
     dev.read_at(100, &mut []).unwrap();
@@ -94,4 +94,35 @@ fn zero_length_ops_are_noops() {
     dev.write_at(100, &[]).unwrap();
     dev.write_at(u64::MAX, &[]).unwrap();
     assert_eq!(dev.size(), 4);
+}
+
+#[test]
+fn new_absurd_size_errors() {
+    let err = match InMemory::new(u64::MAX) {
+        Ok(_) => panic!("expected error for absurd size"),
+        Err(e) => e,
+    };
+    if cfg!(target_pointer_width = "64") {
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+    } else {
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+}
+
+#[test]
+fn write_at_absurd_offset_errors_and_unchanged() {
+    let mut dev = InMemory::new(4).unwrap();
+    let orig_size = dev.size();
+    let mut orig_buf = [0u8; 4];
+    dev.read_at(0, &mut orig_buf).unwrap();
+    let err = dev.write_at(u64::MAX - 1, &[0xA5]).unwrap_err();
+    if cfg!(target_pointer_width = "64") {
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+    } else {
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+    assert_eq!(dev.size(), orig_size);
+    let mut after = [0u8; 4];
+    dev.read_at(0, &mut after).unwrap();
+    assert_eq!(after, orig_buf);
 }

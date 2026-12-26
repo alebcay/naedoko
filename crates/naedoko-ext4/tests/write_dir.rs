@@ -59,7 +59,7 @@ fn smoke_root() -> DirSpec {
 fn smoke_tree_lists() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
 
     // empty-dir
@@ -196,7 +196,7 @@ fn smoke_tree_lists() {
 fn dirs_scenario_round_trips() {
     let params = dirs_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     // Use dirs manifest's fs uuid and root spec 0o755
     let mut w = naedoko_ext4::write::Writer::format(
         &mut dev,
@@ -367,7 +367,7 @@ fn dirs_scenario_round_trips() {
 fn dot_and_dotdot_present() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     let empty_ino = w
         .mkdir(
@@ -431,7 +431,7 @@ fn dot_and_dotdot_present() {
 fn tail_checksum_first_principles() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     let ino = w
         .mkdir(
@@ -477,7 +477,7 @@ fn used_dirs_counted() {
     // smoke
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     w.mkdir(
         "/empty-dir",
@@ -498,7 +498,7 @@ fn used_dirs_counted() {
     // dirs
     let params2 = dirs_params();
     let total2 = params2.blocks * u64::from(params2.block_size);
-    let mut dev2 = InMemory::new(total2);
+    let mut dev2 = InMemory::new(total2).unwrap();
     let mut w2 = naedoko_ext4::write::Writer::format(
         &mut dev2,
         &params2,

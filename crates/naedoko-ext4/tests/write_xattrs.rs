@@ -65,7 +65,7 @@ fn resolve(fs: &FileSystem, path: &str) -> Inode {
 fn small_list_stays_ibody() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     let file = FileSpec {
         mode: 0o644,
@@ -94,7 +94,7 @@ fn small_list_stays_ibody() {
 fn xattrs_scenario_round_trips() {
     let params = params_from_manifest();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let m = harness::load_manifest("xattrs");
     // Root xattrs for "/"
     let root_xattrs: Vec<(Vec<u8>, Vec<u8>)> = m
@@ -177,7 +177,7 @@ fn xattrs_scenario_round_trips() {
 fn empty_list_writes_no_header() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     let file = FileSpec {
         mode: 0o644,
@@ -223,7 +223,7 @@ fn empty_list_writes_no_header() {
 fn names_use_prefix_indices() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
     let file = FileSpec {
         mode: 0o644,
@@ -289,7 +289,7 @@ fn oversized_xattrs_fail_badpath_without_leak() {
     let block_size = params.block_size as usize;
     let total = params.blocks * u64::from(params.block_size);
     let huge_value = vec![0xAB; block_size];
-    let mut dev_fail = InMemory::new(total);
+    let mut dev_fail = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev_fail, &params, smoke_root()).unwrap();
     let file = FileSpec {
         mode: 0o644,
@@ -309,7 +309,7 @@ fn oversized_xattrs_fail_badpath_without_leak() {
     // No block leaked: finish still produces a valid image with exact accounting.
     w.finish().unwrap();
     let fs_fail = FileSystem::open(&dev_fail).unwrap();
-    let mut dev_clean = InMemory::new(total);
+    let mut dev_clean = InMemory::new(total).unwrap();
     let w2 = naedoko_ext4::write::Writer::format(&mut dev_clean, &params, smoke_root()).unwrap();
     w2.finish().unwrap();
     let fs_clean = FileSystem::open(&dev_clean).unwrap();

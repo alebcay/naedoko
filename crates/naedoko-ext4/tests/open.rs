@@ -14,13 +14,13 @@ const MAGIC_OFFSET: usize = 1024 + 0x38;
 
 #[test]
 fn open_rejects_empty_device() {
-    let dev = InMemory::new(0);
+    let dev = InMemory::new(0).unwrap();
     assert!(matches!(FileSystem::open(&dev), Err(Ext4Error::NotExt4)));
 }
 
 #[test]
 fn open_rejects_short_device() {
-    let dev = InMemory::new(512);
+    let dev = InMemory::new(512).unwrap();
     assert!(matches!(FileSystem::open(&dev), Err(Ext4Error::NotExt4)));
 }
 
@@ -28,7 +28,7 @@ fn open_rejects_short_device() {
 fn open_rejects_device_without_superblock_bytes() {
     // The superblock starts at byte 1024: a device of exactly 1024
     // bytes holds none of it.
-    let dev = InMemory::new(1024);
+    let dev = InMemory::new(1024).unwrap();
     assert!(matches!(FileSystem::open(&dev), Err(Ext4Error::NotExt4)));
 }
 
@@ -45,7 +45,7 @@ fn open_rejects_device_cut_inside_the_superblock() {
     // The superblock starts at byte 1024 and its magic sits at
     // MAGIC_OFFSET, so a device that ends between the two cuts the
     // superblock before the magic.
-    let dev = InMemory::new((MAGIC_OFFSET - 2) as u64);
+    let dev = InMemory::new((MAGIC_OFFSET - 2) as u64).unwrap();
     assert!(matches!(FileSystem::open(&dev), Err(Ext4Error::Truncated)));
 }
 

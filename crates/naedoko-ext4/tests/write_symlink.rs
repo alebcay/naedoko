@@ -48,7 +48,7 @@ fn repeated(pattern: &str, len: usize) -> String {
 fn fast_and_slow_round_trip() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
 
     let targets = [
@@ -135,7 +135,7 @@ fn symlinks_scenario_round_trips() {
         has_journal: m.fs.features.iter().any(|f| f.name == "has_journal"),
     };
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let root = DirSpec {
         mode: 0o755,
         uid: 0,
@@ -258,7 +258,7 @@ fn symlinks_scenario_round_trips() {
 fn symlink_rejects_bad_paths() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
 
     // Valid symlink to set up duplicate case.
@@ -297,7 +297,7 @@ fn symlink_rejects_bad_paths() {
 fn multi_block_slow_symlink_round_trip() {
     let params = smoke_params();
     let total = params.blocks * u64::from(params.block_size);
-    let mut dev = InMemory::new(total);
+    let mut dev = InMemory::new(total).unwrap();
     let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
 
     // About 5000 bytes on 4k blocks: blocks_needed >1, sector count exercised.

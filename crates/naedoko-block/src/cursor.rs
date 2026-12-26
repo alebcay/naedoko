@@ -4,7 +4,8 @@
 //! the standard [`Read`], [`Write`] and [`Seek`] traits that
 //! [`gptman`](https://docs.rs/gptman) expects. The device size governs:
 //! a seek past the end is allowed, but a subsequent read returns `0`
-//! and a subsequent write writes nothing and does not extend the device.
+//! and a subsequent write past the end fails with [`io::ErrorKind::WriteZero"]
+//! and does not extend the device.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
@@ -15,7 +16,8 @@ use crate::BlockDevice;
 ///
 /// The cursor holds a mutable borrow of the device and a position. Seek
 /// past the end of the device is allowed, mirroring a sparse file, but
-/// reads and writes past the end are bounded by the device size.
+/// reads past the end return `0` and writes past the end fail with
+/// [`io::ErrorKind::WriteZero`].
 pub struct BlockCursor<'a, D: BlockDevice + ?Sized = dyn BlockDevice> {
     /// The borrowed device.
     pub(crate) dev: &'a mut D,
@@ -39,8 +41,7 @@ impl<D: BlockDevice + ?Sized> Read for BlockCursor<'_, D> {
             return Ok(0);
         }
         let available = size - self.pos;
-        // `buf.len()` fits in `u64` because `size` and `pos` are `u64`
-        // and the device size is bounded by memory in tests.
+        // `buf.len() as u64` is always lossless because `usize` fits in `u64`; the minimum clamps the read to what remains.
         let to_read = std::cmp::min(buf.len() as u64, available) as usize;
         self.dev.read_at(self.pos, &mut buf[..to_read])?;
         self.pos += to_read as u64;
@@ -55,7 +56,10 @@ impl<D: BlockDevice + ?Sized> Write for BlockCursor<'_, D> {
         }
         let size = self.dev.size();
         if self.pos >= size {
-            return Ok(0);
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "write past the end of the device",
+            ));
         }
         let available = size - self.pos;
         let to_write = std::cmp::min(buf.len() as u64, available) as usize;
@@ -104,7 +108,7 @@ mod tests {
 
     #[test]
     fn seek_and_read_write_round_trip() {
-        let mut dev = InMemory::new(1024);
+        let mut dev = InMemory::new(1024).unwrap();
         let mut cursor = BlockCursor::new(&mut dev);
         cursor.write_all(b"hello ").unwrap();
         assert_eq!(cursor.stream_position().unwrap(), 6);
@@ -120,7 +124,7 @@ mod tests {
 
     #[test]
     fn seek_current_and_end() {
-        let mut dev = InMemory::new(100);
+        let mut dev = InMemory::new(100).unwrap();
         let mut cursor = BlockCursor::new(&mut dev);
         cursor.seek(SeekFrom::Start(10)).unwrap();
         assert_eq!(cursor.stream_position().unwrap(), 10);
@@ -136,7 +140,7 @@ mod tests {
 
     #[test]
     fn seek_negative_fails() {
-        let mut dev = InMemory::new(100);
+        let mut dev = InMemory::new(100).unwrap();
         let mut cursor = BlockCursor::new(&mut dev);
         let err = cursor.seek(SeekFrom::Current(-1)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -148,7 +152,7 @@ mod tests {
 
     #[test]
     fn read_at_eof_returns_zero() {
-        let mut dev = InMemory::new(10);
+        let mut dev = InMemory::new(10).unwrap();
         let mut cursor = BlockCursor::new(&mut dev);
         cursor.seek(SeekFrom::Start(10)).unwrap();
         let mut buf = [0xFFu8; 4];
@@ -172,7 +176,7 @@ mod tests {
 
     #[test]
     fn write_within_bounds() {
-        let mut dev = InMemory::new(10);
+        let mut dev = InMemory::new(10).unwrap();
         let mut cursor = BlockCursor::new(&mut dev);
         let n = cursor.write(b"abcd").unwrap();
         assert_eq!(n, 4);
@@ -185,7 +189,7 @@ mod tests {
 
     #[test]
     fn write_truncates_at_eof() {
-        let mut dev = InMemory::new(10);
+        let mut dev = InMemory::new(10).unwrap();
         let mut cursor = BlockCursor::new(&mut dev);
         cursor.seek(SeekFrom::Start(8)).unwrap();
         let n = cursor.write(b"abcd").unwrap();
@@ -195,15 +199,15 @@ mod tests {
         let mut buf = [0u8; 2];
         cursor.dev.read_at(8, &mut buf).unwrap();
         assert_eq!(&buf, b"ab");
-        // next write past EOF writes nothing
-        let n = cursor.write(b"xyz").unwrap();
-        assert_eq!(n, 0);
+        // next write past EOF errors
+        let err = cursor.write(b"xyz").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
         assert_eq!(cursor.dev.size(), 10);
     }
 
     #[test]
     fn seek_past_eof_then_read_returns_zero() {
-        let mut dev = InMemory::new(10);
+        let mut dev = InMemory::new(10).unwrap();
         let mut cursor = BlockCursor::new(&mut dev);
         cursor.seek(SeekFrom::Start(20)).unwrap();
         assert_eq!(cursor.stream_position().unwrap(), 20);
@@ -219,8 +223,8 @@ mod tests {
         let original_size = dev.size();
         let mut cursor = BlockCursor::new(&mut dev);
         cursor.seek(SeekFrom::Start(20)).unwrap();
-        let n = cursor.write(b"hello").unwrap();
-        assert_eq!(n, 0);
+        let err = cursor.write(b"hello").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
         assert_eq!(cursor.dev.size(), original_size);
         // position moved? write returns 0 but position stays at 20 per our impl
         // (no advance on zero write). Check size unchanged.
@@ -233,18 +237,18 @@ mod tests {
 
     #[test]
     fn seek_past_eof_via_end_and_write() {
-        let mut dev = InMemory::new(10);
+        let mut dev = InMemory::new(10).unwrap();
         let mut cursor = BlockCursor::new(&mut dev);
         cursor.seek(SeekFrom::End(5)).unwrap();
         assert_eq!(cursor.stream_position().unwrap(), 15);
-        let n = cursor.write(b"hi").unwrap();
-        assert_eq!(n, 0);
+        let err = cursor.write(b"hi").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
         assert_eq!(cursor.dev.size(), 10);
     }
 
     #[test]
     fn empty_read_write_noop() {
-        let mut dev = InMemory::new(10);
+        let mut dev = InMemory::new(10).unwrap();
         let mut cursor = BlockCursor::new(&mut dev);
         // empty read at any position returns 0 without checking bounds
         cursor.seek(SeekFrom::Start(100)).unwrap();
@@ -257,7 +261,7 @@ mod tests {
 
     #[test]
     fn flush_is_ok() {
-        let mut dev = InMemory::new(10);
+        let mut dev = InMemory::new(10).unwrap();
         let mut cursor = BlockCursor::new(&mut dev);
         cursor.flush().unwrap();
     }
@@ -278,5 +282,19 @@ mod tests {
         let mut buf2 = [0u8; 5];
         let err = cursor.read_exact(&mut buf2).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn write_all_past_eof_errors() {
+        let mut dev = InMemory::with_data(vec![0xAA; 10]);
+        let original_size = dev.size();
+        let mut cursor = BlockCursor::new(&mut dev);
+        cursor.seek(SeekFrom::Start(10)).unwrap();
+        let err = cursor.write_all(b"hello").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(cursor.dev.size(), original_size);
+        let mut buf = [0u8; 10];
+        cursor.dev.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, [0xAA; 10]);
     }
 }
