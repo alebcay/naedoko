@@ -5,7 +5,7 @@
 
 mod harness;
 
-use harness::kit::{SMOKE_SEED, le_u16, le_u32, put, reseal_superblock, self};
+use harness::kit::{self, SMOKE_SEED, le_u16, le_u32, put, reseal_superblock};
 use naedoko_block::InMemory;
 use naedoko_ext4::{Ext4Error, FileSystem, Inode, RawDirEntry};
 use std::path::PathBuf;

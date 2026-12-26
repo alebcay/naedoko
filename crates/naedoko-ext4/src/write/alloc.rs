@@ -193,7 +193,10 @@ impl Alloc {
     /// may be freed: a range outside the groups changes nothing, so
     /// the tail bits past a group's capacity stay marked.
     pub(crate) fn free_extent(&mut self, block: Block, len: u32) {
-        let Some(rel) = block.0.checked_sub(u64::from(self.geometry.first_data_block)) else {
+        let Some(rel) = block
+            .0
+            .checked_sub(u64::from(self.geometry.first_data_block))
+        else {
             return;
         };
         let bpg = u64::from(self.geometry.blocks_per_group);

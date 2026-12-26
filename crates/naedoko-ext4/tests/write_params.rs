@@ -135,9 +135,7 @@ fn inodes_past_the_bitmap_capacity_fail_bad_geometry() {
     let mut params = valid_params();
     params.inodes = Some(1024);
     let mut dev = naedoko_block::InMemory::new(params.blocks * u64::from(params.block_size));
-    assert!(
-        naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root_dir()).is_ok()
-    );
+    assert!(naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root_dir()).is_ok());
 }
 
 fn smoke_root_dir() -> naedoko_ext4::write::DirSpec {

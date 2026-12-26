@@ -186,7 +186,8 @@ pub(crate) fn inode_table_blocks(geometry: &Geometry) -> Result<u64, Ext4Error> 
 pub(crate) fn usable_blocks(geometry: &Geometry, g: u32) -> Result<u64, Ext4Error> {
     let has_sb = g == 0 || is_backup_group(u64::from(g));
     let meta = if has_sb {
-        1u64.checked_add(u64::from(geometry.gdt_blocks)).ok_or(Ext4Error::BadGeometry)?
+        1u64.checked_add(u64::from(geometry.gdt_blocks))
+            .ok_or(Ext4Error::BadGeometry)?
     } else {
         0
     }

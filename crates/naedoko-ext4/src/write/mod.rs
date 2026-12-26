@@ -613,7 +613,9 @@ impl<'a> Writer<'a> {
                         self.device.write_at(dev_off, buf)?;
                     }
                 }
-                chunk_start = chunk_start.checked_add(chunk).ok_or(Ext4Error::BadGeometry)?;
+                chunk_start = chunk_start
+                    .checked_add(chunk)
+                    .ok_or(Ext4Error::BadGeometry)?;
                 remaining = remaining.checked_sub(chunk).ok_or(Ext4Error::BadGeometry)?;
             }
         }
