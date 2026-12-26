@@ -92,10 +92,30 @@ pub enum ErofsError {
     },
 
     /// A name is invalid.
+    ///
+    /// Reserved for names and prefixes that are themselves invalid in the
+    /// input model or in the redirect contract: spec names, the walk prefix
+    /// and the missing-redirect walk failure. Structural violations of the
+    /// on-disk rules report `InvalidStructure` instead.
     #[error("bad name {name:?}")]
     BadName {
         /// The invalid name.
         name: String,
+    },
+
+    /// A structural rule of the composefs/EROFS on-disk format is violated.
+    ///
+    /// The walk, the verifier and the emitter report this for structural
+    /// violations: missing or misdirected `.` and `..` dirents, unexpected
+    /// file types or layouts, duplicate paths, misplaced overlay xattrs,
+    /// image-size and dirent-parse violations, and the checked-arithmetic
+    /// guards that defend those rules when an on-disk field cannot carry
+    /// the value it describes. Unreachable at sane sizes, these guards turn
+    /// hostile arithmetic into a loud error instead of a wrong image.
+    #[error("invalid structure: {detail}")]
+    InvalidStructure {
+        /// The violated rule, for diagnostics.
+        detail: String,
     },
 
     /// An owner UID or GID is out of range for compact inodes.
@@ -179,4 +199,16 @@ pub enum ErofsError {
     /// An I/O error from the underlying buffer.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+
+    /// The emitter's self-check rejected the image it just rendered.
+    ///
+    /// `emit` validates its own output before returning it. This variant
+    /// preserves the verifier's error verbatim so callers can tell a defect
+    /// in the rendered image apart from an invalid spec; flattening it into
+    /// another variant would hide the underlying discriminant.
+    #[error("emitted image failed self-check: {source}")]
+    SelfCheckFailed {
+        /// The verifier error for the rendered image.
+        source: Box<ErofsError>,
+    },
 }

@@ -22,8 +22,8 @@ pub fn emit(spec: &ImageSpec) -> Result<Vec<u8>, ErofsError> {
     let nodes = collect(spec)?;
     let layout = layout::layout_nodes(&nodes)?;
     let img = render::render(&layout)?;
-    crate::verify::validate(&img).map_err(|e| ErofsError::BadName {
-        name: format!("emitted image failed self-check: {e}"),
+    crate::verify::validate(&img).map_err(|e| ErofsError::SelfCheckFailed {
+        source: Box::new(e),
     })?;
     Ok(img)
 }
