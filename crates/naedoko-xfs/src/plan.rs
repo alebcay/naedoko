@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::XfsError;
-use crate::format::{BLOCK_SIZE, INODES_PER_CHUNK, LOG_BLOCKS};
+use crate::format::{BLOCK_SIZE, INODES_PER_CHUNK, INODE_LITERAL_SIZE, LOG_BLOCKS};
 use crate::spec::{EntrySpec, XfsSpec, validate_xfs_name};
 
 /// Minimum filesystem blocks for the internal log to fit after the
@@ -273,9 +273,6 @@ impl Plan {
 // Xattr helpers (mirrors xfs_inode.go:50-138)
 // ---------------------------------------------------------------------------
 
-const INODE_SIZE: usize = 512;
-const INODE_CORE_SIZE: usize = 176;
-
 #[derive(Debug, Clone)]
 pub(crate) struct XfsAttr {
     pub(crate) name: String,
@@ -386,7 +383,7 @@ pub(crate) fn serialize_sfattr(attrs: &[XfsAttr]) -> Vec<u8> {
 /// (`xfs_layout.go:173-192`). Returns an error when the attr fork
 /// leaves less than 8 bytes for the data fork.
 pub fn data_fork_bytes(xattrs: &BTreeMap<String, Vec<u8>>) -> Result<usize, XfsError> {
-    let n = INODE_SIZE - INODE_CORE_SIZE; // 336
+    let n = INODE_LITERAL_SIZE;
     if xattrs.is_empty() {
         return Ok(n);
     }
