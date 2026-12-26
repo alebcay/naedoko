@@ -171,14 +171,20 @@ pub fn synthesize_xattrs(node: &CollectedNode) -> Result<Vec<SynthesizedXattr>, 
     match node.kind {
         CollectedKind::File => {
             let hash = match &node.file_content {
-                Some(FileContent::Object(h)) => {
-                    if h.is_empty() {
-                        return Err(ErofsError::BadObjectHash { hash: h.clone() });
+                Some(FileContent::Object { hash, size }) => {
+                    if *size > u32::MAX as u64 {
+                        return Err(ErofsError::FileTooLarge {
+                            path: node.path.clone(),
+                            size: *size,
+                        });
                     }
-                    if !is_hex_n(h, 64) {
-                        return Err(ErofsError::BadObjectHash { hash: h.clone() });
+                    if hash.is_empty() {
+                        return Err(ErofsError::BadObjectHash { hash: hash.clone() });
                     }
-                    h.clone()
+                    if !is_hex_n(hash, 64) {
+                        return Err(ErofsError::BadObjectHash { hash: hash.clone() });
+                    }
+                    hash.clone()
                 }
                 Some(FileContent::Bytes(b)) => {
                     use sha2::{Digest, Sha256};
@@ -593,7 +599,7 @@ mod tests {
             0,
             0,
             selinux_root(),
-            FileContent::Object("../../etc/passwd".to_string()),
+            FileContent::Object { hash: "../../etc/passwd".to_string(), size: 0 },
         )));
         let spec = ImageSpec {
             prefix: "/".to_string(),
@@ -744,7 +750,7 @@ mod tests {
             gid: 0,
             xattrs: BTreeMap::new(),
             symlink_target: None,
-            file_content: Some(FileContent::Object("0123456789abcdef".repeat(4))),
+            file_content: Some(FileContent::Object { hash: "0123456789abcdef".repeat(4), size: 0 }),
             synthesized_xattrs: Vec::new(),
         };
         let syn = synthesize_xattrs(&node).expect("synthesize should succeed");
@@ -1037,7 +1043,7 @@ mod tests {
                 gid: 0,
                 xattrs: BTreeMap::new(),
                 symlink_target: None,
-                file_content: Some(FileContent::Object(bad.to_string())),
+                file_content: Some(FileContent::Object { hash: bad.to_string(), size: 0 }),
                 synthesized_xattrs: Vec::new(),
             };
             assert!(
@@ -1055,7 +1061,7 @@ mod tests {
             gid: 0,
             xattrs: BTreeMap::new(),
             symlink_target: None,
-            file_content: Some(FileContent::Object(good)),
+            file_content: Some(FileContent::Object { hash: good, size: 0 }),
             synthesized_xattrs: Vec::new(),
         };
         assert!(synthesize_xattrs(&node).is_ok());
