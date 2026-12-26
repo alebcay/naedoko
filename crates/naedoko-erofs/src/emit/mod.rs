@@ -21,7 +21,11 @@ use crate::ErofsError;
 pub fn emit(spec: &ImageSpec) -> Result<Vec<u8>, ErofsError> {
     let nodes = collect(spec)?;
     let layout = layout::layout_nodes(&nodes)?;
-    render::render(&layout)
+    let img = render::render(&layout)?;
+    crate::verify::validate(&img).map_err(|e| ErofsError::BadName {
+        name: format!("emitted image failed self-check: {e}"),
+    })?;
+    Ok(img)
 }
 
 #[cfg(test)]
