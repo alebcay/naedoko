@@ -375,22 +375,7 @@ impl Fat32Image {
 }
 
 fn pad83(name: &str) -> [u8; 11] {
-    let mut out = [b' '; 11];
-    if let Some(dot) = name.rfind('.') {
-        let base = &name[..dot];
-        let ext = &name[dot + 1..];
-        let base_bytes = base.as_bytes();
-        let ext_bytes = ext.as_bytes();
-        let blen = std::cmp::min(base_bytes.len(), 8);
-        out[..blen].copy_from_slice(&base_bytes[..blen]);
-        let elen = std::cmp::min(ext_bytes.len(), 3);
-        out[8..8 + elen].copy_from_slice(&ext_bytes[..elen]);
-    } else {
-        let b = name.as_bytes();
-        let blen = std::cmp::min(b.len(), 8);
-        out[..blen].copy_from_slice(&b[..blen]);
-    }
-    out
+    crate::names::padded_11(name)
 }
 
 fn pad83_dot(dots: usize) -> [u8; 11] {
@@ -433,21 +418,25 @@ fn dir_mut<'a>(root: &'a mut Dir, path: &[String]) -> Option<&'a mut Dir> {
 }
 
 fn collect_file_paths(dir: &Dir, prefix: String, out: &mut Vec<String>) {
-    for file in dir.files.values() {
-        let path = if prefix.is_empty() {
-            file.name.clone()
-        } else {
-            format!("{}/{}", prefix, file.name)
-        };
-        out.push(path);
-    }
-    for child in dir.children.values() {
-        let child_prefix = if prefix.is_empty() {
-            child.name.clone()
-        } else {
-            format!("{}/{}", prefix, child.name)
-        };
-        collect_file_paths(child, child_prefix, out);
+    let mut queue: VecDeque<(&Dir, String)> = VecDeque::new();
+    queue.push_back((dir, prefix));
+    while let Some((cur, cur_prefix)) = queue.pop_front() {
+        for file in cur.files.values() {
+            let path = if cur_prefix.is_empty() {
+                file.name.clone()
+            } else {
+                format!("{}/{}", cur_prefix, file.name)
+            };
+            out.push(path);
+        }
+        for child in cur.children.values() {
+            let child_prefix = if cur_prefix.is_empty() {
+                child.name.clone()
+            } else {
+                format!("{}/{}", cur_prefix, child.name)
+            };
+            queue.push_back((child, child_prefix));
+        }
     }
 }
 

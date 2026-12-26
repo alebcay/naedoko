@@ -89,6 +89,15 @@ const RESERVED_SECTORS: u32 = 32;
 const FAT32_MAX_FILE_SIZE: u64 = 0xFFFFFFF0;
 const MIN_SIZE_BYTES: u64 = 512 * 1024;
 
+/// Maximum directory depth.
+///
+/// ESP trees are shallow (for example `EFI/BOOT`): 64 components is
+/// far above any expected firmware layout while bounding the BFS work
+/// and the stack depth of the directory walk. Host `PATH_MAX` allows
+/// about 2047 one-character components, so this limit is tighter than
+/// the host yet generous for real images.
+const MAX_DEPTH: usize = 64;
+
 fn check_file_size(len: u64) -> Result<(), FatError> {
     if len > FAT32_MAX_FILE_SIZE {
         return Err(FatError::FileTooLarge { size: len });
@@ -178,6 +187,11 @@ impl Fat32Image {
             });
         }
         let parts: Vec<&str> = path.split('/').collect();
+        if parts.len() > MAX_DEPTH {
+            return Err(FatError::BadPath {
+                path: path.to_owned(),
+            });
+        }
         for part in &parts {
             if part.is_empty() {
                 return Err(FatError::BadPath {
@@ -194,11 +208,19 @@ impl Fat32Image {
         let mut dir = &mut self.root;
         for (i, part) in parts.iter().enumerate() {
             let name = crate::names::to83(part)?;
-            if dir.files.contains_key(&name) {
-                return Err(FatError::NameCollision { name });
-            }
+            let padded = crate::names::padded_11(&name);
             if i == parts.len() - 1 {
-                if dir.children.contains_key(&name) {
+                // File insertion: any existing file or child whose 11-byte
+                // form collides is a name collision.
+                let collides = dir
+                    .files
+                    .keys()
+                    .any(|k| crate::names::padded_11(k) == padded)
+                    || dir
+                        .children
+                        .keys()
+                        .any(|k| crate::names::padded_11(k) == padded);
+                if collides {
                     return Err(FatError::NameCollision { name });
                 }
                 let file = File {
@@ -208,6 +230,24 @@ impl Fat32Image {
                 };
                 dir.files.insert(name, file);
                 return Ok(self);
+            }
+            // Intermediate directory: check for a colliding entry that is
+            // not the exact directory we would reuse.
+            let file_collides = dir
+                .files
+                .keys()
+                .any(|k| crate::names::padded_11(k) == padded);
+            if file_collides {
+                return Err(FatError::NameCollision { name });
+            }
+            let child_collides = dir.children.keys().any(|k| {
+                if k == &name {
+                    return false;
+                }
+                crate::names::padded_11(k) == padded
+            });
+            if child_collides {
+                return Err(FatError::NameCollision { name });
             }
             dir = dir.children.entry(name.clone()).or_insert_with(|| Dir {
                 name,
@@ -356,5 +396,35 @@ mod tests {
         img.add_file("EFI/BOOT/FILE.TXT", b"a").unwrap();
         let err = img.add_file("EFI/BOOT/FILE.TXT", b"b").unwrap_err();
         assert!(matches!(err, FatError::NameCollision { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn rejects_trailing_dot_alias_collision() {
+        let mut img = Fat32Image::new(512 * 1024, 0).unwrap();
+        img.add_file("A", b"first").unwrap();
+        let err = img.add_file("A.", b"second").unwrap_err();
+        assert!(matches!(err, FatError::NameCollision { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn rejects_triple_dot_via_add_file() {
+        let mut img = Fat32Image::new(512 * 1024, 0).unwrap();
+        let err = img.add_file("EFI/...", b"hi").unwrap_err();
+        assert!(matches!(err, FatError::InvalidName { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn depth_limit_64_succeeds_and_65_fails() {
+        // 64 components (63 dirs + file) should succeed.
+        let mut img = Fat32Image::new(512 * 1024 * 1024, 0).unwrap();
+        let deep_64 = (0..63).map(|i| format!("D{i}")).collect::<Vec<_>>().join("/");
+        let path_64 = format!("{deep_64}/FILE.TXT");
+        img.add_file(&path_64, b"ok").unwrap();
+        // 65 components (64 dirs + file) must fail with BadPath.
+        let mut img2 = Fat32Image::new(512 * 1024 * 1024, 0).unwrap();
+        let deep_65 = (0..64).map(|i| format!("D{i}")).collect::<Vec<_>>().join("/");
+        let path_65 = format!("{deep_65}/FILE.TXT");
+        let err = img2.add_file(&path_65, b"fail").unwrap_err();
+        assert!(matches!(err, FatError::BadPath { .. }), "got {err:?}");
     }
 }
