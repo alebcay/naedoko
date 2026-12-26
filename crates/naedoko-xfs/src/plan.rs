@@ -370,6 +370,11 @@ fn child_entries(plan: &Plan, rel: &str, idx_by_rel: &BTreeMap<String, usize>) -
 /// function of the tree. Directories pick their format and emit their
 /// blocks per `layoutDir` (`xfs_layout.go:294-453`). The pass mutates
 /// the plan's allocator; call it once per plan.
+///
+/// Divergence from Go (`xfs_layout.go:199-210`): the agino window check
+/// is subsumed by the `chunk_end <= logRel` invariant for the pinned
+/// single-AG geometry — the failure message differs, the boundary is
+/// identical.
 pub fn layout(spec: &XfsSpec, plan: &mut Plan) -> Result<Layout, XfsError> {
     let fsuuid = spec.uuid;
     let mut by_ino: BTreeMap<u64, LayoutEntry> = BTreeMap::new();
@@ -408,8 +413,15 @@ pub fn layout(spec: &XfsSpec, plan: &mut Plan) -> Result<Layout, XfsError> {
             by_ino.insert(ino, le);
             continue;
         }
-        // Hardlink aliases share the representative's inode, so only
-        // the representative contributes layout data.
+        // Divergence from Go (xfs_layout.go:251, 271-280; xfs_write.go:80-83): Go sets
+        // di_size from each alias's own data at :251 and copies only extents from
+        // the representative at :271-280, so di_size can exceed the representative's
+        // extents when members diverge; its inode map at :80-83 lets the last alias
+        // win the inode metadata. This port makes the representative win for size,
+        // extents and data (via this skip) and keeps inode metadata from the
+        // bytewise-first member via or_insert in inode.rs, so the image stays
+        // internally consistent. Hardlink aliases share the representative's inode,
+        // so only the representative contributes layout data.
         if !is_representative(plan, &path, hl_group) {
             continue;
         }

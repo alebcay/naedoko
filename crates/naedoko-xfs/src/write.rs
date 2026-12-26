@@ -10,7 +10,9 @@
 //! chunks, the AG btrees, the all-zero internal log, and block 0
 //! (superblock, AGF, AGI, AGFL) last, so the superblock carries the
 //! final counters. The image is a pure function of the spec, the size
-//! and the UUID.
+//! and the UUID for the regions the writer writes; a reused non-zero
+//! device keeps stale bytes in free space (the Go truncated the whole
+//! file, this port does not, to preserve sparseness).
 
 use crate::XfsError;
 use crate::ag::emit_ag;
@@ -22,10 +24,12 @@ use naedoko_block::BlockDevice;
 
 /// Writes the bare XFS v5 image.
 ///
-/// The image is deterministic: a pure function of the spec, the size
-/// and the UUID. The writer streams region by region to the device.
-/// The device must hold the image: `spec.size` rounded down to whole
-/// filesystem blocks. A larger device accepts the image in its prefix.
+/// The image is deterministic: a pure function of the spec, the size and the
+/// UUID for the regions it writes; a reused non-zero device keeps stale bytes
+/// in free space — the Go truncated the whole file, this port does not, to
+/// preserve sparseness. The writer streams region by region to the device. The
+/// device must hold the image: `spec.size` rounded down to whole filesystem
+/// blocks. A larger device accepts the image in its prefix.
 ///
 /// The write order follows the Go anchor (`xfs_write.go:69-376`): file
 /// data, directory blocks, inode chunks, the AG btrees, the all-zero
@@ -98,7 +102,12 @@ pub fn write_image<D: BlockDevice + ?Sized>(dev: &mut D, spec: &XfsSpec) -> Resu
         if le.dir_blocks.is_empty() {
             continue;
         }
-        let extent_blocks: u64 = le.extents.iter().map(|e| e.block_count).sum();
+        let extent_blocks: u64 = le.extents.iter().try_fold(0u64, |acc, e| {
+            acc.checked_add(e.block_count)
+                .ok_or_else(|| XfsError::InvalidGeometry {
+                    detail: format!("directory {:?}: extent block count overflow", entry.path),
+                })
+        })?;
         if extent_blocks as usize != le.dir_blocks.len() {
             return Err(XfsError::InvalidGeometry {
                 detail: format!(
@@ -118,6 +127,8 @@ pub fn write_image<D: BlockDevice + ?Sized>(dev: &mut D, spec: &XfsSpec) -> Resu
     }
 
     // --- inode chunks in AG 0 (Go :150-193) ---
+    // The chunk region is materialized as one contiguous buffer, bounded by
+    // the inode count (about 51 MiB at 100k inodes: chunks_needed * 8 * 4 KiB).
     let chunks = build_inode_chunks(spec, &p, &lay)?;
     dev.write_at(16 * BLOCK_SIZE as u64, &chunks)?;
 
@@ -1119,19 +1130,22 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::identity_op)]
     fn write_image_rejects_log_geometry() {
         // TestXFSImageTooSmallForInternalLog :629 through the full entry.
-        let spec = XfsSpec::new(
-            1024 * 1024,
-            uuid(),
-            vec![EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0))],
-        );
-        let mut dev = InMemory::new(1024 * 1024).unwrap();
-        let err = write_image(&mut dev, &spec).expect_err("the log must not fit");
-        assert!(
-            err.to_string().contains("too small"),
-            "error must state the image is too small, got: {err}"
-        );
+        for size in [1 * 1024 * 1024, 4 * 1024 * 1024] {
+            let spec = XfsSpec::new(
+                size,
+                uuid(),
+                vec![EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0))],
+            );
+            let mut dev = InMemory::new(size).unwrap();
+            let err = write_image(&mut dev, &spec).expect_err("the log must not fit");
+            assert!(
+                err.to_string().contains("too small"),
+                "size {size}: error must state the image is too small, got: {err}"
+            );
+        }
     }
 
     #[test]
