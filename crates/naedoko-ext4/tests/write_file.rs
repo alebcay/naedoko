@@ -6,7 +6,7 @@ mod harness;
 
 use naedoko_block::InMemory;
 use naedoko_ext4::write::{DirSpec, FileContent, FileSpec, FormatParams};
-use naedoko_ext4::{ExtentMap, FileSystem};
+use naedoko_ext4::{ExtentMap, FileSystem, Inode};
 
 fn smoke_params() -> FormatParams {
     FormatParams {
@@ -277,4 +277,41 @@ fn node_checksums_verified_by_reader() {
         let _ = map.block_at(logical).unwrap();
         let _ = map.block_at(logical + 1).unwrap();
     }
+}
+
+#[test]
+fn dense_file_larger_than_one_group_round_trips() {
+    // A dense file of 10000 blocks on 1024-byte blocks spans more than
+    // one group: 8192 blocks per group and roughly 8176 usable after
+    // the metadata. The writer splits the run into one extent per
+    // chunk instead of failing with NoSpace while free blocks remain,
+    // and the reader returns the bytes unchanged.
+    let mut params = smoke_params();
+    params.blocks = 20000;
+    params.block_size = 1024;
+    params.inodes = Some(64);
+    params.has_journal = false;
+    let total = params.blocks * u64::from(params.block_size);
+    let mut dev = InMemory::new(total);
+    let mut w = naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root()).unwrap();
+
+    let blocks: u64 = 10000;
+    let content: Vec<u8> = (0..blocks * 1024).map(|i| (i % 251) as u8).collect();
+    let file = FileSpec {
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        xattrs: Vec::new(),
+        content: FileContent {
+            size: blocks * 1024,
+            runs: vec![(0, content.clone())],
+        },
+    };
+    let written = w.write_file("/big.bin", file).unwrap();
+    w.finish().unwrap();
+
+    let fs = FileSystem::open(&dev).unwrap();
+    let ino = fs.lookup(Inode(2), b"big.bin").unwrap();
+    assert_eq!(ino, written);
+    assert_eq!(fs.read_file(ino).unwrap(), content);
 }

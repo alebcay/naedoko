@@ -240,7 +240,7 @@ pub(crate) fn build_extent_tree(
 /// unwritten one up to 32767, because `ee_len` 0x8000 names the
 /// initialized special case and an unwritten extent cannot have zero
 /// length (<https://docs.kernel.org/filesystems/ext4/ifork.html>).
-fn extent_max_len(written: bool) -> u32 {
+pub(crate) fn extent_max_len(written: bool) -> u32 {
     if written {
         INIT_MAX_LEN
     } else {

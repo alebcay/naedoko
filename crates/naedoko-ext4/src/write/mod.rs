@@ -460,7 +460,11 @@ impl<'a> Writer<'a> {
     /// `FileContent.size` and must be ordered and non-overlapping,
     /// otherwise [`Ext4Error::BadPath`]. Each run's blocks are
     /// allocated with `alloc_extent` and written at `write_file` time
-    /// with a zero-padded tail; `i_size` is `size` and `i_blocks`
+    /// with a zero-padded tail; a run longer than the largest run one
+    /// group can hold is split into one extent per chunk before
+    /// allocation, because `alloc_extent` never grants a run across a
+    /// group boundary, and the extent tree builder merges what lands
+    /// physically adjacent. `i_size` is `size` and `i_blocks`
     /// counts 512-byte sectors of the allocated data blocks. An empty
     /// file writes the empty extent header in `i_block`.
     pub fn write_file(&mut self, path: &str, file: FileSpec) -> Result<Inode, Ext4Error> {
@@ -532,27 +536,52 @@ impl<'a> Writer<'a> {
         // Allocate the data blocks and write them as they come.
         let mut allocated_extents: Vec<(u32, u32, Block, bool)> = Vec::new();
         let mut total_data_blocks: u64 = 0;
+        // The largest run one group can hold: `alloc_extent` never
+        // grants a run that spans a group boundary, so a logical run
+        // past this size is split into one extent per chunk before
+        // allocation instead of failing with NoSpace while the
+        // filesystem holds free blocks. A run at or under the bound
+        // stays one extent, so every allocation the unsplit path
+        // granted is emitted unchanged; the tree builder merges what
+        // lands physically adjacent.
+        let mut max_run: u32 = 0;
+        for g in 0..self.geometry.groups {
+            let usable = u32::try_from(layout::usable_blocks(&self.geometry, g)?)
+                .map_err(|_| Ext4Error::BadGeometry)?;
+            max_run = max_run.max(usable);
+        }
+        let max_run = extent::extent_max_len(true).min(max_run);
         for (log_start, log_len) in extents_to_alloc {
-            let (phys_start, phys_len) = self.alloc.alloc_extent(u64::from(log_len))?;
-            if phys_len != log_len {
-                return Err(Ext4Error::BadGeometry);
-            }
-            allocated_extents.push((log_start, log_len, phys_start, true));
-            total_data_blocks = total_data_blocks
-                .checked_add(u64::from(log_len))
-                .ok_or(Ext4Error::BadGeometry)?;
-            for offset in 0..log_len {
-                let logical = log_start
-                    .checked_add(offset)
-                    .ok_or(Ext4Error::BadGeometry)?;
-                if let Some(buf) = block_buffers.get(&logical) {
-                    let phys = phys_start
-                        .0
-                        .checked_add(u64::from(offset))
-                        .ok_or(Ext4Error::BadGeometry)?;
-                    let dev_off = phys.checked_mul(block_size).ok_or(Ext4Error::BadGeometry)?;
-                    self.device.write_at(dev_off, buf)?;
+            let mut chunk_start = log_start;
+            let mut remaining = log_len;
+            while remaining > 0 {
+                let chunk = remaining.min(max_run);
+                if chunk == 0 {
+                    return Err(Ext4Error::NoSpace);
                 }
+                let (phys_start, phys_len) = self.alloc.alloc_extent(u64::from(chunk))?;
+                if u64::from(phys_len) != u64::from(chunk) {
+                    return Err(Ext4Error::BadGeometry);
+                }
+                allocated_extents.push((chunk_start, chunk, phys_start, true));
+                total_data_blocks = total_data_blocks
+                    .checked_add(u64::from(chunk))
+                    .ok_or(Ext4Error::BadGeometry)?;
+                for offset in 0..chunk {
+                    let logical = chunk_start
+                        .checked_add(offset)
+                        .ok_or(Ext4Error::BadGeometry)?;
+                    if let Some(buf) = block_buffers.get(&logical) {
+                        let phys = phys_start
+                            .0
+                            .checked_add(u64::from(offset))
+                            .ok_or(Ext4Error::BadGeometry)?;
+                        let dev_off = phys.checked_mul(block_size).ok_or(Ext4Error::BadGeometry)?;
+                        self.device.write_at(dev_off, buf)?;
+                    }
+                }
+                chunk_start = chunk_start.checked_add(chunk).ok_or(Ext4Error::BadGeometry)?;
+                remaining = remaining.checked_sub(chunk).ok_or(Ext4Error::BadGeometry)?;
             }
         }
 
