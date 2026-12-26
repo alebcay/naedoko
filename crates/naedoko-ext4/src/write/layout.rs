@@ -165,6 +165,40 @@ pub(crate) fn blocks_in_group(geometry: &Geometry, g: u32) -> Result<u64, Ext4Er
         .ok_or(Ext4Error::BadGeometry)
 }
 
+/// The number of blocks the group's inode table spans.
+pub(crate) fn inode_table_blocks(geometry: &Geometry) -> Result<u64, Ext4Error> {
+    Ok(u64::from(geometry.inodes_per_group)
+        .checked_mul(u64::from(geometry.inode_size))
+        .ok_or(Ext4Error::BadGeometry)?
+        .div_ceil(u64::from(geometry.block_size)))
+}
+
+/// The number of data blocks group `g` can hold: its capacity minus
+/// the metadata the writer marks used at format time, the superblock
+/// and GDT blocks of a backup group, the two bitmaps and the inode
+/// table.
+///
+/// This is the largest run `alloc_extent` can grant in `g`: the
+/// allocator never composes a run across a group boundary. Geometry
+/// whose metadata does not leave a non-negative remainder fails with
+/// [`Ext4Error::BadGeometry`], which `Geometry::compute` already
+/// rejects.
+pub(crate) fn usable_blocks(geometry: &Geometry, g: u32) -> Result<u64, Ext4Error> {
+    let has_sb = g == 0 || is_backup_group(u64::from(g));
+    let meta = if has_sb {
+        1u64.checked_add(u64::from(geometry.gdt_blocks)).ok_or(Ext4Error::BadGeometry)?
+    } else {
+        0
+    }
+    .checked_add(2)
+    .ok_or(Ext4Error::BadGeometry)?
+    .checked_add(inode_table_blocks(geometry)?)
+    .ok_or(Ext4Error::BadGeometry)?;
+    blocks_in_group(geometry, g)?
+        .checked_sub(meta)
+        .ok_or(Ext4Error::BadGeometry)
+}
+
 /// The per-group metadata placement: the block numbers of the two
 /// bitmaps and the inode table.
 pub(crate) struct GroupLayout {
