@@ -8,9 +8,9 @@
 
 use crate::XfsError;
 use crate::format::{
-    ABTB_MAGIC, ABTC_MAGIC, AGF_MAGIC, AGFL_MAGIC, AGI_MAGIC, Agf, Agfl, Agi, BLOCK_SIZE,
-    IABT_MAGIC, INODES_PER_BLOCK, INODES_PER_CHUNK, LOG_BLOCKS, NULL_AGBLOCK, SUPER_MAGIC,
-    Superblock,
+    ABTB_MAGIC, ABTC_MAGIC, AGF_CRC_OFFSET, AGF_MAGIC, AGFL_CRC_OFFSET, AGFL_MAGIC, AGI_CRC_OFFSET,
+    AGI_MAGIC, Agf, Agfl, Agi, BLOCK_SIZE, BTREE_CRC_OFFSET, IABT_MAGIC, INODES_PER_BLOCK,
+    INODES_PER_CHUNK, LOG_BLOCKS, NULL_AGBLOCK, SUPER_MAGIC, SUPERBLOCK_CRC_OFFSET, Superblock,
 };
 use crate::plan::{Plan, xfs_log_start_rel};
 use crate::spec::XfsSpec;
@@ -131,10 +131,9 @@ pub fn build_superblock(spec: &XfsSpec, plan: &Plan) -> Result<Vec<u8>, XfsError
                 detail: "icount overflow".to_string(),
             })?;
     // distinct = by_ino keys + synthetic 129,130
+    // Defensive: plan guarantees 129/130 are never assigned (they are synthetic), but the check keeps emission robust if the invariant changes.
     let distinct = {
         let mut n = plan.by_ino.len() as u64;
-        // add 129,130 if not already present (they never are, but be safe)
-        // Check if 129 or 130 already in by_ino values? by_ino keys are ino numbers.
         let has_129 = plan.by_ino.contains_key(&129);
         let has_130 = plan.by_ino.contains_key(&130);
         if !has_129 {
@@ -241,7 +240,7 @@ pub fn build_superblock(spec: &XfsSpec, plan: &Plan) -> Result<Vec<u8>, XfsError
     raw.copy_from_slice(sb.as_bytes());
     // zero CRC window already zero
     let crc = crate::format::crc32c(&raw);
-    put_le32(&mut raw, 0xe0, crc);
+    put_le32(&mut raw, SUPERBLOCK_CRC_OFFSET, crc);
     Ok(raw.to_vec())
 }
 
@@ -260,7 +259,9 @@ pub fn build_agf(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
     let mut longest: u64 = 0;
     for r in &free_extents {
         let len = r[1] - r[0];
-        fdblocks += len;
+        fdblocks = fdblocks.checked_add(len).ok_or(XfsError::InvalidGeometry {
+            detail: "fdblocks overflow".to_string(),
+        })?;
         if len > longest {
             longest = len;
         }
@@ -302,7 +303,7 @@ pub fn build_agf(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
     let mut raw = [0u8; 512];
     raw.copy_from_slice(agf.as_bytes());
     let crc = crate::format::crc32c(&raw);
-    put_le32(&mut raw, 0xd8, crc);
+    put_le32(&mut raw, AGF_CRC_OFFSET, crc);
     Ok(raw.to_vec())
 }
 
@@ -324,6 +325,7 @@ pub fn build_agi(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
                 detail: "icount overflow".to_string(),
             })?;
     let distinct = {
+        // Defensive: plan guarantees 129/130 are never assigned, but the check keeps emission robust if the invariant changes.
         let mut n = plan.by_ino.len() as u64;
         if !plan.by_ino.contains_key(&129) {
             n += 1;
@@ -336,6 +338,7 @@ pub fn build_agi(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
     let ifree = icount - distinct;
 
     // inobt params
+    // Invariant: MIN_DATABLOCKS guarantees at least one chunk (nrecs>=1); the n_leaf==0 fallback is defensive.
     let nrecs = chunks_needed as usize;
     let max_rec = MAX_INOBT_REC;
     let mut n_leaf = nrecs.div_ceil(max_rec);
@@ -386,7 +389,7 @@ pub fn build_agi(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
     let mut raw = [0u8; 512];
     raw.copy_from_slice(agi.as_bytes());
     let crc = crate::format::crc32c(&raw);
-    put_le32(&mut raw, 0x138, crc);
+    put_le32(&mut raw, AGI_CRC_OFFSET, crc);
     Ok(raw.to_vec())
 }
 
@@ -405,7 +408,7 @@ pub fn build_agfl(uuid: uuid::Uuid) -> Vec<u8> {
     let mut raw = [0u8; 512];
     raw.copy_from_slice(agfl.as_bytes());
     let crc = crate::format::crc32c(&raw);
-    put_le32(&mut raw, 0x20, crc);
+    put_le32(&mut raw, AGFL_CRC_OFFSET, crc);
     raw.to_vec()
 }
 
@@ -438,10 +441,10 @@ fn encode_btree_block_v5(
     put_be64(&mut b, 0x18, 0); // LSN
     b[0x20..0x30].copy_from_slice(uuid.as_bytes());
     put_be32(&mut b, 0x30, owner);
-    // crc at 0x34 stays zero for now
+    // crc at `BTREE_CRC_OFFSET` stays zero for now
     rec_write(&mut b[BTREE_HEADER_LEN..]);
     let crc = crate::format::crc32c(&b);
-    put_le32(&mut b, 0x34, crc);
+    put_le32(&mut b, BTREE_CRC_OFFSET, crc);
     b
 }
 
@@ -566,6 +569,7 @@ fn inobt_recs(plan: &Plan) -> Vec<InobtRec> {
 pub fn build_inobt(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<(u32, Vec<u8>)>, XfsError> {
     let recs = inobt_recs(plan);
     let max_rec = MAX_INOBT_REC;
+    // Invariant: MIN_DATABLOCKS guarantees at least one chunk (nrecs>=1); the n_leaf==0 fallback is defensive.
     let mut n_leaf = recs.len().div_ceil(max_rec);
     if n_leaf == 0 {
         n_leaf = 1;
@@ -847,14 +851,17 @@ mod tests {
         let ag = emit_ag(&spec, &p).expect("emit");
 
         // CRC windows exact
-        assert!(verify_crc(&ag.superblock, 0xe0), "superblock CRC");
-        assert!(verify_crc(&ag.agf, 0xd8), "agf CRC");
-        assert!(verify_crc(&ag.agi, 0x138), "agi CRC");
-        assert!(verify_crc(&ag.agfl, 0x20), "agfl CRC");
-        assert!(verify_crc(&ag.bnobt, 0x34), "bnobt CRC");
-        assert!(verify_crc(&ag.cntbt, 0x34), "cntbt CRC");
+        assert!(
+            verify_crc(&ag.superblock, SUPERBLOCK_CRC_OFFSET),
+            "superblock CRC"
+        );
+        assert!(verify_crc(&ag.agf, AGF_CRC_OFFSET), "agf CRC");
+        assert!(verify_crc(&ag.agi, AGI_CRC_OFFSET), "agi CRC");
+        assert!(verify_crc(&ag.agfl, AGFL_CRC_OFFSET), "agfl CRC");
+        assert!(verify_crc(&ag.bnobt, BTREE_CRC_OFFSET), "bnobt CRC");
+        assert!(verify_crc(&ag.cntbt, BTREE_CRC_OFFSET), "cntbt CRC");
         for (_, b) in &ag.inobt {
-            assert!(verify_crc(b, 0x34), "inobt CRC");
+            assert!(verify_crc(b, BTREE_CRC_OFFSET), "inobt CRC");
         }
 
         let agf = decode_agf(&ag.agf);
@@ -915,9 +922,9 @@ mod tests {
             raw.copy_from_slice(agf.as_bytes());
             // CRC is at 0xd8, need to zero? agf.as_bytes() has crc zero? we set it zero previously, but mutate kept old CRC
             // Ensure CRC field zero before compute
-            raw[0xd8..0xd8 + 4].copy_from_slice(&[0, 0, 0, 0]);
+            raw[AGF_CRC_OFFSET..AGF_CRC_OFFSET + 4].copy_from_slice(&[0, 0, 0, 0]);
             let crc = crate::format::crc32c(&raw);
-            raw[0xd8..0xd8 + 4].copy_from_slice(&crc.to_le_bytes());
+            raw[AGF_CRC_OFFSET..AGF_CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
             agf_raw = raw.to_vec();
 
             let agf2 = decode_agf(&agf_raw);
@@ -937,9 +944,9 @@ mod tests {
             agfl.bno[0] = zerocopy::byteorder::big_endian::U32::new(0x7fff_fff0);
             let mut raw = [0u8; 512];
             raw.copy_from_slice(agfl.as_bytes());
-            raw[0x20..0x20 + 4].copy_from_slice(&[0, 0, 0, 0]);
+            raw[AGFL_CRC_OFFSET..AGFL_CRC_OFFSET + 4].copy_from_slice(&[0, 0, 0, 0]);
             let crc = crate::format::crc32c(&raw);
-            raw[0x20..0x20 + 4].copy_from_slice(&crc.to_le_bytes());
+            raw[AGFL_CRC_OFFSET..AGFL_CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
             agfl_raw = raw.to_vec();
 
             let agf = decode_agf(&ag.agf);
@@ -1016,7 +1023,10 @@ mod tests {
         assert_eq!(sb.lsn.get(), 0, "lsn 0");
         assert_eq!(sb.inprogress, 0, "inprogress 0 (mountable)");
         // CRC validates
-        assert!(verify_crc(&sb_bytes, 0xe0), "sb CRC must verify");
+        assert!(
+            verify_crc(&sb_bytes, SUPERBLOCK_CRC_OFFSET),
+            "sb CRC must verify"
+        );
         // META_UUID off => metauuid zero
         if sb.features_incompat.get() & crate::format::FEAT_INCOMPAT_META_UUID == 0 {
             assert!(
@@ -1104,8 +1114,8 @@ mod tests {
         );
         assert_eq!(sb.fdblocks.get(), sum, "sb fdblocks == free extents sum");
         // CRC
-        assert!(verify_crc(&ag.agf, 0xd8));
-        assert!(verify_crc(&ag.agi, 0x138));
+        assert!(verify_crc(&ag.agf, AGF_CRC_OFFSET));
+        assert!(verify_crc(&ag.agi, AGI_CRC_OFFSET));
     }
 
     // ---- Btree blocks ------------------------------------------------------
@@ -1125,7 +1135,7 @@ mod tests {
         assert_eq!(hdr.rightsib.get(), NULL_AGBLOCK, "bnobt rightsib NULL");
         assert_eq!(hdr.block.get(), 8, "bnobt block = 1*8 sectors");
         assert_eq!(hdr.owner.get(), 0, "bnobt owner 0");
-        assert!(verify_crc(&ag.bnobt, 0x34), "bnobt CRC");
+        assert!(verify_crc(&ag.bnobt, BTREE_CRC_OFFSET), "bnobt CRC");
 
         let free_extents = p.alloc.free_extents();
         assert_eq!(
@@ -1155,7 +1165,7 @@ mod tests {
         assert_eq!(chdr.magic.get(), ABTC_MAGIC, "cntbt magic AB3C");
         assert_eq!(chdr.level.get(), 0, "cntbt level 0");
         assert_eq!(chdr.block.get(), 16, "cntbt block =2*8");
-        assert!(verify_crc(&ag.cntbt, 0x34), "cntbt CRC");
+        assert!(verify_crc(&ag.cntbt, BTREE_CRC_OFFSET), "cntbt CRC");
         assert_eq!(
             chdr.numrecs.get() as usize,
             free_extents.len(),
@@ -1199,7 +1209,10 @@ mod tests {
         for (agbno, blk) in &ag.inobt {
             let h = BtreeHeader::read_from_bytes(&blk[..56]).expect("inobt hdr");
             assert_eq!(h.magic.get(), IABT_MAGIC, "inobt magic IAB3");
-            assert!(verify_crc(blk, 0x34), "inobt CRC for agbno {agbno}");
+            assert!(
+                verify_crc(blk, BTREE_CRC_OFFSET),
+                "inobt CRC for agbno {agbno}"
+            );
             assert_eq!(h.owner.get(), 0, "inobt owner 0");
         }
         // check level/root logic matches chunks_needed
@@ -1313,5 +1326,119 @@ mod tests {
         assert_eq!(a1.bnobt, a2.bnobt, "bnobt deterministic");
         assert_eq!(a1.cntbt, a2.cntbt, "cntbt deterministic");
         assert_eq!(a1.inobt, a2.inobt, "inobt deterministic");
+    }
+
+    // ---- Multi-leaf inobt split (>252 chunks) -------------------------------
+
+    /// Pins the multi-leaf inobt split path: 300 chunks (19200 inodes)
+    /// requires two leaves plus a root, with sibling chain, numrecs
+    /// distribution, root keys/ptrs at MAX_INOBT_ROOT base, and CRCs.
+    ///
+    /// This drives the split via a synthetic `Plan` with `chunks_needed=300`
+    /// rather than crafting 19k spec entries at unit scale. The synthetic
+    /// seam is `Plan`'s public fields and `XfsAllocator::new`, which is the
+    /// same chunk-record boundary the spec-driven planner uses; a full
+    /// spec-driven >252-chunk corpus lands in task 9.
+    #[test]
+    fn inobt_multi_leaf_split() {
+        use crate::format::{
+            AGF_CRC_OFFSET, AGFL_CRC_OFFSET, AGI_CRC_OFFSET, BTREE_CRC_OFFSET,
+            SUPERBLOCK_CRC_OFFSET,
+        };
+        use crate::plan::{Plan, XfsAllocator};
+        use std::collections::BTreeMap;
+
+        // 300 chunks = 19200 inodes = ceil(300/252)=2 leaves + root.
+        let n_chunks: u64 = 300;
+        let dblocks: u64 = 64 * 1024 * 1024 / BLOCK_SIZE as u64; // 16384
+        let chunk_end = 16 + n_chunks * 8; // 2416
+        let alloc = XfsAllocator::new(dblocks, chunk_end).expect("alloc 300 chunks");
+        let plan = Plan {
+            entries: Vec::new(),
+            by_ino: BTreeMap::new(),
+            by_path: BTreeMap::new(),
+            alloc,
+            chunks_needed: n_chunks,
+        };
+        let u = uuid();
+
+        // Full AG via emit_ag exercises superblock/agf/agi plus inobt.
+        let spec = XfsSpec::new(dblocks * BLOCK_SIZE as u64, u, vec![]);
+        // emit_ag uses spec.size for dblocks but plan.alloc.dblocks already matches;
+        // we call builders directly to avoid spec/planner mismatch for synthetic plan.
+        let inobt = build_inobt(&plan, u).expect("inobt 300");
+        let agi_bytes = build_agi(&plan, u).expect("agi 300");
+        let agi = decode_agi(&agi_bytes);
+        let agf_bytes = build_agf(&plan, u).expect("agf 300");
+        let sb_bytes = build_superblock(&spec, &plan).expect("sb 300");
+        let agfl_bytes = build_agfl(u);
+
+        // AGI asserts two-level tree: level 2, root 5, iblocks 3.
+        assert_eq!(agi.level.get(), 2, "multi-leaf -> level 2");
+        assert_eq!(agi.root.get(), 5, "root at 3+num_blocks-1 = 5");
+        assert_eq!(agi.iblocks.get(), 3, "iblocks = n_leaf+1 = 3");
+
+        // Inobt: two leaves + root = 3 blocks.
+        assert_eq!(inobt.len(), 3, "two leaves plus root");
+        // Leaves are agbno 3,4; root is 5.
+        assert_eq!(inobt[0].0, 3, "leaf0 agbno 3");
+        assert_eq!(inobt[1].0, 4, "leaf1 agbno 4");
+        assert_eq!(inobt[2].0, 5, "root agbno 5");
+
+        // CRC on leaves and root (BTREE_CRC_OFFSET = 0x34).
+        for (agbno, blk) in &inobt {
+            assert!(
+                verify_crc(blk, BTREE_CRC_OFFSET),
+                "inobt CRC for agbno {agbno}"
+            );
+        }
+        // Also check superblock/agf/agi/agfl CRCs use single-owner offsets.
+        assert!(verify_crc(&sb_bytes, SUPERBLOCK_CRC_OFFSET), "sb CRC");
+        assert!(verify_crc(&agf_bytes, AGF_CRC_OFFSET), "agf CRC");
+        assert!(verify_crc(&agi_bytes, AGI_CRC_OFFSET), "agi CRC");
+        assert!(verify_crc(&agfl_bytes, AGFL_CRC_OFFSET), "agfl CRC");
+
+        // Sibling chain both directions.
+        let h0 = BtreeHeader::read_from_bytes(&inobt[0].1[..56]).unwrap();
+        let h1 = BtreeHeader::read_from_bytes(&inobt[1].1[..56]).unwrap();
+        let hr = BtreeHeader::read_from_bytes(&inobt[2].1[..56]).unwrap();
+        assert_eq!(h0.leftsib.get(), NULL_AGBLOCK, "leaf0 leftsib NULL");
+        assert_eq!(h0.rightsib.get(), 4, "leaf0 rightsib 4");
+        assert_eq!(h1.leftsib.get(), 3, "leaf1 leftsib 3");
+        assert_eq!(h1.rightsib.get(), NULL_AGBLOCK, "leaf1 rightsib NULL");
+        assert_eq!(hr.leftsib.get(), NULL_AGBLOCK, "root leftsib NULL");
+        assert_eq!(hr.rightsib.get(), NULL_AGBLOCK, "root rightsib NULL");
+        assert_eq!(h0.level.get(), 0, "leaf level 0");
+        assert_eq!(h1.level.get(), 0, "leaf level 0");
+        assert_eq!(hr.level.get(), 1, "root level 1");
+
+        // numrecs distribution: 252 and 48.
+        assert_eq!(h0.numrecs.get() as usize, 252, "leaf0 numrecs 252");
+        assert_eq!(h1.numrecs.get() as usize, 48, "leaf1 numrecs 48");
+        assert_eq!(hr.numrecs.get() as usize, 2, "root numrecs 2");
+
+        // Root keys and ptrs at documented base: keys at 0, ptrs at MAX_INOBT_ROOT*4.
+        let max_root = (BLOCK_SIZE - 56) / 8; // 505
+        let ptr_base = max_root * 4; // 2020
+        let root_blk = &inobt[2].1;
+        let key0 = u32::from_be_bytes(root_blk[56..56 + 4].try_into().unwrap());
+        let key1 = u32::from_be_bytes(root_blk[56 + 4..56 + 8].try_into().unwrap());
+        let ptr0 = u32::from_be_bytes(
+            root_blk[56 + ptr_base..56 + ptr_base + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let ptr1 = u32::from_be_bytes(
+            root_blk[56 + ptr_base + 4..56 + ptr_base + 8]
+                .try_into()
+                .unwrap(),
+        );
+        // Keys are first startino of each leaf: chunk 0 =>128, chunk 252 =>16256.
+        let expect_key0 = (16u64 * INODES_PER_BLOCK as u64) as u32; // 128
+        let expect_key1 = ((16 + 252 * 8) as u64 * INODES_PER_BLOCK as u64) as u32; // 16256
+        assert_eq!(key0, expect_key0, "root key0 startino 128");
+        assert_eq!(key1, expect_key1, "root key1 startino 16256");
+        assert_eq!(ptr0, 3, "root ptr0 -> leaf 3");
+        assert_eq!(ptr1, 4, "root ptr1 -> leaf 4");
     }
 }
