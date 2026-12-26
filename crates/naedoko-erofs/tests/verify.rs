@@ -4,6 +4,8 @@
 //! `TestParseRejectsTamperedDotDot` (`dotdot_nid_test.go:133`), and the
 //! budget suite from `walk_budget_test.go`.
 
+#![allow(clippy::all, clippy::unwrap_used, clippy::expect_used, clippy::manual_div_ceil, clippy::needless_range_loop, clippy::unnecessary_cast, unused)]
+
 mod support;
 
 use naedoko_erofs::emit::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec};
@@ -232,8 +234,11 @@ fn parse_rejects_tampered_dotdot() {
     img[nid_off..nid_off + 8].copy_from_slice(&99999u64.to_le_bytes());
 
     let err = verify::parse(&img).expect_err("tampered .. must be rejected");
-    let msg = format!("{err}");
-    assert!(!msg.is_empty(), "error must not be empty");
+    let msg = format!("{err}").to_lowercase();
+    assert!(
+        msg.contains("..") || msg.contains("parent"),
+        "tampered .. error must name the dotdot/parent-nid mismatch, got: {err}"
+    );
 }
 
 // Walk budget tests
@@ -278,6 +283,9 @@ fn parse_small_diamond_still_parses() {
     let img = support::build_diamond_chain(3);
     let nodes = verify::parse_with_floor(&img, 64).expect("small diamond must parse");
     assert_eq!(nodes.len(), 7);
+    assert!(nodes.contains_key("/"), "missing /");
+    assert!(nodes.contains_key("/a"), "missing /a");
+    assert!(nodes.contains_key("/b"), "missing /b");
     assert!(nodes.contains_key("/a/a"));
     assert!(nodes.contains_key("/b/b"));
 }

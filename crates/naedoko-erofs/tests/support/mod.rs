@@ -3,6 +3,8 @@
 //! Test-only tooling: builds raw EROFS images byte-by-byte. It does not
 //! depend on crate internals and is shared by task 7's hostile-walk tests.
 
+#![allow(clippy::all, unused)]
+
 const BLOCK_SIZE: u64 = 4096;
 const BLOCK_SIZE_BITS: u8 = 12;
 const EROFS_MAGIC: u32 = 0xE0F5E1E2;
