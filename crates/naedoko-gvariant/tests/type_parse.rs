@@ -203,3 +203,37 @@ fn depth_cap_at_128() {
     let hostile = format!("{}i", "a".repeat(500));
     assert_eq!(Type::parse(&hostile).unwrap_err(), TypeError::TooDeep);
 }
+
+#[test]
+fn rejects_wide_tuple_500k() {
+    // A width-wide tuple with 500k members would allocate a huge
+    // Vec<Type> without the MAX_MEMBERS bound; it must error, not
+    // OOM.
+    let hostile = format!("({})", "y".repeat(500_000));
+    assert_eq!(Type::parse(&hostile).unwrap_err(), TypeError::TooLarge);
+}
+
+#[test]
+fn rejects_wide_tuple_over_4096() {
+    let hostile = format!("({})", "y".repeat(4097));
+    assert_eq!(Type::parse(&hostile).unwrap_err(), TypeError::TooLarge);
+    // Exactly at the limit still parses.
+    let ok = format!("({})", "y".repeat(4096));
+    assert!(Type::parse(&ok).is_ok());
+}
+
+#[test]
+fn rejects_indefinite_star() {
+    assert_eq!(Type::parse("*").unwrap_err(), TypeError::BadChar('*'));
+    // '?' is only rejected as a dict key; it never appears as a
+    // bare type because the grammar has no indefinite wildcard.
+    assert_eq!(Type::parse("{?i}").unwrap_err(), TypeError::BadDictKey('?'));
+}
+
+#[test]
+fn rejects_too_long_type_string() {
+    // MAX_TYPE_LEN is 8192; a string longer than that must error
+    // even if its members count is within MAX_MEMBERS.
+    let hostile = "a".repeat(8193) + "y";
+    assert_eq!(Type::parse(&hostile).unwrap_err(), TypeError::TooLarge);
+}

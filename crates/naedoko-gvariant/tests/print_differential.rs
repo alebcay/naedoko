@@ -133,3 +133,14 @@ fn print_branches_the_random_corpus_misses() {
         assert_eq!(value.print(), expected, "printing {value:?}");
     }
 }
+
+#[test]
+fn print_format_char_is_raw() {
+    // GLib escapes format characters such as U+2066, but this port
+    // checks only control characters and prints format chars raw.
+    // Pin the current output as a permanent divergence.
+    let v = Value::Str("a\u{2066}b");
+    assert_eq!(v.print(), "'a\u{2066}b'");
+    // Surrogate and unassigned classes are not constructible as Rust
+    // char, but control is covered above.
+}
