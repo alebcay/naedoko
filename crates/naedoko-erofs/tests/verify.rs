@@ -4,19 +4,11 @@
 //! `TestParseRejectsTamperedDotDot` (`dotdot_nid_test.go:133`), and the
 //! budget suite from `walk_budget_test.go`.
 
-#![allow(
-    clippy::all,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::manual_div_ceil,
-    clippy::needless_range_loop,
-    clippy::unnecessary_cast,
-    unused
-)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
-mod support;
+pub mod support;
 
-use naedoko_erofs::emit::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec};
+use naedoko_erofs::emit::{DirSpec, EntrySpec, ImageSpec};
 use naedoko_erofs::verify;
 use std::collections::BTreeMap;
 
@@ -67,10 +59,6 @@ fn fixture_spec() -> ImageSpec {
     }
 }
 
-fn u32le_at(img: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes(img[off..off + 4].try_into().unwrap())
-}
-
 // TestParseRejectsMissingComposefsHeader
 #[test]
 fn parse_rejects_missing_composefs_header() {
@@ -92,80 +80,38 @@ fn parse_rejects_missing_composefs_header() {
     );
 }
 
-// Helper to find ".." dirent offset
-fn find_dotdot(img: &[u8], dir_nid: u64) -> (u64, Vec<u8>, usize) {
-    // Parse inode at nid*32, get layout and ibody, then locate dir blocks
-    let pos = (dir_nid * 32) as usize;
-    let i_format = u16::from_le_bytes(img[pos..pos + 2].try_into().unwrap());
-    let i_xattr_icount = u16::from_le_bytes(img[pos + 2..pos + 4].try_into().unwrap());
-    let layout = ((i_format >> 1) & 0x7) as u8;
-    let i_size = u32::from_le_bytes(img[pos + 8..pos + 12].try_into().unwrap()) as usize;
-    let i_u = u32::from_le_bytes(img[pos + 16..pos + 20].try_into().unwrap()) as u64;
-    let ibody_len = if i_xattr_icount == 0 {
-        0
-    } else {
-        12 + (i_xattr_icount as usize - 1) * 4
-    };
-    let blocks: Vec<Vec<u8>> = match layout {
-        2 => {
-            let start = pos + 32 + ibody_len;
-            vec![img[start..start + i_size].to_vec()]
-        }
-        0 => {
-            let base = i_u;
-            let nblocks = (i_size + 4096 - 1) / 4096;
-            let mut out = Vec::new();
-            for b in 0..nblocks {
-                let off = (base + b as u64) * 4096;
-                let end = off + 4096;
-                let end = if b + 1 == nblocks as usize {
-                    let rem = i_size - b * 4096;
-                    if rem < 4096 { off + rem as u64 } else { end }
-                } else {
-                    end
-                };
-                out.push(img[off as usize..end as usize].to_vec());
-            }
-            out
-        }
-        _ => panic!("unexpected layout {layout}"),
-    };
-    for (bi, blk) in blocks.iter().enumerate() {
-        // parse dirent block
-        let first_nameoff = u16::from_le_bytes(blk[8..10].try_into().unwrap()) as usize;
-        let ndirents = first_nameoff / 12;
-        for i in 0..ndirents {
-            let eoff = i * 12;
-            let nid = u64::from_le_bytes(blk[eoff..eoff + 8].try_into().unwrap());
-            let nameoff = u16::from_le_bytes(blk[eoff + 8..eoff + 10].try_into().unwrap()) as usize;
-            let next_off = if i + 1 < ndirents {
-                u16::from_le_bytes(blk[(i + 1) * 12 + 8..(i + 1) * 12 + 10].try_into().unwrap())
-                    as usize
-            } else {
-                blk.len()
-            };
-            let mut pend = next_off;
-            if i + 1 == ndirents {
-                for p in nameoff..blk.len() {
-                    if blk[p] == 0 {
-                        pend = p;
-                        break;
-                    }
-                }
-            }
-            if nameoff >= pend {
-                continue;
-            }
-            let name = String::from_utf8_lossy(&blk[nameoff..pend]);
-            if name == ".." {
-                return (nid, blk.clone(), i);
-            }
-            let _ = bi;
+// Locates the ".." dirent's index inside one dirent block.
+fn dotdot_entry(blk: &[u8]) -> Option<usize> {
+    let first_nameoff = u16::from_le_bytes(blk[8..10].try_into().unwrap()) as usize;
+    let ndirents = first_nameoff / 12;
+    for i in 0..ndirents {
+        let eoff = i * 12;
+        let nameoff = u16::from_le_bytes(blk[eoff + 8..eoff + 10].try_into().unwrap()) as usize;
+        let next_off = if i + 1 < ndirents {
+            u16::from_le_bytes(blk[(i + 1) * 12 + 8..(i + 1) * 12 + 10].try_into().unwrap())
+                as usize
+        } else {
+            blk.len()
+        };
+        // The kernel finds the last name with strnlen: names are packed
+        // without NULs and the remainder of a padded block is zeroed.
+        let pend = if i + 1 == ndirents {
+            blk[nameoff..]
+                .iter()
+                .position(|&b| b == 0)
+                .map_or(blk.len(), |hit| nameoff + hit)
+        } else {
+            next_off
+        };
+        let name = String::from_utf8_lossy(&blk[nameoff..pend]);
+        if name == ".." {
+            return Some(i);
         }
     }
-    panic!("no .. found for nid {dir_nid}");
+    None
 }
 
+// TestParseRejectsTamperedDotDot
 #[test]
 fn parse_rejects_tampered_dotdot() {
     let spec = fixture_spec();
@@ -176,10 +122,6 @@ fn parse_rejects_tampered_dotdot() {
     // Find ".." block for root
     let pos = (root_nid * 32) as usize;
     let i_format = u16::from_le_bytes(img[pos..pos + 2].try_into().unwrap());
-    let _layout = ((i_format >> 1) & 0x7) as u8;
-    // Need mutable block slice: find via helper but we need to mutate backing image.
-    // Instead, manually locate root inode's dir block and patch.
-    // Reuse find_dotdot logic but we need direct offset in img.
     let i_xattr_icount = u16::from_le_bytes(img[pos + 2..pos + 4].try_into().unwrap());
     let ibody_len = if i_xattr_icount == 0 {
         0
@@ -188,83 +130,26 @@ fn parse_rejects_tampered_dotdot() {
     };
     let i_size = u32::from_le_bytes(img[pos + 8..pos + 12].try_into().unwrap()) as u64;
     let i_u = u32::from_le_bytes(img[pos + 16..pos + 20].try_into().unwrap()) as u64;
-    // For this fixture, root is likely FLAT_INLINE or FLAT_PLAIN; handle both.
     let layout = ((i_format >> 1) & 0x7) as u8;
     let (blk_off, entry_idx) = if layout == 2 {
-        let data_off = pos as u64 + 32 + ibody_len as u64;
-        // Parse dirent block at data_off
-        let blk = &img[data_off as usize..data_off as usize + i_size as usize];
-        let first_nameoff = u16::from_le_bytes(blk[8..10].try_into().unwrap()) as usize;
-        let ndirents = first_nameoff / 12;
-        let mut idx = None;
-        for i in 0..ndirents {
-            let eoff = i * 12;
-            let nameoff = u16::from_le_bytes(blk[eoff + 8..eoff + 10].try_into().unwrap()) as usize;
-            let next_off = if i + 1 < ndirents {
-                u16::from_le_bytes(blk[(i + 1) * 12 + 8..(i + 1) * 12 + 10].try_into().unwrap())
-                    as usize
-            } else {
-                blk.len()
-            };
-            let mut pend = next_off;
-            if i + 1 == ndirents {
-                for p in nameoff..blk.len() {
-                    if blk[p] == 0 {
-                        pend = p;
-                        break;
-                    }
-                }
-            }
-            let name = String::from_utf8_lossy(&blk[nameoff..pend]);
-            if name == ".." {
-                idx = Some(i);
-                break;
-            }
-        }
-        (data_off as usize, idx.expect("no .."))
+        // FLAT_INLINE: the dirent data follows the inode body.
+        let data_off = pos + 32 + ibody_len;
+        let blk = &img[data_off..data_off + i_size as usize];
+        (data_off, dotdot_entry(blk).expect("no .."))
     } else {
-        // FLAT_PLAIN: need to find block containing ".."
-        let base = i_u;
-        let nblocks = (i_size + 4096 - 1) / 4096;
+        // FLAT_PLAIN: scan the dirent blocks for the one holding "..".
+        let nblocks = i_size.div_ceil(4096);
         let mut found = None;
         for b in 0..nblocks {
-            let off = (base + b) * 4096;
-            let end = off + 4096;
+            let off = (i_u + b) * 4096;
             let end = if b + 1 == nblocks {
-                let rem = i_size - b * 4096;
-                if rem < 4096 { off + rem } else { end }
+                off + (i_size - b * 4096)
             } else {
-                end
+                off + 4096
             };
             let blk = &img[off as usize..end as usize];
-            let first_nameoff = u16::from_le_bytes(blk[8..10].try_into().unwrap()) as usize;
-            let ndirents = first_nameoff / 12;
-            for i in 0..ndirents {
-                let eoff = i * 12;
-                let nameoff =
-                    u16::from_le_bytes(blk[eoff + 8..eoff + 10].try_into().unwrap()) as usize;
-                let next_off = if i + 1 < ndirents {
-                    u16::from_le_bytes(blk[(i + 1) * 12 + 8..(i + 1) * 12 + 10].try_into().unwrap())
-                        as usize
-                } else {
-                    blk.len()
-                };
-                let mut pend = next_off;
-                if i + 1 == ndirents {
-                    for p in nameoff..blk.len() {
-                        if blk[p] == 0 {
-                            pend = p;
-                            break;
-                        }
-                    }
-                }
-                let name = String::from_utf8_lossy(&blk[nameoff..pend]);
-                if name == ".." {
-                    found = Some((off as usize, i));
-                    break;
-                }
-            }
-            if found.is_some() {
+            if let Some(idx) = dotdot_entry(blk) {
+                found = Some((off as usize, idx));
                 break;
             }
         }

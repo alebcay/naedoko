@@ -1,9 +1,9 @@
 //! Synthetic-image crafter ported from `internal/testutil/composefsfx`.
 //!
 //! Test-only tooling: builds raw EROFS images byte-by-byte. It does not
-//! depend on crate internals and is shared by task 7's hostile-walk tests.
+//! depend on crate internals and is shared by the hostile-walk tests.
 
-#![allow(clippy::all, unused)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 const BLOCK_SIZE: u64 = 4096;
 const BLOCK_SIZE_BITS: u8 = 12;
@@ -30,7 +30,7 @@ pub fn build_diamond_chain(levels: usize) -> Vec<u8> {
     let block_size = BLOCK_SIZE;
     let first_nid = FIRST_NID;
     let inode_end = (first_nid + levels as u64) * 32;
-    let dir_block0 = (inode_end + block_size - 1) / block_size;
+    let dir_block0 = inode_end.div_ceil(block_size);
     let total_blocks = dir_block0 + levels as u64;
     let mut img = vec![0u8; (total_blocks * block_size) as usize];
 
@@ -114,7 +114,7 @@ pub fn build_wide_deep_chain(width: usize, depth: usize) -> Vec<u8> {
     let block_size = BLOCK_SIZE;
     let first_nid = FIRST_NID;
     let inode_end = (first_nid + depth as u64) * 32;
-    let dir_block0 = (inode_end + block_size - 1) / block_size;
+    let dir_block0 = inode_end.div_ceil(block_size);
     let total_blocks = dir_block0 + depth as u64;
     let mut img = vec![0u8; (total_blocks * block_size) as usize];
 
@@ -216,10 +216,10 @@ pub fn build_wide_tree(n: usize, with_dots: bool) -> Vec<u8> {
     let first_nid = FIRST_NID;
     let symlink_slots = 4usize;
     let inode_end = (first_nid as usize + 1 + n * symlink_slots) * 32;
-    let dir_block0 = (inode_end + block_size as usize - 1) / block_size as usize;
+    let dir_block0 = inode_end.div_ceil(block_size as usize);
     let entries_per_block = 227usize;
     let total_entries = if with_dots { n + 2 } else { n };
-    let dir_blocks = (total_entries + entries_per_block - 1) / entries_per_block;
+    let dir_blocks = total_entries.div_ceil(entries_per_block);
     let total_blocks = dir_block0 + dir_blocks;
     let mut img = vec![0u8; total_blocks * block_size as usize];
 
@@ -237,7 +237,7 @@ pub fn build_wide_tree(n: usize, with_dots: bool) -> Vec<u8> {
     u32le(sb, 0x2c, 0);
 
     // root inode FLAT_PLAIN
-    let root_off = (first_nid as usize * 32) as usize;
+    let root_off = first_nid as usize * 32;
     u16le(&mut img, root_off, 0);
     u16le(&mut img, root_off + 2, 0);
     u16le(&mut img, root_off + 4, 0x41ED);
@@ -293,7 +293,7 @@ pub fn build_wide_tree(n: usize, with_dots: bool) -> Vec<u8> {
     u32le(
         &mut img,
         root_off + 8,
-        (dir_blocks as u32 * block_size as u32),
+        dir_blocks as u32 * block_size as u32,
     );
 
     // symlink inodes FLAT_INLINE target "/x"

@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-mod support;
+pub mod support;
 
 use naedoko_erofs::reader;
 
