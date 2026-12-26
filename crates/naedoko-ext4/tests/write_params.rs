@@ -104,3 +104,47 @@ fn error_variants_display() {
         Ext4Error::NoSpace.to_string()
     );
 }
+
+#[test]
+fn inodes_past_the_bitmap_capacity_fail_bad_geometry() {
+    // The inode bitmap is one block and holds one bit per inode, so a
+    // 4096-byte block names at most 32768 inodes per group. With
+    // 65536 blocks there are two groups, and 70000 inodes ask for
+    // 35008 per group: past the capacity the format fails with
+    // BadGeometry instead of panicking in `finish` when the bitmap
+    // is counted past its end. The device stays empty: geometry is
+    // computed before the device is measured.
+    let mut params = valid_params();
+    params.blocks = 65536;
+    params.inode_size = 256;
+    params.inodes = Some(70000);
+    let mut dev = naedoko_block::InMemory::new(0);
+    let root = naedoko_ext4::write::DirSpec {
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        xattrs: Vec::new(),
+    };
+    assert!(matches!(
+        naedoko_ext4::write::Writer::format(&mut dev, &params, root),
+        Err(Ext4Error::BadGeometry)
+    ));
+
+    // A count the bitmap holds still formats: 1024 inodes over one
+    // group of a 16 MiB image.
+    let mut params = valid_params();
+    params.inodes = Some(1024);
+    let mut dev = naedoko_block::InMemory::new(params.blocks * u64::from(params.block_size));
+    assert!(
+        naedoko_ext4::write::Writer::format(&mut dev, &params, smoke_root_dir()).is_ok()
+    );
+}
+
+fn smoke_root_dir() -> naedoko_ext4::write::DirSpec {
+    naedoko_ext4::write::DirSpec {
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        xattrs: Vec::new(),
+    }
+}
