@@ -65,6 +65,25 @@ pub enum ErofsError {
         algo: u8,
     },
 
+    /// The compressed inode uses an on-disk layout feature this reader
+    /// does not decode.
+    ///
+    /// `UnsupportedCompression` names an unknown algorithm. This variant
+    /// names a compressed-layout feature from the map header and its
+    /// index area (`fs/erofs/erofs_fs.h`: the `Z_EROFS_ADVISE_*` bits at
+    /// lines 347-354, the fragment-inode bit at line 359, and the
+    /// compact-index bit widths) that the reader rejects instead of
+    /// mis-decoding: fragment pclusters, big pclusters, interlaced
+    /// placement, extent records, and index shapes outside the supported
+    /// lcluster sizes.
+    #[error("unsupported compressed layout {feature} for nid {nid:?}")]
+    UnsupportedCompressedLayout {
+        /// The layout feature name, for diagnostics.
+        feature: &'static str,
+        /// The inode that uses the feature.
+        nid: Nid,
+    },
+
     /// Decompression of a cluster failed.
     #[error("decompress failed for nid {nid:?}")]
     DecompressFailed {
