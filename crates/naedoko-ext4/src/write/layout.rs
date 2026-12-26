@@ -117,28 +117,29 @@ impl Geometry {
 
         // Every group must hold its own metadata: the superblock and
         // GDT blocks when it holds a backup, the two bitmaps and the
-        // inode table.
-        let inode_table_blocks =
-            (u64::from(inodes_per_group) * u64::from(inode_size)).div_ceil(u64::from(block_size));
+        // inode table. `usable_blocks` computes the remainder and
+        // rejects a group whose metadata does not fit.
         for g in 0..groups {
-            let has_sb = g == 0 || is_backup_group(u64::from(g));
-            let meta = if has_sb {
-                1u64.checked_add(u64::from(gdt_blocks))
-                    .ok_or(Ext4Error::BadGeometry)?
-            } else {
-                0
-            }
-            .checked_add(2)
-            .ok_or(Ext4Error::BadGeometry)?
-            .checked_add(inode_table_blocks)
-            .ok_or(Ext4Error::BadGeometry)?;
-            if meta > blocks_in_group(&geometry, g)? {
-                return Err(Ext4Error::BadGeometry);
-            }
+            usable_blocks(&geometry, g)?;
         }
 
         Ok(geometry)
     }
+}
+
+/// The first block of group `g`: `s_first_data_block` plus `g`
+/// groups of `blocks_per_group` blocks.
+///
+/// Geometry whose group offset overflows fails with
+/// [`Ext4Error::BadGeometry`].
+pub(crate) fn group_first_block(geometry: &Geometry, g: u32) -> Result<u64, Ext4Error> {
+    u64::from(geometry.first_data_block)
+        .checked_add(
+            u64::from(g)
+                .checked_mul(u64::from(geometry.blocks_per_group))
+                .ok_or(Ext4Error::BadGeometry)?,
+        )
+        .ok_or(Ext4Error::BadGeometry)
 }
 
 /// The number of usable blocks in group `g`; the last group may be
@@ -152,13 +153,7 @@ pub(crate) fn blocks_in_group(geometry: &Geometry, g: u32) -> Result<u64, Ext4Er
     if !is_last {
         return Ok(u64::from(geometry.blocks_per_group));
     }
-    let start = u64::from(geometry.first_data_block)
-        .checked_add(
-            u64::from(g)
-                .checked_mul(u64::from(geometry.blocks_per_group))
-                .ok_or(Ext4Error::BadGeometry)?,
-        )
-        .ok_or(Ext4Error::BadGeometry)?;
+    let start = group_first_block(geometry, g)?;
     geometry
         .blocks
         .checked_sub(start)
@@ -179,10 +174,9 @@ pub(crate) fn inode_table_blocks(geometry: &Geometry) -> Result<u64, Ext4Error> 
 /// table.
 ///
 /// This is the largest run `alloc_extent` can grant in `g`: the
-/// allocator never composes a run across a group boundary. Geometry
-/// whose metadata does not leave a non-negative remainder fails with
-/// [`Ext4Error::BadGeometry`], which `Geometry::compute` already
-/// rejects.
+/// allocator never composes a run across a group boundary.
+/// `Geometry::compute` runs this for every group, so the
+/// subtraction cannot fail for a geometry that reaches `format`.
 pub(crate) fn usable_blocks(geometry: &Geometry, g: u32) -> Result<u64, Ext4Error> {
     let has_sb = g == 0 || is_backup_group(u64::from(g));
     let meta = if has_sb {
@@ -217,13 +211,7 @@ pub(crate) struct GroupLayout {
 /// backup, then the block bitmap, the inode bitmap and the inode
 /// table.
 pub(crate) fn group_layout(geometry: &Geometry, g: u32) -> Result<GroupLayout, Ext4Error> {
-    let first = u64::from(geometry.first_data_block)
-        .checked_add(
-            u64::from(g)
-                .checked_mul(u64::from(geometry.blocks_per_group))
-                .ok_or(Ext4Error::BadGeometry)?,
-        )
-        .ok_or(Ext4Error::BadGeometry)?;
+    let first = group_first_block(geometry, g)?;
     let has_sb = g == 0 || is_backup_group(u64::from(g));
     let meta = if has_sb {
         1u64.checked_add(u64::from(geometry.gdt_blocks))

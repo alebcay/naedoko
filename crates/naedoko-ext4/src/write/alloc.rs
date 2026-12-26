@@ -22,12 +22,8 @@ impl Alloc {
         let mut block_bitmaps = vec![vec![0u8; block_size]; groups];
         let mut inode_bitmaps = vec![vec![0u8; block_size]; groups];
 
-        let inode_table_blocks = u64::from(geometry.inodes_per_group)
-            .checked_mul(u64::from(geometry.inode_size))
-            .ok_or(Ext4Error::BadGeometry)?
-            .div_ceil(u64::from(geometry.block_size));
-        let inode_table_blocks =
-            u32::try_from(inode_table_blocks).map_err(|_| Ext4Error::BadGeometry)?;
+        let inode_table_blocks = u32::try_from(layout::inode_table_blocks(geometry)?)
+            .map_err(|_| Ext4Error::BadGeometry)?;
 
         // Every bitmap spans one whole block; the bits past the
         // group's capacity stay marked used.
@@ -51,13 +47,7 @@ impl Alloc {
             // then the block bitmap, the inode bitmap and the inode
             // table.
             let positions = layout::group_layout(geometry, g)?;
-            let first = u64::from(geometry.first_data_block)
-                .checked_add(
-                    u64::from(g)
-                        .checked_mul(u64::from(geometry.blocks_per_group))
-                        .ok_or(Ext4Error::BadGeometry)?,
-                )
-                .ok_or(Ext4Error::BadGeometry)?;
+            let first = layout::group_first_block(geometry, g)?;
             let bitmap_rel = u32::try_from(
                 positions
                     .block_bitmap
