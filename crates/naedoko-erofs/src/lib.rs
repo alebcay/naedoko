@@ -7,6 +7,7 @@
 
 pub mod emit;
 pub mod format;
+pub mod verify;
 
 pub use format::{BlockNo, ChunkIndex, Nid};
 
