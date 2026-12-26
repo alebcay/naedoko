@@ -1,10 +1,11 @@
 //! Fuzzes the EROFS reader.
 //!
-//! Arbitrary bytes go through `validate`; if that succeeds the reader
-//! then walks the image with a resolver that fails every lookup. The
-//! harness never resolves backing objects, so file content that needs a
-//! backing store fails loudly instead of touching the host. Errors are
-//! fine, panics are bugs. The walk reads the whole tree.
+//! Arbitrary bytes go through `validate` first and then, with the
+//! validate errors discarded, through the walk unconditionally:
+//! walking even when validate fails covers the walk's own guards.
+//! The resolver fails every lookup, so file content that needs a
+//! backing store fails loudly instead of touching the host.
+//! Errors are fine, panics are bugs.
 
 #![no_main]
 
