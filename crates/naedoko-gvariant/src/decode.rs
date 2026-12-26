@@ -1,8 +1,8 @@
 //! The GVariant decoder: `DecodeError` and `decode`.
 
-use crate::{MAX_DEPTH, MAX_ELEMENTS, MAX_TYPE_LEN};
 use crate::ty::{Kind, Type, TypeError, align_up};
 use crate::value::Value;
+use crate::{MAX_DEPTH, MAX_ELEMENTS, MAX_TYPE_LEN};
 use thiserror::Error;
 
 /// An error from decoding a GVariant value.
@@ -290,7 +290,9 @@ fn decode_array<'a>(ty: &Type, bytes: &'a [u8], depth: usize) -> Result<Value<'a
                 return Err(DecodeError::BadFraming);
             };
             items.push(decode_at(elem, element_bytes, depth + 1)?);
-            offset = offset.checked_add(elem_size).ok_or(DecodeError::BadFraming)?;
+            offset = offset
+                .checked_add(elem_size)
+                .ok_or(DecodeError::BadFraming)?;
         }
         return Ok(Value::Array {
             element: elem.clone(),
