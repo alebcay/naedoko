@@ -3,7 +3,10 @@
 //! Every struct reproduces the kernel layout with explicit padding
 //! fields, little-endian wrappers and `#[repr(C)]` (or packed where the
 //! header marks `__packed`). The const size assertions pin the struct
-//! sizes that the BUILD_BUG_ONs in the header enforce.
+//! sizes that the header's BUILD_BUG_ON block enforces. Line citations
+//! refer to torvalds/linux commit
+//! `e87827da8c351db0de504534e6aa17be3014bc25` (2026-06-21); the block
+//! drifts across kernel versions (see docs/erofs.md).
 
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
@@ -275,7 +278,7 @@ pub struct Superblock {
 /// 32-byte compact inode.
 ///
 /// Layout follows `struct erofs_inode_compact` at
-/// `fs/erofs/erofs_fs.h:161-174` and its `BUILD_BUG_ON` at line 414.
+/// `fs/erofs/erofs_fs.h:161-174` and its `BUILD_BUG_ON` at line 450.
 #[derive(Clone, Copy, Debug, FromBytes, Immutable, IntoBytes)]
 #[repr(C)]
 pub struct InodeCompact {
@@ -306,7 +309,7 @@ pub struct InodeCompact {
 /// 64-byte extended inode.
 ///
 /// Layout follows `struct erofs_inode_extended` at
-/// `fs/erofs/erofs_fs.h:177-192` and its `BUILD_BUG_ON` at line 415.
+/// `fs/erofs/erofs_fs.h:177-192` and its `BUILD_BUG_ON` at line 451.
 #[derive(Clone, Copy, Debug, FromBytes, Immutable, IntoBytes)]
 #[repr(C)]
 pub struct InodeExtended {
@@ -341,7 +344,7 @@ pub struct InodeExtended {
 /// Directory entry, 12 bytes.
 ///
 /// Layout follows `struct erofs_dirent` at
-/// `fs/erofs/erofs_fs.h:281-286` and its `BUILD_BUG_ON` at line 422.
+/// `fs/erofs/erofs_fs.h:281-286` and its `BUILD_BUG_ON` at line 458.
 #[derive(Clone, Copy, Debug, FromBytes, Immutable, IntoBytes)]
 #[repr(C, packed)]
 pub struct Dirent {
@@ -358,7 +361,7 @@ pub struct Dirent {
 /// Xattr ibody header, 12 bytes.
 ///
 /// Layout follows `struct erofs_xattr_ibody_header` at
-/// `fs/erofs/erofs_fs.h:205-210` and its `BUILD_BUG_ON` at line 417.
+/// `fs/erofs/erofs_fs.h:205-210` and its `BUILD_BUG_ON` at line 452.
 #[derive(Clone, Copy, Debug, FromBytes, Immutable, IntoBytes)]
 #[repr(C)]
 pub struct XattrIbodyHeader {
@@ -373,7 +376,7 @@ pub struct XattrIbodyHeader {
 /// Xattr entry, 4 bytes.
 ///
 /// Layout follows `struct erofs_xattr_entry` at
-/// `fs/erofs/erofs_fs.h:232-238` and its `BUILD_BUG_ON` at line 418.
+/// `fs/erofs/erofs_fs.h:232-238` and its `BUILD_BUG_ON` at line 453.
 #[derive(Clone, Copy, Debug, FromBytes, Immutable, IntoBytes)]
 #[repr(C)]
 pub struct XattrEntry {
