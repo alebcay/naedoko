@@ -1,0 +1,186 @@
+//! Input model for the EROFS emitter.
+//!
+//! The pipeline adapts a `stage.Tree` into an [`ImageSpec`]; this crate
+//! owns the spec shape and the collection that flattens it. The model is
+//! crate-local: `FileContent::Object` carries a chunked redirect hash,
+//! `FileContent::Bytes` carries inline data, mirroring `emitNode`
+//! `objectHash` and `content` in `internal/composefs/emit.go:96-120`.
+
+use std::collections::BTreeMap;
+
+/// The image to emit.
+///
+/// `prefix` is the deployment root inside the source tree, e.g. `"/"` or
+/// `"/ostree/deploy/.../0"`. It is validated like `validatePrefix` in
+/// `internal/composefs/composefs.go:120`. `root` is the directory at that
+/// prefix; its children are the deployment files.
+#[derive(Clone, Debug)]
+pub struct ImageSpec {
+    /// Deployment prefix (absolute path).
+    pub prefix: String,
+    /// Root directory of the deployment (always at `"/"` in the emitted image).
+    pub root: DirSpec,
+}
+
+/// A directory entry.
+///
+/// Directories are the only entries that contain children; every other
+/// entry is a leaf.
+#[derive(Clone, Debug)]
+pub struct DirSpec {
+    /// Single path component (no `"/"`, not empty, `<= 255` bytes).
+    pub name: String,
+    /// Permission and special bits (`0o7777` mask).
+    pub mode: u16,
+    /// Owner UID (must be `<= 65535` for compact inodes).
+    pub uid: u32,
+    /// Owner GID (must be `<= 65535` for compact inodes).
+    pub gid: u32,
+    /// Extended attributes (`BTreeMap` for deterministic order).
+    pub xattrs: BTreeMap<String, Vec<u8>>,
+    /// Direct children of this directory.
+    pub children: Vec<EntrySpec>,
+}
+
+/// A regular file.
+#[derive(Clone, Debug)]
+pub struct FileSpec {
+    /// Single path component.
+    pub name: String,
+    /// Permission and special bits.
+    pub mode: u16,
+    /// Owner UID.
+    pub uid: u32,
+    /// Owner GID.
+    pub gid: u32,
+    /// Extended attributes.
+    pub xattrs: BTreeMap<String, Vec<u8>>,
+    /// File content (chunked redirect or inline bytes).
+    pub content: FileContent,
+}
+
+/// File content: chunked redirect vs inline data.
+///
+/// Mirrors `emitNode.objectHash` (`Object`) and `emitNode.content` (`Bytes`)
+/// in `emit.go:104-105`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileContent {
+    /// Chunked file referenced by object hash (64 lowercase hex chars).
+    Object(String),
+    /// Inline file bytes.
+    Bytes(Vec<u8>),
+}
+
+/// A symbolic link.
+#[derive(Clone, Debug)]
+pub struct SymlinkSpec {
+    /// Single path component.
+    pub name: String,
+    /// Permission bits (symlinks are always `0o777` in stage trees).
+    pub mode: u16,
+    /// Owner UID.
+    pub uid: u32,
+    /// Owner GID.
+    pub gid: u32,
+    /// Extended attributes.
+    pub xattrs: BTreeMap<String, Vec<u8>>,
+    /// Link target (raw bytes, may be relative).
+    pub target: String,
+}
+
+/// An overlayfs whiteout (char device `rdev 0/0`, mode `020644`).
+///
+/// Whiteouts are synthesized by collection; this variant exists for
+/// completeness and for tests that craft colliding names.
+#[derive(Clone, Debug)]
+pub struct WhiteoutSpec {
+    /// Single path component (two lowercase hex chars, e.g. `"00"`).
+    pub name: String,
+}
+
+/// One entry in a directory.
+#[derive(Clone, Debug)]
+pub enum EntrySpec {
+    /// A regular file.
+    File(FileSpec),
+    /// A subdirectory.
+    Dir(DirSpec),
+    /// A symbolic link.
+    Symlink(SymlinkSpec),
+    /// A whiteout device.
+    Whiteout(WhiteoutSpec),
+}
+
+impl DirSpec {
+    /// Creates a directory with the given name and mode.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        xattrs: BTreeMap<String, Vec<u8>>,
+        children: Vec<EntrySpec>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            mode,
+            uid,
+            gid,
+            xattrs,
+            children,
+        }
+    }
+}
+
+impl FileSpec {
+    /// Creates a file spec.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        xattrs: BTreeMap<String, Vec<u8>>,
+        content: FileContent,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            mode,
+            uid,
+            gid,
+            xattrs,
+            content,
+        }
+    }
+}
+
+impl SymlinkSpec {
+    /// Creates a symlink spec.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        xattrs: BTreeMap<String, Vec<u8>>,
+        target: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            mode,
+            uid,
+            gid,
+            xattrs,
+            target: target.into(),
+        }
+    }
+}
+
+impl WhiteoutSpec {
+    /// Creates a whiteout spec.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self { name: name.into() }
+    }
+}

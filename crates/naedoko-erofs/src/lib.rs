@@ -5,6 +5,7 @@
 //! readers share. No `naedoko-block` dependency is needed:
 //! images are metadata-only buffers.
 
+pub mod emit;
 pub mod format;
 
 pub use format::{BlockNo, ChunkIndex, Nid};
