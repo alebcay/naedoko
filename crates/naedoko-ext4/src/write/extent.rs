@@ -88,7 +88,6 @@ pub(crate) fn build_extent_tree(
         let mut remaining = len;
         let mut cur_logical = logical;
         let mut cur_block = block.0;
-        // If we can merge with previous, try.
         if let Some((prev_log, prev_len, prev_block, prev_written)) = merged.last_mut() {
             let prev_end_log = prev_log
                 .checked_add(*prev_len)
@@ -99,7 +98,9 @@ pub(crate) fn build_extent_tree(
                 .ok_or(Ext4Error::BadGeometry)?;
             if *prev_written == written && prev_end_log == cur_logical && prev_end_phys == cur_block
             {
-                // Merge as much as possible into previous.
+                // The previous extent absorbs what its ee_len cap
+                // leaves room for; whatever is left becomes new
+                // extents below.
                 let max = extent_max_len(*prev_written);
                 let space = max.checked_sub(*prev_len).ok_or(Ext4Error::BadGeometry)?;
                 if space > 0 {
@@ -116,7 +117,6 @@ pub(crate) fn build_extent_tree(
                         continue;
                     }
                 }
-                // If previous is now full or no space, fall through to push remaining as new extents.
             }
         }
         // Push remaining as one or more extents capped at 32768 (32767 for unwritten).
@@ -216,9 +216,6 @@ pub(crate) fn build_extent_tree(
         }
         current_level = next_level;
         depth = depth.checked_add(1).ok_or(Ext4Error::BadGeometry)?;
-        if depth > MAX_DEPTH {
-            return Err(Ext4Error::NoSpace);
-        }
     }
 
     // The level now fits the root: the root is an index node.
