@@ -326,6 +326,8 @@ version = "0.1.0"
 dependencies = [
  "crc",
  "naedoko-block",
+ "sha2",
+ "tempfile",
  "thiserror",
  "uuid",
  "zerocopy",
