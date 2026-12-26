@@ -1,0 +1,17 @@
+[xfs]
+block_size = 4096
+agcount = 2
+inode_size = 512
+size_mb = 400
+crc = 1
+
+[[xattr]]
+path = "/xattr-file"
+name = "user.test"
+value = "test-xattr-value"
+
+[[xattr]]
+path = "/xattr-dir/file-with-xattr"
+name = "user.nested"
+value = "nested-value"
+

@@ -18,9 +18,9 @@ use zerocopy::FromBytes;
 use crate::XfsError;
 use crate::format::{
     ABTB_MAGIC, ABTC_MAGIC, AGF_CRC_OFFSET, AGF_MAGIC, AGFL_CRC_OFFSET, AGFL_MAGIC, AGI_CRC_OFFSET,
-    AGI_MAGIC, Agf, Agfl, Agi, BTREE_CRC_OFFSET, BtreeHeader, DINODE_MAGIC, DIR3_BLOCK_MAGIC,
-    DIR3_DATA_MAGIC, DIR3_FREE_MAGIC, DIR3_LEAF1_MAGIC, DIR3_LEAFN_MAGIC, DIR3_NODE_MAGIC,
-    DIR_ADDR_SHIFT, DIR_FREE_DBLK, DIR_LEAF_DBLK, FMT_LOCAL, IABT_MAGIC, INODE_CRC_OFFSET,
+    AGI_MAGIC, Agf, Agfl, Agi, BTREE_CRC_OFFSET, BtreeHeader, DINODE_MAGIC, DIR_ADDR_SHIFT,
+    DIR_FREE_DBLK, DIR_LEAF_DBLK, DIR3_BLOCK_MAGIC, DIR3_DATA_MAGIC, DIR3_FREE_MAGIC,
+    DIR3_LEAF1_MAGIC, DIR3_LEAFN_MAGIC, DIR3_NODE_MAGIC, FMT_LOCAL, IABT_MAGIC, INODE_CRC_OFFSET,
     INODES_PER_CHUNK, NULL_AGBLOCK, SUPER_MAGIC, SUPERBLOCK_CRC_OFFSET, Superblock,
 };
 
@@ -196,9 +196,10 @@ fn decode_data_entries(
             break;
         }
         if let Some(ls) = leaf_start
-            && off >= ls {
-                break;
-            }
+            && off >= ls
+        {
+            break;
+        }
         if off + 2 <= blk.len() && u16::from_be_bytes([blk[off], blk[off + 1]]) == 0xffff {
             break;
         }
@@ -242,7 +243,8 @@ fn decode_data_entries(
             blk[off + 7],
         ]);
         let name_len = blk[off + 8] as usize;
-        if name_len == 0 || off + 9 + name_len + 3 > blk.len() || off + 9 + name_len + 3 > blocksize {
+        if name_len == 0 || off + 9 + name_len + 3 > blk.len() || off + 9 + name_len + 3 > blocksize
+        {
             return Err(XfsError::BadDir {
                 path: format!("dir entry at {off:#x} malformed (namelen {name_len})"),
             });
@@ -268,11 +270,9 @@ fn decode_data_entries(
             offset: off,
             addr: 0,
         });
-        off = off
-            .checked_add(size)
-            .ok_or_else(|| XfsError::BadDir {
-                path: format!("dir data offset overflow at {off} + {size}"),
-            })?;
+        off = off.checked_add(size).ok_or_else(|| XfsError::BadDir {
+            path: format!("dir data offset overflow at {off} + {size}"),
+        })?;
     }
     Ok(out)
 }
@@ -284,7 +284,10 @@ fn decode_dir_index_block(
 ) -> Result<(Vec<DirLeafEntry>, u16), XfsError> {
     if blk.len() < blocksize {
         return Err(XfsError::BadDir {
-            path: format!("{label} block truncated: have {}, need {blocksize}", blk.len()),
+            path: format!(
+                "{label} block truncated: have {}, need {blocksize}",
+                blk.len()
+            ),
         });
     }
     verify_crc(blk, 12, &format!("{label} block"))?;
@@ -295,12 +298,13 @@ fn decode_dir_index_block(
     }
     let count = u16::from_be_bytes([blk[56], blk[57]]) as usize;
     let level_or_stale = u16::from_be_bytes([blk[58], blk[59]]);
-    if 64usize.checked_add(count.checked_mul(8).ok_or_else(|| XfsError::BadDir {
-        path: format!("{label} block entries overflow: {count} * 8"),
-    })?)
-    .ok_or_else(|| XfsError::BadDir {
-        path: format!("{label} block size overflow"),
-    })?
+    if 64usize
+        .checked_add(count.checked_mul(8).ok_or_else(|| XfsError::BadDir {
+            path: format!("{label} block entries overflow: {count} * 8"),
+        })?)
+        .ok_or_else(|| XfsError::BadDir {
+            path: format!("{label} block size overflow"),
+        })?
         > blocksize
     {
         return Err(XfsError::BadDir {
@@ -1381,7 +1385,8 @@ impl<'a> Walker<'a> {
                 path: format!("data block offset overflow: {abs_block} * {blocksize}"),
             })?;
         let blk = read_at_exact(self.dev, offset, blocksize)?;
-        if blk.len() < 4 || u32::from_be_bytes([blk[0], blk[1], blk[2], blk[3]]) != DIR3_DATA_MAGIC {
+        if blk.len() < 4 || u32::from_be_bytes([blk[0], blk[1], blk[2], blk[3]]) != DIR3_DATA_MAGIC
+        {
             return Err(XfsError::BadDir {
                 path: format!(
                     "data block magic {:#010x}, want XDD3 {:#010x}",
@@ -1404,7 +1409,11 @@ impl<'a> Walker<'a> {
                 })?
                 .checked_add(e.offset as u64)
                 .ok_or_else(|| XfsError::BadDir {
-                    path: format!("data block addr overflow: {} + {}", db * blocksize as u64, e.offset),
+                    path: format!(
+                        "data block addr overflow: {} + {}",
+                        db * blocksize as u64,
+                        e.offset
+                    ),
                 })?;
             e.addr = (base >> DIR_ADDR_SHIFT) as u32;
         }
@@ -1594,35 +1603,43 @@ impl<'a> Walker<'a> {
                 }
                 // BLOCK format: single extent, one block holding data+leaf
                 if let Some(de) = data_extent
-                    && de.block_count == 1 && rec.extents.len() == 1 {
-                        let blk = read_at_exact(
-                            self.dev,
-                            de.start_block
-                                .checked_mul(blocksize as u64)
-                                .ok_or_else(|| XfsError::BadDir {
-                                    path: format!("block-dir offset overflow: {} * {}", de.start_block, blocksize),
-                                })?,
-                            blocksize,
-                        )?;
-                        if blk.len() >= 4
-                            && u32::from_be_bytes([blk[0], blk[1], blk[2], blk[3]])
-                                == DIR3_BLOCK_MAGIC
-                        {
-                            return self.block_dir_entries(&blk);
-                        }
+                    && de.block_count == 1
+                    && rec.extents.len() == 1
+                {
+                    let blk = read_at_exact(
+                        self.dev,
+                        de.start_block
+                            .checked_mul(blocksize as u64)
+                            .ok_or_else(|| XfsError::BadDir {
+                                path: format!(
+                                    "block-dir offset overflow: {} * {}",
+                                    de.start_block, blocksize
+                                ),
+                            })?,
+                        blocksize,
+                    )?;
+                    if blk.len() >= 4
+                        && u32::from_be_bytes([blk[0], blk[1], blk[2], blk[3]]) == DIR3_BLOCK_MAGIC
+                    {
+                        return self.block_dir_entries(&blk);
                     }
+                }
                 let data_extent = data_extent.ok_or_else(|| XfsError::BadDir {
                     path: format!("inode {}: no data extent found", rec.ino),
                 })?;
                 // Collect data entries from all data blocks
                 let mut decoded: Vec<DecodedDirEntry> = Vec::new();
                 for i in 0..data_extent.block_count {
-                    let abs = data_extent
-                        .start_block
-                        .checked_add(i)
-                        .ok_or_else(|| XfsError::BadDir {
-                            path: format!("inode {} data block overflow: {} + {}", rec.ino, data_extent.start_block, i),
-                        })?;
+                    let abs =
+                        data_extent
+                            .start_block
+                            .checked_add(i)
+                            .ok_or_else(|| XfsError::BadDir {
+                                path: format!(
+                                    "inode {} data block overflow: {} + {}",
+                                    rec.ino, data_extent.start_block, i
+                                ),
+                            })?;
                     let mut d = self.data_block_entries(abs, i, blocksize)?;
                     decoded.append(&mut d);
                 }
@@ -1635,7 +1652,10 @@ impl<'a> Walker<'a> {
                             .start_block
                             .checked_mul(blocksize as u64)
                             .ok_or_else(|| XfsError::BadDir {
-                                path: format!("leaf block offset overflow: {} * {}", leaf_ext.start_block, blocksize),
+                                path: format!(
+                                    "leaf block offset overflow: {} * {}",
+                                    leaf_ext.start_block, blocksize
+                                ),
                             })?,
                         blocksize,
                     )?;
@@ -1646,7 +1666,8 @@ impl<'a> Walker<'a> {
                     }
                     let magic = u16::from_be_bytes([leaf_blk[8], leaf_blk[9]]);
                     if magic == DIR3_LEAF1_MAGIC {
-                        let leaf_ents = self.leaf_block_entries(leaf_ext.start_block, true, blocksize)?;
+                        let leaf_ents =
+                            self.leaf_block_entries(leaf_ext.start_block, true, blocksize)?;
                         if leaf_ents.len() != data_count {
                             return Err(XfsError::BadDir {
                                 path: format!(
@@ -1679,7 +1700,8 @@ impl<'a> Walker<'a> {
                             });
                         }
                     } else if magic == DIR3_NODE_MAGIC {
-                        let (keys, level) = self.node_block_entries(leaf_ext.start_block, blocksize)?;
+                        let (keys, level) =
+                            self.node_block_entries(leaf_ext.start_block, blocksize)?;
                         if level != 1 {
                             return Err(XfsError::BadDir {
                                 path: format!("inode {}: node level = {level}, want 1", rec.ino),
@@ -1689,8 +1711,7 @@ impl<'a> Walker<'a> {
                             return Err(XfsError::BadDir {
                                 path: format!(
                                     "inode {}: node extent covers {} blocks, want exactly the node block",
-                                    rec.ino,
-                                    leaf_ext.block_count
+                                    rec.ino, leaf_ext.block_count
                                 ),
                             });
                         }
@@ -1712,11 +1733,11 @@ impl<'a> Walker<'a> {
                         let leaf_start = leaf_start_ext.start_block;
                         let mut all_leaf: Vec<DirLeafEntry> = Vec::new();
                         for (i, key) in keys.iter().enumerate() {
-                            let abs = leaf_start
-                                .checked_add(i as u64)
-                                .ok_or_else(|| XfsError::BadDir {
+                            let abs = leaf_start.checked_add(i as u64).ok_or_else(|| {
+                                XfsError::BadDir {
                                     path: format!("inode {} leaf {i} overflow", rec.ino),
-                                })?;
+                                }
+                            })?;
                             let leaf_ents = self.leaf_block_entries(abs, false, blocksize)?;
                             if leaf_ents.is_empty() {
                                 return Err(XfsError::BadDir {
@@ -1763,19 +1784,17 @@ impl<'a> Walker<'a> {
                         return Err(XfsError::BadDir {
                             path: format!(
                                 "inode {}: free index covers {} blocks, want {want_free}",
-                                rec.ino,
-                                free_ext.block_count
+                                rec.ino, free_ext.block_count
                             ),
                         });
                     }
                     let mut seen_bests: u64 = 0;
                     for k in 0..free_ext.block_count {
-                        let abs = free_ext
-                            .start_block
-                            .checked_add(k)
-                            .ok_or_else(|| XfsError::BadDir {
+                        let abs = free_ext.start_block.checked_add(k).ok_or_else(|| {
+                            XfsError::BadDir {
                                 path: format!("inode {} free block {k} overflow", rec.ino),
-                            })?;
+                            }
+                        })?;
                         let (firstdb, bests) = self.free_block_bests(abs, blocksize)?;
                         let want = (k * max_bests as u64) as u32;
                         if firstdb != want {
@@ -1786,10 +1805,11 @@ impl<'a> Walker<'a> {
                                 ),
                             });
                         }
-                        seen_bests = seen_bests
-                            .checked_add(bests.len() as u64)
-                            .ok_or_else(|| XfsError::BadDir {
-                                path: format!("inode {} free bests overflow", rec.ino),
+                        seen_bests =
+                            seen_bests.checked_add(bests.len() as u64).ok_or_else(|| {
+                                XfsError::BadDir {
+                                    path: format!("inode {} free bests overflow", rec.ino),
+                                }
                             })?;
                     }
                     if seen_bests != ndata {
@@ -2816,21 +2836,24 @@ mod tests {
         // Find free block XDF3 magic 0x58444633 at offset 0
         let mut free_off: Option<usize> = None;
         for off in (0..bytes.len()).step_by(4096) {
-            if off + 4 <= bytes.len() && u32::from_be_bytes([bytes[off], bytes[off+1], bytes[off+2], bytes[off+3]]) == crate::format::DIR3_FREE_MAGIC {
+            if off + 4 <= bytes.len()
+                && u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+                    == crate::format::DIR3_FREE_MAGIC
+            {
                 free_off = Some(off);
                 break;
             }
         }
         let fo = free_off.expect("free block not found");
         // Corrupt nvalid (at 52) to be off by one
-        let mut blk = bytes[fo..fo+4096].to_vec();
+        let mut blk = bytes[fo..fo + 4096].to_vec();
         let nvalid = u32::from_be_bytes([blk[52], blk[53], blk[54], blk[55]]);
-        blk[52..56].copy_from_slice(&(nvalid+1).to_be_bytes());
-        blk[56..60].copy_from_slice(&(nvalid+1).to_be_bytes());
-        blk[4..8].copy_from_slice(&[0,0,0,0]);
+        blk[52..56].copy_from_slice(&(nvalid + 1).to_be_bytes());
+        blk[56..60].copy_from_slice(&(nvalid + 1).to_be_bytes());
+        blk[4..8].copy_from_slice(&[0, 0, 0, 0]);
         let crc = crate::format::crc32c(&blk);
         blk[4..8].copy_from_slice(&crc.to_le_bytes());
-        bytes[fo..fo+4096].copy_from_slice(&blk);
+        bytes[fo..fo + 4096].copy_from_slice(&blk);
         let bad = bytes_to_dev(bytes);
         let err = verify_image(&bad).expect_err("free mismatch must fail");
         let msg = format!("{err}").to_ascii_lowercase();
@@ -2850,7 +2873,10 @@ mod tests {
     // NOT directory-btree foreign geometry — task 9's mkfs fixtures carry that.
     // Inobt masks are minimal synthetic holes, not full mkfs replicas.
     fn foreign_geom_image(blocksize: u32, inodesize: u16, agcount: u32) -> InMemory {
-        assert_eq!(blocksize, 4096, "foreign_geom_image only supports 4096 for full walk; 1024 is decoder-level");
+        assert_eq!(
+            blocksize, 4096,
+            "foreign_geom_image only supports 4096 for full walk; 1024 is decoder-level"
+        );
         let size: u64 = 64 * 1024 * 1024;
         let dblocks = size / blocksize as u64;
         let agblocks = dblocks / agcount as u64;
@@ -2858,7 +2884,11 @@ mod tests {
         let inodelog: u8 = if inodesize == 512 { 9 } else { 8 };
         let inopb = (blocksize / inodesize as u32) as u16;
         let inopblog: u8 = if inopb == 8 { 3 } else { 4 };
-        let agblklog = if agblocks <= 1 { 0 } else { 32 - ((agblocks as u32 - 1).leading_zeros() as u8) };
+        let agblklog = if agblocks <= 1 {
+            0
+        } else {
+            32 - ((agblocks as u32 - 1).leading_zeros() as u8)
+        };
         let logblocks: u32 = 1024;
         let logstart = dblocks - logblocks as u64;
         let spec_uuid = uuid();
@@ -2874,10 +2904,17 @@ mod tests {
         let mut ag_free: Vec<u64> = Vec::new();
         let mut total_fdblocks: u64 = 0;
         for ag in 0..agcount {
-            let ag_len = if ag == agcount - 1 { dblocks - ag as u64 * agblocks } else { agblocks };
-            let log_in_ag = if logstart >= ag as u64 * agblocks && logstart < (ag as u64 + 1) * agblocks {
-                logblocks as u64
-            } else { 0 };
+            let ag_len = if ag == agcount - 1 {
+                dblocks - ag as u64 * agblocks
+            } else {
+                agblocks
+            };
+            let log_in_ag =
+                if logstart >= ag as u64 * agblocks && logstart < (ag as u64 + 1) * agblocks {
+                    logblocks as u64
+                } else {
+                    0
+                };
             let free = ag_len - chunk_end - log_in_ag;
             ag_free.push(free);
             total_fdblocks += free;
@@ -2955,7 +2992,8 @@ mod tests {
         let mut sb_raw = [0u8; 512];
         sb_raw.copy_from_slice(sb.as_bytes());
         let crc = crate::format::crc32c(&sb_raw);
-        sb_raw[crate::format::SUPERBLOCK_CRC_OFFSET..crate::format::SUPERBLOCK_CRC_OFFSET+4].copy_from_slice(&crc.to_le_bytes());
+        sb_raw[crate::format::SUPERBLOCK_CRC_OFFSET..crate::format::SUPERBLOCK_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_le_bytes());
         let sb_bytes = sb_raw.to_vec();
         let mut dev = InMemory::new(size).unwrap();
         dev.write_at(0, &sb_bytes).unwrap();
@@ -2964,7 +3002,11 @@ mod tests {
             dev.write_at(base, &sb_bytes).unwrap();
         }
         for ag in 0..agcount {
-            let ag_len = if ag == agcount - 1 { dblocks - ag as u64 * agblocks } else { agblocks };
+            let ag_len = if ag == agcount - 1 {
+                dblocks - ag as u64 * agblocks
+            } else {
+                agblocks
+            };
             let base = ag as u64 * agblocks * blocksize as u64;
             let freeblks = ag_free[ag as usize] as u32;
             let agf = crate::format::Agf {
@@ -2987,7 +3029,9 @@ mod tests {
                 uuid: *spec_uuid.as_bytes(),
                 rmap_blocks: zerocopy::byteorder::big_endian::U32::new(0),
                 refcount_blocks: zerocopy::byteorder::big_endian::U32::new(0),
-                refcount_root: zerocopy::byteorder::big_endian::U32::new(crate::format::NULL_AGBLOCK),
+                refcount_root: zerocopy::byteorder::big_endian::U32::new(
+                    crate::format::NULL_AGBLOCK,
+                ),
                 refcount_level: zerocopy::byteorder::big_endian::U32::new(0),
                 _pad_0x60: [0u8; 112],
                 lsn: zerocopy::byteorder::big_endian::U64::new(0),
@@ -2997,7 +3041,8 @@ mod tests {
             let mut agf_raw = [0u8; 512];
             agf_raw.copy_from_slice(agf.as_bytes());
             let crc = crate::format::crc32c(&agf_raw);
-            agf_raw[crate::format::AGF_CRC_OFFSET..crate::format::AGF_CRC_OFFSET+4].copy_from_slice(&crc.to_le_bytes());
+            agf_raw[crate::format::AGF_CRC_OFFSET..crate::format::AGF_CRC_OFFSET + 4]
+                .copy_from_slice(&crc.to_le_bytes());
             dev.write_at(base + 512, &agf_raw).unwrap();
             let freecount: u32 = if ag == 0 { 60 } else { 64 };
             let agi = crate::format::Agi {
@@ -3011,7 +3056,8 @@ mod tests {
                 freecount: zerocopy::byteorder::big_endian::U32::new(freecount),
                 newino: zerocopy::byteorder::big_endian::U32::new(128),
                 dirino: zerocopy::byteorder::big_endian::U32::new(crate::format::NULL_AGBLOCK),
-                unlinked: [zerocopy::byteorder::big_endian::U32::new(crate::format::NULL_AGBLOCK); 64],
+                unlinked: [zerocopy::byteorder::big_endian::U32::new(crate::format::NULL_AGBLOCK);
+                    64],
                 uuid: *spec_uuid.as_bytes(),
                 crc: zerocopy::byteorder::little_endian::U32::new(0),
                 _pad_0x13c: [0u8; 4],
@@ -3025,7 +3071,8 @@ mod tests {
             let mut agi_raw = [0u8; 512];
             agi_raw.copy_from_slice(agi.as_bytes());
             let crc = crate::format::crc32c(&agi_raw);
-            agi_raw[crate::format::AGI_CRC_OFFSET..crate::format::AGI_CRC_OFFSET+4].copy_from_slice(&crc.to_le_bytes());
+            agi_raw[crate::format::AGI_CRC_OFFSET..crate::format::AGI_CRC_OFFSET + 4]
+                .copy_from_slice(&crc.to_le_bytes());
             dev.write_at(base + 1024, &agi_raw).unwrap();
             let agfl = crate::format::Agfl {
                 magic: zerocopy::byteorder::big_endian::U32::new(crate::format::AGFL_MAGIC),
@@ -3038,7 +3085,8 @@ mod tests {
             let mut agfl_raw = [0u8; 512];
             agfl_raw.copy_from_slice(agfl.as_bytes());
             let crc = crate::format::crc32c(&agfl_raw);
-            agfl_raw[crate::format::AGFL_CRC_OFFSET..crate::format::AGFL_CRC_OFFSET+4].copy_from_slice(&crc.to_le_bytes());
+            agfl_raw[crate::format::AGFL_CRC_OFFSET..crate::format::AGFL_CRC_OFFSET + 4]
+                .copy_from_slice(&crc.to_le_bytes());
             dev.write_at(base + 1536, &agfl_raw).unwrap();
             // bnobt/cntbt/inobt via raw blocks
             let free_start = chunk_end as u32;
@@ -3055,7 +3103,8 @@ mod tests {
             bnobt[56..60].copy_from_slice(&free_start.to_be_bytes());
             bnobt[60..64].copy_from_slice(&free_count.to_be_bytes());
             let crc = crate::format::crc32c(&bnobt);
-            bnobt[crate::format::BTREE_CRC_OFFSET..crate::format::BTREE_CRC_OFFSET+4].copy_from_slice(&crc.to_le_bytes());
+            bnobt[crate::format::BTREE_CRC_OFFSET..crate::format::BTREE_CRC_OFFSET + 4]
+                .copy_from_slice(&crc.to_le_bytes());
             dev.write_at(base + blocksize as u64, &bnobt).unwrap();
             let mut cntbt = vec![0u8; blocksize as usize];
             cntbt[0..4].copy_from_slice(&crate::format::ABTC_MAGIC.to_be_bytes());
@@ -3068,7 +3117,8 @@ mod tests {
             cntbt[56..60].copy_from_slice(&free_start.to_be_bytes());
             cntbt[60..64].copy_from_slice(&free_count.to_be_bytes());
             let crc = crate::format::crc32c(&cntbt);
-            cntbt[crate::format::BTREE_CRC_OFFSET..crate::format::BTREE_CRC_OFFSET+4].copy_from_slice(&crc.to_le_bytes());
+            cntbt[crate::format::BTREE_CRC_OFFSET..crate::format::BTREE_CRC_OFFSET + 4]
+                .copy_from_slice(&crc.to_le_bytes());
             dev.write_at(base + 2 * blocksize as u64, &cntbt).unwrap();
             let mut inobt = vec![0u8; blocksize as usize];
             inobt[0..4].copy_from_slice(&crate::format::IABT_MAGIC.to_be_bytes());
@@ -3088,7 +3138,8 @@ mod tests {
             let mask: u64 = if ag == 0 { !0u64 >> 4 } else { !0u64 };
             inobt[64..72].copy_from_slice(&mask.to_be_bytes());
             let crc = crate::format::crc32c(&inobt);
-            inobt[crate::format::BTREE_CRC_OFFSET..crate::format::BTREE_CRC_OFFSET+4].copy_from_slice(&crc.to_le_bytes());
+            inobt[crate::format::BTREE_CRC_OFFSET..crate::format::BTREE_CRC_OFFSET + 4]
+                .copy_from_slice(&crc.to_le_bytes());
             dev.write_at(base + 3 * blocksize as u64, &inobt).unwrap();
         }
         // inode chunks and log and inodes (reuse previous manual logic but now with correct struct offsets)
@@ -3103,21 +3154,26 @@ mod tests {
                 if inodesize as usize >= 0x64 {
                     buf[0x60..0x64].copy_from_slice(&0xffffffffu32.to_be_bytes());
                 }
-                if inodesize as usize >= 0x98+8 {
+                if inodesize as usize >= 0x98 + 8 {
                     buf[0x98..0xa0].copy_from_slice(&ino.to_be_bytes());
                     buf[0xa0..0xb0].copy_from_slice(spec_uuid.as_bytes());
                 }
                 let mut zeroed = buf.clone();
-                zeroed[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET+4].copy_from_slice(&[0,0,0,0]);
+                zeroed[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET + 4]
+                    .copy_from_slice(&[0, 0, 0, 0]);
                 let crc = crate::format::crc32c(&zeroed);
-                buf[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET+4].copy_from_slice(&crc.to_le_bytes());
-                let off = base + (16 + slot / inopb as u64)*blocksize as u64 + (slot % inopb as u64)*inodesize as u64;
+                buf[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET + 4]
+                    .copy_from_slice(&crc.to_le_bytes());
+                let off = base
+                    + (16 + slot / inopb as u64) * blocksize as u64
+                    + (slot % inopb as u64) * inodesize as u64;
                 dev.write_at(off, &buf).unwrap();
                 continue;
             }
             let (mode, format, size, local_data, nlink) = match ino {
                 128 => {
-                    let entries: Vec<(&[u8], u64, u8)> = vec![(b"empty", 131u64, 2u8), (b"lost+found", 133u64, 2u8)];
+                    let entries: Vec<(&[u8], u64, u8)> =
+                        vec![(b"empty", 131u64, 2u8), (b"lost+found", 133u64, 2u8)];
                     let mut sf = Vec::new();
                     sf.push(2u8);
                     sf.push(0u8);
@@ -3133,7 +3189,7 @@ mod tests {
                         off += entsize as u64;
                     }
                     (0o040755u16, 1u8, sf.len() as u64, sf, 4u32)
-                },
+                }
                 131 => {
                     let mut sf = Vec::new();
                     sf.push(1u8);
@@ -3146,7 +3202,7 @@ mod tests {
                     sf.push(1u8);
                     sf.extend_from_slice(&132u32.to_be_bytes());
                     (0o040755u16, 1u8, sf.len() as u64, sf, 2u32)
-                },
+                }
                 132 => (0o100644u16, 2u8, 0u64, Vec::new(), 1u32),
                 133 => {
                     let mut sf = Vec::new();
@@ -3154,7 +3210,7 @@ mod tests {
                     sf.push(0u8);
                     sf.extend_from_slice(&128u32.to_be_bytes());
                     (0o040700u16, 1u8, sf.len() as u64, sf, 2u32)
-                },
+                }
                 _ => (0u16, 0u8, 0u64, Vec::new(), 0u32),
             };
             let mut din = vec![0u8; inodesize as usize];
@@ -3165,44 +3221,47 @@ mod tests {
             din[8..12].copy_from_slice(&0u32.to_be_bytes());
             din[12..16].copy_from_slice(&0u32.to_be_bytes());
             din[16..20].copy_from_slice(&nlink.to_be_bytes());
-            if inodesize as usize >= 0x38+8 {
+            if inodesize as usize >= 0x38 + 8 {
                 din[0x38..0x40].copy_from_slice(&size.to_be_bytes());
             }
-            if inodesize as usize >= 0x40+8 {
+            if inodesize as usize >= 0x40 + 8 {
                 din[0x40..0x48].copy_from_slice(&0u64.to_be_bytes());
             }
-            if inodesize as usize >= 0x4c+4 {
+            if inodesize as usize >= 0x4c + 4 {
                 din[0x4c..0x50].copy_from_slice(&0u32.to_be_bytes());
             }
             din[0x52] = 0;
             din[0x53] = 2;
-            if inodesize as usize >= 0x60+4 {
+            if inodesize as usize >= 0x60 + 4 {
                 din[0x60..0x64].copy_from_slice(&0xffffffffu32.to_be_bytes());
             }
-            if inodesize as usize >= 0x98+8 {
+            if inodesize as usize >= 0x98 + 8 {
                 din[0x98..0xa0].copy_from_slice(&ino.to_be_bytes());
                 din[0xa0..0xb0].copy_from_slice(spec_uuid.as_bytes());
             }
             if format == 1 && !local_data.is_empty() {
                 let off = 176;
                 if off + local_data.len() <= din.len() {
-                    din[off..off+local_data.len()].copy_from_slice(&local_data);
+                    din[off..off + local_data.len()].copy_from_slice(&local_data);
                 }
             }
             let crc_off = crate::format::INODE_CRC_OFFSET;
-            if din.len() >= crc_off+4 {
-                din[crc_off..crc_off+4].copy_from_slice(&[0,0,0,0]);
+            if din.len() >= crc_off + 4 {
+                din[crc_off..crc_off + 4].copy_from_slice(&[0, 0, 0, 0]);
                 let crc = crate::format::crc32c(&din);
-                din[crc_off..crc_off+4].copy_from_slice(&crc.to_le_bytes());
+                din[crc_off..crc_off + 4].copy_from_slice(&crc.to_le_bytes());
             }
-            let off = base + (16 + slot / inopb as u64)*blocksize as u64 + (slot % inopb as u64)*inodesize as u64;
+            let off = base
+                + (16 + slot / inopb as u64) * blocksize as u64
+                + (slot % inopb as u64) * inodesize as u64;
             dev.write_at(off, &din).unwrap();
         }
         let log_end = logstart + logblocks as u64;
         let mut blk = logstart;
         while blk < log_end {
             let n = (log_end - blk).min(16) as usize;
-            dev.write_at(blk * blocksize as u64, &vec![0u8; n*blocksize as usize]).unwrap();
+            dev.write_at(blk * blocksize as u64, &vec![0u8; n * blocksize as usize])
+                .unwrap();
             blk += n as u64;
         }
         dev
@@ -3234,7 +3293,8 @@ mod tests {
         let crc = crate::format::crc32c(&zeroed);
         blk[4..8].copy_from_slice(&crc.to_le_bytes());
         // Decode with correct blocksize should succeed (count 0 => empty)
-        let decoded = decode_data_entries(&blk, Some(blocksize - 8), blocksize).expect("decode 1024");
+        let decoded =
+            decode_data_entries(&blk, Some(blocksize - 8), blocksize).expect("decode 1024");
         assert_eq!(decoded.len(), 0);
         // The same buffer decoded with 4096 would look at wrong leaf_start and fail/crc mismatch
         // We at least prove the helper respects blocksize param.
@@ -3267,16 +3327,23 @@ mod tests {
         };
         raw[0x38..0x40].copy_from_slice(&(payload.len() as u64).to_be_bytes());
         raw[0x98..0xa0].copy_from_slice(&128u64.to_be_bytes());
-        raw[176..176+payload.len()].copy_from_slice(&payload);
-        raw[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET+4].copy_from_slice(&[0,0,0,0]);
+        raw[176..176 + payload.len()].copy_from_slice(&payload);
+        raw[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET + 4]
+            .copy_from_slice(&[0, 0, 0, 0]);
         let crc = crate::format::crc32c(&raw);
-        raw[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET+4].copy_from_slice(&crc.to_le_bytes());
+        raw[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_le_bytes());
         // Simulate decode with inodesize 256: should succeed
         assert_eq!(raw.len(), inodesize);
         // Verify CRC passes
-        let stored = u32::from_le_bytes(raw[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET+4].try_into().unwrap());
+        let stored = u32::from_le_bytes(
+            raw[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
         let mut zeroed = raw.clone();
-        zeroed[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET+4].copy_from_slice(&[0,0,0,0]);
+        zeroed[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET + 4]
+            .copy_from_slice(&[0, 0, 0, 0]);
         assert_eq!(crate::format::crc32c(&zeroed), stored);
     }
 
@@ -3330,7 +3397,8 @@ mod tests {
         assert_eq!(ents[0].hash, hash);
         assert_eq!(ents[0].addr, addr);
         // Same buffer with blocksize 4096 must fail (truncated: have 1024, need 4096).
-        let err = decode_dir_index_block(&blk, "leaf", 4096).expect_err("decode with 4096 must fail");
+        let err =
+            decode_dir_index_block(&blk, "leaf", 4096).expect_err("decode with 4096 must fail");
         let msg = format!("{err}").to_ascii_lowercase();
         assert!(
             msg.contains("truncated") || msg.contains("need 4096") || msg.contains("4096"),
