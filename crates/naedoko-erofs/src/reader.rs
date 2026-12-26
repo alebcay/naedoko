@@ -25,8 +25,9 @@ use crate::format::{
     BLOCK_SIZE, COMPACT_INODE_SIZE, COMPOSEFS_MAGIC, EXTENDED_INODE_SIZE, SUPERBLOCK_OFFSET,
 };
 use crate::verify::{
-    MAX_WALK_DEPTH, SuperblockInfo, WalkBudget, is_hex_n, join_abs_path, parse_dirent_block,
-    parse_superblock, read_inode_xattrs, read_u16_le, read_u32_le, read_u64_le, split_last,
+    MAX_WALK_DEPTH, SuperblockInfo, WalkBudget, is_hex_n, join_abs_path, mode_to_ft,
+    parse_dirent_block, parse_superblock, read_inode_xattrs, read_u16_le, read_u32_le, read_u64_le,
+    split_last,
 };
 use crate::{ErofsError, Nid};
 
@@ -1653,7 +1654,7 @@ fn walk_body(
             parent: ancestors,
         });
         // Process children (excluding . and ..)
-        for (e_nid, _e_ftype, e_name) in entries {
+        for (e_nid, e_ftype, e_name) in entries {
             if e_name == "." || e_name == ".." {
                 continue;
             }
@@ -1673,6 +1674,21 @@ fn walk_body(
                 other => other,
             })?;
 
+            // The dirent's file_type must agree with the child inode's
+            // mode, exactly as the verifier enforces for every child
+            // including whiteouts. Dispatching on the mode bits alone
+            // would let a dirent that claims a directory read a regular
+            // file's flat data as dirent blocks, a silent mis-decode; a
+            // mismatch fails with InvalidStructure.
+            let got_ft = mode_to_ft(child_meta.mode);
+            if got_ft != e_ftype {
+                return Err(ErofsError::InvalidStructure {
+                    detail: format!(
+                        "dir {abs_path}: dirent {e_name:?} file_type {e_ftype}, but child inode has file type {got_ft}"
+                    ),
+                });
+            }
+
             // Whiteout handling: if child is whiteout, validate and skip
             if child_meta.mode & 0xf000 == 0x2000 {
                 let is_whiteout =
@@ -1682,14 +1698,6 @@ fn walk_body(
                     continue;
                 }
             }
-
-            // Validate ftype vs mode (optional, like verifier)
-            // We can check but not strictly required for BuildTree port
-            // We'll do similar to verifier: mode_to_ft check
-            // Use verify's mode_to_ft? It's private now pub(crate)
-            // We need to import it (now pub(crate) but reader is in same crate, can access via crate::verify::mode_to_ft if we make it pub(crate) )
-            // For now skip.
-
             match child_meta.mode & 0xf000 {
                 0x4000 => {
                     // Directory
@@ -2811,6 +2819,29 @@ mod tests {
                 "want Truncated, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn walk_rejects_dirent_ftype_mode_mismatch() {
+        // A dirent claiming ftype DIR that points at a regular-file
+        // inode fails with the verifier's cross-check instead of
+        // parsing the file's flat data as dirent blocks.
+        let file_nid = 37u64;
+        let mut img = craft_skeleton(2, 2);
+        put_root_and_dirent(&mut img, 1, &[("file", file_nid, 2)]); // ftype dir
+        let off = put_compact_file_inode(&mut img, file_nid, LAYOUT_FLAT_INLINE, 4);
+        img[off + 32..off + 36].copy_from_slice(b"data");
+        let mut resolve = no_backing();
+        let err = walk(&img, "/", &mut resolve).expect_err("ftype mismatch must fail");
+        assert!(
+            matches!(err, ErofsError::InvalidStructure { .. }),
+            "want InvalidStructure, got {err:?}"
+        );
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("file_type") && msg.contains("child inode has file type"),
+            "error must name the ftype/mode mismatch, got: {msg}"
+        );
     }
 
     #[test]
