@@ -364,6 +364,31 @@ pub fn collect(spec: &ImageSpec) -> Result<Vec<CollectedNode>, ErofsError> {
     Ok(ordered)
 }
 
+fn prepare_child_path(
+    name: &str,
+    parent_path: &str,
+    seen: &mut BTreeSet<String>,
+    nodes: &BTreeMap<String, CollectedNode>,
+) -> Result<String, ErofsError> {
+    validate_name(name)?;
+    if !seen.insert(name.to_string()) {
+        return Err(ErofsError::BadName {
+            name: format!("duplicate name {name:?} under {parent_path:?}"),
+        });
+    }
+    let path = if parent_path == "/" {
+        format!("/{name}")
+    } else {
+        format!("{parent_path}/{name}")
+    };
+    if nodes.contains_key(&path) {
+        return Err(ErofsError::BadName {
+            name: format!("duplicate path {path:?}"),
+        });
+    }
+    Ok(path)
+}
+
 fn collect_entries(
     entries: &[EntrySpec],
     parent_path: &str,
@@ -413,22 +438,12 @@ fn collect_entries(
             let depth = frame.depth;
             match entry {
                 EntrySpec::File(f) => {
-                    validate_name(&f.name)?;
-                    if !frame.seen_names.insert(f.name.clone()) {
-                        return Err(ErofsError::BadName {
-                            name: format!("duplicate name {:?} under {:?}", f.name, parent_path),
-                        });
-                    }
-                    let path = if parent_path == "/" {
-                        format!("/{}", f.name)
-                    } else {
-                        format!("{}/{}", parent_path, f.name)
-                    };
-                    if nodes.contains_key(&path) {
-                        return Err(ErofsError::BadName {
-                            name: format!("duplicate path {path:?}"),
-                        });
-                    }
+                    let path = prepare_child_path(
+                        &f.name,
+                        parent_path,
+                        &mut frame.seen_names,
+                        nodes,
+                    )?;
                     check_uid_gid(f.uid, f.gid, &path)?;
                     check_no_overlay_xattrs(&f.xattrs, &path)?;
                     let node = CollectedNode {
@@ -446,22 +461,12 @@ fn collect_entries(
                     None
                 }
                 EntrySpec::Dir(d) => {
-                    validate_name(&d.name)?;
-                    if !frame.seen_names.insert(d.name.clone()) {
-                        return Err(ErofsError::BadName {
-                            name: format!("duplicate name {:?} under {:?}", d.name, parent_path),
-                        });
-                    }
-                    let path = if parent_path == "/" {
-                        format!("/{}", d.name)
-                    } else {
-                        format!("{}/{}", parent_path, d.name)
-                    };
-                    if nodes.contains_key(&path) {
-                        return Err(ErofsError::BadName {
-                            name: format!("duplicate path {path:?}"),
-                        });
-                    }
+                    let path = prepare_child_path(
+                        &d.name,
+                        parent_path,
+                        &mut frame.seen_names,
+                        nodes,
+                    )?;
                     check_uid_gid(d.uid, d.gid, &path)?;
                     check_no_overlay_xattrs(&d.xattrs, &path)?;
                     let node = CollectedNode {
@@ -485,22 +490,12 @@ fn collect_entries(
                     })
                 }
                 EntrySpec::Symlink(s) => {
-                    validate_name(&s.name)?;
-                    if !frame.seen_names.insert(s.name.clone()) {
-                        return Err(ErofsError::BadName {
-                            name: format!("duplicate name {:?} under {:?}", s.name, parent_path),
-                        });
-                    }
-                    let path = if parent_path == "/" {
-                        format!("/{}", s.name)
-                    } else {
-                        format!("{}/{}", parent_path, s.name)
-                    };
-                    if nodes.contains_key(&path) {
-                        return Err(ErofsError::BadName {
-                            name: format!("duplicate path {path:?}"),
-                        });
-                    }
+                    let path = prepare_child_path(
+                        &s.name,
+                        parent_path,
+                        &mut frame.seen_names,
+                        nodes,
+                    )?;
                     check_uid_gid(s.uid, s.gid, &path)?;
                     check_no_overlay_xattrs(&s.xattrs, &path)?;
                     let node = CollectedNode {
@@ -518,22 +513,12 @@ fn collect_entries(
                     None
                 }
                 EntrySpec::Whiteout(w) => {
-                    validate_name(&w.name)?;
-                    if !frame.seen_names.insert(w.name.clone()) {
-                        return Err(ErofsError::BadName {
-                            name: format!("duplicate name {:?} under {:?}", w.name, parent_path),
-                        });
-                    }
-                    let path = if parent_path == "/" {
-                        format!("/{}", w.name)
-                    } else {
-                        format!("{}/{}", parent_path, w.name)
-                    };
-                    if nodes.contains_key(&path) {
-                        return Err(ErofsError::BadName {
-                            name: format!("duplicate path {path:?}"),
-                        });
-                    }
+                    let path = prepare_child_path(
+                        &w.name,
+                        parent_path,
+                        &mut frame.seen_names,
+                        nodes,
+                    )?;
                     let mut xa = BTreeMap::new();
                     xa.insert(
                         "security.selinux".to_string(),
