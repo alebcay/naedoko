@@ -140,21 +140,15 @@ impl Value<'_> {
             Value::Bool(true) => out.push_str("true"),
             Value::Bool(false) => out.push_str("false"),
             Value::Byte(b) => {
-                if annotate {
-                    out.push_str("byte ");
-                }
+                annotate_prefix(out, annotate, "byte ");
                 let _ = write!(out, "0x{b:02x}");
             }
             Value::Int16(raw) => {
-                if annotate {
-                    out.push_str("int16 ");
-                }
+                annotate_prefix(out, annotate, "int16 ");
                 let _ = write!(out, "{}", i16::from_le_bytes(*raw));
             }
             Value::Uint16(raw) => {
-                if annotate {
-                    out.push_str("uint16 ");
-                }
+                annotate_prefix(out, annotate, "uint16 ");
                 let _ = write!(out, "{}", u16::from_le_bytes(*raw));
             }
             // Int32 also holds an h. GLib never annotates an int32; a
@@ -164,41 +158,21 @@ impl Value<'_> {
                 let _ = write!(out, "{}", i32::from_le_bytes(*raw));
             }
             Value::Uint32(raw) => {
-                if annotate {
-                    out.push_str("uint32 ");
-                }
+                annotate_prefix(out, annotate, "uint32 ");
                 let _ = write!(out, "{}", u32::from_le_bytes(*raw));
             }
             Value::Int64(raw) => {
-                if annotate {
-                    out.push_str("int64 ");
-                }
+                annotate_prefix(out, annotate, "int64 ");
                 let _ = write!(out, "{}", i64::from_le_bytes(*raw));
             }
             Value::Uint64(raw) => {
-                if annotate {
-                    out.push_str("uint64 ");
-                }
+                annotate_prefix(out, annotate, "uint64 ");
                 let _ = write!(out, "{}", u64::from_le_bytes(*raw));
             }
             Value::Double(d) => print_double(*d, out),
             Value::Str(s) => print_string_value(s, out),
-            Value::ObjectPath(s) => {
-                if annotate {
-                    out.push_str("objectpath ");
-                }
-                out.push('\'');
-                out.push_str(s);
-                out.push('\'');
-            }
-            Value::Signature(s) => {
-                if annotate {
-                    out.push_str("signature ");
-                }
-                out.push('\'');
-                out.push_str(s);
-                out.push('\'');
-            }
+            Value::ObjectPath(s) => write_quoted(out, s, annotate, "objectpath "),
+            Value::Signature(s) => write_quoted(out, s, annotate, "signature "),
             Value::Tuple(items) => {
                 out.push('(');
                 for (i, item) in items.iter().enumerate() {
@@ -383,6 +357,19 @@ fn is_print(c: char) -> bool {
     !c.is_control()
 }
 
+fn annotate_prefix(out: &mut String, annotate: bool, label: &str) {
+    if annotate {
+        out.push_str(label);
+    }
+}
+
+fn write_quoted(out: &mut String, s: &str, annotate: bool, label: &str) {
+    annotate_prefix(out, annotate, label);
+    out.push('\'');
+    out.push_str(s);
+    out.push('\'');
+}
+
 /// Appends an `ay` value: the `b'...'` bytestring form when the only
 /// NUL is the final byte, the `[0x..]` byte array otherwise.
 fn print_ay(bytes: &[u8], out: &mut String, annotate: bool) {
@@ -399,9 +386,7 @@ fn print_ay(bytes: &[u8], out: &mut String, annotate: bool) {
         return;
     }
     if bytes.is_empty() {
-        if annotate {
-            out.push_str("@ay ");
-        }
+        annotate_prefix(out, annotate, "@ay ");
         out.push_str("[]");
         return;
     }
