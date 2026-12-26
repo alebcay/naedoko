@@ -135,10 +135,16 @@ pub fn validate_name(name: &str) -> Result<(), ErofsError> {
     Ok(())
 }
 
+/// Validates `prefix` against the Go `validatePrefix` semantics.
+///
+/// Mirrors `internal/composefs/composefs.go:120-133`: the prefix must be
+/// absolute, `"/"` is valid, and every segment after the leading `"/"` must
+/// be non-empty and not `"."` or `".."`. Empty segments are rejected, so
+/// `"/a/"`, `"/a//b"` and `"///"` all fail. In this phase only `"/"` is
+/// implemented; prefixes other than `"/"` are intentionally unimplemented in
+/// this phase and fail as missing-root; real deployment prefixes arrive in
+/// phase 5 with stage-tree lookup.
 fn validate_prefix(prefix: &str) -> Result<String, ErofsError> {
-    if prefix.is_empty() {
-        return Ok("/".to_string());
-    }
     if !prefix.starts_with('/') {
         return Err(ErofsError::BadName {
             name: prefix.to_string(),
@@ -147,24 +153,23 @@ fn validate_prefix(prefix: &str) -> Result<String, ErofsError> {
     if prefix == "/" {
         return Ok("/".to_string());
     }
-    let trimmed = prefix.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Ok("/".to_string());
-    }
-    for seg in trimmed.trim_start_matches('/').split('/') {
+    let without_leading = prefix.strip_prefix('/').unwrap_or(prefix);
+    for seg in without_leading.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
             return Err(ErofsError::BadName {
                 name: prefix.to_string(),
             });
         }
     }
-    Ok(trimmed.to_string())
+    Ok(prefix.to_string())
 }
 
 fn check_uid_gid(uid: u32, gid: u32, path: &str) -> Result<(), ErofsError> {
     if uid > 0xffff || gid > 0xffff {
-        return Err(ErofsError::BadName {
-            name: format!("node {path}: uid/gid {uid}/{gid} exceeds 65535 (compact inodes)"),
+        return Err(ErofsError::BadOwner {
+            path: path.to_string(),
+            uid,
+            gid,
         });
     }
     Ok(())
@@ -218,9 +223,6 @@ pub fn synthesize_xattrs(node: &CollectedNode) -> Result<Vec<SynthesizedXattr>, 
                     });
                 }
             };
-            if !is_hex_n(&hash, 64) {
-                return Err(ErofsError::BadObjectHash { hash });
-            }
             let redirect = format!("/{}/{}", &hash[0..2], &hash[2..]);
             let redirect = format!("{redirect}.file");
             entries.push(SynthesizedXattr {
@@ -601,6 +603,10 @@ mod tests {
         };
         let res = collect(&spec);
         assert!(res.is_err(), "uid 65536 must fail");
+        assert!(
+            matches!(res.unwrap_err(), ErofsError::BadOwner { uid: 65536, .. }),
+            "want BadOwner for uid 65536"
+        );
     }
 
     #[test]
