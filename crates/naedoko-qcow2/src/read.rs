@@ -143,7 +143,7 @@ impl<B: BlockDevice> Qcow2Reader<B> {
                 format!("l1 table allocation failed: {e}"),
             ))
         })?;
-        let l1_bytes_usize = usize::try_from(l1_bytes).map_err(|e| {
+        let _l1_bytes_usize = usize::try_from(l1_bytes).map_err(|e| {
             Qcow2Error::Io(io::Error::new(
                 io::ErrorKind::OutOfMemory,
                 format!("l1 table allocation failed: {e}"),
@@ -158,12 +158,11 @@ impl<B: BlockDevice> Qcow2Reader<B> {
         })?;
         l1_table.resize(l1_size_usize, 0);
         if !l1_table.is_empty() {
-            let byte_slice = unsafe {
-                std::slice::from_raw_parts_mut(l1_table.as_mut_ptr() as *mut u8, l1_bytes_usize)
-            };
-            src.read_at(l1_offset, byte_slice).map_err(Qcow2Error::Io)?;
-            for entry in &mut l1_table {
-                *entry = u64::from_be(*entry);
+            let mut buf = [0u8; 8];
+            for (idx, entry) in l1_table.iter_mut().enumerate() {
+                let off = l1_offset + (idx as u64) * 8;
+                src.read_at(off, &mut buf).map_err(Qcow2Error::Io)?;
+                *entry = u64::from_be_bytes(buf);
             }
             for &entry in &l1_table {
                 let masked = entry & OFFSET_MASK;
