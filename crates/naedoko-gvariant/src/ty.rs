@@ -223,17 +223,17 @@ fn parse_at(s: &str, pos: usize, depth: usize) -> Result<(Type, usize), TypeErro
         '(' => parse_tuple(s, pos, depth),
         '{' => parse_dict_entry(s, pos, depth),
         'a' | 'm' => {
-            let next = pos.checked_add(1).ok_or(TypeError::Trailing)?;
+            let next = advance(pos, TypeError::Trailing)?;
             let (element, end) = parse_at(s, next, depth + 1)?;
             let kind = if c == 'a' { Kind::Array } else { Kind::Maybe };
             Ok((Type::container(kind, &s[pos..end], element), end))
         }
         'v' => {
-            let next = pos.checked_add(1).ok_or(TypeError::Trailing)?;
+            let next = advance(pos, TypeError::Trailing)?;
             Ok((Type::variant(), next))
         }
         'b' | 'y' | 'n' | 'q' | 'i' | 'u' | 'h' | 'x' | 't' | 'd' | 's' | 'o' | 'g' => {
-            let next = pos.checked_add(1).ok_or(TypeError::Trailing)?;
+            let next = advance(pos, TypeError::Trailing)?;
             Ok((Type::basic(c), next))
         }
         c => Err(TypeError::BadChar(c)),
@@ -242,13 +242,13 @@ fn parse_at(s: &str, pos: usize, depth: usize) -> Result<(Type, usize), TypeErro
 
 /// Parses a tuple that starts at `start`, which holds `(`.
 fn parse_tuple(s: &str, start: usize, depth: usize) -> Result<(Type, usize), TypeError> {
-    let mut pos = start.checked_add(1).ok_or(TypeError::Unterminated)?;
+    let mut pos = advance(start, TypeError::Unterminated)?;
     let mut members = Vec::new();
     loop {
         match char_at(s, pos) {
             None => return Err(TypeError::Unterminated),
             Some(')') => {
-                pos = pos.checked_add(1).ok_or(TypeError::Trailing)?;
+                pos = advance(pos, TypeError::Trailing)?;
                 return Ok((Type::composite(Kind::Tuple, &s[start..pos], members), pos));
             }
             Some(_) => {
@@ -265,7 +265,7 @@ fn parse_tuple(s: &str, start: usize, depth: usize) -> Result<(Type, usize), Typ
 
 /// Parses a dictionary entry that starts at `start`, which holds `{`.
 fn parse_dict_entry(s: &str, start: usize, depth: usize) -> Result<(Type, usize), TypeError> {
-    let mut pos = start.checked_add(1).ok_or(TypeError::Unterminated)?;
+    let mut pos = advance(start, TypeError::Unterminated)?;
     let Some(key) = char_at(s, pos) else {
         return Err(TypeError::Unterminated);
     };
@@ -277,12 +277,12 @@ fn parse_dict_entry(s: &str, start: usize, depth: usize) -> Result<(Type, usize)
     ) {
         return Err(TypeError::BadDictKey(key));
     }
-    pos = pos.checked_add(1).ok_or(TypeError::Trailing)?;
+    pos = advance(pos, TypeError::Trailing)?;
     let (value, value_end) = parse_at(s, pos, depth + 1)?;
     if char_at(s, value_end) != Some('}') {
         return Err(TypeError::Unterminated);
     }
-    let end = value_end.checked_add(1).ok_or(TypeError::Trailing)?;
+    let end = advance(value_end, TypeError::Trailing)?;
     let members = vec![Type::basic(key), value];
     Ok((
         Type::composite(Kind::DictEntry, &s[start..end], members),
@@ -297,6 +297,15 @@ fn parse_dict_entry(s: &str, start: usize, depth: usize) -> Result<(Type, usize)
 /// past whole characters and successfully parsed types.
 fn char_at(s: &str, pos: usize) -> Option<char> {
     s.get(pos..).and_then(|rest| rest.chars().next())
+}
+
+/// Advances one byte, mapping overflow to the caller-chosen error.
+///
+/// Every basic type, array, maybe, variant and closing delimiter advances
+/// by exactly one byte; overflow is unreachable in practice but maps to
+/// the appropriate `TypeError` for that site.
+fn advance(pos: usize, err: TypeError) -> Result<usize, TypeError> {
+    pos.checked_add(1).ok_or(err)
 }
 
 /// Rounds `n` up to the next multiple of `a`, a power of two.
