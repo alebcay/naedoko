@@ -50,6 +50,16 @@ pub enum FatError {
         /// Bytes available.
         available_bytes: u64,
     },
+    /// Directory entry overflow: a single directory does not fit in one cluster.
+    #[error("directory {path:?} needs {needed_bytes} bytes but only {available_bytes} available in one cluster")]
+    DirectoryTooLarge {
+        /// The directory path.
+        path: String,
+        /// Bytes needed for the directory entries.
+        needed_bytes: u64,
+        /// Bytes available in one cluster.
+        available_bytes: u64,
+    },
     /// I/O error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -426,5 +436,33 @@ mod tests {
         let path_65 = format!("{deep_65}/FILE.TXT");
         let err = img2.add_file(&path_65, b"fail").unwrap_err();
         assert!(matches!(err, FatError::BadPath { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn directory_overflow_fails_early() {
+        use naedoko_block::BlockDevice;
+        let size = 512u64 * 1024 * 1024;
+        let mut img = Fat32Image::new(size, 0).unwrap();
+        for i in 0..200 {
+            let name = format!("F{i:03}.TXT");
+            img.add_file(&name, b"x").unwrap();
+        }
+        let mut dev = naedoko_block::InMemory::new(size).unwrap();
+        let err = img.write_into(&mut dev).unwrap_err();
+        match err {
+            crate::FatError::DirectoryTooLarge {
+                path,
+                needed_bytes,
+                available_bytes,
+            } => {
+                assert_eq!(path, "/");
+                assert_eq!(needed_bytes, 6432);
+                assert_eq!(available_bytes, 4096);
+            }
+            other => panic!("expected DirectoryTooLarge, got {other:?}"),
+        }
+        let mut buf = vec![0u8; size as usize];
+        dev.read_at(0, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0), "device must stay zero");
     }
 }
