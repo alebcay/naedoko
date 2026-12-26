@@ -230,12 +230,12 @@ fn read_inode_meta(image: &[u8], sb: &SuperblockInfo, nid: u64) -> Result<InodeM
         })?;
     // Checked: a dirent nid near 2^59 makes iloc + 32 wrap; the walk
     // must fail with the intended Truncated, not read a wrapped offset.
-    let inode_end =
-        iloc.checked_add(COMPACT_INODE_SIZE as u64)
-            .ok_or_else(|| ErofsError::Truncated {
-                needed: u64::MAX,
-                have: image.len() as u64,
-            })?;
+    let inode_end = iloc
+        .checked_add(COMPACT_INODE_SIZE as u64)
+        .ok_or(ErofsError::Truncated {
+            needed: u64::MAX,
+            have: image.len() as u64,
+        })?;
     if inode_end > image.len() as u64 {
         return Err(ErofsError::Truncated {
             needed: inode_end,
@@ -255,12 +255,10 @@ fn read_inode_meta(image: &[u8], sb: &SuperblockInfo, nid: u64) -> Result<InodeM
         COMPACT_INODE_SIZE as u64
     };
     // Ensure extended inode fits
-    let inode_full_end = iloc
-        .checked_add(isize)
-        .ok_or_else(|| ErofsError::Truncated {
-            needed: u64::MAX,
-            have: image.len() as u64,
-        })?;
+    let inode_full_end = iloc.checked_add(isize).ok_or(ErofsError::Truncated {
+        needed: u64::MAX,
+        have: image.len() as u64,
+    })?;
     if inode_full_end > image.len() as u64 {
         return Err(ErofsError::Truncated {
             needed: inode_full_end,
@@ -1354,16 +1352,14 @@ fn read_dirents(
             .ok_or_else(|| ErofsError::InvalidStructure {
                 detail: "dir off overflow".to_string(),
             })?;
-        let mut end = off
-            .checked_add(block_size)
-            .ok_or_else(|| ErofsError::Truncated {
-                needed: u64::MAX,
-                have: image.len() as u64,
-            })?;
+        let mut end = off.checked_add(block_size).ok_or(ErofsError::Truncated {
+            needed: u64::MAX,
+            have: image.len() as u64,
+        })?;
         if b + 1 == nblocks {
             let rem = meta.size - b * block_size;
             if rem < block_size {
-                end = off.checked_add(rem).ok_or_else(|| ErofsError::Truncated {
+                end = off.checked_add(rem).ok_or(ErofsError::Truncated {
                     needed: u64::MAX,
                     have: image.len() as u64,
                 })?;

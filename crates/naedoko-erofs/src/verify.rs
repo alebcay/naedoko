@@ -231,7 +231,7 @@ fn parse_with_budget(
         // type error read from a wrapped offset.
         let inode_end =
             pos.checked_add(COMPACT_INODE_SIZE as u64)
-                .ok_or_else(|| ErofsError::Truncated {
+                .ok_or(ErofsError::Truncated {
                     needed: u64::MAX,
                     have: image.len() as u64,
                 })?;
@@ -517,12 +517,12 @@ fn parse_with_budget(
                                     "inode {e_nid} offset overflow for dirent {e_name:?}"
                                 ),
                             })?;
-                    let child_end = child_pos
-                        .checked_add(COMPACT_INODE_SIZE as u64)
-                        .ok_or_else(|| ErofsError::Truncated {
+                    let child_end = child_pos.checked_add(COMPACT_INODE_SIZE as u64).ok_or(
+                        ErofsError::Truncated {
                             needed: u64::MAX,
                             have: image.len() as u64,
-                        })?;
+                        },
+                    )?;
                     if child_end <= image.len() as u64
                         && let Some(child_mode) = read_u16_le(image, child_pos as usize + 4)
                     {
@@ -971,7 +971,7 @@ pub(crate) fn read_inode_xattrs(
     let mut shared_ids = Vec::with_capacity(shared_count);
     for i in 0..shared_count {
         let id_off = ib_usize + 12 + i * 4;
-        let id = read_u32_le(image, id_off).ok_or_else(|| ErofsError::Truncated {
+        let id = read_u32_le(image, id_off).ok_or(ErofsError::Truncated {
             needed: (id_off + 4) as u64,
             have: image.len() as u64,
         })?;
