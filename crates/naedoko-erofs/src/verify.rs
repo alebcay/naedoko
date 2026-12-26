@@ -226,9 +226,18 @@ fn parse_with_budget(
                 detail: format!("inode {nid} (path {path}) offset overflow"),
             }
         })?;
-        if pos + COMPACT_INODE_SIZE as u64 > image.len() as u64 {
+        // Checked: a dirent nid near 2^59 makes pos + 32 wrap, and the
+        // walk must fail with the intended Truncated, not a confusing
+        // type error read from a wrapped offset.
+        let inode_end =
+            pos.checked_add(COMPACT_INODE_SIZE as u64)
+                .ok_or_else(|| ErofsError::Truncated {
+                    needed: u64::MAX,
+                    have: image.len() as u64,
+                })?;
+        if inode_end > image.len() as u64 {
             return Err(ErofsError::Truncated {
-                needed: pos + COMPACT_INODE_SIZE as u64,
+                needed: inode_end,
                 have: image.len() as u64,
             });
         }
@@ -508,7 +517,13 @@ fn parse_with_budget(
                                     "inode {e_nid} offset overflow for dirent {e_name:?}"
                                 ),
                             })?;
-                    if child_pos + COMPACT_INODE_SIZE as u64 <= image.len() as u64
+                    let child_end = child_pos
+                        .checked_add(COMPACT_INODE_SIZE as u64)
+                        .ok_or_else(|| ErofsError::Truncated {
+                            needed: u64::MAX,
+                            have: image.len() as u64,
+                        })?;
+                    if child_end <= image.len() as u64
                         && let Some(child_mode) = read_u16_le(image, child_pos as usize + 4)
                     {
                         let got = mode_to_ft(child_mode);
