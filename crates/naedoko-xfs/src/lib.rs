@@ -14,13 +14,6 @@ pub use format::{
 
 use thiserror::Error;
 
-// Reference workspace dependencies so `cargo clippy` does not warn about
-// unused `naedoko-block` and `uuid`; the writer will use them in later tasks.
-const _: () = {
-    let _ = core::mem::size_of::<naedoko_block::InMemory>();
-    let _ = uuid::Uuid::nil();
-};
-
 /// Errors that the XFS writer and verifier produce.
 ///
 /// Every variant maps to a distinct failure mode the Go code reports
@@ -288,9 +281,7 @@ impl Fsb {
         }
         let shift = agblklog as u64;
         let agno = (self.0 >> shift) as u32;
-        let mask = if shift == 64 {
-            u64::MAX
-        } else if shift == 0 {
+        let mask = if shift == 0 {
             0
         } else {
             (1u64 << shift) - 1
