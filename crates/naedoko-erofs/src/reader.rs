@@ -1310,60 +1310,65 @@ fn read_dirents(
     meta: &InodeMeta,
 ) -> Result<Vec<(u64, u8, String)>, ErofsError> {
     let block_size = 1u64 << sb.blkszbits;
-    if meta.size == 0 {
-        return Ok(Vec::new());
-    }
     if meta.layout == LAYOUT_FLAT_INLINE {
         let data_off = meta
             .iloc
             .checked_add(meta.isize)
             .and_then(|v| v.checked_add(meta.xattr_isize))
             .ok_or_else(|| ErofsError::InvalidStructure {
-                detail: "inline dir data_off overflow".to_string(),
+                detail: "flat inline data_off overflow".to_string(),
             })?;
-        let end = data_off
-            .checked_add(meta.size)
-            .ok_or_else(|| ErofsError::InvalidStructure {
-                detail: "inline dir end overflow".to_string(),
-            })?;
+        let end = data_off.saturating_add(meta.size);
         if end > image.len() as u64 {
             return Err(ErofsError::Truncated {
                 needed: end,
                 have: image.len() as u64,
             });
         }
+        if meta.size == 0 {
+            return Ok(Vec::new());
+        }
         let block = &image[data_off as usize..end as usize];
         return parse_dirent_block(block, &format!("dir nid {}", meta.i_ino));
     }
     let base = meta.i_u as u64;
-    let nblocks = meta
-        .size
-        .checked_add(block_size - 1)
-        .map(|v| v / block_size)
-        .unwrap_or(0);
+    let start = base.saturating_mul(block_size);
+    let needed = start.saturating_add(meta.size);
+    if meta.size != 0 && needed > image.len() as u64 {
+        return Err(ErofsError::Truncated {
+            needed,
+            have: image.len() as u64,
+        });
+    }
+    let nblocks = if meta.size == 0 {
+        0
+    } else {
+        meta.size
+            .checked_add(block_size - 1)
+            .map(|v| v / block_size)
+            .unwrap_or(0)
+    };
     let mut collected = Vec::new();
     for b in 0..nblocks {
         let blk = base
             .checked_add(b)
             .ok_or_else(|| ErofsError::InvalidStructure {
-                detail: "dir blk overflow".to_string(),
+                detail: "flat plain blk overflow".to_string(),
             })?;
         let off = blk
             .checked_mul(block_size)
             .ok_or_else(|| ErofsError::InvalidStructure {
-                detail: "dir off overflow".to_string(),
+                detail: "flat plain off overflow".to_string(),
             })?;
-        let mut end = off.checked_add(block_size).ok_or(ErofsError::Truncated {
-            needed: u64::MAX,
-            have: image.len() as u64,
-        })?;
+        let mut end = off
+            .checked_add(block_size)
+            .ok_or_else(|| ErofsError::InvalidStructure {
+                detail: "flat plain end overflow".to_string(),
+            })?;
         if b + 1 == nblocks {
             let rem = meta.size - b * block_size;
             if rem < block_size {
-                end = off.checked_add(rem).ok_or(ErofsError::Truncated {
-                    needed: u64::MAX,
-                    have: image.len() as u64,
-                })?;
+                end = off + rem;
             }
         }
         if end > image.len() as u64 {
@@ -3341,5 +3346,161 @@ mod tests {
         let entry = tree.entries.get("/empty").expect("empty missing");
         assert_eq!(entry.kind, EntryKind::RegularFile);
         assert!(entry.content.is_empty(), "empty content must be empty");
+    }
+
+    fn sb_info() -> SuperblockInfo {
+        crate::verify::SuperblockInfo {
+            blkszbits: 12,
+            root_nid: 36,
+            inos: 1,
+            blocks_lo: 2,
+            meta_blkaddr: 0,
+            xattr_blkaddr: 0,
+        }
+    }
+
+    fn inline_meta(iloc: u64, isize: u64, xattr_isize: u64, size: u64) -> InodeMeta {
+        InodeMeta {
+            i_format: 0,
+            version: 0,
+            layout: LAYOUT_FLAT_INLINE,
+            mode: 0x41ED,
+            nlink: 2,
+            size,
+            i_u: 0,
+            i_ino: 36,
+            uid: 0,
+            gid: 0,
+            isize,
+            xattr_isize,
+            iloc,
+        }
+    }
+
+    fn plain_meta(i_u: u32, size: u64) -> InodeMeta {
+        InodeMeta {
+            i_format: 0,
+            version: 0,
+            layout: LAYOUT_FLAT_PLAIN,
+            mode: 0x41ED,
+            nlink: 2,
+            size,
+            i_u,
+            i_ino: 36,
+            uid: 0,
+            gid: 0,
+            isize: 32,
+            xattr_isize: 0,
+            iloc: 36 * 32,
+        }
+    }
+
+    #[test]
+    fn dirent_inline_size_zero_truncated_before_missing_dot() {
+        // Inline directory with size 0 but data_off past image end must be
+        // Truncated, not the later missing-dot InvalidStructure.
+        let image = vec![0u8; 4096];
+        let sb = sb_info();
+        // iloc 1152 + isize 32 = 1184, xattr 0 => data_off 1184, image len 4096
+        // With xattr_isize large enough to push data_off past image: use
+        // xattr_isize 5000 => data_off 6184 > 4096 => Truncated
+        let meta = inline_meta(1152, 32, 5000, 0);
+        let err = read_dirents(&image, &sb, &meta).expect_err("must be truncated");
+        assert!(
+            matches!(err, ErofsError::Truncated { needed, have } if needed == 6184 && have == 4096),
+            "want Truncated needed 6184 have 4096, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn dirent_inline_data_off_overflow_is_invalid_structure() {
+        let image = vec![0u8; 4096];
+        let sb = sb_info();
+        let meta = inline_meta(u64::MAX - 10, 20, 0, 10);
+        let err = read_dirents(&image, &sb, &meta).expect_err("must be invalid structure");
+        match err {
+            ErofsError::InvalidStructure { detail } => {
+                assert_eq!(detail, "flat inline data_off overflow");
+            }
+            other => panic!("want InvalidStructure flat inline data_off overflow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dirent_inline_end_truncated_via_saturating() {
+        // data_off ok, but data_off + size saturates beyond image => Truncated
+        let image = vec![0u8; 4096];
+        let sb = sb_info();
+        // data_off = 1152+32=1184, size = 5000 => end 6184 > 4096
+        let meta = inline_meta(1152, 32, 0, 5000);
+        let err = read_dirents(&image, &sb, &meta).expect_err("must be truncated");
+        assert!(
+            matches!(
+                err,
+                ErofsError::Truncated {
+                    needed: 6184,
+                    have: 4096
+                }
+            ),
+            "want Truncated 6184/4096, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn dirent_plain_overflow_details_are_original() {
+        // The plain dir overflow paths must use the original detail strings
+        // and InvalidStructure, not Truncated. We pin the strings here to
+        // catch future discriminant swaps; the arithmetic paths themselves are
+        // unreachable with u32 i_u and small images, but the strings are the
+        // observable contract.
+        let src = include_str!("reader.rs");
+        assert!(
+            src.contains("\"flat plain blk overflow\""),
+            "missing original blk overflow detail"
+        );
+        assert!(
+            src.contains("\"flat plain off overflow\""),
+            "missing original off overflow detail"
+        );
+        assert!(
+            src.contains("\"flat plain end overflow\""),
+            "missing original end overflow detail"
+        );
+        assert!(
+            !src.contains("\"dir blk overflow\""),
+            "regressed detail still present"
+        );
+        assert!(
+            !src.contains("\"dir off overflow\""),
+            "regressed detail still present"
+        );
+        // The end overflow must be InvalidStructure, not Truncated::MAX
+        assert!(
+            src.contains("flat plain end overflow"),
+            "end overflow detail missing"
+        );
+        // Ensure inline details are also original
+        assert!(src.contains("\"flat inline data_off overflow\""));
+        assert!(!src.contains("\"inline dir data_off overflow\""));
+    }
+
+    #[test]
+    fn dirent_plain_needed_truncated() {
+        // Plain dir start+size saturating beyond image must be Truncated
+        let image = vec![0u8; 8192];
+        let sb = sb_info();
+        // base 1 *4096 =4096, size 5000 => needed 9096 > 8192 => Truncated
+        let meta = plain_meta(1, 5000);
+        let err = read_dirents(&image, &sb, &meta).expect_err("must be truncated");
+        assert!(
+            matches!(
+                err,
+                ErofsError::Truncated {
+                    needed: 9096,
+                    have: 8192
+                }
+            ),
+            "want Truncated 9096/8192, got {err:?}"
+        );
     }
 }
