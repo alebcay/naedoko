@@ -1,0 +1,3 @@
+[erofs]
+block_size = 4096
+xattr_tolerance = 2

@@ -62,7 +62,7 @@ jobs:
 
     - name: Install oracle tools
       if: runner.os == 'Linux'
-      run: sudo apt-get update && sudo apt-get install -y qemu-utils mtools dosfstools
+      run: sudo apt-get update && sudo apt-get install -y qemu-utils mtools dosfstools erofs-utils
 
     - name: Test
       run: cargo test --workspace
