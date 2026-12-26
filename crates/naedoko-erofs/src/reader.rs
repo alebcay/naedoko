@@ -95,7 +95,8 @@ const EROFS_I_DATALAYOUT_MASK: u16 = 0x07;
 
 const ALGO_LZ4: u8 = 0;
 const ALGO_DEFLATE: u8 = 2;
-// Z_EROFS_COMPRESSION_MAX, erofs_fs.h:308.
+// Z_EROFS_COMPRESSION_MAX, erofs_fs.h:308: ids are 0 LZ4, 1 LZMA, 2
+// DEFLATE, 3 ZSTD. EROFS defines no LZO algorithm.
 const ALGO_MAX: u8 = 4;
 
 const Z_LI_LCLUSTER_TYPE_MASK: u16 = 0x3; // erofs_fs.h:395
@@ -2624,9 +2625,11 @@ mod tests {
     }
 
     #[test]
-    fn lzo_unsupported() {
+    fn lzma_unsupported() {
         let original = b"dummy".to_vec();
-        let img = craft_compressed_image(&original, 1, false, false); // algo 1 = LZMA/LZO unsupported
+        // algo 1 is LZMA; the reader rejects every algorithm beyond LZ4
+        // and deflate, so ZSTD (algo 3) hits the same path.
+        let img = craft_compressed_image(&original, 1, false, false);
         let mut resolve = |_: &str| -> Result<Vec<u8>, std::io::Error> {
             Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no"))
         };
