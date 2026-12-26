@@ -63,15 +63,18 @@ pub mod type_guid {
 /// a fallback. Architectures without a dedicated root GUID receive the
 /// generic Linux filesystem type.
 pub fn root_partition_type(arch: &str, kernel_version: &str) -> [u8; 16] {
-    let mut a = arch;
-    if a.is_empty() {
+    let effective = if arch.is_empty() {
         if kernel_version.ends_with(".x86_64") {
-            a = "amd64";
+            "amd64"
         } else if kernel_version.ends_with(".aarch64") {
-            a = "arm64";
+            "arm64"
+        } else {
+            arch
         }
-    }
-    match a {
+    } else {
+        arch
+    };
+    match effective {
         "amd64" => type_guid::LINUX_ROOT_X86_64,
         "arm64" | "aarch64" => type_guid::LINUX_ROOT_ARM64,
         _ => type_guid::LINUX_FILESYSTEM,
@@ -123,10 +126,18 @@ pub fn write_gpt<D: BlockDevice + ?Sized>(
     dst: &mut D,
     layout: &DiskLayout,
 ) -> Result<(), GptError> {
+    let disk_too_small = |layout: &DiskLayout| GptError::DiskTooSmall {
+        total_bytes: layout.total_bytes,
+    };
+    let end_lba = |start: u64, sectors: u64, layout: &DiskLayout| {
+        start
+            .checked_add(sectors)
+            .and_then(|v| v.checked_sub(1))
+            .ok_or(disk_too_small(layout))
+    };
+
     if !layout.total_bytes.is_multiple_of(SECTOR_SIZE) {
-        return Err(GptError::DiskTooSmall {
-            total_bytes: layout.total_bytes,
-        });
+        return Err(disk_too_small(layout));
     }
     if dst.size() != layout.total_bytes {
         return Err(GptError::DeviceSizeMismatch {
@@ -135,18 +146,13 @@ pub fn write_gpt<D: BlockDevice + ?Sized>(
         });
     }
     let total_sectors = layout.total_bytes / SECTOR_SIZE;
-    // root size = total_sectors - (ESP_START + ESP_SIZE) - BACKUP
     let root_start = ESP_START_LBA + ESP_SIZE_SECTORS;
     let root_sectors = total_sectors
         .checked_sub(root_start)
         .and_then(|v| v.checked_sub(BACKUP_SECTORS))
-        .ok_or(GptError::DiskTooSmall {
-            total_bytes: layout.total_bytes,
-        })?;
+        .ok_or(disk_too_small(layout))?;
     if root_sectors == 0 {
-        return Err(GptError::DiskTooSmall {
-            total_bytes: layout.total_bytes,
-        });
+        return Err(disk_too_small(layout));
     }
 
     let mut cursor = BlockCursor::new(dst);
@@ -156,22 +162,12 @@ pub fn write_gpt<D: BlockDevice + ?Sized>(
         partition_type_guid: type_guid::EFI_SYSTEM_PARTITION,
         unique_partition_guid: layout.esp_guid,
         starting_lba: ESP_START_LBA,
-        ending_lba: ESP_START_LBA
-            .checked_add(ESP_SIZE_SECTORS)
-            .and_then(|v| v.checked_sub(1))
-            .ok_or(GptError::DiskTooSmall {
-                total_bytes: layout.total_bytes,
-            })?,
+        ending_lba: end_lba(ESP_START_LBA, ESP_SIZE_SECTORS, layout)?,
         attribute_bits: 0,
         partition_name: ESP_LABEL.into(),
     };
 
-    let root_end = root_start
-        .checked_add(root_sectors)
-        .and_then(|v| v.checked_sub(1))
-        .ok_or(GptError::DiskTooSmall {
-            total_bytes: layout.total_bytes,
-        })?;
+    let root_end = end_lba(root_start, root_sectors, layout)?;
 
     gpt[2] = gptman::GPTPartitionEntry {
         partition_type_guid: layout.root_type_guid,
