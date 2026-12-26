@@ -92,6 +92,21 @@ pub enum ErofsError {
         gid: u32,
     },
 
+    /// A file is too large for the compact inode.
+    ///
+    /// EROFS compact inodes store `i_size` as a 32-bit field (32-byte compact
+    /// inode, `erofs_inode_compact` in `erofs_fs.h`; the pinned format fact
+    /// that this emitter targets). Values above `u32::MAX` cannot be
+    /// represented, so this distinct variant is used instead of `BadName` to
+    /// keep the error honest.
+    #[error("file too large for {path:?}: size {size} exceeds u32::MAX (compact inode 32-bit i_size)")]
+    FileTooLarge {
+        /// The path whose size is too large.
+        path: String,
+        /// The file size that exceeded the limit.
+        size: u64,
+    },
+
     /// An object hash path is malformed.
     #[error("bad object hash {hash:?}")]
     BadObjectHash {
@@ -114,6 +129,18 @@ pub enum ErofsError {
     #[error("xattr ibody overflow for {name:?}")]
     IbodyOverflow {
         /// The attribute that would overflow.
+        name: String,
+    },
+
+    /// A dirent would overflow the dirent block.
+    ///
+    /// EROFS dirents are packed into fixed 4096-byte blocks (the pinned dirent
+    /// block capacity); a single name that does not fit in a block cannot be
+    /// represented, so this distinct variant is used instead of `BadName` to
+    /// keep the error honest.
+    #[error("dirent overflow for {name:?}")]
+    DirentOverflow {
+        /// The name that would overflow the block.
         name: String,
     },
 

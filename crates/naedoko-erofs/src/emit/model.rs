@@ -76,8 +76,13 @@ pub struct FileSpec {
 /// in `emit.go:104-105`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileContent {
-    /// Chunked file referenced by object hash (64 lowercase hex chars).
-    Object(String),
+    /// Chunked file referenced by object hash (64 lowercase hex chars) and size.
+    Object {
+        /// Object hash (64 lowercase hex chars).
+        hash: String,
+        /// File size in bytes.
+        size: u64,
+    },
     /// Inline file bytes.
     Bytes(Vec<u8>),
 }

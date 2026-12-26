@@ -6,7 +6,7 @@
 //! computation is reused, not re-derived). All arithmetic is checked; no
 //! panics on data-dependent paths.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::ErofsError;
 use crate::format::{BlockNo, Nid, BLOCK_SIZE, COMPACT_INODE_SIZE, DIRENT_SIZE};
@@ -204,11 +204,8 @@ pub fn plan_dirent_blocks(entries: &[DirentEntry]) -> Result<Vec<Vec<u8>>, Erofs
             })?;
         }
         if k == 0 {
-            return Err(ErofsError::BadName {
-                name: format!(
-                    "single dirent {} too large for block",
-                    entries[i].name
-                ),
+            return Err(ErofsError::DirentOverflow {
+                name: entries[i].name.clone(),
             });
         }
         let block_len = DIRENT_SIZE
@@ -354,13 +351,12 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
 
     // BFS order.
     let mut order: Vec<usize> = Vec::with_capacity(nodes.len());
-    let mut queue: Vec<usize> = vec![root_idx];
-    while !queue.is_empty() {
-        let cur = queue.remove(0);
+    let mut queue: VecDeque<usize> = VecDeque::from([root_idx]);
+    while let Some(cur) = queue.pop_front() {
         order.push(cur);
         if let Some(kids) = children_map.get(&cur) {
             for &kid in kids {
-                queue.push(kid);
+                queue.push_back(kid);
             }
         }
     }
@@ -407,15 +403,13 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
             CollectedKind::File => {
                 let fsize = match &collected.file_content {
                     Some(crate::emit::model::FileContent::Bytes(b)) => b.len() as u64,
-                    Some(crate::emit::model::FileContent::Object(_)) => 0u64,
+                    Some(crate::emit::model::FileContent::Object { size, .. }) => *size,
                     None => 0u64,
                 };
-                if fsize > 0xffff_ffff {
-                    return Err(ErofsError::BadName {
-                        name: format!(
-                            "node {}: size {} exceeds 32-bit inode size",
-                            collected.path, fsize
-                        ),
+                if fsize > u32::MAX as u64 {
+                    return Err(ErofsError::FileTooLarge {
+                        path: collected.path.clone(),
+                        size: fsize,
                     });
                 }
                 lnodes[idx].size = fsize;
@@ -989,43 +983,4 @@ mod tests {
         }
     }
 
-    /// Crafting helper for the padded-root case, reusable by hostile tests (task 6).
-    /// Returns the spec that triggers the padded-root NID.
-    #[allow(dead_code)]
-    pub fn craft_padded_root_spec() -> ImageSpec {
-        let mut xa = selinux_root();
-        xa.insert("user.big".to_string(), vec![b'v'; 2840]);
-        let mut root = DirSpec::new("/", 0o755, 0, 0, xa, Vec::new());
-        root.children.push(EntrySpec::Dir(DirSpec::new(
-            "usr",
-            0o755,
-            0,
-            0,
-            selinux_root(),
-            Vec::new(),
-        )));
-        let mut big_children = Vec::new();
-        for i in 0..400 {
-            big_children.push(EntrySpec::File(FileSpec::new(
-                format!("f-{i:03}"),
-                0o644,
-                0,
-                0,
-                selinux_root(),
-                FileContent::Bytes(b"x".to_vec()),
-            )));
-        }
-        root.children.push(EntrySpec::Dir(DirSpec::new(
-            "big",
-            0o755,
-            0,
-            0,
-            selinux_root(),
-            big_children,
-        )));
-        ImageSpec {
-            prefix: "/".to_string(),
-            root,
-        }
-    }
 }
