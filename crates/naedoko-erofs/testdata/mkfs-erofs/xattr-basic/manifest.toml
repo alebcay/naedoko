@@ -1,0 +1,23 @@
+[erofs]
+block_size = 4096
+xattr_tolerance = 2
+
+[[xattr]]
+path = "/hello.txt"
+name = "user.test"
+value = "hello-xattr"
+
+[[xattr]]
+path = "/config"
+name = "user.redirect"
+value = "some-redirect-value"
+
+[[xattr]]
+path = "/subdir/nested.txt"
+name = "user.nested"
+value = "nested-value"
+
+[[xattr]]
+path = "/"
+name = "user.rootattr"
+value = "rootvalue"
