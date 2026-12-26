@@ -194,8 +194,9 @@ fn build_indexed(
     });
 
     let leaf_cap = leaf_capacity(ctx.block_size, ctx.checksum.is_some())?;
-    // Names that share a major hash share a leaf, so one group must
-    // fit one block.
+    // Each major-hash group with its packed size. Names that share a
+    // major hash share a leaf, so one group must fit one block.
+    let mut groups: Vec<(&[Hashed<'_>], usize)> = Vec::new();
     for group in hashed.chunk_by(|a, b| a.major == b.major) {
         let sum: usize = group.iter().try_fold(0usize, |acc, e| {
             acc.checked_add(e.entry.base_len)
@@ -204,6 +205,7 @@ fn build_indexed(
         if sum > leaf_cap {
             return Err(Ext4Error::NoSpace);
         }
+        groups.push((group, sum));
     }
     // Pack whole groups into leaves greedily: a leaf holds as many
     // whole groups as fit, and each leaf records the major hash of
@@ -212,19 +214,15 @@ fn build_indexed(
     let mut cur: Vec<Entry<'_>> = Vec::new();
     let mut cur_major = 0u32;
     let mut cur_sum = 0usize;
-    for group in hashed.chunk_by(|a, b| a.major == b.major) {
-        let group_sum: usize = group.iter().try_fold(0usize, |acc, e| {
-            acc.checked_add(e.entry.base_len)
-                .ok_or(Ext4Error::BadGeometry)
-        })?;
-        if !cur.is_empty() {
-            let next = cur_sum
+    for &(group, group_sum) in &groups {
+        if !cur.is_empty()
+            && cur_sum
                 .checked_add(group_sum)
-                .ok_or(Ext4Error::BadGeometry)?;
-            if next > leaf_cap {
-                leaves.push((cur_major, core::mem::take(&mut cur)));
-                cur_sum = 0;
-            }
+                .ok_or(Ext4Error::BadGeometry)?
+                > leaf_cap
+        {
+            leaves.push((cur_major, core::mem::take(&mut cur)));
+            cur_sum = 0;
         }
         if cur.is_empty() {
             cur_major = group[0].major;
