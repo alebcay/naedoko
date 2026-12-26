@@ -877,9 +877,11 @@ impl ZCtx<'_> {
 /// header at `ALIGN(inode end, 8)` (erofs_fs.h:360-384), lcluster indexes
 /// at `Z_EROFS_MAP_HEADER_END` (compacted, erofs_fs.h:420) or
 /// `Z_EROFS_FULL_INDEX_START` (full, erofs_fs.h:422), and per-extent
-/// decode driven by the payload, never by the declared size: the decoded
-/// length must match the expected extent length and the file size, or the
-/// read fails with `DecompressFailed`.
+/// decode allocated incrementally: no allocation derives from the
+/// declared size alone, the total is bounded by the image through the
+/// decode cap below, and the decoded length must match the expected
+/// extent length and the file size, or the read fails with
+/// `DecompressFailed`.
 fn decompress_file(
     image: &[u8],
     sb: &SuperblockInfo,
@@ -987,6 +989,28 @@ fn decompress_file(
         compacted_2b,
     };
 
+    // Image-bounded decode cap: no allocation may derive from the
+    // declared `meta.size` alone. Every lcluster the walk decodes needs
+    // an index entry that lives in the image (8 bytes for
+    // COMPRESSED_FULL, 2 for COMPACT), so the index area holds at most
+    // (index area / entry size) entries, and this reader credits one
+    // entry one block of decoded output. With the 4096-byte lclusters
+    // that real images use that is exactly the format's maximum, while
+    // a hostile table of 1 MiB hole lclusters cannot push the decoded
+    // size past 512x (full) or 2048x (compact) the image. The kernel
+    // demand-pages and needs no cap; this reader materializes whole
+    // files eagerly, so the cap keeps the allocation proportional to
+    // the image (docs/erofs.md). A declared size beyond the cap stops
+    // the extent walk and the final size check reports
+    // `DecompressFailed`.
+    let entry_bytes: u64 = if meta.layout == LAYOUT_COMPRESSED_FULL {
+        8
+    } else {
+        2
+    };
+    let index_area = (image.len() as u64).saturating_sub(ebase);
+    let decode_cap = (index_area / entry_bytes).saturating_mul(block_size);
+
     // FINDTAIL: the head lcn of the extent holding the last byte, and the
     // inline payload position, which is the end of the index pack holding
     // the LAST lcn (kernel z_fragmentoff, captured before lookback).
@@ -1032,6 +1056,12 @@ fn decompress_file(
                     meta.i_ino
                 ),
             });
+        }
+        if decode_cap.saturating_sub(out.len() as u64) < expected {
+            // The image's index area cannot describe this much output;
+            // stop the walk and let the final size check report the
+            // shortfall as `DecompressFailed`.
+            break;
         }
 
         if ztailpacking && ext.head_lcn == tail_head_lcn {
@@ -2795,6 +2825,69 @@ mod tests {
             matches!(err, ErofsError::DecompressFailed { .. }),
             "want DecompressFailed, got {err:?}"
         );
+    }
+
+    /// Hostile compressed-hole image (the decompress-bomb shape): a
+    /// COMPRESSED_FULL index table of 1 MiB hole lclusters inside an
+    /// 8 KiB image. Each 8-byte entry yields 1 MiB of zeros, so a
+    /// declared size beyond the decode cap cannot be justified by the
+    /// index area.
+    fn build_hostile_compressed_hole_image(size: u64) -> Vec<u8> {
+        let file_nid = 37u64;
+        let mut img = craft_skeleton(2, 2);
+        put_root_and_dirent(&mut img, 1, &[("file", file_nid, 1)]);
+        // Compact inode, COMPRESSED_FULL, declared `size`.
+        let off = (file_nid * 32) as usize;
+        u16le(&mut img, off, (LAYOUT_COMPRESSED_FULL as u16) << 1);
+        u16le(&mut img, off + 2, 0);
+        u16le(&mut img, off + 4, 0x81A4); // regular file 0644
+        u16le(&mut img, off + 6, 1);
+        u32le(&mut img, off + 8, size as u32);
+        u32le(&mut img, off + 16, 0);
+        u32le(&mut img, off + 20, file_nid as u32);
+        u16le(&mut img, off + 24, 0);
+        u16le(&mut img, off + 26, 0);
+        // Map header: LZ4, clusterbits nibble 8 gives 1 MiB lclusters
+        // (blkszbits 12 + 8); no tail packing.
+        let header_pos = (off + 32 + 7) & !7;
+        u32le(&mut img, header_pos, 0);
+        u16le(&mut img, header_pos + 2, 0);
+        u16le(&mut img, header_pos + 4, 0); // h_advise
+        img[header_pos + 6] = 0; // LZ4
+        img[header_pos + 7] = 8; // clusterbits nibble
+        // One hole-head index entry per lcluster at full_start.
+        let full_start = header_pos + 16;
+        let lclusters = size.div_ceil(1024 * 1024);
+        for lcn in 0..lclusters {
+            let e = full_start + (lcn * 8) as usize;
+            u16le(&mut img, e, Z_LI_HOLE); // ltype PLAIN plus the hole bit
+            u16le(&mut img, e + 2, 0); // clusterofs
+            u32le(&mut img, e + 4, 0); // blkaddr unused
+        }
+        assert!(full_start + (lclusters * 8) as usize <= img.len());
+        img
+    }
+
+    #[test]
+    fn hostile_compressed_hole_bomb_fails_decompress() {
+        let mut resolve = no_backing();
+        // 256 MiB of holes described by 2 KiB of index entries: the
+        // decode cap stops the walk after a few MiB and the final size
+        // check reports DecompressFailed instead of materializing
+        // 256 MiB.
+        let img = build_hostile_compressed_hole_image(256 * 1024 * 1024);
+        let err = walk(&img, "/", &mut resolve).expect_err("hole bomb must fail");
+        assert!(
+            matches!(err, ErofsError::DecompressFailed { .. }),
+            "want DecompressFailed, got {err:?}"
+        );
+        // Control: the same table with an honest 3 MiB size stays under
+        // the cap and walks, so the cap does not reject honest holes.
+        let img = build_hostile_compressed_hole_image(3 * 1024 * 1024);
+        let tree = walk(&img, "/", &mut resolve).expect("honest hole file must walk");
+        let entry = tree.entries.get("/file").expect("file missing");
+        assert_eq!(entry.content.len(), 3 * 1024 * 1024);
+        assert!(entry.content.iter().all(|&b| b == 0));
     }
 
     /// Non-inline COMPRESSED_FULL image: one pcluster block per HEAD

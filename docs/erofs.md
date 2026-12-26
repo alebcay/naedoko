@@ -108,6 +108,18 @@ through `lz4_flex::block` and deflate (id 2) through `flate2` with
 the `rust_backend` feature, matching the coverage of the go-diskfs
 reader that this crate replaces.
 
+Compressed decode is capped by the image. The kernel demand-pages
+compressed files, so a sparse file whose index table describes
+gigabytes of hole lclusters is ordinary; this reader materializes
+whole files eagerly, so it credits each index entry one block of
+decoded output. A file whose lclusters are 4096 bytes (every image
+mkfs.erofs and this emitter produce) is never rejected, because the
+cap then equals the format's own maximum, but a hostile table of
+1 MiB hole lclusters cannot decode past 512 times (COMPRESSED_FULL)
+or 2048 times (COMPACT) the image size. A declared size beyond the
+cap stops the extent walk and fails with `DecompressFailed`. The Go
+anchor never decompresses, so the cap is a reader-only divergence.
+
 Chunk-based content is supported only through the composefs redirect
 model: regular files must carry `trusted.overlay.redirect` with an
 `EROFS_NULL_ADDR` chunk array whose data is resolved from the object
