@@ -104,6 +104,71 @@ pub fn build_diamond_chain(levels: usize) -> Vec<u8> {
     img
 }
 
+/// Builds a wide, deep hostile image (see the final-review memory
+/// amplification finding). Every level holds `width` dirents that all point
+/// at the single directory of the next level, `depth` levels deep, each with
+/// valid `.` and `..` dirents. The last level points back at the root, so a
+/// walk that survives the dive reports a dirent cycle instead of grinding
+/// the full `width^depth` path count against the budget.
+pub fn build_wide_deep_chain(width: usize, depth: usize) -> Vec<u8> {
+    let block_size = BLOCK_SIZE;
+    let first_nid = FIRST_NID;
+    let inode_end = (first_nid + depth as u64) * 32;
+    let dir_block0 = (inode_end + block_size - 1) / block_size;
+    let total_blocks = dir_block0 + depth as u64;
+    let mut img = vec![0u8; (total_blocks * block_size) as usize];
+
+    u32le(&mut img, 0, COMPOSEFS_MAGIC);
+    u32le(&mut img, 4, 1);
+    u32le(&mut img, 0x0c, 0);
+
+    let sb = &mut img[SUPER_OFFSET..];
+    u32le(sb, 0x00, EROFS_MAGIC);
+    sb[0x0c] = BLOCK_SIZE_BITS;
+    u16le(sb, 0x0e, first_nid as u16);
+    sb[0x10..0x18].copy_from_slice(&(depth as u64).to_le_bytes());
+    u32le(sb, 0x24, total_blocks as u32);
+    u32le(sb, 0x28, 0);
+    u32le(sb, 0x2c, 0);
+
+    for k in 0..depth {
+        let nid = first_nid + k as u64;
+        let ino_off = (nid * 32) as usize;
+        u16le(&mut img, ino_off, 0); // i_format: FLAT_PLAIN dir
+        u16le(&mut img, ino_off + 2, 0); // i_xattr_icount
+        u16le(&mut img, ino_off + 4, 0x41ED); // dir 0755
+        u16le(&mut img, ino_off + 6, 4); // nlink
+
+        let child_target = if k + 1 < depth { nid + 1 } else { first_nid };
+        let mut names: Vec<(String, u64)> = vec![
+            (".".to_string(), nid),
+            ("..".to_string(), if k == 0 { nid } else { nid - 1 }),
+        ];
+        for i in 0..width {
+            names.push((format!("d{i:03}"), child_target));
+        }
+        let mut size = 0usize;
+        for (name, _) in &names {
+            size += 12 + name.len();
+        }
+        u32le(&mut img, ino_off + 8, size as u32);
+        u32le(&mut img, ino_off + 0x10, (dir_block0 + k as u64) as u32);
+        u32le(&mut img, ino_off + 0x14, nid as u32);
+
+        let blk_off = ((dir_block0 + k as u64) * block_size) as usize;
+        let mut nameoff = 12 * names.len();
+        for (i, (name, target)) in names.iter().enumerate() {
+            u64le(&mut img, blk_off + i * 12, *target);
+            u16le(&mut img, blk_off + i * 12 + 8, nameoff as u16);
+            img[blk_off + i * 12 + 10] = 2; // ftype dir
+            img[blk_off + nameoff..blk_off + nameoff + name.len()].copy_from_slice(name.as_bytes());
+            nameoff += name.len();
+        }
+    }
+
+    img
+}
+
 /// Builds a root-loop image (see `walk_budget_test.go:92`).
 pub fn build_root_loop() -> Vec<u8> {
     let mut img = vec![0u8; (2 * BLOCK_SIZE) as usize];
