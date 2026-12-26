@@ -96,8 +96,8 @@ pub fn parse(image: &[u8]) -> Result<BTreeMap<String, NodeInfo>, ErofsError> {
     let sb = parse_superblock(image)?;
 
     if !(image.len() as u64).is_multiple_of(BLOCK_SIZE) {
-        return Err(ErofsError::BadName {
-            name: format!(
+        return Err(ErofsError::InvalidStructure {
+            detail: format!(
                 "erofs image size {} is not a multiple of {}",
                 image.len(),
                 BLOCK_SIZE
@@ -105,14 +105,15 @@ pub fn parse(image: &[u8]) -> Result<BTreeMap<String, NodeInfo>, ErofsError> {
         });
     }
     let blocks_lo = sb.blocks_lo as u64;
-    let expected_size = blocks_lo
-        .checked_mul(BLOCK_SIZE)
-        .ok_or_else(|| ErofsError::BadName {
-            name: "blocks_lo overflow".to_string(),
-        })?;
+    let expected_size =
+        blocks_lo
+            .checked_mul(BLOCK_SIZE)
+            .ok_or_else(|| ErofsError::InvalidStructure {
+                detail: "blocks_lo overflow".to_string(),
+            })?;
     if expected_size != image.len() as u64 {
-        return Err(ErofsError::BadName {
-            name: format!(
+        return Err(ErofsError::InvalidStructure {
+            detail: format!(
                 "erofs blocks_lo {} does not match image size {}",
                 sb.blocks_lo,
                 image.len()
@@ -149,8 +150,8 @@ pub fn parse_with_floor(
     }
     let sb = parse_superblock(image)?;
     if !(image.len() as u64).is_multiple_of(BLOCK_SIZE) {
-        return Err(ErofsError::BadName {
-            name: format!(
+        return Err(ErofsError::InvalidStructure {
+            detail: format!(
                 "erofs image size {} is not a multiple of {}",
                 image.len(),
                 BLOCK_SIZE
@@ -158,14 +159,15 @@ pub fn parse_with_floor(
         });
     }
     let blocks_lo = sb.blocks_lo as u64;
-    let expected_size = blocks_lo
-        .checked_mul(BLOCK_SIZE)
-        .ok_or_else(|| ErofsError::BadName {
-            name: "blocks_lo overflow".to_string(),
-        })?;
+    let expected_size =
+        blocks_lo
+            .checked_mul(BLOCK_SIZE)
+            .ok_or_else(|| ErofsError::InvalidStructure {
+                detail: "blocks_lo overflow".to_string(),
+            })?;
     if expected_size != image.len() as u64 {
-        return Err(ErofsError::BadName {
-            name: format!(
+        return Err(ErofsError::InvalidStructure {
+            detail: format!(
                 "erofs blocks_lo {} does not match image size {}",
                 sb.blocks_lo,
                 image.len()
@@ -213,11 +215,11 @@ fn parse_with_budget(
         }
         budget.charge(1, &path)?;
 
-        let pos =
-            nid.checked_mul(COMPACT_INODE_SIZE as u64)
-                .ok_or_else(|| ErofsError::BadName {
-                    name: format!("inode {nid} (path {path}) offset overflow"),
-                })?;
+        let pos = nid.checked_mul(COMPACT_INODE_SIZE as u64).ok_or_else(|| {
+            ErofsError::InvalidStructure {
+                detail: format!("inode {nid} (path {path}) offset overflow"),
+            }
+        })?;
         if pos + COMPACT_INODE_SIZE as u64 > image.len() as u64 {
             return Err(ErofsError::Truncated {
                 needed: pos + COMPACT_INODE_SIZE as u64,
@@ -227,15 +229,15 @@ fn parse_with_budget(
         let pos_usize = pos as usize;
         let format = read_u16_le(image, pos_usize).unwrap_or(0);
         if format & 0xFFE0 != 0 {
-            return Err(ErofsError::BadName {
-                name: format!(
+            return Err(ErofsError::InvalidStructure {
+                detail: format!(
                     "inode {nid} (path {path}): reserved i_format bits set ({format:#06x})"
                 ),
             });
         }
         if format & 1 != 0 {
-            return Err(ErofsError::BadName {
-                name: format!("inode {nid} (path {path}): extended inode emitted"),
+            return Err(ErofsError::InvalidStructure {
+                detail: format!("inode {nid} (path {path}): extended inode emitted"),
             });
         }
         let layout = ((format >> 1) & 0x7) as u8;
@@ -253,19 +255,19 @@ fn parse_with_budget(
             12u64
                 .checked_add(
                     4u64.checked_mul((icount as u64).saturating_sub(1))
-                        .ok_or_else(|| ErofsError::BadName {
-                            name: format!("inode {nid} ibody overflow"),
+                        .ok_or_else(|| ErofsError::InvalidStructure {
+                            detail: format!("inode {nid} ibody overflow"),
                         })?,
                 )
-                .ok_or_else(|| ErofsError::BadName {
-                    name: format!("inode {nid} ibody overflow"),
+                .ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: format!("inode {nid} ibody overflow"),
                 })?
         };
-        let iboff =
-            pos.checked_add(COMPACT_INODE_SIZE as u64)
-                .ok_or_else(|| ErofsError::BadName {
-                    name: format!("inode {nid} iboff overflow"),
-                })?;
+        let iboff = pos.checked_add(COMPACT_INODE_SIZE as u64).ok_or_else(|| {
+            ErofsError::InvalidStructure {
+                detail: format!("inode {nid} iboff overflow"),
+            }
+        })?;
 
         match layout {
             2 => {
@@ -273,16 +275,16 @@ fn parse_with_budget(
                     .checked_add(COMPACT_INODE_SIZE as u64)
                     .and_then(|v| v.checked_add(ibody_len))
                     .and_then(|v| v.checked_add(size))
-                    .ok_or_else(|| ErofsError::BadName {
-                        name: format!("inode {nid} inline end overflow"),
+                    .ok_or_else(|| ErofsError::InvalidStructure {
+                        detail: format!("inode {nid} inline end overflow"),
                     })?;
                 if size > 0 {
                     let start_block = pos / BLOCK_SIZE;
                     let end_block = end / BLOCK_SIZE;
                     let last_byte_block = (end - 1) / BLOCK_SIZE;
                     if start_block != end_block && last_byte_block != start_block {
-                        return Err(ErofsError::BadName {
-                            name: format!(
+                        return Err(ErofsError::InvalidStructure {
+                            detail: format!(
                                 "inode {nid} (path {path}): inline payload crosses a block boundary"
                             ),
                         });
@@ -293,8 +295,8 @@ fn parse_with_budget(
                     let last = (pos + COMPACT_INODE_SIZE as u64 + ibody_len - 1) / BLOCK_SIZE;
                     let end_block = ibody_end / BLOCK_SIZE;
                     if start_block != end_block && last != start_block {
-                        return Err(ErofsError::BadName {
-                            name: format!(
+                        return Err(ErofsError::InvalidStructure {
+                            detail: format!(
                                 "inode {nid} (path {path}): inline payload crosses a block boundary"
                             ),
                         });
@@ -305,16 +307,16 @@ fn parse_with_budget(
                 let ibody_end =
                     iboff
                         .checked_add(ibody_len)
-                        .ok_or_else(|| ErofsError::BadName {
-                            name: format!("inode {nid} ibody end overflow"),
+                        .ok_or_else(|| ErofsError::InvalidStructure {
+                            detail: format!("inode {nid} ibody end overflow"),
                         })?;
                 if iboff / BLOCK_SIZE != (ibody_end - 1) / BLOCK_SIZE {
                     let start_block = pos / BLOCK_SIZE;
                     let ibody_last_block =
                         (pos + COMPACT_INODE_SIZE as u64 + ibody_len - 1) / BLOCK_SIZE;
                     if ibody_last_block > start_block {
-                        return Err(ErofsError::BadName {
-                            name: format!(
+                        return Err(ErofsError::InvalidStructure {
+                            detail: format!(
                                 "inode {nid} (path {path}): ibody crosses a block boundary"
                             ),
                         });
@@ -325,8 +327,8 @@ fn parse_with_budget(
         }
 
         let xattrs = read_inode_xattrs(image, sb, nid).map_err(|e| match e {
-            ErofsError::BadName { name } => ErofsError::BadName {
-                name: format!("xattrs of {path} (nid {nid}): {name}"),
+            ErofsError::InvalidStructure { detail } => ErofsError::InvalidStructure {
+                detail: format!("xattrs of {path} (nid {nid}): {detail}"),
             },
             other => other,
         })?;
@@ -337,22 +339,22 @@ fn parse_with_budget(
             0xa000 => NodeKind::Symlink,
             0x2000 => NodeKind::Whiteout,
             other => {
-                return Err(ErofsError::BadName {
-                    name: format!("path {path} (nid {nid}): unexpected file type {other:#o}"),
+                return Err(ErofsError::InvalidStructure {
+                    detail: format!("path {path} (nid {nid}): unexpected file type {other:#o}"),
                 });
             }
         };
 
         let is_whiteout = kind == NodeKind::Whiteout;
         if is_whiteout && i_u != 0 {
-            return Err(ErofsError::BadName {
-                name: format!("whiteout {path} (nid {nid}): rdev != 0"),
+            return Err(ErofsError::InvalidStructure {
+                detail: format!("whiteout {path} (nid {nid}): rdev != 0"),
             });
         }
 
         if nodes.contains_key(&path) {
-            return Err(ErofsError::BadName {
-                name: format!("duplicate node for path {path:?}"),
+            return Err(ErofsError::InvalidStructure {
+                detail: format!("duplicate node for path {path:?}"),
             });
         }
 
@@ -371,11 +373,12 @@ fn parse_with_budget(
             layout,
         };
 
-        let data_off = iboff
-            .checked_add(ibody_len)
-            .ok_or_else(|| ErofsError::BadName {
-                name: format!("inode {nid} data_off overflow"),
-            })?;
+        let data_off =
+            iboff
+                .checked_add(ibody_len)
+                .ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: format!("inode {nid} data_off overflow"),
+                })?;
         let data_off_usize = data_off as usize;
 
         match mode & 0xf000 {
@@ -383,12 +386,11 @@ fn parse_with_budget(
                 // directory
                 let dir_blocks: Vec<Vec<u8>> = match layout {
                     2 => {
-                        let end =
-                            data_off
-                                .checked_add(size)
-                                .ok_or_else(|| ErofsError::BadName {
-                                    name: format!("dir {path} (nid {nid}): data end overflow"),
-                                })?;
+                        let end = data_off.checked_add(size).ok_or_else(|| {
+                            ErofsError::InvalidStructure {
+                                detail: format!("dir {path} (nid {nid}): data end overflow"),
+                            }
+                        })?;
                         if end > image.len() as u64 {
                             return Err(ErofsError::Truncated {
                                 needed: end,
@@ -408,17 +410,17 @@ fn parse_with_budget(
                             let off = base
                                 .checked_add(b)
                                 .and_then(|v| v.checked_mul(BLOCK_SIZE))
-                                .ok_or_else(|| ErofsError::BadName {
-                                    name: format!(
+                                .ok_or_else(|| ErofsError::InvalidStructure {
+                                    detail: format!(
                                         "dir {path} (nid {nid}): block {} offset overflow",
                                         b
                                     ),
                                 })?;
-                            let mut end =
-                                off.checked_add(BLOCK_SIZE)
-                                    .ok_or_else(|| ErofsError::BadName {
-                                        name: format!("dir {path} block end overflow"),
-                                    })?;
+                            let mut end = off.checked_add(BLOCK_SIZE).ok_or_else(|| {
+                                ErofsError::InvalidStructure {
+                                    detail: format!("dir {path} block end overflow"),
+                                }
+                            })?;
                             if b + 1 == nblocks {
                                 let rem = size - b * BLOCK_SIZE;
                                 if rem < BLOCK_SIZE {
@@ -436,8 +438,8 @@ fn parse_with_budget(
                         out
                     }
                     _ => {
-                        return Err(ErofsError::BadName {
-                            name: format!("dir {path} (nid {nid}): unexpected layout {layout}"),
+                        return Err(ErofsError::InvalidStructure {
+                            detail: format!("dir {path} (nid {nid}): unexpected layout {layout}"),
                         });
                     }
                 };
@@ -459,8 +461,8 @@ fn parse_with_budget(
                         "." => {
                             dot_seen = true;
                             if *e_nid != nid {
-                                return Err(ErofsError::BadName {
-                                    name: format!(
+                                return Err(ErofsError::InvalidStructure {
+                                    detail: format!(
                                         "dir {path}: '.' points at nid {e_nid}, want the directory's own nid {nid}"
                                     ),
                                 });
@@ -469,8 +471,8 @@ fn parse_with_budget(
                         ".." => {
                             dot_dot_seen = true;
                             if *e_nid != parent_nid {
-                                return Err(ErofsError::BadName {
-                                    name: format!(
+                                return Err(ErofsError::InvalidStructure {
+                                    detail: format!(
                                         "dir {path}: '..' points at nid {e_nid}, want the parent nid {parent_nid}"
                                     ),
                                 });
@@ -480,8 +482,8 @@ fn parse_with_budget(
                     }
                 }
                 if !dot_seen || !dot_dot_seen {
-                    return Err(ErofsError::BadName {
-                        name: format!("dir {path}: missing '.' or '..' dirent"),
+                    return Err(ErofsError::InvalidStructure {
+                        detail: format!("dir {path}: missing '.' or '..' dirent"),
                     });
                 }
                 // Insert node before pushing children so file-type check can use direct read.
@@ -495,8 +497,8 @@ fn parse_with_budget(
                     let child_pos =
                         e_nid
                             .checked_mul(COMPACT_INODE_SIZE as u64)
-                            .ok_or_else(|| ErofsError::BadName {
-                                name: format!(
+                            .ok_or_else(|| ErofsError::InvalidStructure {
+                                detail: format!(
                                     "inode {e_nid} offset overflow for dirent {e_name:?}"
                                 ),
                             })?;
@@ -505,8 +507,8 @@ fn parse_with_budget(
                     {
                         let got = mode_to_ft(child_mode);
                         if got != e_ftype {
-                            return Err(ErofsError::BadName {
-                                name: format!(
+                            return Err(ErofsError::InvalidStructure {
+                                detail: format!(
                                     "dir {path}: dirent {e_name:?} file_type {e_ftype}, but child inode has file type {got}"
                                 ),
                             });
@@ -524,17 +526,18 @@ fn parse_with_budget(
             }
             0xa000 => {
                 if layout != 2 {
-                    return Err(ErofsError::BadName {
-                        name: format!(
+                    return Err(ErofsError::InvalidStructure {
+                        detail: format!(
                             "symlink {path} (nid {nid}): layout {layout}, want FLAT_INLINE"
                         ),
                     });
                 }
-                let end = data_off
-                    .checked_add(size)
-                    .ok_or_else(|| ErofsError::BadName {
-                        name: format!("symlink {path} data end overflow"),
-                    })?;
+                let end =
+                    data_off
+                        .checked_add(size)
+                        .ok_or_else(|| ErofsError::InvalidStructure {
+                            detail: format!("symlink {path} data end overflow"),
+                        })?;
                 if end > image.len() as u64 {
                     return Err(ErofsError::Truncated {
                         needed: end,
@@ -543,8 +546,8 @@ fn parse_with_budget(
                 }
                 let target_bytes = &image[data_off_usize..end as usize];
                 if target_bytes.contains(&0) {
-                    return Err(ErofsError::BadName {
-                        name: format!("symlink {path}: target contains NUL"),
+                    return Err(ErofsError::InvalidStructure {
+                        detail: format!("symlink {path}: target contains NUL"),
                     });
                 }
                 let target = String::from_utf8_lossy(target_bytes).to_string();
@@ -561,11 +564,13 @@ fn parse_with_budget(
                         .map(|v| v / BLOCK_SIZE)
                         .unwrap_or(0);
                     let end = start
-                        .checked_add(chunks.checked_mul(4).ok_or_else(|| ErofsError::BadName {
-                            name: format!("file {path} chunk calc overflow"),
+                        .checked_add(chunks.checked_mul(4).ok_or_else(|| {
+                            ErofsError::InvalidStructure {
+                                detail: format!("file {path} chunk calc overflow"),
+                            }
                         })?)
-                        .ok_or_else(|| ErofsError::BadName {
-                            name: format!("file {path} chunk end overflow"),
+                        .ok_or_else(|| ErofsError::InvalidStructure {
+                            detail: format!("file {path} chunk end overflow"),
                         })?;
                     if end > image.len() as u64 {
                         return Err(ErofsError::Truncated {
@@ -574,12 +579,17 @@ fn parse_with_budget(
                         });
                     }
                     for idx in 0..chunks {
-                        let mul = idx.checked_mul(4).ok_or_else(|| ErofsError::BadName {
-                            name: format!("file {path} chunk mul overflow"),
-                        })?;
-                        let off = start.checked_add(mul).ok_or_else(|| ErofsError::BadName {
-                            name: format!("file {path} chunk add overflow"),
-                        })? as usize;
+                        let mul =
+                            idx.checked_mul(4)
+                                .ok_or_else(|| ErofsError::InvalidStructure {
+                                    detail: format!("file {path} chunk mul overflow"),
+                                })?;
+                        let off =
+                            start
+                                .checked_add(mul)
+                                .ok_or_else(|| ErofsError::InvalidStructure {
+                                    detail: format!("file {path} chunk add overflow"),
+                                })? as usize;
                         let val = read_u32_le(image, off).unwrap_or(0);
                         if val != 0xffffffff {
                             return Err(ErofsError::BadName {
@@ -593,14 +603,16 @@ fn parse_with_budget(
                 }
                 2 => {
                     if size != 0 {
-                        return Err(ErofsError::BadName {
-                            name: format!("file {path} (nid {nid}): FLAT_INLINE with size {size}"),
+                        return Err(ErofsError::InvalidStructure {
+                            detail: format!(
+                                "file {path} (nid {nid}): FLAT_INLINE with size {size}"
+                            ),
                         });
                     }
                 }
                 _ => {
-                    return Err(ErofsError::BadName {
-                        name: format!("file {path} (nid {nid}): unexpected layout {layout}"),
+                    return Err(ErofsError::InvalidStructure {
+                        detail: format!("file {path} (nid {nid}): unexpected layout {layout}"),
                     });
                 }
             },
@@ -613,8 +625,8 @@ fn parse_with_budget(
     }
 
     if nodes.len() as u64 != sb.inos {
-        return Err(ErofsError::BadName {
-            name: format!(
+        return Err(ErofsError::InvalidStructure {
+            detail: format!(
                 "superblock inos {} does not match walked inode count {}",
                 sb.inos,
                 nodes.len()
@@ -627,8 +639,8 @@ fn parse_with_budget(
         if node.xattrs.contains_key("trusted.overlay.opaque")
             && (node.mode & 0xf000 != 0x4000 || path != "/")
         {
-            return Err(ErofsError::BadName {
-                name: format!("overlay.opaque on non-root node {:?}", path),
+            return Err(ErofsError::InvalidStructure {
+                detail: format!("overlay.opaque on non-root node {:?}", path),
             });
         }
     }
@@ -680,8 +692,8 @@ impl WalkBudget {
         self.used = self
             .used
             .checked_add(n)
-            .ok_or_else(|| ErofsError::BadName {
-                name: "walk budget overflow".to_string(),
+            .ok_or_else(|| ErofsError::InvalidStructure {
+                detail: "walk budget overflow".to_string(),
             })?;
         if self.used > self.limit {
             return Err(ErofsError::BudgetExceeded {
@@ -743,8 +755,8 @@ pub(crate) fn parse_superblock(image: &[u8]) -> Result<SuperblockInfo, ErofsErro
     }
     let blkszbits = sb[0x0c];
     if !(9..=16).contains(&blkszbits) {
-        return Err(ErofsError::BadName {
-            name: format!("implausible blkszbits {}", blkszbits),
+        return Err(ErofsError::InvalidStructure {
+            detail: format!("implausible blkszbits {}", blkszbits),
         });
     }
     let root_nid = read_u16_le(sb, 0x0e).ok_or(ErofsError::Truncated {
@@ -847,8 +859,8 @@ pub(crate) fn read_inode_xattrs(
     let off = (sb.meta_blkaddr as u64)
         .checked_mul(block_size)
         .and_then(|v| v.checked_add(nid.checked_mul(32)?))
-        .ok_or_else(|| ErofsError::BadName {
-            name: format!("inode {nid} offset overflow"),
+        .ok_or_else(|| ErofsError::InvalidStructure {
+            detail: format!("inode {nid} offset overflow"),
         })?;
     if off + 32 > image.len() as u64 {
         return Err(ErofsError::Truncated {
@@ -863,22 +875,27 @@ pub(crate) fn read_inode_xattrs(
     if icount == 0 {
         return Ok(BTreeMap::new());
     }
-    let ib = off.checked_add(isize).ok_or_else(|| ErofsError::BadName {
-        name: format!("inode {nid} xattr ibody overflow"),
-    })?;
+    let ib = off
+        .checked_add(isize)
+        .ok_or_else(|| ErofsError::InvalidStructure {
+            detail: format!("inode {nid} xattr ibody overflow"),
+        })?;
     let ib_size = 12u64
         .checked_add(
             4u64.checked_mul((icount as u64).saturating_sub(1))
-                .ok_or_else(|| ErofsError::BadName {
-                    name: format!("inode {nid} icount overflow"),
+                .ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: format!("inode {nid} icount overflow"),
                 })?,
         )
-        .ok_or_else(|| ErofsError::BadName {
-            name: format!("inode {nid} ib_size overflow"),
+        .ok_or_else(|| ErofsError::InvalidStructure {
+            detail: format!("inode {nid} ib_size overflow"),
         })?;
-    if ib.checked_add(ib_size).ok_or_else(|| ErofsError::BadName {
-        name: format!("inode {nid} ibody end overflow"),
-    })? > image.len() as u64
+    if ib
+        .checked_add(ib_size)
+        .ok_or_else(|| ErofsError::InvalidStructure {
+            detail: format!("inode {nid} ibody end overflow"),
+        })?
+        > image.len() as u64
     {
         return Err(ErofsError::Truncated {
             needed: ib + ib_size,
@@ -888,13 +905,13 @@ pub(crate) fn read_inode_xattrs(
     let ib_usize = ib as usize;
     let shared_count = image[ib_usize + 4] as usize;
     if shared_count > icount as usize {
-        return Err(ErofsError::BadName {
-            name: format!("inode {nid}: implausible shared xattr count {shared_count}"),
+        return Err(ErofsError::InvalidStructure {
+            detail: format!("inode {nid}: implausible shared xattr count {shared_count}"),
         });
     }
     if 12u64 + (shared_count as u64) * 4 > ib_size {
-        return Err(ErofsError::BadName {
-            name: format!("inode {nid}: implausible shared xattr count {shared_count}"),
+        return Err(ErofsError::InvalidStructure {
+            detail: format!("inode {nid}: implausible shared xattr count {shared_count}"),
         });
     }
     let mut shared_ids = Vec::with_capacity(shared_count);
@@ -913,12 +930,12 @@ pub(crate) fn read_inode_xattrs(
     let mut pos = inline_start;
     while pos < inline_end {
         let (name, value, next) =
-            parse_xattr_entry(image, pos).ok_or_else(|| ErofsError::BadName {
-                name: format!("inode {nid}: corrupt inline xattr at {pos}"),
+            parse_xattr_entry(image, pos).ok_or_else(|| ErofsError::InvalidStructure {
+                detail: format!("inode {nid}: corrupt inline xattr at {pos}"),
             })?;
         if name.is_empty() {
-            return Err(ErofsError::BadName {
-                name: format!("inode {nid}: empty xattr entry at {pos}"),
+            return Err(ErofsError::InvalidStructure {
+                detail: format!("inode {nid}: empty xattr entry at {pos}"),
             });
         }
         out.insert(name, value);
@@ -929,23 +946,23 @@ pub(crate) fn read_inode_xattrs(
         let spos = (sb.xattr_blkaddr as u64)
             .checked_mul(block_size)
             .and_then(|v| v.checked_add((id as u64).checked_mul(4)?))
-            .ok_or_else(|| ErofsError::BadName {
-                name: format!("inode {nid}: shared xattr id {id} offset overflow"),
+            .ok_or_else(|| ErofsError::InvalidStructure {
+                detail: format!("inode {nid}: shared xattr id {id} offset overflow"),
             })?;
         if spos >= image.len() as u64 {
-            return Err(ErofsError::BadName {
-                name: format!("inode {nid}: shared xattr id {id} out of bounds"),
+            return Err(ErofsError::InvalidStructure {
+                detail: format!("inode {nid}: shared xattr id {id} out of bounds"),
             });
         }
         let spos_usize = spos as usize;
         // Need enough bytes for at least header
         let (name, value, _next) =
-            parse_xattr_entry(image, spos_usize).ok_or_else(|| ErofsError::BadName {
-                name: format!("inode {nid}: corrupt shared xattr id {id}"),
+            parse_xattr_entry(image, spos_usize).ok_or_else(|| ErofsError::InvalidStructure {
+                detail: format!("inode {nid}: corrupt shared xattr id {id}"),
             })?;
         if name.is_empty() {
-            return Err(ErofsError::BadName {
-                name: format!("inode {nid}: empty shared xattr id {id}"),
+            return Err(ErofsError::InvalidStructure {
+                detail: format!("inode {nid}: empty shared xattr id {id}"),
             });
         }
         out.insert(name, value);
@@ -958,33 +975,35 @@ pub(crate) fn check_whiteout_node(node: &NodeInfo, path: &str) -> Result<(), Ero
     if !node.is_whiteout {
         return Ok(());
     }
-    let (dir, base) = split_last(path).ok_or_else(|| ErofsError::BadName {
-        name: format!("whiteout at unexpected path {path:?} (only root-level 00..ff are allowed)"),
+    let (dir, base) = split_last(path).ok_or_else(|| ErofsError::InvalidStructure {
+        detail: format!(
+            "whiteout at unexpected path {path:?} (only root-level 00..ff are allowed)"
+        ),
     })?;
     if dir != "/" || !is_hex_n(&base, 2) {
-        return Err(ErofsError::BadName {
-            name: format!(
+        return Err(ErofsError::InvalidStructure {
+            detail: format!(
                 "whiteout at unexpected path {path:?} (only root-level 00..ff are allowed)"
             ),
         });
     }
     if node.mode != 0o20644 {
-        return Err(ErofsError::BadName {
-            name: format!("whiteout {path}: mode {:#06o}, want 020644", node.mode),
+        return Err(ErofsError::InvalidStructure {
+            detail: format!("whiteout {path}: mode {:#06o}, want 020644", node.mode),
         });
     }
     let selinux = node.xattrs.get("security.selinux").map(|v| v.as_slice());
     if selinux != Some(b"system_u:object_r:root_t:s0\x00".as_slice()) {
-        return Err(ErofsError::BadName {
-            name: format!(
+        return Err(ErofsError::InvalidStructure {
+            detail: format!(
                 "whiteout {path}: selinux {:?}, want root_t",
                 selinux.map(|v| String::from_utf8_lossy(v).to_string())
             ),
         });
     }
     if node.xattrs.contains_key("trusted.overlay.redirect") {
-        return Err(ErofsError::BadName {
-            name: format!("whiteout {path} must not carry a redirect"),
+        return Err(ErofsError::InvalidStructure {
+            detail: format!("whiteout {path} must not carry a redirect"),
         });
     }
     Ok(())
@@ -995,19 +1014,19 @@ pub(crate) fn parse_dirent_block(
     where_: &str,
 ) -> Result<Vec<(u64, u8, String)>, ErofsError> {
     if (block.len() as u64) < DIRENT_SIZE as u64 {
-        return Err(ErofsError::BadName {
-            name: format!("dir {where_}: block too small ({} bytes)", block.len()),
+        return Err(ErofsError::InvalidStructure {
+            detail: format!("dir {where_}: block too small ({} bytes)", block.len()),
         });
     }
-    let first_nameoff = read_u16_le(block, 8).ok_or_else(|| ErofsError::BadName {
-        name: format!("dir {where_}: bad first nameoff"),
+    let first_nameoff = read_u16_le(block, 8).ok_or_else(|| ErofsError::InvalidStructure {
+        detail: format!("dir {where_}: bad first nameoff"),
     })? as usize;
     if first_nameoff == 0
         || !first_nameoff.is_multiple_of(DIRENT_SIZE)
         || first_nameoff >= block.len()
     {
-        return Err(ErofsError::BadName {
-            name: format!("dir {where_}: bad first nameoff {first_nameoff} in block"),
+        return Err(ErofsError::InvalidStructure {
+            detail: format!("dir {where_}: bad first nameoff {first_nameoff} in block"),
         });
     }
     let ndirents = first_nameoff / DIRENT_SIZE;
@@ -1016,21 +1035,23 @@ pub(crate) fn parse_dirent_block(
     for i in 0..ndirents {
         let eoff = i * DIRENT_SIZE;
         if eoff + DIRENT_SIZE > block.len() {
-            return Err(ErofsError::BadName {
-                name: format!("dir {where_}: dirent {i} out of bounds"),
+            return Err(ErofsError::InvalidStructure {
+                detail: format!("dir {where_}: dirent {i} out of bounds"),
             });
         }
-        let nid = read_u64_le(block, eoff).ok_or_else(|| ErofsError::BadName {
-            name: format!("dir {where_}: dirent {i} nid out of bounds"),
+        let nid = read_u64_le(block, eoff).ok_or_else(|| ErofsError::InvalidStructure {
+            detail: format!("dir {where_}: dirent {i} nid out of bounds"),
         })?;
-        let nameoff = read_u16_le(block, eoff + 8).ok_or_else(|| ErofsError::BadName {
-            name: format!("dir {where_}: dirent {i} nameoff out of bounds"),
+        let nameoff = read_u16_le(block, eoff + 8).ok_or_else(|| ErofsError::InvalidStructure {
+            detail: format!("dir {where_}: dirent {i} nameoff out of bounds"),
         })? as usize;
         let ftype = block[eoff + 10];
         let poff = nameoff;
         let pend = if i + 1 < ndirents {
-            read_u16_le(block, eoff + DIRENT_SIZE + 8).ok_or_else(|| ErofsError::BadName {
-                name: format!("dir {where_}: dirent {i} next nameoff out of bounds"),
+            read_u16_le(block, eoff + DIRENT_SIZE + 8).ok_or_else(|| {
+                ErofsError::InvalidStructure {
+                    detail: format!("dir {where_}: dirent {i} next nameoff out of bounds"),
+                }
             })? as usize
         } else {
             // The kernel finds the last name with strnlen against the block:
@@ -1043,33 +1064,33 @@ pub(crate) fn parse_dirent_block(
                 .map_or(block.len(), |hit| poff + hit)
         };
         if poff >= pend || pend > block.len() {
-            return Err(ErofsError::BadName {
-                name: format!("dir {where_}: dirent {i} name out of bounds"),
+            return Err(ErofsError::InvalidStructure {
+                detail: format!("dir {where_}: dirent {i} name out of bounds"),
             });
         }
         let name_bytes = &block[poff..pend];
         if name_bytes.is_empty() || name_bytes.len() > 255 {
-            return Err(ErofsError::BadName {
-                name: format!(
+            return Err(ErofsError::InvalidStructure {
+                detail: format!(
                     "dir {where_}: dirent {i} bad name length {}",
                     name_bytes.len()
                 ),
             });
         }
         if name_bytes.contains(&0) {
-            return Err(ErofsError::BadName {
-                name: format!("dir {where_}: dirent {i} name contains NUL"),
+            return Err(ErofsError::InvalidStructure {
+                detail: format!("dir {where_}: dirent {i} name contains NUL"),
             });
         }
         if name_bytes.contains(&b'/') {
-            return Err(ErofsError::BadName {
-                name: format!("dir {where_}: dirent {i} name contains '/'"),
+            return Err(ErofsError::InvalidStructure {
+                detail: format!("dir {where_}: dirent {i} name contains '/'"),
             });
         }
         let name = String::from_utf8_lossy(name_bytes).to_string();
         if i > 0 && name <= prev_name {
-            return Err(ErofsError::BadName {
-                name: format!(
+            return Err(ErofsError::InvalidStructure {
+                detail: format!(
                     "dir {where_}: dirent {i} ({name:?}) not bytewise sorted after {prev_name:?}"
                 ),
             });

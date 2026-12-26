@@ -232,68 +232,36 @@ fn oracle_should_fail() {
         let data = std::fs::read(&path).unwrap();
         let validate_err = naedoko_erofs::verify::validate(&data).err();
         let fsck_out = run_fsck(&path);
-        let fsck_failed = fsck_out
-            .as_ref()
-            .map(|o| !o.status.success())
-            .unwrap_or(false);
-        if validate_err.is_none() && !fsck_failed {
-            assert!(
-                validate_err.is_some(),
-                "should-fail asset {} passed both validate and fsck (or fsck skipped)",
-                path.display()
-            );
-        }
+        // Every should-fail asset must fail validate. fsck is a separate,
+        // skip-if-absent gate below.
+        assert!(
+            validate_err.is_some(),
+            "should-fail asset {} passed validate",
+            path.display()
+        );
         if let Some(e) = &validate_err {
             let msg = format!("{e}");
             assert!(!msg.is_empty(), "should-fail {} validate error empty", name);
-            // Strengthened: match discriminant for validate path.
-            let ok = matches!(
-                e,
-                naedoko_erofs::ErofsError::MissingComposefsHeader
-                    | naedoko_erofs::ErofsError::Truncated { .. }
-                    | naedoko_erofs::ErofsError::BadMagic
-                    | naedoko_erofs::ErofsError::BadName { .. }
-                    | naedoko_erofs::ErofsError::BudgetExceeded { .. }
-                    | naedoko_erofs::ErofsError::DepthCapExceeded { .. }
-                    | naedoko_erofs::ErofsError::DirentCycle { .. }
-                    | naedoko_erofs::ErofsError::IbodyOverflow { .. }
-                    | naedoko_erofs::ErofsError::DirentOverflow { .. }
-                    | naedoko_erofs::ErofsError::UnknownXattrScheme { .. }
-                    | naedoko_erofs::ErofsError::BadObjectHash { .. }
-                    | naedoko_erofs::ErofsError::FileTooLarge { .. }
-                    | naedoko_erofs::ErofsError::BadOwner { .. }
-                    | naedoko_erofs::ErofsError::UnsupportedCompression { .. }
-                    | naedoko_erofs::ErofsError::UnsupportedCompressedLayout { .. }
-                    | naedoko_erofs::ErofsError::DecompressFailed { .. }
-                    | naedoko_erofs::ErofsError::MissingBacking { .. }
-                    | naedoko_erofs::ErofsError::Io(_)
-            );
-            assert!(
-                ok,
-                "should-fail {} validate error has unexpected discriminant: {e:?}",
-                name
-            );
-            // Pin more specific expectations for known truncated vs header cases.
-            if name == "should-fail-big-inline.dump"
-                || name == "should-fail-honggfuzz-long-xattr.dump"
-                || name == "should-fail-long-link.dump"
-                || name == "should-fail-long-xattr-key.dump"
-                || name == "should-fail-long-xattr-value.dump"
-            {
-                assert!(
+            match name {
+                // These assets carry no composefs header at all.
+                "should-fail-big-inline.dump"
+                | "should-fail-honggfuzz-long-xattr.dump"
+                | "should-fail-long-link.dump"
+                | "should-fail-long-xattr-key.dump"
+                | "should-fail-long-xattr-value.dump" => assert!(
                     matches!(e, naedoko_erofs::ErofsError::MissingComposefsHeader),
                     "should-fail {} expected MissingComposefsHeader, got {e:?}",
                     name
-                );
-            } else {
-                assert!(
+                ),
+                // The rest are cut off mid-structure.
+                _ => assert!(
                     matches!(e, naedoko_erofs::ErofsError::Truncated { .. }),
                     "should-fail {} expected Truncated, got {e:?}",
                     name
-                );
+                ),
             }
         }
-        // Strengthened: fsck on should-fail must show error indicator if tool present.
+        // fsck on should-fail must show the error indicator if the tool is present.
         if let Some(out) = fsck_out {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);

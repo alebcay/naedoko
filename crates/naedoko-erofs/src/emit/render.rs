@@ -15,16 +15,14 @@ use crate::format::{
 /// Deterministic and pure: the output depends only on the layout.
 pub fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
     // total image size in bytes, checked
-    let total_bytes =
-        layout
-            .total_blocks
-            .checked_mul(BLOCK_SIZE)
-            .ok_or_else(|| ErofsError::BadName {
-                name: "image size overflow".to_string(),
-            })?;
+    let total_bytes = layout.total_blocks.checked_mul(BLOCK_SIZE).ok_or_else(|| {
+        ErofsError::InvalidStructure {
+            detail: "image size overflow".to_string(),
+        }
+    })?;
     if total_bytes > usize::MAX as u64 {
-        return Err(ErofsError::BadName {
-            name: "image too large for address space".to_string(),
+        return Err(ErofsError::InvalidStructure {
+            detail: "image too large for address space".to_string(),
         });
     }
     let mut img = vec![0u8; total_bytes as usize];
@@ -48,8 +46,8 @@ pub fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
     {
         let sb_off = SUPERBLOCK_OFFSET as usize;
         if sb_off + 128 > img.len() {
-            return Err(ErofsError::BadName {
-                name: "image too small for superblock".to_string(),
+            return Err(ErofsError::InvalidStructure {
+                detail: "image too small for superblock".to_string(),
             });
         }
         let sb = &mut img[sb_off..sb_off + 128];
@@ -59,18 +57,15 @@ pub fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
         sb[12] = 12;
         sb[13] = 0;
         // root nid: find "/"
-        let root =
-            layout
-                .order
-                .iter()
-                .find(|n| n.path == "/")
-                .ok_or_else(|| ErofsError::BadName {
-                    name: "root not found in layout".to_string(),
-                })?;
+        let root = layout.order.iter().find(|n| n.path == "/").ok_or_else(|| {
+            ErofsError::InvalidStructure {
+                detail: "root not found in layout".to_string(),
+            }
+        })?;
         let root_nid = root.nid.get();
         if root_nid > u16::MAX as u32 {
-            return Err(ErofsError::BadName {
-                name: format!("root nid {root_nid} exceeds u16"),
+            return Err(ErofsError::InvalidStructure {
+                detail: format!("root nid {root_nid} exceeds u16"),
             });
         }
         sb[14..16].copy_from_slice(&(root_nid as u16).to_le_bytes());
@@ -79,8 +74,8 @@ pub fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
         sb[24..32].copy_from_slice(&0u64.to_le_bytes()); // epoch
         sb[32..36].copy_from_slice(&0u32.to_le_bytes()); // fixed_nsec
         if layout.total_blocks > u32::MAX as u64 {
-            return Err(ErofsError::BadName {
-                name: format!("total blocks {} exceeds u32", layout.total_blocks),
+            return Err(ErofsError::InvalidStructure {
+                detail: format!("total blocks {} exceeds u32", layout.total_blocks),
             });
         }
         sb[36..40].copy_from_slice(&(layout.total_blocks as u32).to_le_bytes());
@@ -95,8 +90,8 @@ pub fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
     for node in &layout.order {
         let pos = node.pos;
         if pos + COMPACT_INODE_SIZE as u64 > total_bytes {
-            return Err(ErofsError::BadName {
-                name: format!("inode {} pos {pos} out of bounds", node.path),
+            return Err(ErofsError::InvalidStructure {
+                detail: format!("inode {} pos {pos} out of bounds", node.path),
             });
         }
         let pos_usize = pos as usize;
@@ -120,8 +115,8 @@ pub fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
 
         // i_u: for dir plain, dirBase block number
         if node.kind == CollectedKind::Dir && node.layout == LAYOUT_FLAT_PLAIN {
-            let dir_base = node.dir_base.ok_or_else(|| ErofsError::BadName {
-                name: format!("dir {} missing dir_base", node.path),
+            let dir_base = node.dir_base.ok_or_else(|| ErofsError::InvalidStructure {
+                detail: format!("dir {} missing dir_base", node.path),
             })?;
             img[pos_usize + 16..pos_usize + 20].copy_from_slice(&(dir_base.get()).to_le_bytes());
         } else if node.kind == CollectedKind::Whiteout {
@@ -147,8 +142,8 @@ pub fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
         // ibody
         let ibody_off = pos_usize + COMPACT_INODE_SIZE;
         if ibody_off + node.ibody.len() > img.len() {
-            return Err(ErofsError::BadName {
-                name: format!("ibody overflow for {}", node.path),
+            return Err(ErofsError::InvalidStructure {
+                detail: format!("ibody overflow for {}", node.path),
             });
         }
         img[ibody_off..ibody_off + node.ibody.len()].copy_from_slice(&node.ibody);
@@ -157,8 +152,8 @@ pub fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
         if node.layout == 2 && !node.inline_data.is_empty() {
             let inline_off = ibody_off + node.ibody.len();
             if inline_off + node.inline_data.len() > img.len() {
-                return Err(ErofsError::BadName {
-                    name: format!("inline data overflow for {}", node.path),
+                return Err(ErofsError::InvalidStructure {
+                    detail: format!("inline data overflow for {}", node.path),
                 });
             }
             img[inline_off..inline_off + node.inline_data.len()].copy_from_slice(&node.inline_data);
@@ -174,16 +169,18 @@ pub fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
             };
             for idx in 0..node.ichunks {
                 let off = aligned
-                    .checked_add(idx.checked_mul(4).ok_or_else(|| ErofsError::BadName {
-                        name: format!("chunk idx overflow for {}", node.path),
+                    .checked_add(idx.checked_mul(4).ok_or_else(|| {
+                        ErofsError::InvalidStructure {
+                            detail: format!("chunk idx overflow for {}", node.path),
+                        }
                     })?)
-                    .ok_or_else(|| ErofsError::BadName {
-                        name: format!("chunk base overflow for {}", node.path),
+                    .ok_or_else(|| ErofsError::InvalidStructure {
+                        detail: format!("chunk base overflow for {}", node.path),
                     })?;
                 let off_usize = off as usize;
                 if off_usize + 4 > img.len() {
-                    return Err(ErofsError::BadName {
-                        name: format!("chunk out of bounds for {}", node.path),
+                    return Err(ErofsError::InvalidStructure {
+                        detail: format!("chunk out of bounds for {}", node.path),
                     });
                 }
                 img[off_usize..off_usize + 4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
@@ -194,25 +191,26 @@ pub fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
     // dir blocks for FLAT_PLAIN dirs
     for node in &layout.order {
         if node.kind == CollectedKind::Dir && node.layout == LAYOUT_FLAT_PLAIN {
-            let dir_base = node.dir_base.ok_or_else(|| ErofsError::BadName {
-                name: format!("dir {} missing dir_base", node.path),
+            let dir_base = node.dir_base.ok_or_else(|| ErofsError::InvalidStructure {
+                detail: format!("dir {} missing dir_base", node.path),
             })?;
             let base = dir_base.get() as u64;
             for (idx, block) in node.dir_blocks.iter().enumerate() {
-                let blk_no = base
-                    .checked_add(idx as u64)
-                    .ok_or_else(|| ErofsError::BadName {
-                        name: format!("dir block overflow for {}", node.path),
-                    })?;
-                let off = blk_no
-                    .checked_mul(BLOCK_SIZE)
-                    .ok_or_else(|| ErofsError::BadName {
-                        name: format!("dir block offset overflow for {}", node.path),
-                    })?;
+                let blk_no =
+                    base.checked_add(idx as u64)
+                        .ok_or_else(|| ErofsError::InvalidStructure {
+                            detail: format!("dir block overflow for {}", node.path),
+                        })?;
+                let off =
+                    blk_no
+                        .checked_mul(BLOCK_SIZE)
+                        .ok_or_else(|| ErofsError::InvalidStructure {
+                            detail: format!("dir block offset overflow for {}", node.path),
+                        })?;
                 let off_usize = off as usize;
                 if off_usize + block.len() > img.len() {
-                    return Err(ErofsError::BadName {
-                        name: format!("dir block out of bounds for {}", node.path),
+                    return Err(ErofsError::InvalidStructure {
+                        detail: format!("dir block out of bounds for {}", node.path),
                     });
                 }
                 img[off_usize..off_usize + block.len()].copy_from_slice(block);

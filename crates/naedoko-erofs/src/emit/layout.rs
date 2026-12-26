@@ -183,25 +183,27 @@ pub fn plan_dirent_blocks(entries: &[DirentEntry]) -> Result<Vec<Vec<u8>>, Erofs
             let dirent_bytes =
                 DIRENT_SIZE
                     .checked_mul(k + 1)
-                    .ok_or_else(|| ErofsError::BadName {
-                        name: format!("dirent count overflow at {}", entries[j].name),
+                    .ok_or_else(|| ErofsError::InvalidStructure {
+                        detail: format!("dirent count overflow at {}", entries[j].name),
                     })?;
             let total = dirent_bytes
                 .checked_add(names_len)
                 .and_then(|v| v.checked_add(nl))
-                .ok_or_else(|| ErofsError::BadName {
-                    name: format!("dirent block overflow at {}", entries[j].name),
+                .ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: format!("dirent block overflow at {}", entries[j].name),
                 })?;
             if total > BLOCK_SIZE as usize {
                 break;
             }
-            k = k.checked_add(1).ok_or_else(|| ErofsError::BadName {
-                name: "dirent count overflow".to_string(),
-            })?;
+            k = k
+                .checked_add(1)
+                .ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: "dirent count overflow".to_string(),
+                })?;
             names_len = names_len
                 .checked_add(nl)
-                .ok_or_else(|| ErofsError::BadName {
-                    name: "names len overflow".to_string(),
+                .ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: "names len overflow".to_string(),
                 })?;
         }
         if k == 0 {
@@ -212,8 +214,8 @@ pub fn plan_dirent_blocks(entries: &[DirentEntry]) -> Result<Vec<Vec<u8>>, Erofs
         let block_len = DIRENT_SIZE
             .checked_mul(k)
             .and_then(|v| v.checked_add(names_len))
-            .ok_or_else(|| ErofsError::BadName {
-                name: "dirent block len overflow".to_string(),
+            .ok_or_else(|| ErofsError::InvalidStructure {
+                detail: "dirent block len overflow".to_string(),
             })?;
         let mut block = vec![0u8; block_len];
         let mut nameoff = (DIRENT_SIZE * k) as u16;
@@ -226,29 +228,30 @@ pub fn plan_dirent_blocks(entries: &[DirentEntry]) -> Result<Vec<Vec<u8>>, Erofs
             block[j * DIRENT_SIZE + 10] = e.ftype;
             block[j * DIRENT_SIZE + 11] = 0;
             let name_bytes = e.name.as_bytes();
-            let end =
-                names_at
-                    .checked_add(name_bytes.len())
-                    .ok_or_else(|| ErofsError::BadName {
-                        name: "name copy overflow".to_string(),
-                    })?;
+            let end = names_at.checked_add(name_bytes.len()).ok_or_else(|| {
+                ErofsError::InvalidStructure {
+                    detail: "name copy overflow".to_string(),
+                }
+            })?;
             if end > block.len() {
-                return Err(ErofsError::BadName {
-                    name: format!("dirent name out of bounds {}", e.name),
+                return Err(ErofsError::InvalidStructure {
+                    detail: format!("dirent name out of bounds {}", e.name),
                 });
             }
             block[names_at..end].copy_from_slice(name_bytes);
             names_at = end;
             nameoff = nameoff
                 .checked_add(name_bytes.len() as u16)
-                .ok_or_else(|| ErofsError::BadName {
-                    name: format!("nameoff overflow for {}", e.name),
+                .ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: format!("nameoff overflow for {}", e.name),
                 })?;
         }
         blocks.push(block);
-        i = i.checked_add(k).ok_or_else(|| ErofsError::BadName {
-            name: "dirent index overflow".to_string(),
-        })?;
+        i = i
+            .checked_add(k)
+            .ok_or_else(|| ErofsError::InvalidStructure {
+                detail: "dirent index overflow".to_string(),
+            })?;
     }
     // Pad non-final blocks to BLOCK_SIZE.
     #[allow(clippy::needless_range_loop)]
@@ -258,8 +261,8 @@ pub fn plan_dirent_blocks(entries: &[DirentEntry]) -> Result<Vec<Vec<u8>>, Erofs
             let mut padded = vec![0u8; BLOCK_SIZE as usize];
             let src_len = blocks[idx].len();
             if src_len > padded.len() {
-                return Err(ErofsError::BadName {
-                    name: "block larger than block size".to_string(),
+                return Err(ErofsError::InvalidStructure {
+                    detail: "block larger than block size".to_string(),
                 });
             }
             padded[..src_len].copy_from_slice(&blocks[idx]);
@@ -286,8 +289,8 @@ fn join_blocks(blocks: &[Vec<u8>]) -> Vec<u8> {
 /// orders for NID assignment. All arithmetic is checked.
 pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
     if nodes.is_empty() {
-        return Err(ErofsError::BadName {
-            name: "no nodes to layout".to_string(),
+        return Err(ErofsError::InvalidStructure {
+            detail: "no nodes to layout".to_string(),
         });
     }
     // Build path -> index map.
@@ -295,9 +298,11 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
     for (idx, n) in nodes.iter().enumerate() {
         by_rel.insert(n.path.clone(), idx);
     }
-    let root_idx = *by_rel.get("/").ok_or_else(|| ErofsError::BadName {
-        name: "deployment root \"/\" not found".to_string(),
-    })?;
+    let root_idx = *by_rel
+        .get("/")
+        .ok_or_else(|| ErofsError::InvalidStructure {
+            detail: "deployment root \"/\" not found".to_string(),
+        })?;
 
     // Prepare layout nodes with defaults.
     let mut lnodes: Vec<LayoutNode> = nodes
@@ -331,16 +336,18 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
         if n.path == "/" {
             continue;
         }
-        let pr = parent_rel_of(&n.path).ok_or_else(|| ErofsError::BadName {
-            name: format!("node {} has no parent", n.path),
+        let pr = parent_rel_of(&n.path).ok_or_else(|| ErofsError::InvalidStructure {
+            detail: format!("node {} has no parent", n.path),
         })?;
-        let p_idx = *by_rel.get(&pr).ok_or_else(|| ErofsError::BadName {
-            name: format!("node {}: parent {} not found", n.path, pr),
-        })?;
+        let p_idx = *by_rel
+            .get(&pr)
+            .ok_or_else(|| ErofsError::InvalidStructure {
+                detail: format!("node {}: parent {} not found", n.path, pr),
+            })?;
         // Validate parent is directory.
         if nodes[p_idx].kind != CollectedKind::Dir {
-            return Err(ErofsError::BadName {
-                name: format!("node {}: parent {} is not a directory", n.path, pr),
+            return Err(ErofsError::InvalidStructure {
+                detail: format!("node {}: parent {} is not a directory", n.path, pr),
             });
         }
         children_map.entry(p_idx).or_default().push(idx);
@@ -366,8 +373,8 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
         }
     }
     if order.len() != nodes.len() {
-        return Err(ErofsError::BadName {
-            name: format!(
+        return Err(ErofsError::InvalidStructure {
+            detail: format!(
                 "BFS order len {} != nodes len {} (orphan nodes?)",
                 order.len(),
                 nodes.len()
@@ -398,11 +405,11 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
 
         match collected.kind {
             CollectedKind::Dir => {
-                let nlink =
-                    2u16.checked_add(subdirs as u16)
-                        .ok_or_else(|| ErofsError::BadName {
-                            name: format!("nlink overflow for {}", collected.path),
-                        })?;
+                let nlink = 2u16.checked_add(subdirs as u16).ok_or_else(|| {
+                    ErofsError::InvalidStructure {
+                        detail: format!("nlink overflow for {}", collected.path),
+                    }
+                })?;
                 lnodes[idx].nlink = nlink;
             }
             CollectedKind::File => {
@@ -426,32 +433,30 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
                     let chunks = fsize
                         .checked_add(BLOCK_SIZE - 1)
                         .and_then(|v| v.checked_div(BLOCK_SIZE))
-                        .ok_or_else(|| ErofsError::BadName {
-                            name: format!("chunk calc overflow for {}", collected.path),
+                        .ok_or_else(|| ErofsError::InvalidStructure {
+                            detail: format!("chunk calc overflow for {}", collected.path),
                         })?;
                     lnodes[idx].ichunks = chunks;
                 }
                 lnodes[idx].nlink = 1;
             }
             CollectedKind::Symlink => {
-                let target =
-                    collected
-                        .symlink_target
-                        .as_ref()
-                        .ok_or_else(|| ErofsError::BadName {
-                            name: format!("symlink {} missing target", collected.path),
-                        })?;
+                let target = collected.symlink_target.as_ref().ok_or_else(|| {
+                    ErofsError::InvalidStructure {
+                        detail: format!("symlink {} missing target", collected.path),
+                    }
+                })?;
                 let tlen = target.len() as u64;
                 // Check fits in block.
                 let avail = BLOCK_SIZE
                     .checked_sub(COMPACT_INODE_SIZE as u64)
                     .and_then(|v| v.checked_sub(ibody_len))
-                    .ok_or_else(|| ErofsError::BadName {
-                        name: format!("symlink {} ibody too large", collected.path),
+                    .ok_or_else(|| ErofsError::InvalidStructure {
+                        detail: format!("symlink {} ibody too large", collected.path),
                     })?;
                 if tlen > avail {
-                    return Err(ErofsError::BadName {
-                        name: format!(
+                    return Err(ErofsError::InvalidStructure {
+                        detail: format!(
                             "node {}: symlink too long for inline storage ({} bytes)",
                             collected.path,
                             target.len()
@@ -507,14 +512,14 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
             let total: u64 = blocks
                 .iter()
                 .try_fold(0u64, |acc, b| acc.checked_add(b.len() as u64))
-                .ok_or_else(|| ErofsError::BadName {
-                    name: format!("dir total overflow for {}", collected.path),
+                .ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: format!("dir total overflow for {}", collected.path),
                 })?;
             let core_plus_dir = (COMPACT_INODE_SIZE as u64)
                 .checked_add(ibody_len)
                 .and_then(|v| v.checked_add(total))
-                .ok_or_else(|| ErofsError::BadName {
-                    name: format!("dir size overflow for {}", collected.path),
+                .ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: format!("dir size overflow for {}", collected.path),
                 })?;
             if core_plus_dir <= BLOCK_SIZE {
                 lnodes[idx].layout = LAYOUT_FLAT_INLINE;
@@ -541,40 +546,45 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
             lnodes[idx]
                 .ichunks
                 .checked_mul(4)
-                .ok_or_else(|| ErofsError::BadName {
-                    name: format!("chunk len overflow for {}", lnodes[idx].path),
+                .ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: format!("chunk len overflow for {}", lnodes[idx].path),
                 })?;
         let core = (COMPACT_INODE_SIZE as u64)
             .checked_add(ibody_len)
             .and_then(|v| v.checked_add(inline_payload))
-            .ok_or_else(|| ErofsError::BadName {
-                name: format!("core overflow for {}", lnodes[idx].path),
+            .ok_or_else(|| ErofsError::InvalidStructure {
+                detail: format!("core overflow for {}", lnodes[idx].path),
             })?;
         // Pad if would cross block.
         if !pos.is_multiple_of(BLOCK_SIZE) {
             let rem = pos % BLOCK_SIZE;
-            let sum = rem.checked_add(core).ok_or_else(|| ErofsError::BadName {
-                name: format!("pos+core overflow for {}", lnodes[idx].path),
-            })?;
-            if sum > BLOCK_SIZE {
-                let pad = BLOCK_SIZE
-                    .checked_sub(rem)
-                    .ok_or_else(|| ErofsError::BadName {
-                        name: "pad overflow".to_string(),
-                    })?;
-                pos = pos.checked_add(pad).ok_or_else(|| ErofsError::BadName {
-                    name: format!("pos pad overflow for {}", lnodes[idx].path),
+            let sum = rem
+                .checked_add(core)
+                .ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: format!("pos+core overflow for {}", lnodes[idx].path),
                 })?;
+            if sum > BLOCK_SIZE {
+                let pad =
+                    BLOCK_SIZE
+                        .checked_sub(rem)
+                        .ok_or_else(|| ErofsError::InvalidStructure {
+                            detail: "pad overflow".to_string(),
+                        })?;
+                pos = pos
+                    .checked_add(pad)
+                    .ok_or_else(|| ErofsError::InvalidStructure {
+                        detail: format!("pos pad overflow for {}", lnodes[idx].path),
+                    })?;
             }
         }
-        let nid_val =
-            pos.checked_div(COMPACT_INODE_SIZE as u64)
-                .ok_or_else(|| ErofsError::BadName {
-                    name: format!("nid div overflow for {}", lnodes[idx].path),
-                })?;
+        let nid_val = pos.checked_div(COMPACT_INODE_SIZE as u64).ok_or_else(|| {
+            ErofsError::InvalidStructure {
+                detail: format!("nid div overflow for {}", lnodes[idx].path),
+            }
+        })?;
         if nid_val > u32::MAX as u64 {
-            return Err(ErofsError::BadName {
-                name: format!("nid overflow for {}", lnodes[idx].path),
+            return Err(ErofsError::InvalidStructure {
+                detail: format!("nid overflow for {}", lnodes[idx].path),
             });
         }
         lnodes[idx].nid = Nid::new(nid_val as u32);
@@ -583,16 +593,16 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
             .checked_add(ibody_len)
             .and_then(|v| v.checked_add(inline_payload))
             .and_then(|v| v.checked_add(chunk_len))
-            .ok_or_else(|| ErofsError::BadName {
-                name: format!("slot overflow for {}", lnodes[idx].path),
+            .ok_or_else(|| ErofsError::InvalidStructure {
+                detail: format!("slot overflow for {}", lnodes[idx].path),
             })?;
-        let aligned = align32(total_slot).ok_or_else(|| ErofsError::BadName {
-            name: format!("align overflow for {}", lnodes[idx].path),
+        let aligned = align32(total_slot).ok_or_else(|| ErofsError::InvalidStructure {
+            detail: format!("align overflow for {}", lnodes[idx].path),
         })?;
         pos = pos
             .checked_add(aligned)
-            .ok_or_else(|| ErofsError::BadName {
-                name: format!("pos advance overflow for {}", lnodes[idx].path),
+            .ok_or_else(|| ErofsError::InvalidStructure {
+                detail: format!("pos advance overflow for {}", lnodes[idx].path),
             })?;
     }
 
@@ -612,9 +622,11 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
         let parent_nid = match parent_rel_of(&lnodes[idx].path) {
             None => self_nid,
             Some(pr) => {
-                let p_nid = path_to_nid.get(&pr).ok_or_else(|| ErofsError::BadName {
-                    name: format!("parent {} not found for {}", pr, lnodes[idx].path),
-                })?;
+                let p_nid = path_to_nid
+                    .get(&pr)
+                    .ok_or_else(|| ErofsError::InvalidStructure {
+                        detail: format!("parent {} not found for {}", pr, lnodes[idx].path),
+                    })?;
                 *p_nid
             }
         };
@@ -633,8 +645,8 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
             let total: u64 = blocks
                 .iter()
                 .try_fold(0u64, |acc, b| acc.checked_add(b.len() as u64))
-                .ok_or_else(|| ErofsError::BadName {
-                    name: "dir inline total overflow".to_string(),
+                .ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: "dir inline total overflow".to_string(),
                 })?;
             lnodes[idx].size = total;
         } else {
@@ -643,8 +655,8 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
                 .dir_blocks
                 .iter()
                 .try_fold(0u64, |acc, b| acc.checked_add(b.len() as u64))
-                .ok_or_else(|| ErofsError::BadName {
-                    name: "dir plain total overflow".to_string(),
+                .ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: "dir plain total overflow".to_string(),
                 })?;
             lnodes[idx].size = total;
         }
@@ -654,12 +666,12 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
     let dir_base_val = pos
         .checked_add(BLOCK_SIZE - 1)
         .and_then(|v| v.checked_div(BLOCK_SIZE))
-        .ok_or_else(|| ErofsError::BadName {
-            name: "dir_base overflow".to_string(),
+        .ok_or_else(|| ErofsError::InvalidStructure {
+            detail: "dir_base overflow".to_string(),
         })?;
     if dir_base_val > u32::MAX as u64 {
-        return Err(ErofsError::BadName {
-            name: "dir_base too large".to_string(),
+        return Err(ErofsError::InvalidStructure {
+            detail: "dir_base too large".to_string(),
         });
     }
     let dir_base = BlockNo::new(dir_base_val as u32);
@@ -667,15 +679,17 @@ pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
     for &idx in &order {
         if lnodes[idx].kind == CollectedKind::Dir && lnodes[idx].layout == LAYOUT_FLAT_PLAIN {
             if cursor > u32::MAX as u64 {
-                return Err(ErofsError::BadName {
-                    name: "dir cursor overflow".to_string(),
+                return Err(ErofsError::InvalidStructure {
+                    detail: "dir cursor overflow".to_string(),
                 });
             }
             lnodes[idx].dir_base = Some(BlockNo::new(cursor as u32));
             let nb = lnodes[idx].dir_blocks.len() as u64;
-            cursor = cursor.checked_add(nb).ok_or_else(|| ErofsError::BadName {
-                name: "cursor add overflow".to_string(),
-            })?;
+            cursor = cursor
+                .checked_add(nb)
+                .ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: "cursor add overflow".to_string(),
+                })?;
         }
     }
     let total_blocks = cursor;
