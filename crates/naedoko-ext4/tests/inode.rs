@@ -6,7 +6,7 @@ mod harness;
 
 use harness::kit::{
     SMOKE_INODE_SIZE, SMOKE_SEED, crc32c, descriptor_checksum, inode_checksum, le_u16, le_u32, put,
-    smoke_record, table_start,
+    reseal_superblock, smoke_record, table_start,
 };
 use naedoko_block::InMemory;
 use naedoko_ext4::{Ext4Error, FileSystem, Inode};
@@ -351,6 +351,9 @@ fn synthetic_256() -> Vec<u8> {
     let seed = crc32c(u32::MAX, &[0u8; 16]); // crc32c(~0, the zero s_uuid)
     let csum = descriptor_checksum(seed, 0, &data[2048..2048 + 32]);
     put(&mut data, 2048 + 0x1E, &(csum as u16).to_le_bytes()); // bg_checksum
+    // The parser verifies the superblock's own checksum under
+    // metadata_csum, so the synthetic image seals it the same way.
+    reseal_superblock(&mut data);
     data
 }
 

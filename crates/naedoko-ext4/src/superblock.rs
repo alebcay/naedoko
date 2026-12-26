@@ -2,6 +2,7 @@
 //! validated [`Superblock`].
 
 use crate::Ext4Error;
+use crate::csum;
 use bitflags::bitflags;
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
@@ -39,6 +40,12 @@ pub(crate) const MAX_DESC_SIZE: u16 = 1024;
 /// (<https://docs.kernel.org/filesystems/ext4/super.html>: of
 /// s_checksum_type, "The only valid value is 1 (crc32c)").
 const CRC32C_CHECKSUM_TYPE: u8 = 1;
+
+/// The offset of `s_checksum`, and so the length the superblock
+/// checksum covers: the field is the last one in the structure, so
+/// the covered bytes are `sb[..0x3FC]` and the checksum itself closes
+/// the 1024 (<https://docs.kernel.org/filesystems/ext4/super.html>).
+const CHECKSUM_COVERAGE: usize = 0x3FC;
 
 bitflags! {
     /// `s_feature_compat`, the compatible feature set at superblock
@@ -397,7 +404,10 @@ impl Superblock {
     /// inode size outside the 128-byte base structure and the block
     /// size, a group count that does not hold in a `u32`, or a
     /// descriptor size under the 64bit feature outside the 64 to 1024
-    /// power-of-two range the kernel accepts.
+    /// power-of-two range the kernel accepts. Under `metadata_csum`
+    /// a superblock whose checksum does not match the 1020 bytes it
+    /// covers fails with [`Ext4Error::ChecksumMismatch`]; the check
+    /// runs last, so every other error keeps its precedence.
     pub fn parse(bytes: &[u8; 1024]) -> Result<Superblock, Ext4Error> {
         // read_from_bytes cannot fail here: the parameter is a
         // 1024-byte array and the const size assertion above pins the
@@ -496,6 +506,19 @@ impl Superblock {
         } else {
             BASE_DESC_SIZE
         };
+
+        // Under metadata_csum the kernel verifies the superblock's own
+        // checksum at mount: crc32c(!0, sb[..offsetof(s_checksum)]),
+        // seeded from !0 and not from the UUID-derived seed — the
+        // writer writes the same value — and covering nothing past the
+        // field (kernel ext4_superblock_csum_verify, fs/ext4/super.c).
+        // The comparison runs last, after every other gate, so the
+        // precedence of the errors above is unchanged.
+        if features.ro_compat.contains(FeaturesRoCompat::METADATA_CSUM)
+            && csum::crc32c(u32::MAX, &bytes[..CHECKSUM_COVERAGE]) != raw.s_checksum.get()
+        {
+            return Err(Ext4Error::ChecksumMismatch);
+        }
 
         Ok(Superblock {
             raw,
