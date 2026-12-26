@@ -99,6 +99,7 @@ const ALGO_MAX: u8 = 4;
 const Z_LI_LCLUSTER_TYPE_MASK: u16 = 0x3; // erofs_fs.h:395
 
 // Z_EROFS_ADVISE_* bits, erofs_fs.h:347-354.
+// 0x0001 is layout-dependent: COMPACTED_2B vs EXTENTS per erofs_fs.h:347,349.
 const Z_ADVISE_INLINE_PCLUSTER: u16 = 0x0008;
 const Z_ADVISE_COMPACTED_2B: u16 = 0x0001;
 const Z_ADVISE_EXTENTS: u16 = 0x0001;
@@ -383,7 +384,7 @@ fn read_flat_data(
             // the block loop touches anything.
             let start = base.saturating_mul(block_size);
             let needed = start.saturating_add(meta.size);
-            if needed > image.len() as u64 {
+            if meta.size != 0 && needed > image.len() as u64 {
                 return Err(ErofsError::Truncated {
                     needed,
                     have: image.len() as u64,
@@ -936,6 +937,9 @@ fn decompress_file(
     if h_advise & (Z_ADVISE_BIG_PCLUSTER_1 | Z_ADVISE_BIG_PCLUSTER_2) != 0 {
         return Err(layout_err("big-pcluster"));
     }
+    if h_advise & Z_ADVISE_INTERLACED_PCLUSTER != 0 {
+        return Err(layout_err("interlaced"));
+    }
     if meta.layout == LAYOUT_COMPRESSED_FULL && h_advise & Z_ADVISE_EXTENTS != 0 {
         return Err(layout_err("extents"));
     }
@@ -1067,9 +1071,6 @@ fn decompress_file(
             out.resize(out.len() + expected as usize, 0);
         } else if ext.headtype == LTYPE_PLAIN {
             // SHIFTED raw data at pblk (kernel z_erofs_transform_plain).
-            if h_advise & Z_ADVISE_INTERLACED_PCLUSTER != 0 {
-                return Err(layout_err("interlaced"));
-            }
             if expected > block_size {
                 return Err(layout_err("shifted-oversize"));
             }
@@ -2995,5 +2996,40 @@ mod tests {
             assert_eq!(e.gid, i as u32);
             assert!(e.content.is_empty());
         }
+    }
+
+    #[test]
+    fn interlaced_advise_rejected_up_front() {
+        let original = b"interlaced should fail before decode".repeat(4);
+        let mut img = craft_compressed_image(&original, 0, false, false);
+        // Patch h_advise to include the interlaced bit while keeping the
+        // otherwise valid inline-pcluster layout.
+        let file_pos = (37u64 * 32) as usize;
+        let header_pos = file_pos + 32;
+        let advise = u16::from_le_bytes([img[header_pos + 4], img[header_pos + 5]])
+            | Z_ADVISE_INTERLACED_PCLUSTER;
+        img[header_pos + 4..header_pos + 6].copy_from_slice(&advise.to_le_bytes());
+        let mut resolve = no_backing();
+        let err = walk(&img, "/", &mut resolve).expect_err("interlaced must fail");
+        assert!(
+            matches!(err, ErofsError::UnsupportedCompressedLayout { feature, .. } if feature == "interlaced"),
+            "want UnsupportedCompressedLayout interlaced, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn zero_byte_plain_past_image_reads_empty() {
+        let mut img = craft_skeleton(2, 2);
+        let file_nid = 37u64;
+        put_root_and_dirent(&mut img, 1, &[("empty", file_nid, 1)]);
+        let off = put_compact_file_inode(&mut img, file_nid, LAYOUT_FLAT_PLAIN, 0);
+        // Point the flat-plain start block far past the image end; size is
+        // zero so nothing is bounded or read.
+        u32le(&mut img, off + 16, 99);
+        let mut resolve = no_backing();
+        let tree = walk(&img, "/", &mut resolve).expect("zero-byte plain walk");
+        let entry = tree.entries.get("/empty").expect("empty missing");
+        assert_eq!(entry.kind, EntryKind::RegularFile);
+        assert!(entry.content.is_empty(), "empty content must be empty");
     }
 }
