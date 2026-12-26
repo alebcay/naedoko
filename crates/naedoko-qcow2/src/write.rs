@@ -95,7 +95,7 @@ pub fn convert_raw<S: BlockDevice + ?Sized, D: BlockDevice + ?Sized>(
     }
 
     // 1. Write header (72 bytes, padded to cluster).
-    let header = lay.header_bytes();
+    let header = lay.header_bytes()?;
     dst.write_at(0, &header)?;
 
     // 2. Write refcount table: 8-byte BE offsets to refcount blocks.
