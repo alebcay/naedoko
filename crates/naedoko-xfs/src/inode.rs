@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use crate::XfsError;
 use crate::format::{
-    DATA_FORK_OFFSET, DINODE_MAGIC, FMT_EXTENTS, FMT_LOCAL, INODE_CORE_SIZE, INODE_SIZE,
+    DATA_FORK_OFFSET, DINODE_MAGIC, FMT_EXTENTS, FMT_LOCAL, INODE_LITERAL_SIZE, INODE_SIZE,
     INODE_CRC_OFFSET,
 };
 use crate::plan::Plan;
@@ -145,7 +145,7 @@ pub fn encode_inode(params: &InodeParams, uuid: uuid::Uuid) -> Result<[u8; 512],
         let attrs = crate::plan::build_xattr_list(&params.xattrs)?;
         let attr_bytes = crate::plan::serialize_sfattr(&attrs);
         let a_aligned = (attr_bytes.len() + 7) & !7;
-        let n = INODE_SIZE - INODE_CORE_SIZE; // 336
+        let n = INODE_LITERAL_SIZE;
         let data_size = n.checked_sub(a_aligned).ok_or_else(|| XfsError::InvalidGeometry {
             detail: format!(
                 "shortform attribute fork of {a_aligned} bytes leaves no data fork space in the {n}-byte inode literal area"
@@ -432,6 +432,8 @@ fn encode_free_inode(params: &InodeParams, uuid: uuid::Uuid) -> Result<[u8; 512]
     // mode 0, version 3, format 0 for free
     buf[0x04] = 3;
     buf[0x05] = 0;
+    buf[0x52] = 0;
+    buf[0x53] = FMT_EXTENTS;
     put_be32(&mut buf, 0x60, 0xffff_ffff);
     put_be64(&mut buf, 0x98, params.ino);
     buf[0xa0..0xb0].copy_from_slice(uuid.as_bytes());
@@ -452,7 +454,7 @@ mod tests {
     use super::*;
     use crate::format::{
         Dinode, DATA_FORK_OFFSET, DINODE_MAGIC, FMT_EXTENTS, FMT_LOCAL, INODE_CRC_OFFSET,
-        INODE_SIZE,
+        INODE_LITERAL_SIZE, INODE_SIZE,
     };
     use crate::plan::plan;
     use crate::spec::{DirSpec, EntrySpec, FileSpec, SymlinkSpec, XfsSpec};
@@ -698,6 +700,47 @@ mod tests {
     }
 
     #[test]
+    fn inode_symlink_too_long_rejected() {
+        // Data fork capacity without xattrs is 336 bytes (INODE_LITERAL_SIZE).
+        // The planner's data_fork_bytes check at plan.rs ~495-503 must reject
+        // a symlink target that exceeds that capacity with the named error.
+        // Anchor success boundary is TestXFSImageSymlinkLong at 254 bytes inline.
+        let target = "a".repeat(337);
+        assert_eq!(target.len(), 337, "target len 337 exceeds 336");
+        let spec = XfsSpec::new(
+            64 * 1024 * 1024,
+            uuid(),
+            vec![
+                EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
+                EntrySpec::Symlink(SymlinkSpec::new("/lnk", 0o777, 0, 0, target.clone())),
+            ],
+        );
+        let err = plan(&spec).expect_err("symlink too long must fail");
+        assert!(
+            err.to_string().contains("target too long"),
+            "symlink too long error must contain 'target too long', got: {}",
+            err
+        );
+        // Also with xattrs the capacity shrinks; same target with an xattr still fails.
+        let mut f = SymlinkSpec::new("/lnk2", 0o777, 0, 0, target.clone());
+        f.xattrs.insert("user.note".to_string(), b"hi".to_vec());
+        let spec2 = XfsSpec::new(
+            64 * 1024 * 1024,
+            uuid(),
+            vec![
+                EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
+                EntrySpec::Symlink(f),
+            ],
+        );
+        let err2 = plan(&spec2).expect_err("symlink too long with xattr must fail");
+        assert!(
+            err2.to_string().contains("target too long"),
+            "symlink too long with xattr error must contain 'target too long', got: {}",
+            err2
+        );
+    }
+
+    #[test]
     fn inode_xattr_fork_too_big_emission() {
         // All four cases from TestXFSImageXattrForkTooBigFailsCleanly
         let cases: Vec<(BTreeMap<String, Vec<u8>>, &str)> = vec![
@@ -877,7 +920,7 @@ mod tests {
         let attr_bytes = crate::plan::serialize_sfattr(&attrs);
         let a_aligned = (attr_bytes.len() + 7) & !7;
         let data_fork_bytes = din.forkoff as usize * 8;
-        assert_eq!(data_fork_bytes, INODE_SIZE - INODE_CORE_SIZE - a_aligned, "forkoff arithmetic");
+        assert_eq!(data_fork_bytes, INODE_LITERAL_SIZE - a_aligned, "forkoff arithmetic");
         assert_eq!(&bytes[INODE_SIZE - a_aligned..INODE_SIZE - a_aligned + attr_bytes.len()], &attr_bytes[..], "attr fork at tail");
     }
 }

@@ -141,6 +141,9 @@ pub const INODE_CORE_SIZE: usize = 176;
 /// Data fork offset inside a 512-byte inode (`xfs_inode.go:36`).
 pub const DATA_FORK_OFFSET: usize = 176;
 
+/// Literal area size in a 512-byte inode (`xfs_inode.go:36`, 512 − 176 = 336).
+pub const INODE_LITERAL_SIZE: usize = INODE_SIZE - INODE_CORE_SIZE;
+
 // ---------------------------------------------------------------------------
 // CRC helper
 // ---------------------------------------------------------------------------
