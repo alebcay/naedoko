@@ -81,6 +81,13 @@ pub enum Ext4Error {
     /// error however large the claim.
     #[error("the reader cannot allocate the memory a read must materialize")]
     MaterializeFailed,
+    /// The tree walk spent its entry budget. [`FileSystem::extract_tree`]
+    /// charges one unit per entry it emits and grants four entries per
+    /// inode the image can hold, with a floor and a ceiling, so an
+    /// image whose dirents demand more work than its size can pay for
+    /// fails with this variant instead of grinding without bound.
+    #[error("the tree walk exceeded its entry budget")]
+    BudgetExceeded,
     /// The device read failed.
     #[error("the device read failed: {0}")]
     Io(#[from] std::io::Error),

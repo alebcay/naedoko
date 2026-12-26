@@ -5,6 +5,65 @@ use crate::{
     Ext4Error, FileSystem, Inode, MODE_DIR, MODE_REG, MODE_SYMLINK, MODE_TYPE_MASK, XattrList,
 };
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The floor of the walk budget: the smallest entry allowance any
+/// image gets, so a legitimate small image with many hardlink names
+/// is never refused. A static so the unit tests can lower it, the
+/// way the composefs walk test lowers its `maxWalkEntries`
+/// (internal/composefs/composefs.go).
+static WALK_BUDGET_FLOOR: AtomicU64 = AtomicU64::new(1 << 20);
+
+/// The ceiling of the walk budget: even an image that declares a
+/// huge inode count never grants more entries than this.
+const WALK_BUDGET_CEILING: u64 = 1 << 23;
+
+/// Returns the entry budget of a walk over an image of `image_size`
+/// bytes that declares `inodes` inodes.
+///
+/// A legitimate walk charges about one entry per dirent plus one per
+/// directory, so four entries per inode the image can hold leave
+/// ample room. An inode slot costs at least 32 bytes on any image the
+/// reader accepts, so the effective count is the declared one capped
+/// by the image size over 32: a small hostile artifact cannot declare
+/// its way past the budget. The floor keeps small images walkable and
+/// the ceiling bounds the largest.
+fn walk_budget(inodes: u64, image_size: u64) -> u64 {
+    let effective = inodes.min(image_size / 32);
+    effective
+        .saturating_mul(4)
+        .max(WALK_BUDGET_FLOOR.load(Ordering::Relaxed))
+        .min(WALK_BUDGET_CEILING)
+}
+
+/// The entries a walk has charged against its budget.
+struct WalkBudget {
+    /// The entry allowance.
+    limit: u64,
+    /// The entries charged so far.
+    used: u64,
+}
+
+impl WalkBudget {
+    /// Returns the budget for an image of `image_size` bytes that
+    /// declares `inodes` inodes.
+    fn new(inodes: u64, image_size: u64) -> WalkBudget {
+        WalkBudget {
+            limit: walk_budget(inodes, image_size),
+            used: 0,
+        }
+    }
+
+    /// Charges `n` entries, failing with [`Ext4Error::BudgetExceeded`]
+    /// past the limit.
+    fn charge(&mut self, n: u64) -> Result<(), Ext4Error> {
+        self.used = self.used.saturating_add(n);
+        if self.used > self.limit {
+            return Err(Ext4Error::BudgetExceeded);
+        }
+        Ok(())
+    }
+}
 
 /// What one extracted path holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,12 +137,24 @@ impl FileSystem<'_> {
     /// inode whose `i_mode` type names a fifo, a device or a socket
     /// fails with [`Ext4Error::BadInode`]: the tree carries no such
     /// kind, and the corpus and the phase-3b writer emit none.
+    ///
+    /// The walk is budgeted. Every entry it emits, the root included,
+    /// charges one unit, and the budget is four entries per inode the
+    /// image can hold — the declared count capped by the image size
+    /// over 32 — with a floor of 2 ^ 20 entries and a ceiling of
+    /// 2 ^ 23. A walk that spends its budget fails with
+    /// [`Ext4Error::BudgetExceeded`], so a small hostile image cannot
+    /// demand unbounded work: the visited set stops loops, and the
+    /// budget stops a deep chain of names.
     pub fn extract_tree(&self) -> Result<Vec<TreeEntry>, Ext4Error> {
         let mut out = Vec::new();
+        let mut budget = WalkBudget::new(self.superblock.inodes_count(), self.device.size());
         // One work item per path: an explicit stack keeps the walk
         // off the call stack, so no depth the format can name
         // exhausts it.
-        let mut stack = vec![(Inode(2), String::from("/"))];
+        let mut stack: Vec<(Inode, String)> = Vec::new();
+        budget.charge(1)?; // the root entry
+        stack.push((Inode(2), String::from("/")));
         // The directory inodes already extracted. ext4 gives a
         // directory one parent, so a second visit is a loop or a
         // second name: both are malformed, and refusing them is what
@@ -96,7 +167,7 @@ impl FileSystem<'_> {
                     if !visited.insert(ino) {
                         return Err(Ext4Error::BadDirectory);
                     }
-                    self.push_children(ino, &path, &mut stack)?;
+                    self.push_children(ino, &path, &mut stack, &mut budget)?;
                     TreeKind::Directory
                 }
                 MODE_SYMLINK => {
@@ -132,7 +203,8 @@ impl FileSystem<'_> {
     }
 
     /// Pushes the children of the directory `ino` at `path` onto the
-    /// walk's stack, dot and dotdot excepted.
+    /// walk's stack, dot and dotdot excepted, charging the budget one
+    /// unit per pushed child.
     ///
     /// A child's name becomes one path component of its entry's path.
     /// A name that is not UTF-8 fails with [`Ext4Error::BadDirectory`],
@@ -141,12 +213,15 @@ impl FileSystem<'_> {
     /// paths at `/` before any name reaches a directory
     /// (kernel fs/namei.c), so an empty name, or one that holds `/` or
     /// a NUL, is a corrupt record, not a path the walk could build.
-    /// The errors of [`FileSystem::list_dir`] pass through.
+    /// A walk that spends its budget fails with
+    /// [`Ext4Error::BudgetExceeded`]. The errors of
+    /// [`FileSystem::list_dir`] pass through.
     fn push_children(
         &self,
         ino: Inode,
         path: &str,
         stack: &mut Vec<(Inode, String)>,
+        budget: &mut WalkBudget,
     ) -> Result<(), Ext4Error> {
         for child in self.list_dir(ino)? {
             if child.name == b"." || child.name == b".." {
@@ -156,6 +231,7 @@ impl FileSystem<'_> {
                 return Err(Ext4Error::BadDirectory);
             }
             let name = String::from_utf8(child.name).map_err(|_| Ext4Error::BadDirectory)?;
+            budget.charge(1)?;
             // The root is the only path that ends in a separator, so
             // trimming it joins both shapes: "/" + name and
             // "/a" + "/" + name.
@@ -163,5 +239,149 @@ impl FileSystem<'_> {
             stack.push((child.ino, child_path));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::{WALK_BUDGET_FLOOR, walk_budget};
+    use crate::TreeKind;
+    use crate::write::{DirSpec, FileContent, FileSpec, FormatParams, Writer};
+    use naedoko_block::InMemory;
+
+    /// Lowers the budget floor for one test and restores it on exit,
+    /// the way the composefs walk test lowers its `maxWalkEntries`.
+    /// A panic between the two still restores the floor: the guard
+    /// drops.
+    struct LoweredFloor(u64);
+
+    impl LoweredFloor {
+        fn to(floor: u64) -> LoweredFloor {
+            LoweredFloor(WALK_BUDGET_FLOOR.swap(floor, std::sync::atomic::Ordering::Relaxed))
+        }
+    }
+
+    impl Drop for LoweredFloor {
+        fn drop(&mut self) {
+            WALK_BUDGET_FLOOR.store(self.0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Serializes the tests that change the floor: a lowered floor and
+    /// a default-floor assertion must not interleave on the test
+    /// threads.
+    static FLOOR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn params(blocks: u64) -> FormatParams {
+        FormatParams {
+            uuid: [0u8; 16],
+            blocks,
+            block_size: 1024,
+            inode_size: 256,
+            inodes: Some(32),
+            volume_name: String::new(),
+            ext64bit: true,
+            metadata_csum: true,
+            has_journal: false,
+        }
+    }
+
+    fn root() -> DirSpec {
+        DirSpec {
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            xattrs: Vec::new(),
+        }
+    }
+
+    /// An image whose root holds one file under `names` names: the
+    /// smallest shape whose walk charge grows with the bytes the image
+    /// spends on names, the hardlink diamond.
+    fn diamond_image(names: usize) -> InMemory {
+        let p = params(2048);
+        let total = p.blocks * u64::from(p.block_size);
+        let mut dev = InMemory::new(total);
+        let mut w = Writer::format(&mut dev, &p, root()).unwrap();
+        let content = b"shared".to_vec();
+        let ino = w
+            .write_file(
+                "/name-0",
+                FileSpec {
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    xattrs: Vec::new(),
+                    content: FileContent {
+                        size: content.len() as u64,
+                        runs: vec![(0, content.clone())],
+                    },
+                },
+            )
+            .unwrap();
+        for i in 1..names {
+            w.link(ino, &format!("/name-{i}")).unwrap();
+        }
+        w.finish().unwrap();
+        dev
+    }
+
+    #[test]
+    fn walk_budget_scales_with_effective_inodes() {
+        // With the floor lowered to 64 the arithmetic is visible:
+        // four entries per effective inode, the declared count capped
+        // by the image size over 32, never under the floor and never
+        // over the ceiling.
+        let _lock = FLOOR_LOCK.lock().unwrap();
+        {
+            let _floor = LoweredFloor::to(64);
+            assert_eq!(walk_budget(100, 1024), 128); // 4 * min(100, 32)
+            assert_eq!(walk_budget(1, 1024), 64); // the floor
+            assert_eq!(walk_budget(0, 0), 64); // an empty claim gets the floor
+            assert_eq!(
+                walk_budget(u32::MAX as u64, 1 << 30),
+                super::WALK_BUDGET_CEILING
+            );
+        }
+        // Restored: at the default floor a small image walks at least
+        // 2 ^ 20 entries.
+        assert_eq!(walk_budget(1, 1024), 1 << 20);
+    }
+
+    #[test]
+    fn diamond_chain_exceeding_the_budget_fails() {
+        // One inode under 200 names charges 202 entries: the root,
+        // lost+found and every name. The image declares 32 inodes, so
+        // the scaled budget is 4 * 32 = 128 even above the lowered
+        // floor, and the walk fails with BudgetExceeded instead of
+        // working through every name the image spent bytes on.
+        let _lock = FLOOR_LOCK.lock().unwrap();
+        let _floor = LoweredFloor::to(64);
+        let dev = diamond_image(200);
+        let fs = crate::FileSystem::open(&dev).unwrap();
+        assert!(
+            matches!(fs.extract_tree(), Err(crate::Ext4Error::BudgetExceeded)),
+            "a diamond chain past the budget must fail with BudgetExceeded"
+        );
+    }
+
+    #[test]
+    fn small_diamond_still_extracts_fully() {
+        // A hardlink diamond well under the floor extracts whole: both
+        // names appear, each carrying the shared inode's content.
+        let dev = diamond_image(4);
+        let fs = crate::FileSystem::open(&dev).unwrap();
+        let entries = fs.extract_tree().unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        for name in ["/lost+found", "/name-0", "/name-1", "/name-2", "/name-3"] {
+            assert!(names.contains(&name), "the walk must keep {name}");
+        }
+        for entry in &entries {
+            if let TreeKind::File { content } = &entry.kind {
+                assert_eq!(content, b"shared");
+                assert_eq!(entry.nlink, 4);
+            }
+        }
     }
 }
