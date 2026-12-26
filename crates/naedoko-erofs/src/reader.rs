@@ -1309,37 +1309,38 @@ fn read_dirents(
     sb: &SuperblockInfo,
     meta: &InodeMeta,
 ) -> Result<Vec<(u64, u8, String)>, ErofsError> {
-    let dir_data = read_flat_data(image, sb, meta)?;
-    // Split dir_data into blocks of BLOCK_SIZE for parsing (padded blocks)
     let block_size = 1u64 << sb.blkszbits;
-    // dir_data may be contiguous; need to split into per-block slices for parse_dirent_block
-    // For flat inline, dir_data is one block's worth (size bytes contiguous)
-    // For flat plain, dir_data is concatenation of block contents each sized block_size except last may be smaller.
-    // But we concatenated them in read_flat_data; we need original block boundaries.
-    // Alternative: re-derive blocks individually to preserve per-block parsing semantics.
-    // Simpler: If total dir_data length <= block_size, parse as single block.
-    // If larger, split into block_size chunks (except last may be smaller) and parse each.
-    let mut out = Vec::new();
-    if dir_data.is_empty() {
-        return Ok(out);
+    if meta.size == 0 {
+        return Ok(Vec::new());
     }
-    // For inline case, we have one block (unpadded length); parse it directly.
     if meta.layout == LAYOUT_FLAT_INLINE {
-        let entries = parse_dirent_block(&dir_data, &format!("dir nid {}", meta.i_ino))?;
-        out.extend(entries);
-        return Ok(out);
+        let data_off = meta
+            .iloc
+            .checked_add(meta.isize)
+            .and_then(|v| v.checked_add(meta.xattr_isize))
+            .ok_or_else(|| ErofsError::InvalidStructure {
+                detail: "inline dir data_off overflow".to_string(),
+            })?;
+        let end = data_off
+            .checked_add(meta.size)
+            .ok_or_else(|| ErofsError::InvalidStructure {
+                detail: "inline dir end overflow".to_string(),
+            })?;
+        if end > image.len() as u64 {
+            return Err(ErofsError::Truncated {
+                needed: end,
+                have: image.len() as u64,
+            });
+        }
+        let block = &image[data_off as usize..end as usize];
+        return parse_dirent_block(block, &format!("dir nid {}", meta.i_ino));
     }
-    // Plain layout: each dirent block is parsed on its own, with the final
-    // block cut to the directory's size, mirroring the verifier's reading.
     let base = meta.i_u as u64;
-    let nblocks = if meta.size == 0 {
-        0
-    } else {
-        meta.size
-            .checked_add(block_size - 1)
-            .map(|v| v / block_size)
-            .unwrap_or(0)
-    };
+    let nblocks = meta
+        .size
+        .checked_add(block_size - 1)
+        .map(|v| v / block_size)
+        .unwrap_or(0);
     let mut collected = Vec::new();
     for b in 0..nblocks {
         let blk = base

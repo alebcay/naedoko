@@ -438,12 +438,8 @@ fn collect_entries(
             let depth = frame.depth;
             match entry {
                 EntrySpec::File(f) => {
-                    let path = prepare_child_path(
-                        &f.name,
-                        parent_path,
-                        &mut frame.seen_names,
-                        nodes,
-                    )?;
+                    let path =
+                        prepare_child_path(&f.name, parent_path, &mut frame.seen_names, nodes)?;
                     check_uid_gid(f.uid, f.gid, &path)?;
                     check_no_overlay_xattrs(&f.xattrs, &path)?;
                     let node = CollectedNode {
@@ -461,12 +457,8 @@ fn collect_entries(
                     None
                 }
                 EntrySpec::Dir(d) => {
-                    let path = prepare_child_path(
-                        &d.name,
-                        parent_path,
-                        &mut frame.seen_names,
-                        nodes,
-                    )?;
+                    let path =
+                        prepare_child_path(&d.name, parent_path, &mut frame.seen_names, nodes)?;
                     check_uid_gid(d.uid, d.gid, &path)?;
                     check_no_overlay_xattrs(&d.xattrs, &path)?;
                     let node = CollectedNode {
@@ -490,12 +482,8 @@ fn collect_entries(
                     })
                 }
                 EntrySpec::Symlink(s) => {
-                    let path = prepare_child_path(
-                        &s.name,
-                        parent_path,
-                        &mut frame.seen_names,
-                        nodes,
-                    )?;
+                    let path =
+                        prepare_child_path(&s.name, parent_path, &mut frame.seen_names, nodes)?;
                     check_uid_gid(s.uid, s.gid, &path)?;
                     check_no_overlay_xattrs(&s.xattrs, &path)?;
                     let node = CollectedNode {
@@ -513,12 +501,8 @@ fn collect_entries(
                     None
                 }
                 EntrySpec::Whiteout(w) => {
-                    let path = prepare_child_path(
-                        &w.name,
-                        parent_path,
-                        &mut frame.seen_names,
-                        nodes,
-                    )?;
+                    let path =
+                        prepare_child_path(&w.name, parent_path, &mut frame.seen_names, nodes)?;
                     let mut xa = BTreeMap::new();
                     xa.insert(
                         "security.selinux".to_string(),
