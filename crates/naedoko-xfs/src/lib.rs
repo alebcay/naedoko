@@ -5,6 +5,7 @@
 //! the kernel XFS headers, the error taxonomy and the constants that
 //! the later writer and verification reader share.
 
+pub mod ag;
 pub mod format;
 pub mod plan;
 pub mod spec;
