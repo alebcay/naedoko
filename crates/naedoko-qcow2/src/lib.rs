@@ -170,32 +170,24 @@ pub(crate) fn layout(virtual_size: u64, cluster_bits: u32) -> Result<Layout, Qco
         return Err(Qcow2Error::VirtualSizeTooLarge { size: virtual_size });
     }
 
-    let cluster_size = 1u64
-        .checked_shl(cluster_bits)
-        .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+    let too_large = || Qcow2Error::VirtualSizeTooLarge { size: virtual_size };
+
+    let cluster_size = 1u64.checked_shl(cluster_bits).ok_or_else(too_large)?;
 
     // clusters = ceil(virtual_size / cluster_size)
-    let clusters = div_ceil(virtual_size, cluster_size)
-        .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+    let clusters = div_ceil(virtual_size, cluster_size).ok_or_else(too_large)?;
 
-    let header_pad = ceil_to_cluster(HEADER_SIZE, cluster_size)
-        .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+    let header_pad = ceil_to_cluster(HEADER_SIZE, cluster_size).ok_or_else(too_large)?;
 
     let l2_entries_per_cluster = cluster_size / 8;
 
     // A refcount block is one cluster of two-byte entries.
     let refcounts_per_block = cluster_size / 2;
 
-    let l1_size = div_ceil(clusters, l2_entries_per_cluster)
-        .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+    let l1_size = div_ceil(clusters, l2_entries_per_cluster).ok_or_else(too_large)?;
 
-    let l1_clusters = div_ceil(
-        l1_size
-            .checked_mul(8)
-            .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?,
-        cluster_size,
-    )
-    .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+    let l1_clusters = div_ceil(l1_size.checked_mul(8).ok_or_else(too_large)?, cluster_size)
+        .ok_or_else(too_large)?;
 
     let l2_clusters = l1_size;
 
@@ -213,20 +205,19 @@ pub(crate) fn layout(virtual_size: u64, cluster_bits: u32) -> Result<Layout, Qco
             .and_then(|v| v.checked_add(l1_clusters))
             .and_then(|v| v.checked_add(l2_clusters))
             .and_then(|v| v.checked_add(clusters))
-            .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+            .ok_or_else(too_large)?;
 
         let need_blocks = total
             .checked_add(refcounts_per_block - 1)
-            .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?
+            .ok_or_else(too_large)?
             / refcounts_per_block;
 
         let b = need_blocks
             .checked_mul(REFCOUNT_TABLE_ENTRY_BYTES)
-            .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+            .ok_or_else(too_large)?;
 
         let need_table = if b > cluster_size {
-            div_ceil(b, cluster_size)
-                .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?
+            div_ceil(b, cluster_size).ok_or_else(too_large)?
         } else {
             1
         };
@@ -243,43 +234,43 @@ pub(crate) fn layout(virtual_size: u64, cluster_bits: u32) -> Result<Layout, Qco
         .checked_add(
             table_clusters
                 .checked_mul(cluster_size)
-                .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?,
+                .ok_or_else(too_large)?,
         )
-        .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+        .ok_or_else(too_large)?;
 
     let l1_offset = refcount_block_offset
         .checked_add(
             blocks_needed
                 .checked_mul(cluster_size)
-                .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?,
+                .ok_or_else(too_large)?,
         )
-        .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+        .ok_or_else(too_large)?;
 
     let l2_offset = l1_offset
         .checked_add(
             l1_clusters
                 .checked_mul(cluster_size)
-                .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?,
+                .ok_or_else(too_large)?,
         )
-        .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+        .ok_or_else(too_large)?;
 
     let data_offset = l2_offset
         .checked_add(
             l2_clusters
                 .checked_mul(cluster_size)
-                .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?,
+                .ok_or_else(too_large)?,
         )
-        .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+        .ok_or_else(too_large)?;
 
     let data_cluster_start = data_offset / cluster_size;
 
     let data_offset_clusters = data_offset / cluster_size;
     let total_clusters = data_offset_clusters
         .checked_add(clusters)
-        .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+        .ok_or_else(too_large)?;
     let total_size = total_clusters
         .checked_mul(cluster_size)
-        .ok_or(Qcow2Error::VirtualSizeTooLarge { size: virtual_size })?;
+        .ok_or_else(too_large)?;
 
     Ok(Layout {
         virtual_size,
