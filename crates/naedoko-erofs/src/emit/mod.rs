@@ -417,80 +417,6 @@ mod tests {
 
     fn fixture_spec() -> ImageSpec {
         let mut root = empty_root();
-        root.children.push(EntrySpec::Dir(DirSpec::new(
-            "usr",
-            0o755,
-            0,
-            0,
-            BTreeMap::from([(
-                "security.selinux".to_string(),
-                selinux_val("system_u:object_r:lib_t:s0"),
-            )]),
-            vec![
-                EntrySpec::Dir(DirSpec::new(
-                    "bin",
-                    0o755,
-                    0,
-                    0,
-                    BTreeMap::from([(
-                        "security.selinux".to_string(),
-                        selinux_val("system_u:object_r:bin_t:s0"),
-                    )]),
-                    vec![],
-                )),
-                EntrySpec::Dir(DirSpec::new(
-                    "lib",
-                    0o755,
-                    0,
-                    0,
-                    BTreeMap::from([(
-                        "security.selinux".to_string(),
-                        selinux_val("system_u:object_r:lib_t:s0"),
-                    )]),
-                    vec![],
-                )),
-            ],
-        )));
-        root.children.push(EntrySpec::Dir(DirSpec::new(
-            "etc",
-            0o750,
-            0,
-            0,
-            BTreeMap::from([(
-                "security.selinux".to_string(),
-                selinux_val("system_u:object_r:etc_t:s0"),
-            )]),
-            vec![],
-        )));
-
-        let bash_content = vec![b'B'; 200_000];
-        // hash via collect will compute SHA256 of content; we pass Bytes.
-        root.children.push(EntrySpec::File(FileSpec::new(
-            "bash",
-            0o4755,
-            0,
-            0,
-            {
-                let mut m = BTreeMap::new();
-                m.insert(
-                    "security.selinux".to_string(),
-                    selinux_val("system_u:object_r:bin_t:s0"),
-                );
-                m.insert(
-                    "security.capability".to_string(),
-                    vec![
-                        0x40, 0x20, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                    ],
-                );
-                m
-            },
-            FileContent::Bytes(bash_content),
-        )));
-
-        // However bash should be under /usr/bin, not root. Fix fixture: put bash under usr/bin etc.
-        // Rebuild correctly: root has /usr and /etc, and files inside.
-        let mut root2 = empty_root();
         let mut usr = DirSpec::new(
             "usr",
             0o755,
@@ -570,8 +496,8 @@ mod tests {
         )));
         usr.children.push(EntrySpec::Dir(usr_bin));
         usr.children.push(EntrySpec::Dir(usr_lib));
-        root2.children.push(EntrySpec::Dir(usr));
-        root2.children.push(EntrySpec::Dir(DirSpec::new(
+        root.children.push(EntrySpec::Dir(usr));
+        root.children.push(EntrySpec::Dir(DirSpec::new(
             "etc",
             0o750,
             0,
@@ -595,7 +521,7 @@ mod tests {
 
         ImageSpec {
             prefix: "/".to_string(),
-            root: root2,
+            root,
         }
     }
 
@@ -746,8 +672,8 @@ mod tests {
 
         // ObjectHash wins
         let fake_hash = "0123456789abcdef".repeat(4);
-        let mut root2 = empty_root();
-        root2.children.push(EntrySpec::File(FileSpec::new(
+        let mut root = empty_root();
+        root.children.push(EntrySpec::File(FileSpec::new(
             "f",
             0o644,
             0,
@@ -760,7 +686,7 @@ mod tests {
         )));
         let spec2 = ImageSpec {
             prefix: "/".to_string(),
-            root: root2,
+            root,
         };
         let img2 = emit(&spec2).expect("emit2");
         let nodes2 = parse_image(&img2);

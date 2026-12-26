@@ -1269,14 +1269,8 @@ fn read_dirents(
         out.extend(entries);
         return Ok(out);
     }
-    // For plain, we need to reconstruct block boundaries: we have base block number, but we
-    // already lost block boundaries due to concatenation. However we can split dir_data
-    // into block_size pieces, padding last block's remainder with zeros to block_size for parsing?
-    // The kernel's parse expects each block to be parsed separately with size block_size (except last may be smaller).
-    // Our concatenation removed padding between blocks (non-final blocks were padded to block_size in emitter, but we concatenated padded blocks, so dir_data length includes padding zeros at end of each non-final block? In our emitter, non-final blocks padded to block_size, so concatenated dir_data includes those paddings as zero bytes trailing each block? But our read_flat_data for flat plain currently reads each block's actual data length (block_size for non-final, remainder for final) without including padding zeros beyond i_size? For non-final blocks, i_size accounts for actual dirent bytes without padding, but we read full block_size (including padding zeros). In verify's parse, they read blocks with size handling that includes padding for non-final but they use block size for reading and parse each block individually.
-    // For reader, we should mimic verify's dir block reading: instead of using read_flat_data concatenation, we should directly read per-block and parse each.
-
-    // Fallback: re-read blocks directly from image using base+block index.
+    // Plain layout: each dirent block is parsed on its own, with the final
+    // block cut to the directory's size, mirroring the verifier's reading.
     let base = meta.i_u as u64;
     let nblocks = if meta.size == 0 {
         0
@@ -1764,18 +1758,6 @@ fn walk_body(
             }
         }
     }
-
-    // After walk, handle root inode's attributes if prefix != "/" case already done?
-    // For prefix == "/", we already inserted root with correct attrs; for prefix != "/", we updated root_abs.
-    // Need to ensure whiteout count validation already done via check.
-
-    // Validate inos count? For foreign V2 DFS artifacts, inos may not match walked count due to sharing?
-    // In verifier, they check nodes.len() == sb.inos. For reader, should we enforce similarly?
-    // But for BuildTree, the tree size may be less than inos due to sharing? In diamond chain, walked paths count exceeds inos, but budget would catch.
-    // For valid images, inos should equal number of distinct nids, but WalkTree counts paths not inos.
-    // Diamond small with 3 levels has 4 distinct inodes (nid 36,37,38) but walked paths 7? However verify counts distinct inodes vs walked paths differ; for diamond chain, verify's parse counts walked nodes as distinct paths? Actually verify counts paths (each dirent path as distinct node, even if same nid appears multiple times, they treat each path as node, so nodes.len() = number of paths, not distinct nids. For diamond chain with 3 levels, nodes =7 (/,/a,/b and four second-level). Distinct nids =4 (36,37,38,39?) But they check len(nodes) == inos which for diamond chain with inos=7? Let's check buildDiamondChain sets inos = 1<<levels -1 => for levels 3, inos=7, matches walked paths 7. So they set inos to number of paths, not distinct nids. So inos is not distinct nid count but total reachable nodes via walk (including duplicates due to sharing). So for reader, we should not enforce len(entries) == sb.inos strictly, because ReadTree may have fewer entries due to sharing? But for diamond small, we want len 7 entries.
-
-    // We can optionally validate if needed, but to match Go BuildTree, it doesn't check inos vs walked count.
 
     Ok(tree)
 }

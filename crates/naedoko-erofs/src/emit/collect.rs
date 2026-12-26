@@ -178,9 +178,6 @@ pub fn synthesize_xattrs(node: &CollectedNode) -> Result<Vec<SynthesizedXattr>, 
                             size: *size,
                         });
                     }
-                    if hash.is_empty() {
-                        return Err(ErofsError::BadObjectHash { hash: hash.clone() });
-                    }
                     if !is_hex_n(hash, 64) {
                         return Err(ErofsError::BadObjectHash { hash: hash.clone() });
                     }
@@ -345,11 +342,9 @@ pub fn collect(spec: &ImageSpec) -> Result<Vec<CollectedNode>, ErofsError> {
         node.synthesized_xattrs = syn;
     }
 
-    // Return bytewise sorted Vec (BTreeMap already sorted)
+    // BTreeMap iteration is bytewise sorted by path, so the collected
+    // vector is deterministic.
     let ordered: Vec<CollectedNode> = nodes.into_values().collect();
-
-    // Ensure deterministic: already sorted by path
-    // Verify no duplicate (BTreeMap ensures uniqueness)
 
     Ok(ordered)
 }
@@ -382,8 +377,6 @@ fn collect_entries(
                 }
                 check_uid_gid(f.uid, f.gid, &path)?;
                 check_no_overlay_xattrs(&f.xattrs, &path)?;
-                // Validate object hash shape early if Object variant? Defer to synthesize, but we can check non-empty?
-                // We will check in synthesize, but duplicate detection already.
                 let node = CollectedNode {
                     path: path.clone(),
                     kind: CollectedKind::File,

@@ -308,16 +308,11 @@ fn parse_with_budget(
                         .ok_or_else(|| ErofsError::BadName {
                             name: format!("inode {nid} ibody end overflow"),
                         })?;
-                if iboff / BLOCK_SIZE != (iboff + ibody_len - 1) / BLOCK_SIZE
-                    && iboff + ibody_len > 0
-                {
+                if iboff / BLOCK_SIZE != (ibody_end - 1) / BLOCK_SIZE {
                     let start_block = pos / BLOCK_SIZE;
                     let ibody_last_block =
                         (pos + COMPACT_INODE_SIZE as u64 + ibody_len - 1) / BLOCK_SIZE;
-                    if start_block != ibody_last_block
-                        && iboff + ibody_len > 0
-                        && ibody_last_block > start_block
-                    {
+                    if ibody_last_block > start_block {
                         return Err(ErofsError::BadName {
                             name: format!(
                                 "inode {nid} (path {path}): ibody crosses a block boundary"
@@ -325,7 +320,6 @@ fn parse_with_budget(
                         });
                     }
                 }
-                let _ = ibody_end;
             }
             _ => {}
         }
