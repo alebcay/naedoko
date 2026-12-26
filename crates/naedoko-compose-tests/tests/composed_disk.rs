@@ -233,6 +233,7 @@ fn build_full(dir: &Path) -> (PathBuf, PathBuf) {
     (raw_path, qcow2_path)
 }
 
+/// The debug-mode run takes about 90 seconds (about 9 in release) because convert_raw walks the whole 1 GiB disk unoptimized; CI has no timeout cap.
 #[test]
 fn composed_disk_is_deterministic_and_clean() {
     let dir1 = tempfile::tempdir().unwrap();
