@@ -49,6 +49,8 @@ pub enum ErofsError {
     },
 
     /// A directory cycle was detected.
+    ///
+    /// Constructed by the task-7 foreign-artifact reader for dirent cycles.
     #[error("directory cycle at {path:?}")]
     DirentCycle {
         /// The path where the cycle was detected.

@@ -6,7 +6,6 @@
 //! formula and depth cap from `composefs.go:167-194`.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI64, Ordering};
 
 use crate::format::{
     BLOCK_SIZE, COMPACT_INODE_SIZE, COMPOSEFS_MAGIC, DIRENT_SIZE, EROFS_SUPER_MAGIC,
@@ -22,20 +21,6 @@ pub const MAX_WALK_ENTRIES: i64 = 1 << 20;
 
 /// Ceiling for the walk budget (`composefs.go:179`).
 pub const MAX_WALK_ENTRIES_CEILING: i64 = 1 << 23;
-
-static WALK_BUDGET_FLOOR: AtomicI64 = AtomicI64::new(MAX_WALK_ENTRIES);
-
-/// Sets the walk budget floor for tests.
-///
-/// Returns the previous floor. Test code should restore it after the test.
-pub fn set_walk_budget_floor(floor: i64) -> i64 {
-    WALK_BUDGET_FLOOR.swap(floor, Ordering::SeqCst)
-}
-
-/// Returns the current walk budget floor.
-pub fn walk_budget_floor() -> i64 {
-    WALK_BUDGET_FLOOR.load(Ordering::SeqCst)
-}
 
 /// Kind of a node in the verified image.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -133,7 +118,7 @@ pub fn parse(image: &[u8]) -> Result<BTreeMap<String, NodeInfo>, ErofsError> {
     parse_with_budget(image, &sb, walk_budget_for(sb.inos, image.len()))
 }
 
-/// Parses with an explicit budget (for tests that lower the floor).
+/// Parses with an explicit budget (test-local helper for hostile-image tests).
 pub fn parse_with_floor(image: &[u8], floor: i64) -> Result<BTreeMap<String, NodeInfo>, ErofsError> {
     // Header checks same as parse
     if (image.len() as u64) < 1024 {
@@ -581,11 +566,10 @@ fn parse_with_budget(
 /// Walk budget calculation (from `composefs.go:191`).
 #[must_use]
 pub fn walk_budget_for(inos: u64, image_size: usize) -> i64 {
-    let floor = walk_budget_floor();
-    walk_budget_for_with_floor(inos, image_size, floor)
+    walk_budget_for_with_floor(inos, image_size, MAX_WALK_ENTRIES)
 }
 
-/// Walk budget with explicit floor (for tests).
+/// Walk budget with explicit floor (test-local helper for hostile-image tests).
 #[must_use]
 pub fn walk_budget_for_with_floor(inos: u64, image_size: usize, floor: i64) -> i64 {
     let effective = std::cmp::min(inos, (image_size as u64) / COMPACT_INODE_SIZE as u64);
@@ -960,7 +944,10 @@ fn parse_dirent_block(block: &[u8], where_: &str) -> Result<Vec<(u64, u8, String
                 name: format!("dir {where_}: dirent {i} next nameoff out of bounds"),
             })? as usize
         } else {
-            // kernel's strnlen logic: remainder of block is zeroed
+            // The kernel finds the last name with strnlen against the block:
+            // names are packed without NULs and the remainder of a padded
+            // block is zeroed. When no NUL is present, the name runs to
+            // the block end.
             let mut end = block.len();
             for p in poff..block.len() {
                 if block[p] == 0 {
@@ -1005,411 +992,6 @@ fn parse_dirent_block(block: &[u8], where_: &str) -> Result<Vec<(u64, u8, String
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn parse_walk(
-    image: &[u8],
-    sb: &SuperblockInfo,
-    path: &str,
-    nid: u64,
-    parent_nid: u64,
-    nodes: &mut BTreeMap<String, NodeInfo>,
-    depth: u32,
-    budget: &mut WalkBudget,
-) -> Result<(), ErofsError> {
-    if depth > MAX_WALK_DEPTH {
-        return Err(ErofsError::DepthCapExceeded { depth: MAX_WALK_DEPTH });
-    }
-    budget.charge(1, path)?;
-
-    let pos = nid.checked_mul(COMPACT_INODE_SIZE as u64).ok_or_else(|| ErofsError::BadName {
-        name: format!("inode {nid} (path {path}) offset overflow"),
-    })?;
-    if pos + COMPACT_INODE_SIZE as u64 > image.len() as u64 {
-        return Err(ErofsError::Truncated {
-            needed: pos + COMPACT_INODE_SIZE as u64,
-            have: image.len() as u64,
-        });
-    }
-    let pos_usize = pos as usize;
-    let format = read_u16_le(image, pos_usize).unwrap_or(0);
-    if format & 0xFFE0 != 0 {
-        return Err(ErofsError::BadName {
-            name: format!("inode {nid} (path {path}): reserved i_format bits set ({format:#06x})"),
-        });
-    }
-    if format & 1 != 0 {
-        return Err(ErofsError::BadName {
-            name: format!("inode {nid} (path {path}): extended inode emitted"),
-        });
-    }
-    let layout = ((format >> 1) & 0x7) as u8;
-    let icount = read_u16_le(image, pos_usize + 2).unwrap_or(0);
-    let mode = read_u16_le(image, pos_usize + 4).unwrap_or(0);
-    let nlink = read_u16_le(image, pos_usize + 6).unwrap_or(0);
-    let size = read_u32_le(image, pos_usize + 8).unwrap_or(0) as u64;
-    let i_u = read_u32_le(image, pos_usize + 0x10).unwrap_or(0) as u64;
-    let uid = read_u16_le(image, pos_usize + 0x18).unwrap_or(0) as u32;
-    let gid = read_u16_le(image, pos_usize + 0x1a).unwrap_or(0) as u32;
-
-    let ibody_len: u64 = if icount == 0 {
-        0
-    } else {
-        12u64.checked_add(4u64.checked_mul((icount as u64).saturating_sub(1)).ok_or_else(|| ErofsError::BadName {
-            name: format!("inode {nid} ibody overflow"),
-        })?).ok_or_else(|| ErofsError::BadName {
-            name: format!("inode {nid} ibody overflow"),
-        })?
-    };
-    let iboff = pos.checked_add(COMPACT_INODE_SIZE as u64).ok_or_else(|| ErofsError::BadName {
-        name: format!("inode {nid} iboff overflow"),
-    })?;
-
-    // mkfs invariant: inode + ibody + inline payload must not cross block
-    match layout {
-        2 => {
-            // FLAT_INLINE
-            let end = pos
-                .checked_add(COMPACT_INODE_SIZE as u64)
-                .and_then(|v| v.checked_add(ibody_len))
-                .and_then(|v| v.checked_add(size))
-                .ok_or_else(|| ErofsError::BadName {
-                    name: format!("inode {nid} inline end overflow"),
-                })?;
-            // Check crossing: pos/BLOCK_SIZE != end/BLOCK_SIZE && (end-1)/BLOCK_SIZE != pos/BLOCK_SIZE
-            // But avoid underflow when size==0
-            if size > 0 {
-                let start_block = pos / BLOCK_SIZE;
-                let end_block = end / BLOCK_SIZE;
-                let last_byte_block = (end - 1) / BLOCK_SIZE;
-                if start_block != end_block && last_byte_block != start_block {
-                    return Err(ErofsError::BadName {
-                        name: format!("inode {nid} (path {path}): inline payload crosses a block boundary"),
-                    });
-                }
-            } else {
-                // size==0, check ibody not crossing (similar to chunk case)
-                let ibody_end = pos + COMPACT_INODE_SIZE as u64 + ibody_len;
-                if ibody_end > 0 {
-                    let start_block = pos / BLOCK_SIZE;
-                    let ibody_last = (iboff + ibody_len).checked_sub(1).unwrap_or(pos);
-                    let ibody_block = ibody_last / BLOCK_SIZE;
-                    if start_block != ibody_block && iboff + ibody_len > 0 {
-                        // For size 0, the check is similar to CHUNK_BASED? Actually Go checks ibody crossing for FLAT_INLINE via same condition but with size.
-                        // We'll apply same as Go: if pos/block != (pos+32+ibody+size)/block && (pos+32+ibody+size-1)/block != pos/block => error
-                        // For size 0, the first term is end = pos+32+ibody, second is end-1 = pos+32+ibody-1
-                        // We'll just check if ibody itself crosses.
-                        let start_block = pos / BLOCK_SIZE;
-                        let end_block = (pos + COMPACT_INODE_SIZE as u64 + ibody_len) / BLOCK_SIZE;
-                        let last = if ibody_len == 0 {
-                            pos / BLOCK_SIZE
-                        } else {
-                            (pos + COMPACT_INODE_SIZE as u64 + ibody_len - 1) / BLOCK_SIZE
-                        };
-                        if start_block != end_block && last != start_block {
-                            return Err(ErofsError::BadName {
-                                name: format!("inode {nid} (path {path}): inline payload crosses a block boundary"),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        4 => {
-            // CHUNK_BASED
-            if ibody_len > 0 {
-                let ibody_end = iboff.checked_add(ibody_len).ok_or_else(|| ErofsError::BadName {
-                    name: format!("inode {nid} ibody end overflow"),
-                })?;
-                if iboff / BLOCK_SIZE != (iboff + ibody_len - 1) / BLOCK_SIZE && iboff + ibody_len > 0 {
-                    // Need to check exact Go condition: pos/block != (pos+32+ibody-1)/block && (pos+32+ibody)>0 && (pos+32+ibody-1)/block > pos/block
-                    let start_block = pos / BLOCK_SIZE;
-                    let ibody_last_block = (pos + COMPACT_INODE_SIZE as u64 + ibody_len - 1) / BLOCK_SIZE;
-                    if start_block != ibody_last_block && iboff + ibody_len > 0 && ibody_last_block > start_block {
-                        return Err(ErofsError::BadName {
-                            name: format!("inode {nid} (path {path}): ibody crosses a block boundary"),
-                        });
-                    }
-                }
-                let _ = ibody_end;
-            }
-        }
-        _ => {}
-    }
-
-    let xattrs = read_inode_xattrs(image, sb, nid).map_err(|e| {
-        // Wrap with path context if needed
-        match e {
-            ErofsError::BadName { name } => ErofsError::BadName {
-                name: format!("xattrs of {path} (nid {nid}): {name}"),
-            },
-            other => other,
-        }
-    })?;
-
-    let kind = match mode & 0xf000 {
-        0x4000 => NodeKind::Directory,
-        0x8000 => NodeKind::RegularFile,
-        0xa000 => NodeKind::Symlink,
-        0x2000 => NodeKind::Whiteout,
-        other => {
-            return Err(ErofsError::BadName {
-                name: format!("path {path} (nid {nid}): unexpected file type {other:#o}"),
-            });
-        }
-    };
-
-    let is_whiteout = kind == NodeKind::Whiteout;
-    if is_whiteout && i_u != 0 {
-        return Err(ErofsError::BadName {
-            name: format!("whiteout {path} (nid {nid}): rdev != 0"),
-        });
-    }
-
-    // Create node, check duplicate
-    if nodes.contains_key(path) {
-        return Err(ErofsError::BadName {
-            name: format!("duplicate node for path {path:?}"),
-        });
-    }
-
-    let mut node = NodeInfo {
-        nid: Nid::new(nid as u32),
-        kind: kind.clone(),
-        mode,
-        uid,
-        gid,
-        size,
-        xattrs: xattrs.clone(),
-        link_target: None,
-        is_whiteout,
-        chunks: 0,
-        nlink,
-        layout,
-    };
-
-    // Insert early so duplicate detection works for children? But we need to insert before recursing to allow cycle detection via ancestors? Ancestors tracks nids, not paths.
-    // We will insert after handling type-specific checks? In Go they insert before dir handling.
-    // We'll insert now, then handle type.
-    nodes.insert(path.to_string(), node.clone());
-    // Need mutable reference to update after handling? We'll re-insert after updating.
-
-    let data_off = iboff.checked_add(ibody_len).ok_or_else(|| ErofsError::BadName {
-        name: format!("inode {nid} data_off overflow"),
-    })?;
-    let data_off_usize = data_off as usize;
-
-    match mode & 0xf000 {
-        0x4000 => {
-            // directory
-            let dir_blocks: Vec<Vec<u8>> = match layout {
-                2 => {
-                    // FLAT_INLINE
-                    let end = data_off.checked_add(size).ok_or_else(|| ErofsError::BadName {
-                        name: format!("dir {path} (nid {nid}): data end overflow"),
-                    })?;
-                    if end > image.len() as u64 {
-                        return Err(ErofsError::Truncated {
-                            needed: end,
-                            have: image.len() as u64,
-                        });
-                    }
-                    vec![image[data_off_usize..end as usize].to_vec()]
-                }
-                0 => {
-                    // FLAT_PLAIN
-                    let base = i_u;
-                    let nblocks = size.checked_add(BLOCK_SIZE - 1).map(|v| v / BLOCK_SIZE).unwrap_or(0);
-                    let mut out = Vec::new();
-                    for b in 0..nblocks {
-                        let off = base.checked_add(b).and_then(|v| v.checked_mul(BLOCK_SIZE)).ok_or_else(|| ErofsError::BadName {
-                            name: format!("dir {path} (nid {nid}): block {} offset overflow", b),
-                        })?;
-                        let mut end = off.checked_add(BLOCK_SIZE).ok_or_else(|| ErofsError::BadName {
-                            name: format!("dir {path} block end overflow"),
-                        })?;
-                        if b + 1 == nblocks {
-                            let rem = size - b * BLOCK_SIZE;
-                            if rem < BLOCK_SIZE {
-                                end = off + rem;
-                            }
-                        }
-                        if end > image.len() as u64 {
-                            return Err(ErofsError::Truncated {
-                                needed: end,
-                                have: image.len() as u64,
-                            });
-                        }
-                        out.push(image[off as usize..end as usize].to_vec());
-                    }
-                    out
-                }
-                _ => {
-                    return Err(ErofsError::BadName {
-                        name: format!("dir {path} (nid {nid}): unexpected layout {layout}"),
-                    });
-                }
-            };
-
-            let mut dot_seen = false;
-            let mut dot_dot_seen = false;
-            for (bi, block) in dir_blocks.iter().enumerate() {
-                let where_ = format!("{}[{}]", path, bi);
-                let entries = parse_dirent_block(block, &where_)?;
-                budget.charge(entries.len() as i64, path)?;
-                for (e_nid, e_ftype, e_name) in entries {
-                    match e_name.as_str() {
-                        "." => {
-                            dot_seen = true;
-                            if e_nid != nid {
-                                return Err(ErofsError::BadName {
-                                    name: format!(
-                                        "dir {path}: '.' points at nid {e_nid}, want the directory's own nid {nid}"
-                                    ),
-                                });
-                            }
-                        }
-                        ".." => {
-                            dot_dot_seen = true;
-                            if e_nid != parent_nid {
-                                return Err(ErofsError::BadName {
-                                    name: format!(
-                                        "dir {path}: '..' points at nid {e_nid}, want the parent nid {parent_nid}"
-                                    ),
-                                });
-                            }
-                        }
-                        _ => {
-                            let child_path = join_abs_path(path, &e_name);
-                            parse_walk(
-                                image,
-                                sb,
-                                &child_path,
-                                e_nid,
-                                nid,
-                                nodes,
-                                depth + 1,
-                                budget,
-                            )?;
-                            // Check file_type vs child mode
-                            let child = nodes.get(&child_path).ok_or_else(|| ErofsError::BadName {
-                                name: format!("dir {path}: dirent {:?} missing child", e_name),
-                            })?;
-                            let got = mode_to_ft(child.mode);
-                            if got != e_ftype {
-                                return Err(ErofsError::BadName {
-                                    name: format!(
-                                        "dir {path}: dirent {:?} file_type {e_ftype}, but child inode has file type {got}",
-                                        e_name
-                                    ),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            if !dot_seen || !dot_dot_seen {
-                return Err(ErofsError::BadName {
-                    name: format!("dir {path}: missing '.' or '..' dirent"),
-                });
-            }
-        }
-        0xa000 => {
-            // symlink
-            if layout != 2 {
-                return Err(ErofsError::BadName {
-                    name: format!("symlink {path} (nid {nid}): layout {layout}, want FLAT_INLINE"),
-                });
-            }
-            let end = data_off.checked_add(size).ok_or_else(|| ErofsError::BadName {
-                name: format!("symlink {path} data end overflow"),
-            })?;
-            if end > image.len() as u64 {
-                return Err(ErofsError::Truncated {
-                    needed: end,
-                    have: image.len() as u64,
-                });
-            }
-            let target_bytes = &image[data_off_usize..end as usize];
-            if target_bytes.contains(&0) {
-                return Err(ErofsError::BadName {
-                    name: format!("symlink {path}: target contains NUL"),
-                });
-            }
-            let target = String::from_utf8_lossy(target_bytes).to_string();
-            // Update node in map
-            if let Some(n) = nodes.get_mut(path) {
-                n.link_target = Some(target.clone());
-            }
-            node.link_target = Some(target);
-        }
-        0x8000 => {
-            // regular file
-            match layout {
-                4 => {
-                    // CHUNK_BASED, 4-byte entries
-                    let mut start = data_off;
-                    if start % 4 != 0 {
-                        start += 4 - (start % 4);
-                    }
-                    let chunks = size.checked_add(BLOCK_SIZE - 1).map(|v| v / BLOCK_SIZE).unwrap_or(0);
-                    let end = start.checked_add(chunks.checked_mul(4).ok_or_else(|| ErofsError::BadName {
-                        name: format!("file {path} chunk calc overflow"),
-                    })?).ok_or_else(|| ErofsError::BadName {
-                        name: format!("file {path} chunk end overflow"),
-                    })?;
-                    if end > image.len() as u64 {
-                        return Err(ErofsError::Truncated {
-                            needed: end,
-                            have: image.len() as u64,
-                        });
-                    }
-                    for idx in 0..chunks {
-                        let mul = idx.checked_mul(4).ok_or_else(|| ErofsError::BadName {
-                            name: format!("file {path} chunk mul overflow"),
-                        })?;
-                        let off = start.checked_add(mul).ok_or_else(|| ErofsError::BadName {
-                            name: format!("file {path} chunk add overflow"),
-                        })? as usize;
-                        let val = read_u32_le(image, off).unwrap_or(0);
-                        if val != 0xffffffff {
-                            return Err(ErofsError::BadName {
-                                name: format!("file {path} chunk {idx} = {val:#010x}, want 0xffffffff (EROFS_NULL_ADDR)"),
-                            });
-                        }
-                    }
-                    if let Some(n) = nodes.get_mut(path) {
-                        n.chunks = chunks as u32;
-                    }
-                }
-                2 => {
-                    if size != 0 {
-                        return Err(ErofsError::BadName {
-                            name: format!("file {path} (nid {nid}): FLAT_INLINE with size {size}"),
-                        });
-                    }
-                }
-                _ => {
-                    return Err(ErofsError::BadName {
-                        name: format!("file {path} (nid {nid}): unexpected layout {layout}"),
-                    });
-                }
-            }
-        }
-        0x2000 => {
-            // char device whiteout already handled
-        }
-        _ => {}
-    }
-
-    // check whiteout
-    let n_ref = nodes.get(path).ok_or_else(|| ErofsError::BadName {
-        name: format!("whiteout check missing node for {path:?}"),
-    })?;
-    check_whiteout_node(n_ref, path)?;
-
-    Ok(())
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1436,5 +1018,51 @@ mod tests {
         // Default floor is 1<<20
         assert_eq!(walk_budget_for(0, 1 << 20), 1 << 20);
         assert_eq!(walk_budget_for(1000, 1 << 20), 1 << 20);
+    }
+
+    #[test]
+    fn dirent_block_last_name_no_nul_runs_to_block_end() {
+        // Pin: when the last name runs to the block end with no trailing NUL,
+        // pend is the block length (Go strnlen rule). Remainder-zeroing must
+        // stay intact: a padded block with trailing zeros still trims at the
+        // first NUL.
+        fn craft_block(names: &[&str], block_len: usize) -> Vec<u8> {
+            let ndirents = names.len();
+            let first_nameoff = ndirents * 12;
+            assert!(first_nameoff < block_len);
+            let mut block = vec![0u8; block_len];
+            let mut nameoff = first_nameoff;
+            for (i, name) in names.iter().enumerate() {
+                // nid arbitrary, ftype 2 for dir
+                block[i * 12..i * 12 + 8].copy_from_slice(&(36u64 + i as u64).to_le_bytes());
+                block[i * 12 + 8..i * 12 + 10].copy_from_slice(&(nameoff as u16).to_le_bytes());
+                block[i * 12 + 10] = 2;
+                block[nameoff..nameoff + name.len()].copy_from_slice(name.as_bytes());
+                nameoff += name.len();
+            }
+            block
+        }
+
+        // Case 1: last name runs to block end, no trailing NUL.
+        let names = [".", "..", "zzz"];
+        let ndirents = names.len();
+        let first_nameoff = ndirents * 12;
+        let names_len: usize = names.iter().map(|n| n.len()).sum();
+        let exact_len = first_nameoff + names_len; // 36 + 6 = 42
+        let block = craft_block(&names, exact_len);
+        let entries = parse_dirent_block(&block, "pin-exact").expect("exact block must parse");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[2].2, "zzz");
+        assert_eq!(entries[2].0, 38);
+
+        // Case 2: padded block with trailing zeros after the last name.
+        let padded_len = 64;
+        let padded = craft_block(&names, padded_len);
+        let entries2 = parse_dirent_block(&padded, "pin-padded").expect("padded block must parse");
+        assert_eq!(entries2.len(), 3);
+        assert_eq!(entries2[2].2, "zzz");
+        // Remainder beyond names is zeroed; scanning must trim at first NUL
+        // and not include zeros.
+        assert!(padded[exact_len] == 0 && padded[padded_len - 1] == 0);
     }
 }
