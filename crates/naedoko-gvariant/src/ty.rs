@@ -1,6 +1,6 @@
 //! The GVariant type string parser: `Kind`, `Type` and `TypeError`.
 
-use crate::MAX_DEPTH;
+use crate::{MAX_DEPTH, MAX_MEMBERS, MAX_TYPE_LEN};
 use thiserror::Error;
 
 /// The kind of a GVariant type.
@@ -34,14 +34,29 @@ pub enum TypeError {
     #[error("the type string holds extra characters after the type")]
     Trailing,
     /// A dictionary entry key is not a basic type character.
+    ///
+    /// The indefinite wildcard `?` is rejected here as `BadDictKey('?')`;
+    /// `*` is rejected as [`TypeError::BadChar`]('`'`*`'`).
     #[error("the dictionary key `{0}` is not a basic type character")]
     BadDictKey(char),
     /// A character that no GVariant type uses.
+    ///
+    /// The indefinite wildcard `*` is rejected here; `?` in a
+    /// dictionary key position is [`TypeError::BadDictKey`]('`'`?`'`).
     #[error("the character `{0}` is not part of any GVariant type")]
     BadChar(char),
     /// The type nests deeper than [`MAX_DEPTH`](crate::MAX_DEPTH) levels.
     #[error("the type nests deeper than {} levels", MAX_DEPTH)]
     TooDeep,
+    /// The type string is too large to be an OSTree type.
+    ///
+    /// The bound is fuzz-facing: it rejects width-wide type strings such
+    /// as `"(y*500_000)"` that would otherwise allocate a huge
+    /// `Vec<Type>`. The crate's contract is to never allocate wildly on
+    /// attacker-controlled input; 4096 members and an 8192-byte length
+    /// cap keep every real OSTree object well inside the limit.
+    #[error("the type string is too large")]
+    TooLarge,
 }
 
 /// A parsed GVariant type.
@@ -70,6 +85,9 @@ impl Type {
         if s.is_empty() {
             return Err(TypeError::Empty);
         }
+        if s.len() > MAX_TYPE_LEN {
+            return Err(TypeError::TooLarge);
+        }
         let (ty, end) = parse_at(s, 0, depth)?;
         if end != s.len() {
             return Err(TypeError::Trailing);
@@ -83,6 +101,11 @@ impl Type {
     /// that ends early, leftover characters after the type, an unknown
     /// character, an invalid dictionary key and nesting deeper than
     /// [`MAX_DEPTH`](crate::MAX_DEPTH) are all errors.
+    ///
+    /// Indefinite types `*` and `?` are rejected: `*` maps to
+    /// [`TypeError::BadChar`] and `?` in a dictionary key to
+    /// [`TypeError::BadDictKey`]; the crate only parses definite types
+    /// needed for OSTree.
     pub fn parse(s: &str) -> Result<Type, TypeError> {
         Type::parse_at_depth(s, 0)
     }
@@ -200,13 +223,18 @@ fn parse_at(s: &str, pos: usize, depth: usize) -> Result<(Type, usize), TypeErro
         '(' => parse_tuple(s, pos, depth),
         '{' => parse_dict_entry(s, pos, depth),
         'a' | 'm' => {
-            let (element, end) = parse_at(s, pos + 1, depth + 1)?;
+            let next = pos.checked_add(1).ok_or(TypeError::Trailing)?;
+            let (element, end) = parse_at(s, next, depth + 1)?;
             let kind = if c == 'a' { Kind::Array } else { Kind::Maybe };
             Ok((Type::container(kind, &s[pos..end], element), end))
         }
-        'v' => Ok((Type::variant(), pos + 1)),
+        'v' => {
+            let next = pos.checked_add(1).ok_or(TypeError::Trailing)?;
+            Ok((Type::variant(), next))
+        }
         'b' | 'y' | 'n' | 'q' | 'i' | 'u' | 'h' | 'x' | 't' | 'd' | 's' | 'o' | 'g' => {
-            Ok((Type::basic(c), pos + 1))
+            let next = pos.checked_add(1).ok_or(TypeError::Trailing)?;
+            Ok((Type::basic(c), next))
         }
         c => Err(TypeError::BadChar(c)),
     }
@@ -214,16 +242,19 @@ fn parse_at(s: &str, pos: usize, depth: usize) -> Result<(Type, usize), TypeErro
 
 /// Parses a tuple that starts at `start`, which holds `(`.
 fn parse_tuple(s: &str, start: usize, depth: usize) -> Result<(Type, usize), TypeError> {
-    let mut pos = start + 1;
+    let mut pos = start.checked_add(1).ok_or(TypeError::Unterminated)?;
     let mut members = Vec::new();
     loop {
         match char_at(s, pos) {
             None => return Err(TypeError::Unterminated),
             Some(')') => {
-                pos += 1;
+                pos = pos.checked_add(1).ok_or(TypeError::Trailing)?;
                 return Ok((Type::composite(Kind::Tuple, &s[start..pos], members), pos));
             }
             Some(_) => {
+                if members.len() >= MAX_MEMBERS {
+                    return Err(TypeError::TooLarge);
+                }
                 let (member, end) = parse_at(s, pos, depth + 1)?;
                 members.push(member);
                 pos = end;
@@ -234,7 +265,7 @@ fn parse_tuple(s: &str, start: usize, depth: usize) -> Result<(Type, usize), Typ
 
 /// Parses a dictionary entry that starts at `start`, which holds `{`.
 fn parse_dict_entry(s: &str, start: usize, depth: usize) -> Result<(Type, usize), TypeError> {
-    let mut pos = start + 1;
+    let mut pos = start.checked_add(1).ok_or(TypeError::Unterminated)?;
     let Some(key) = char_at(s, pos) else {
         return Err(TypeError::Unterminated);
     };
@@ -246,12 +277,12 @@ fn parse_dict_entry(s: &str, start: usize, depth: usize) -> Result<(Type, usize)
     ) {
         return Err(TypeError::BadDictKey(key));
     }
-    pos += 1;
+    pos = pos.checked_add(1).ok_or(TypeError::Trailing)?;
     let (value, value_end) = parse_at(s, pos, depth + 1)?;
     if char_at(s, value_end) != Some('}') {
         return Err(TypeError::Unterminated);
     }
-    let end = value_end + 1;
+    let end = value_end.checked_add(1).ok_or(TypeError::Trailing)?;
     let members = vec![Type::basic(key), value];
     Ok((
         Type::composite(Kind::DictEntry, &s[start..end], members),
