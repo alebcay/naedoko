@@ -12,6 +12,7 @@ pub mod format;
 pub mod inode;
 pub mod plan;
 pub mod spec;
+pub mod verify;
 pub mod write;
 
 pub use format::{
