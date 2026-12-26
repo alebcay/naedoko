@@ -169,6 +169,106 @@ pub fn build_wide_deep_chain(width: usize, depth: usize) -> Vec<u8> {
     img
 }
 
+/// Builds an image whose root holds `m` dirent entries that all point at
+/// one CHUNK_BASED file carrying a `k`-entry all-NULL_ADDR chunk array
+/// (the same-nid revisit shape from the verifier's quadratic-work audit).
+pub fn build_same_nid_chunk_revisit(m: usize, k: usize) -> Vec<u8> {
+    let block_size = BLOCK_SIZE;
+    let first_nid = FIRST_NID;
+    let file_nid = first_nid + 1;
+    // Inode slots are 4-aligned, so the chunk array starts 4-aligned.
+    let chunk_start = ((file_nid + 1) * 32) as usize;
+    let inode_end = chunk_start + k * 4;
+    let entries_per_block = 227usize;
+    let total_entries = m + 2;
+    let dir_blocks = total_entries.div_ceil(entries_per_block);
+    let dir_block0 = inode_end.div_ceil(block_size as usize);
+    let total_blocks = dir_block0 + dir_blocks;
+    let mut img = vec![0u8; total_blocks * block_size as usize];
+
+    u32le(&mut img, 0, COMPOSEFS_MAGIC);
+    u32le(&mut img, 4, 1);
+    u32le(&mut img, 0x0c, 0);
+
+    let sb = &mut img[SUPER_OFFSET..];
+    u32le(sb, 0x00, EROFS_MAGIC);
+    sb[0x0c] = BLOCK_SIZE_BITS;
+    u16le(sb, 0x0e, first_nid as u16);
+    sb[0x10..0x18].copy_from_slice(&((m + 1) as u64).to_le_bytes());
+    u32le(sb, 0x24, total_blocks as u32);
+    u32le(sb, 0x28, 0);
+    u32le(sb, 0x2c, 0);
+
+    // root inode FLAT_PLAIN
+    let root_off = (first_nid * 32) as usize;
+    u16le(&mut img, root_off, 0);
+    u16le(&mut img, root_off + 2, 0);
+    u16le(&mut img, root_off + 4, 0x41ED);
+    u16le(&mut img, root_off + 6, (m + 2) as u16);
+    u32le(&mut img, root_off + 8, (dir_blocks as u32) * block_size as u32);
+    u32le(&mut img, root_off + 0x10, dir_block0 as u32);
+    u32le(&mut img, root_off + 0x14, first_nid as u32);
+
+    // CHUNK_BASED file: size covers k blocks, chunk array of k
+    // EROFS_NULL_ADDR entries inline after the inode.
+    let file_off = (file_nid * 32) as usize;
+    u16le(&mut img, file_off, 4 << 1);
+    u16le(&mut img, file_off + 2, 0);
+    u16le(&mut img, file_off + 4, 0x81A4); // regular 0644
+    u16le(&mut img, file_off + 6, 1);
+    u32le(&mut img, file_off + 8, (k as u32) * 4096);
+    u32le(&mut img, file_off + 0x14, file_nid as u32);
+    for c in 0..k {
+        u32le(&mut img, chunk_start + c * 4, 0xffffffff);
+    }
+
+    // dirent blocks: ".", "..", then m entries all pointing at the file.
+    struct Entry {
+        name: String,
+        nid: u64,
+        ftype: u8,
+    }
+    let mut entries: Vec<Entry> = vec![
+        Entry {
+            name: ".".to_string(),
+            nid: first_nid,
+            ftype: 2,
+        },
+        Entry {
+            name: "..".to_string(),
+            nid: first_nid,
+            ftype: 2,
+        },
+    ];
+    for i in 0..m {
+        entries.push(Entry {
+            name: format!("f{i:05}"),
+            nid: file_nid,
+            ftype: 1,
+        });
+    }
+    let mut written = 0usize;
+    for b in 0..dir_blocks {
+        let blk_off = (dir_block0 + b) * block_size as usize;
+        let mut count = entries_per_block;
+        if entries.len() - written < count {
+            count = entries.len() - written;
+        }
+        let mut off = 12 * count;
+        for j in 0..count {
+            let e = &entries[written + j];
+            u64le(&mut img, blk_off + j * 12, e.nid);
+            u16le(&mut img, blk_off + j * 12 + 8, off as u16);
+            img[blk_off + j * 12 + 10] = e.ftype;
+            img[blk_off + off..blk_off + off + e.name.len()].copy_from_slice(e.name.as_bytes());
+            off += e.name.len();
+        }
+        written += count;
+    }
+
+    img
+}
+
 /// Builds a root-loop image (see `walk_budget_test.go:92`).
 pub fn build_root_loop() -> Vec<u8> {
     let mut img = vec![0u8; (2 * BLOCK_SIZE) as usize];
