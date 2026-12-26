@@ -345,6 +345,7 @@ struct Geom {
     agblocks: u32,
     agblklog: u8,
     dblocks: u64,
+    dirblklog: u8,
     #[allow(dead_code)]
     inopb: u16,
     #[allow(dead_code)]
@@ -402,6 +403,7 @@ fn decode_superblock(dev: &dyn BlockDevice) -> Result<(Superblock, Geom), XfsErr
         agblocks: sb.agblocks.get(),
         agblklog: sb.agblklog,
         dblocks: sb.dblocks.get(),
+        dirblklog: sb.dirblklog,
         inopb: sb.inopb.get(),
         blocklog: sb.blocklog,
         inodelog: sb.inodelog,
@@ -423,6 +425,16 @@ fn decode_superblock(dev: &dyn BlockDevice) -> Result<(Superblock, Geom), XfsErr
     if geom.blocksize.count_ones() != 1 {
         return Err(XfsError::InvalidGeometry {
             detail: format!("blocksize {} is not a power of two", geom.blocksize),
+        });
+    }
+    // Directory blocks span 2^dirblklog fs blocks; the kernel caps the
+    // directory block at 64 KiB.
+    if geom.dirblklog > 6 || (u64::from(geom.blocksize) << geom.dirblklog) > 64 * 1024 {
+        return Err(XfsError::InvalidGeometry {
+            detail: format!(
+                "dirblklog {} at blocksize {} exceeds the 64 KiB directory block",
+                geom.dirblklog, geom.blocksize
+            ),
         });
     }
     if u64::from(geom.blocksize) * geom.dblocks != dev.size() {
@@ -630,9 +642,42 @@ impl<'a> Walker<'a> {
                 }
             })?;
 
-            // Free space btrees: bnobt at agbno1, cntbt at agbno2
+            // Free space btrees: the roots sit at the AGF-declared
+            // blocks, not at fixed AG blocks. mkfs writes roots 1 and 2
+            // with 4096-byte blocks, but 2 and 3 with 1024-byte blocks,
+            // where block 1 holds the AGI and AGFL.
             let blocksize = u64::from(self.geom.blocksize);
-            let bnobt_raw = read_at_exact(self.dev, base + blocksize, blocksize as usize)?;
+            for (level, what) in [
+                (agf.bno_level.get(), "bnobt"),
+                (agf.cnt_level.get(), "cntbt"),
+            ] {
+                if level == 0 {
+                    return Err(XfsError::InvalidGeometry {
+                        detail: format!("ag {ag}: {what} level 0"),
+                    });
+                }
+                if level > 1 {
+                    return Err(XfsError::UnsupportedFeature {
+                        detail: format!("ag {ag}: multi-level {what} (level {level})"),
+                    });
+                }
+            }
+            let bno_root = u64::from(agf.bno_root.get());
+            let cnt_root = u64::from(agf.cnt_root.get());
+            if bno_root >= ag_len || cnt_root >= ag_len {
+                return Err(XfsError::InvalidGeometry {
+                    detail: format!(
+                        "ag {ag}: btree root out of range (bno {bno_root}, cnt {cnt_root}, ag has {ag_len} blocks)"
+                    ),
+                });
+            }
+            let bnobt_off = bno_root
+                .checked_mul(blocksize)
+                .and_then(|v| base.checked_add(v))
+                .ok_or_else(|| XfsError::InvalidGeometry {
+                    detail: format!("ag {ag}: bnobt root offset overflow"),
+                })?;
+            let bnobt_raw = read_at_exact(self.dev, bnobt_off, blocksize as usize)?;
             verify_crc(&bnobt_raw, BTREE_CRC_OFFSET, "bnobt")?;
             let bnobt_hdr = BtreeHeader::read_from_bytes(&bnobt_raw[..56]).map_err(|_| {
                 XfsError::InvalidGeometry {
@@ -645,7 +690,21 @@ impl<'a> Walker<'a> {
                     what: "bnobt",
                 });
             }
-            let cntbt_raw = read_at_exact(self.dev, base + 2 * blocksize, blocksize as usize)?;
+            if bnobt_hdr.level.get() != 0 {
+                return Err(XfsError::InvalidGeometry {
+                    detail: format!(
+                        "ag {ag}: bnobt root block level {} but agf level 1",
+                        bnobt_hdr.level.get()
+                    ),
+                });
+            }
+            let cntbt_off = cnt_root
+                .checked_mul(blocksize)
+                .and_then(|v| base.checked_add(v))
+                .ok_or_else(|| XfsError::InvalidGeometry {
+                    detail: format!("ag {ag}: cntbt root offset overflow"),
+                })?;
+            let cntbt_raw = read_at_exact(self.dev, cntbt_off, blocksize as usize)?;
             verify_crc(&cntbt_raw, BTREE_CRC_OFFSET, "cntbt")?;
             let cntbt_hdr = BtreeHeader::read_from_bytes(&cntbt_raw[..56]).map_err(|_| {
                 XfsError::InvalidGeometry {
@@ -656,6 +715,14 @@ impl<'a> Walker<'a> {
                 return Err(XfsError::BadMagic {
                     found: cntbt_hdr.magic.get(),
                     what: "cntbt",
+                });
+            }
+            if cntbt_hdr.level.get() != 0 {
+                return Err(XfsError::InvalidGeometry {
+                    detail: format!(
+                        "ag {ag}: cntbt root block level {} but agf level 1",
+                        cntbt_hdr.level.get()
+                    ),
                 });
             }
             // Validate bnobt records
@@ -807,18 +874,44 @@ impl<'a> Walker<'a> {
         let blocksize = u64::from(self.geom.blocksize);
         let inodesize = u64::from(self.geom.inodesize);
         let inodes_per_block = blocksize / inodesize;
+        if inodes_per_block == 0 {
+            return Err(XfsError::InvalidGeometry {
+                detail: format!("inodesize {inodesize} exceeds blocksize {blocksize}"),
+            });
+        }
         let inodes_per_chunk = INODES_PER_CHUNK as u64;
         let chunk_blocks = inodes_per_chunk / inodes_per_block;
+        if chunk_blocks == 0 {
+            return Err(XfsError::UnsupportedFeature {
+                detail: format!("inodes per block {inodes_per_block} exceeds the 64-inode chunk"),
+            });
+        }
 
         for ag in 0..self.geom.agcount {
             let (base, ag_len) = ag_base_len(&self.geom, ag);
             let agi = self.agi_cache[ag as usize];
-            let nchunks = u64::from(agi.count.get()) / inodes_per_chunk;
-            for c in 0..nchunks {
-                let agbno = 16 + c * chunk_blocks;
+            // Chunk placement comes from the inobt records: each record
+            // covers one 64-inode chunk whose first inode is startino, so
+            // the chunk sits at startino / inodes_per_block AG blocks.
+            // mkfs places chunks wherever the allocator found room
+            // (agbno 8, 76, ... at 4096-byte blocks; 16, ... at
+            // 1024-byte blocks), never at a fixed offset.
+            let records = self.verify_inobt_tree(base, ag, &agi, ag_len)?;
+            for (startino, mask) in records {
+                let start = u64::from(startino);
+                if start % inodes_per_block != 0 {
+                    return Err(XfsError::UnsupportedFeature {
+                        detail: format!(
+                            "ag {ag}: inode chunk startino {startino} is not aligned to {inodes_per_block} inodes per block (sparse inode chunks)"
+                        ),
+                    });
+                }
+                let agbno = start / inodes_per_block;
                 if agbno + chunk_blocks > ag_len {
                     return Err(XfsError::InvalidGeometry {
-                        detail: format!("ag {ag}: inode chunk block {agbno} out of range"),
+                        detail: format!(
+                            "ag {ag}: inode chunk block {agbno} (startino {startino}) out of range"
+                        ),
                     });
                 }
                 if self.geom.logstart != 0 {
@@ -836,6 +929,11 @@ impl<'a> Walker<'a> {
                     }
                 }
                 for slot in 0..inodes_per_chunk {
+                    // The record free mask marks the chunk's unused
+                    // slots; only allocated slots hold inodes.
+                    if mask & (1u64 << slot) != 0 {
+                        continue;
+                    }
                     let off = base + agbno * blocksize + slot * inodesize;
                     // Check offset within device
                     if off + inodesize > self.dev.size() {
@@ -848,13 +946,12 @@ impl<'a> Walker<'a> {
                     if is_zero_inode(&raw) {
                         continue;
                     }
-                    let rec = self.decode_inode(&raw, ag, c, slot, agino_log)?;
-                    let expected_ino =
-                        (u64::from(ag) << agino_log) | (agbno * inodes_per_block + slot);
+                    let rec = self.decode_inode(&raw, ag, start, slot, agino_log)?;
+                    let expected_ino = (u64::from(ag) << agino_log) | (start + slot);
                     if rec.ino != expected_ino {
                         return Err(XfsError::InvalidGeometry {
                             detail: format!(
-                                "ag {ag} chunk {c} slot {slot}: ino = {}, want {expected_ino}",
+                                "ag {ag} chunk startino {startino} slot {slot}: ino = {}, want {expected_ino}",
                                 rec.ino
                             ),
                         });
@@ -867,8 +964,6 @@ impl<'a> Walker<'a> {
                     self.offs.insert(rec.ino, off);
                 }
             }
-            // verify inobt tree
-            self.verify_inobt_tree(base, ag, &agi, ag_len)?;
         }
         Ok(())
     }
@@ -1045,13 +1140,15 @@ impl<'a> Walker<'a> {
         })
     }
 
+    /// Walks the inobt and returns its records as
+    /// `(startino, free mask)` pairs, one per 64-inode chunk.
     fn verify_inobt_tree(
         &self,
         base: u64,
         ag: u32,
         agi: &Agi,
         ag_len: u64,
-    ) -> Result<(), XfsError> {
+    ) -> Result<Vec<(u32, u64)>, XfsError> {
         let level = agi.level.get();
         let root_agbno = agi.root.get();
         let mut leaf_ags: Vec<u32> = Vec::new();
@@ -1113,6 +1210,7 @@ impl<'a> Walker<'a> {
         }
         let max_inobt_rec = (u64::from(self.geom.blocksize) as usize - 56) / 16;
         let mut total_free: u64 = 0;
+        let mut records: Vec<(u32, u64)> = Vec::new();
         let mut prev_start: Option<u64> = None;
         for (li, &agbno) in leaf_ags.iter().enumerate() {
             if u64::from(agbno) + 1 > ag_len {
@@ -1229,6 +1327,7 @@ impl<'a> Walker<'a> {
                     });
                 }
                 total_free += freecount;
+                records.push((start as u32, mask));
             }
         }
         if total_free != u64::from(agi.freecount.get()) {
@@ -1239,7 +1338,7 @@ impl<'a> Walker<'a> {
                 ),
             });
         }
-        Ok(())
+        Ok(records)
     }
 
     fn verify_fsb(&self, path: &str, fsb: u64) -> Result<(), XfsError> {
@@ -1291,8 +1390,102 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
+    /// Byte offset of filesystem block `fsb`.
+    ///
+    /// The fsb encodes `(agno, agbno)`, and the byte offset goes through
+    /// `agno * agblocks + agbno` because AG sizes need not be powers of
+    /// two: mkfs writes 51200-block AGs at 400 MiB, where the plain
+    /// `fsb * blocksize` product lands 58 MiB away from the block.
+    fn fsb_offset(&self, path: &str, fsb: u64) -> Result<u64, XfsError> {
+        self.verify_fsb(path, fsb)?;
+        let shift = u64::from(self.geom.agblklog);
+        let agno = fsb >> shift;
+        let agbno = if shift == 0 {
+            0
+        } else {
+            fsb & ((1u64 << shift) - 1)
+        };
+        let blocks = agno
+            .checked_mul(u64::from(self.geom.agblocks))
+            .and_then(|v| v.checked_add(agbno))
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("{path}: fsb {fsb} byte offset overflows"),
+            })?;
+        blocks
+            .checked_mul(u64::from(self.geom.blocksize))
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!("{path}: fsb {fsb} byte offset overflows"),
+            })
+    }
+
+    /// Filesystem blocks per directory block.
+    ///
+    /// mkfs raises `dirblklog` above zero when the data block size is
+    /// small: at blocksize 1024 the directory blocks stay 4096 bytes
+    /// (dirblklog 2). The writer always emits dirblklog 0.
+    fn dir_blk_fs(&self) -> u64 {
+        1u64 << self.geom.dirblklog
+    }
+
+    /// Directory block size in bytes.
+    fn dir_blocksize(&self) -> usize {
+        (self.geom.blocksize as usize) << self.geom.dirblklog
+    }
+
+    /// Reads directory block `dblk` of a fork.
+    ///
+    /// Foreign directories scatter their blocks across several
+    /// extents, so the covering extent is located per block instead of
+    /// assuming one contiguous run from offset 0.
+    fn read_dir_block(
+        &self,
+        ino: u64,
+        extents: &[Extent],
+        dblk: u64,
+        what: &str,
+    ) -> Result<Vec<u8>, XfsError> {
+        let dirblk_fs = self.dir_blk_fs();
+        let dirblocksize = self.dir_blocksize();
+        let fs_off = dblk
+            .checked_mul(dirblk_fs)
+            .ok_or_else(|| XfsError::BadDir {
+                path: format!("inode {ino}: {what} dblock {dblk} offset overflows"),
+            })?;
+        let want_end = fs_off
+            .checked_add(dirblk_fs)
+            .ok_or_else(|| XfsError::BadDir {
+                path: format!("inode {ino}: {what} dblock {dblk} end overflows"),
+            })?;
+        let ext = extents
+            .iter()
+            .find(|e| {
+                e.start_off <= fs_off
+                    && e.start_off
+                        .checked_add(e.block_count)
+                        .is_some_and(|end| end >= want_end)
+            })
+            .ok_or_else(|| XfsError::BadDir {
+                path: format!(
+                    "inode {ino}: no extent covers {what} dblock {dblk} at fs offset {fs_off}"
+                ),
+            })?;
+        let skip = fs_off - ext.start_off;
+        let fsb = ext
+            .start_block
+            .checked_add(skip)
+            .ok_or_else(|| XfsError::BadDir {
+                path: format!("inode {ino}: {what} dblock {dblk} fsb overflows"),
+            })?;
+        let offset = self
+            .fsb_offset(&format!("inode {ino} {what}"), fsb)
+            .map_err(|e| XfsError::BadDir {
+                path: format!("inode {ino}: {e}"),
+            })?;
+        read_at_exact(self.dev, offset, dirblocksize)
+    }
+
     fn block_dir_entries(&self, blk: &[u8]) -> Result<Vec<DirEntry>, XfsError> {
-        let blocksize = self.geom.blocksize as usize;
+        let blocksize = self.dir_blocksize();
         if blk.len() < blocksize {
             return Err(XfsError::BadDir {
                 path: format!("block-dir truncated: have {}, need {blocksize}", blk.len()),
@@ -1373,18 +1566,8 @@ impl<'a> Walker<'a> {
             .collect())
     }
 
-    fn data_block_entries(
-        &self,
-        abs_block: u64,
-        db: u64,
-        blocksize: usize,
-    ) -> Result<Vec<DecodedDirEntry>, XfsError> {
-        let offset = abs_block
-            .checked_mul(blocksize as u64)
-            .ok_or_else(|| XfsError::BadDir {
-                path: format!("data block offset overflow: {abs_block} * {blocksize}"),
-            })?;
-        let blk = read_at_exact(self.dev, offset, blocksize)?;
+    fn data_block_entries(&self, blk: &[u8], db: u64) -> Result<Vec<DecodedDirEntry>, XfsError> {
+        let dirblocksize = self.dir_blocksize();
         if blk.len() < 4 || u32::from_be_bytes([blk[0], blk[1], blk[2], blk[3]]) != DIR3_DATA_MAGIC
         {
             return Err(XfsError::BadDir {
@@ -1399,19 +1582,19 @@ impl<'a> Walker<'a> {
                 ),
             });
         }
-        verify_crc(&blk, 4, "data block")?;
-        let mut d = decode_data_entries(&blk, None, blocksize)?;
+        verify_crc(blk, 4, "data block")?;
+        let mut d = decode_data_entries(blk, None, dirblocksize)?;
         for e in &mut d {
             let base = db
-                .checked_mul(blocksize as u64)
+                .checked_mul(dirblocksize as u64)
                 .ok_or_else(|| XfsError::BadDir {
-                    path: format!("data block addr overflow: db {db} * {blocksize}"),
+                    path: format!("data block addr overflow: db {db} * {dirblocksize}"),
                 })?
                 .checked_add(e.offset as u64)
                 .ok_or_else(|| XfsError::BadDir {
                     path: format!(
                         "data block addr overflow: {} + {}",
-                        db * blocksize as u64,
+                        db * dirblocksize as u64,
                         e.offset
                     ),
                 })?;
@@ -1422,16 +1605,10 @@ impl<'a> Walker<'a> {
 
     fn leaf_block_entries(
         &self,
-        abs_block: u64,
+        blk: &[u8],
         is_leaf1: bool,
-        blocksize: usize,
     ) -> Result<Vec<DirLeafEntry>, XfsError> {
-        let offset = abs_block
-            .checked_mul(blocksize as u64)
-            .ok_or_else(|| XfsError::BadDir {
-                path: format!("leaf block offset overflow: {abs_block} * {blocksize}"),
-            })?;
-        let blk = read_at_exact(self.dev, offset, blocksize)?;
+        let dirblocksize = self.dir_blocksize();
         if blk.len() < 10 {
             return Err(XfsError::BadDir {
                 path: "leaf block truncated".to_string(),
@@ -1448,21 +1625,12 @@ impl<'a> Walker<'a> {
                 path: format!("leaf block magic {magic:#06x}, want {want:#06x}"),
             });
         }
-        let (entries, _stale) = decode_dir_index_block(&blk, "leaf", blocksize)?;
+        let (entries, _stale) = decode_dir_index_block(blk, "leaf", dirblocksize)?;
         Ok(entries)
     }
 
-    fn node_block_entries(
-        &self,
-        abs_block: u64,
-        blocksize: usize,
-    ) -> Result<(Vec<DirLeafEntry>, u16), XfsError> {
-        let offset = abs_block
-            .checked_mul(blocksize as u64)
-            .ok_or_else(|| XfsError::BadDir {
-                path: format!("node block offset overflow: {abs_block} * {blocksize}"),
-            })?;
-        let blk = read_at_exact(self.dev, offset, blocksize)?;
+    fn node_block_entries(&self, blk: &[u8]) -> Result<(Vec<DirLeafEntry>, u16), XfsError> {
+        let dirblocksize = self.dir_blocksize();
         if blk.len() < 10 {
             return Err(XfsError::BadDir {
                 path: "node block truncated".to_string(),
@@ -1477,20 +1645,11 @@ impl<'a> Walker<'a> {
                 ),
             });
         }
-        decode_dir_index_block(&blk, "node", blocksize)
+        decode_dir_index_block(blk, "node", dirblocksize)
     }
 
-    fn free_block_bests(
-        &self,
-        abs_block: u64,
-        blocksize: usize,
-    ) -> Result<(u32, Vec<u16>), XfsError> {
-        let offset = abs_block
-            .checked_mul(blocksize as u64)
-            .ok_or_else(|| XfsError::BadDir {
-                path: format!("free block offset overflow: {abs_block} * {blocksize}"),
-            })?;
-        let blk = read_at_exact(self.dev, offset, blocksize)?;
+    fn free_block_bests(&self, blk: &[u8]) -> Result<(u32, Vec<u16>), XfsError> {
+        let dirblocksize = self.dir_blocksize();
         if blk.len() < 64 {
             return Err(XfsError::BadDir {
                 path: "free block truncated".to_string(),
@@ -1505,7 +1664,7 @@ impl<'a> Walker<'a> {
                 ),
             });
         }
-        verify_crc(&blk, 4, "free block")?;
+        verify_crc(blk, 4, "free block")?;
         let firstdb = u32::from_be_bytes([blk[48], blk[49], blk[50], blk[51]]);
         let nvalid = u32::from_be_bytes([blk[52], blk[53], blk[54], blk[55]]) as usize;
         let nused = u32::from_be_bytes([blk[56], blk[57], blk[58], blk[59]]) as usize;
@@ -1514,7 +1673,7 @@ impl<'a> Walker<'a> {
                 path: format!("free block nvalid {nvalid} != nused {nused}"),
             });
         }
-        let max = (blocksize - 64) / 2;
+        let max = (dirblocksize - 64) / 2;
         if nvalid > max {
             return Err(XfsError::BadDir {
                 path: format!("free block nvalid {nvalid} exceeds the {max}-entry block"),
@@ -1588,77 +1747,76 @@ impl<'a> Walker<'a> {
                 Ok(entries)
             }
             2 => {
-                let blocksize = self.geom.blocksize as usize;
-                // Find extents by start_off
-                let mut data_extent: Option<&Extent> = None;
-                let mut leaf_extent: Option<&Extent> = None;
-                let mut free_extent: Option<&Extent> = None;
+                // Classify the fork extents into the three dir2 regions.
+                // Foreign directories scatter their blocks across several
+                // extents and raise dirblklog above zero, so nothing here
+                // may assume the writer's single contiguous run.
+                let dirblk_fs = self.dir_blk_fs();
+                let dirblocksize = self.dir_blocksize();
+                let leaf_off =
+                    DIR_LEAF_DBLK
+                        .checked_mul(dirblk_fs)
+                        .ok_or_else(|| XfsError::BadDir {
+                            path: format!("inode {}: leaf dblock offset overflows", rec.ino),
+                        })?;
+                let free_off =
+                    DIR_FREE_DBLK
+                        .checked_mul(dirblk_fs)
+                        .ok_or_else(|| XfsError::BadDir {
+                            path: format!("inode {}: free dblock offset overflows", rec.ino),
+                        })?;
+                let mut data_extents: Vec<&Extent> = Vec::new();
+                let mut leaf_extents: Vec<&Extent> = Vec::new();
+                let mut free_extents: Vec<&Extent> = Vec::new();
                 for ex in &rec.extents {
-                    match ex.start_off {
-                        0 => data_extent = Some(ex),
-                        x if x == DIR_LEAF_DBLK => leaf_extent = Some(ex),
-                        x if x == DIR_FREE_DBLK => free_extent = Some(ex),
-                        _ => {}
+                    if ex.start_off < leaf_off {
+                        data_extents.push(ex);
+                    } else if ex.start_off < free_off {
+                        leaf_extents.push(ex);
+                    } else {
+                        free_extents.push(ex);
                     }
                 }
-                // BLOCK format: single extent, one block holding data+leaf
-                if let Some(de) = data_extent
-                    && de.block_count == 1
-                    && rec.extents.len() == 1
-                {
-                    let blk = read_at_exact(
-                        self.dev,
-                        de.start_block
-                            .checked_mul(blocksize as u64)
+                if data_extents.is_empty() || data_extents[0].start_off != 0 {
+                    return Err(XfsError::BadDir {
+                        path: format!("inode {}: no data extent at offset 0", rec.ino),
+                    });
+                }
+                // Data region length in dir blocks.
+                let mut data_end: u64 = 0;
+                for e in &data_extents {
+                    let end =
+                        e.start_off
+                            .checked_add(e.block_count)
                             .ok_or_else(|| XfsError::BadDir {
-                                path: format!(
-                                    "block-dir offset overflow: {} * {}",
-                                    de.start_block, blocksize
-                                ),
-                            })?,
-                        blocksize,
-                    )?;
+                                path: format!("inode {}: data extent end overflows", rec.ino),
+                            })?;
+                    data_end = data_end.max(end);
+                }
+                let ndata = data_end.div_ceil(dirblk_fs);
+
+                // BLOCK format: one data dir block, no leaf or free regions.
+                if ndata == 1 && leaf_extents.is_empty() && free_extents.is_empty() {
+                    let blk = self.read_dir_block(rec.ino, &rec.extents, 0, "block-dir")?;
                     if blk.len() >= 4
                         && u32::from_be_bytes([blk[0], blk[1], blk[2], blk[3]]) == DIR3_BLOCK_MAGIC
                     {
                         return self.block_dir_entries(&blk);
                     }
                 }
-                let data_extent = data_extent.ok_or_else(|| XfsError::BadDir {
-                    path: format!("inode {}: no data extent found", rec.ino),
-                })?;
-                // Collect data entries from all data blocks
+
+                // Collect data entries from every data dir block.
                 let mut decoded: Vec<DecodedDirEntry> = Vec::new();
-                for i in 0..data_extent.block_count {
-                    let abs =
-                        data_extent
-                            .start_block
-                            .checked_add(i)
-                            .ok_or_else(|| XfsError::BadDir {
-                                path: format!(
-                                    "inode {} data block overflow: {} + {}",
-                                    rec.ino, data_extent.start_block, i
-                                ),
-                            })?;
-                    let mut d = self.data_block_entries(abs, i, blocksize)?;
+                for db in 0..ndata {
+                    let blk = self.read_dir_block(rec.ino, &rec.extents, db, "data")?;
+                    let mut d = self.data_block_entries(&blk, db)?;
                     decoded.append(&mut d);
                 }
                 let data_count = decoded.len();
                 // Hash index cross-check
-                if let Some(leaf_ext) = leaf_extent {
-                    let leaf_blk = read_at_exact(
-                        self.dev,
-                        leaf_ext
-                            .start_block
-                            .checked_mul(blocksize as u64)
-                            .ok_or_else(|| XfsError::BadDir {
-                                path: format!(
-                                    "leaf block offset overflow: {} * {}",
-                                    leaf_ext.start_block, blocksize
-                                ),
-                            })?,
-                        blocksize,
-                    )?;
+                if !leaf_extents.is_empty() {
+                    let leaf_blk =
+                        self.read_dir_block(rec.ino, &rec.extents, DIR_LEAF_DBLK, "leaf")?;
                     if leaf_blk.len() < 10 {
                         return Err(XfsError::BadDir {
                             path: format!("inode {}: leaf block truncated", rec.ino),
@@ -1666,8 +1824,7 @@ impl<'a> Walker<'a> {
                     }
                     let magic = u16::from_be_bytes([leaf_blk[8], leaf_blk[9]]);
                     if magic == DIR3_LEAF1_MAGIC {
-                        let leaf_ents =
-                            self.leaf_block_entries(leaf_ext.start_block, true, blocksize)?;
+                        let leaf_ents = self.leaf_block_entries(&leaf_blk, true)?;
                         if leaf_ents.len() != data_count {
                             return Err(XfsError::BadDir {
                                 path: format!(
@@ -1679,17 +1836,11 @@ impl<'a> Walker<'a> {
                             });
                         }
                         self.check_leaf_against_data(&leaf_ents, &decoded)?;
-                        let ndata = data_extent.block_count;
-                        if leaf_blk.len() < 4 {
-                            return Err(XfsError::BadDir {
-                                path: format!("inode {}: LEAF1 tail truncated", rec.ino),
-                            });
-                        }
                         let bestcount = u32::from_be_bytes([
-                            leaf_blk[blocksize - 4],
-                            leaf_blk[blocksize - 3],
-                            leaf_blk[blocksize - 2],
-                            leaf_blk[blocksize - 1],
+                            leaf_blk[dirblocksize - 4],
+                            leaf_blk[dirblocksize - 3],
+                            leaf_blk[dirblocksize - 2],
+                            leaf_blk[dirblocksize - 1],
                         ]) as u64;
                         if bestcount != ndata {
                             return Err(XfsError::BadDir {
@@ -1700,45 +1851,19 @@ impl<'a> Walker<'a> {
                             });
                         }
                     } else if magic == DIR3_NODE_MAGIC {
-                        let (keys, level) =
-                            self.node_block_entries(leaf_ext.start_block, blocksize)?;
+                        let (keys, level) = self.node_block_entries(&leaf_blk)?;
                         if level != 1 {
                             return Err(XfsError::BadDir {
                                 path: format!("inode {}: node level = {level}, want 1", rec.ino),
                             });
                         }
-                        if leaf_ext.block_count != 1 {
-                            return Err(XfsError::BadDir {
-                                path: format!(
-                                    "inode {}: node extent covers {} blocks, want exactly the node block",
-                                    rec.ino, leaf_ext.block_count
-                                ),
-                            });
-                        }
-                        // Leaves live right after node block via leaf extent at DIR_LEAF_DBLK+1
-                        let mut leaf_start_ext: Option<&Extent> = None;
-                        for ex in &rec.extents {
-                            if ex.start_off == DIR_LEAF_DBLK + 1 {
-                                leaf_start_ext = Some(ex);
-                                break;
-                            }
-                        }
-                        let leaf_start_ext = leaf_start_ext.ok_or_else(|| XfsError::BadDir {
-                            path: format!(
-                                "inode {}: node dir has no leaf extent at dblock {}",
-                                rec.ino,
-                                DIR_LEAF_DBLK + 1
-                            ),
-                        })?;
-                        let leaf_start = leaf_start_ext.start_block;
+                        // The node's leafn blocks follow it consecutively
+                        // from dblock DIR_LEAF_DBLK+1 (the writer layout).
                         let mut all_leaf: Vec<DirLeafEntry> = Vec::new();
                         for (i, key) in keys.iter().enumerate() {
-                            let abs = leaf_start.checked_add(i as u64).ok_or_else(|| {
-                                XfsError::BadDir {
-                                    path: format!("inode {} leaf {i} overflow", rec.ino),
-                                }
-                            })?;
-                            let leaf_ents = self.leaf_block_entries(abs, false, blocksize)?;
+                            let dblk = DIR_LEAF_DBLK + 1 + i as u64;
+                            let blk = self.read_dir_block(rec.ino, &rec.extents, dblk, "leafn")?;
+                            let leaf_ents = self.leaf_block_entries(&blk, false)?;
                             if leaf_ents.is_empty() {
                                 return Err(XfsError::BadDir {
                                     path: format!("inode {} leaf {i}: empty", rec.ino),
@@ -1754,7 +1879,7 @@ impl<'a> Walker<'a> {
                                     ),
                                 });
                             }
-                            all_leaf.extend_from_slice(&leaf_ents);
+                            all_leaf.extend(&leaf_ents);
                         }
                         if all_leaf.len() != data_count {
                             return Err(XfsError::BadDir {
@@ -1776,26 +1901,37 @@ impl<'a> Walker<'a> {
                         });
                     }
                 }
-                if let Some(free_ext) = free_extent {
-                    let max_bests = (blocksize - 64) / 2;
-                    let ndata = data_extent.block_count;
+                if !free_extents.is_empty() {
+                    let max_bests = (dirblocksize - 64) / 2;
                     let want_free = ndata.div_ceil(max_bests as u64);
-                    if free_ext.block_count != want_free {
+                    let mut free_end: u64 = 0;
+                    for e in &free_extents {
+                        let end = e.start_off.checked_add(e.block_count).ok_or_else(|| {
+                            XfsError::BadDir {
+                                path: format!("inode {}: free extent end overflows", rec.ino),
+                            }
+                        })?;
+                        free_end = free_end.max(end);
+                    }
+                    let nfree = free_end
+                        .div_ceil(dirblk_fs)
+                        .checked_sub(DIR_FREE_DBLK)
+                        .ok_or_else(|| XfsError::BadDir {
+                            path: format!("inode {}: free dblock end underflows", rec.ino),
+                        })?;
+                    if nfree != want_free {
                         return Err(XfsError::BadDir {
                             path: format!(
-                                "inode {}: free index covers {} blocks, want {want_free}",
-                                rec.ino, free_ext.block_count
+                                "inode {}: free index covers {nfree} blocks, want {want_free}",
+                                rec.ino
                             ),
                         });
                     }
                     let mut seen_bests: u64 = 0;
-                    for k in 0..free_ext.block_count {
-                        let abs = free_ext.start_block.checked_add(k).ok_or_else(|| {
-                            XfsError::BadDir {
-                                path: format!("inode {} free block {k} overflow", rec.ino),
-                            }
-                        })?;
-                        let (firstdb, bests) = self.free_block_bests(abs, blocksize)?;
+                    for k in 0..nfree {
+                        let blk =
+                            self.read_dir_block(rec.ino, &rec.extents, DIR_FREE_DBLK + k, "free")?;
+                        let (firstdb, bests) = self.free_block_bests(&blk)?;
                         let want = (k * max_bests as u64) as u32;
                         if firstdb != want {
                             return Err(XfsError::BadDir {
@@ -1886,11 +2022,7 @@ impl<'a> Walker<'a> {
                     });
                 }
                 let blocksize = u64::from(self.geom.blocksize);
-                let off = ex.start_block.checked_mul(blocksize).ok_or_else(|| {
-                    XfsError::InvalidGeometry {
-                        detail: format!("{full_path}: extent offset overflows"),
-                    }
-                })?;
+                let off = self.fsb_offset(&full_path, ex.start_block)?;
                 let extent_bytes = ex.block_count.checked_mul(blocksize).ok_or_else(|| {
                     XfsError::InvalidGeometry {
                         detail: format!("{full_path}: extent length overflows"),
@@ -3044,7 +3176,7 @@ mod tests {
             agf_raw[crate::format::AGF_CRC_OFFSET..crate::format::AGF_CRC_OFFSET + 4]
                 .copy_from_slice(&crc.to_le_bytes());
             dev.write_at(base + 512, &agf_raw).unwrap();
-            let freecount: u32 = if ag == 0 { 60 } else { 64 };
+            let freecount: u32 = if ag == 0 { 58 } else { 64 };
             let agi = crate::format::Agi {
                 magic: zerocopy::byteorder::big_endian::U32::new(crate::format::AGI_MAGIC),
                 versionnum: zerocopy::byteorder::big_endian::U32::new(1),
@@ -3131,11 +3263,12 @@ mod tests {
             let startino: u32 = 16 * u32::from(inopb);
             inobt[56..60].copy_from_slice(&startino.to_be_bytes());
             inobt[60..64].copy_from_slice(&freecount.to_be_bytes());
-            // Minimal synthetic inobt mask for the hand-crafted AG2/AG4
-            // fixtures: exercises shortform dirs and AG header geometry,
-            // not directory-btree foreign geometry (mkfs fixtures in task 9
-            // cover the btree cases).
-            let mask: u64 = if ag == 0 { !0u64 >> 4 } else { !0u64 };
+            // Synthetic inobt mask for the hand-crafted AG2/AG4
+            // fixtures: AG0 allocates inodes 128..133 (root, empty,
+            // note, lost+found plus the 129/130 fillers); the remaining
+            // slots stay free, so the reader must follow the record
+            // mask rather than trusting chunk contents.
+            let mask: u64 = if ag == 0 { !0u64 << 6 } else { !0u64 };
             inobt[64..72].copy_from_slice(&mask.to_be_bytes());
             let crc = crate::format::crc32c(&inobt);
             inobt[crate::format::BTREE_CRC_OFFSET..crate::format::BTREE_CRC_OFFSET + 4]
@@ -3361,6 +3494,203 @@ mod tests {
         verify_image(&dev).expect("foreign AG4 must verify");
         let nodes = walk_image(&dev).expect("walk ag4");
         assert!(nodes.contains_key("/empty"));
+    }
+
+    // ---- Foreign btree levels and chunk records ----------------------------
+
+    #[test]
+    fn rejects_multilevel_bnobt_and_cntbt() {
+        // bno_level at AGF offset 0x1c, cnt_level at 0x20; the AGF CRC
+        // is recomputed so the rejection comes from the level check.
+        for (field_off, what) in [(0x1cusize, "bnobt"), (0x20, "cntbt")] {
+            let dev = build_image(basic_files(), 64 * 1024 * 1024);
+            let mut bytes = dev_to_bytes(&dev);
+            let mut agf_raw = bytes[512..1024].to_vec();
+            agf_raw[field_off..field_off + 4].copy_from_slice(&2u32.to_be_bytes());
+            agf_raw[crate::format::AGF_CRC_OFFSET..crate::format::AGF_CRC_OFFSET + 4]
+                .copy_from_slice(&[0, 0, 0, 0]);
+            let crc = crate::format::crc32c(&agf_raw);
+            agf_raw[crate::format::AGF_CRC_OFFSET..crate::format::AGF_CRC_OFFSET + 4]
+                .copy_from_slice(&crc.to_le_bytes());
+            bytes[512..1024].copy_from_slice(&agf_raw);
+            let bad = bytes_to_dev(bytes);
+            let err = verify_image(&bad).expect_err("multi-level btree must fail");
+            assert!(
+                matches!(err, XfsError::UnsupportedFeature { .. }),
+                "want UnsupportedFeature for {what}, got {err:?}"
+            );
+            assert!(
+                format!("{err}").contains(what),
+                "error must name {what}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_sparse_inode_chunk_record() {
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        // Single-chunk image: the inobt leaf is also the root at agbno 3,
+        // record 0 startino at block offset 56. A startino that is not a
+        // multiple of the 8 inodes per block is a sparse chunk.
+        let leaf_off = 3 * 4096;
+        let mut leaf = bytes[leaf_off..leaf_off + 4096].to_vec();
+        leaf[56..60].copy_from_slice(&130u32.to_be_bytes());
+        leaf[crate::format::BTREE_CRC_OFFSET..crate::format::BTREE_CRC_OFFSET + 4]
+            .copy_from_slice(&[0, 0, 0, 0]);
+        let crc = crate::format::crc32c(&leaf);
+        leaf[crate::format::BTREE_CRC_OFFSET..crate::format::BTREE_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_le_bytes());
+        bytes[leaf_off..leaf_off + 4096].copy_from_slice(&leaf);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("misaligned startino must fail");
+        assert!(
+            matches!(err, XfsError::UnsupportedFeature { .. }),
+            "want UnsupportedFeature for sparse chunk, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("aligned"),
+            "error must name the alignment: {err}"
+        );
+    }
+
+    // ---- mkfs fixture corpus walks -----------------------------------------
+
+    fn mkfs_fixture_cells() -> Vec<(String, std::path::PathBuf, std::path::PathBuf)> {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata");
+        let mut out = Vec::new();
+        let rd = std::fs::read_dir(&root).unwrap();
+        for entry in rd {
+            let entry = entry.unwrap();
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = p.file_name().unwrap().to_str().unwrap().to_string();
+            let img = p.join(format!("{name}.img"));
+            let tree = p.join("tree");
+            if img.is_file() && tree.is_dir() {
+                out.push((name, img, tree));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum StagedKind {
+        Dir,
+        File,
+        Link,
+    }
+
+    fn staged_expectations(
+        tree: &std::path::Path,
+    ) -> BTreeMap<String, (StagedKind, u64, Option<String>)> {
+        fn recurse(
+            base: &std::path::Path,
+            cur: &std::path::Path,
+            out: &mut BTreeMap<String, (StagedKind, u64, Option<String>)>,
+        ) {
+            let rd = std::fs::read_dir(cur).unwrap();
+            for ent in rd {
+                let ent = ent.unwrap();
+                let p = ent.path();
+                if p.file_name().unwrap() == ".gitkeep" {
+                    continue;
+                }
+                let rel = p.strip_prefix(base).unwrap();
+                let abs = format!("/{}", rel.to_str().unwrap().replace('\\', "/"));
+                let md = std::fs::symlink_metadata(&p).unwrap();
+                if md.file_type().is_symlink() {
+                    let target = std::fs::read_link(&p)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_string();
+                    out.insert(abs, (StagedKind::Link, 0, Some(target)));
+                } else if md.is_dir() {
+                    out.insert(abs, (StagedKind::Dir, 0, None));
+                    recurse(base, &p, out);
+                } else {
+                    out.insert(abs, (StagedKind::File, md.len(), None));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        out.insert("/".to_string(), (StagedKind::Dir, 0, None));
+        recurse(tree, tree, &mut out);
+        out
+    }
+
+    /// Every committed mkfs.xfs fixture must walk its staged tree: the
+    /// reader follows the AGF btree roots and the inobt chunk records
+    /// instead of the writer's pinned geometry. Xattrs are not staged
+    /// in this corpus (proto limitation) and are not asserted.
+    #[test]
+    fn mkfs_fixture_cells_walk_staged_trees() {
+        let cells = mkfs_fixture_cells();
+        assert!(!cells.is_empty(), "no mkfs fixture cells under testdata");
+        let mut failures: Vec<String> = Vec::new();
+        for (name, img, tree) in cells {
+            if let Err(e) = walk_mkfs_fixture(&img, &tree) {
+                failures.push(format!("{name}: {e}"));
+            } else {
+                println!("fixture {name}: walk ok");
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "fixture walk failures:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    fn walk_mkfs_fixture(img: &std::path::Path, tree: &std::path::Path) -> Result<(), String> {
+        let data = std::fs::read(img).unwrap();
+        let dev = InMemory::with_data(data);
+        let nodes = walk_image(&dev).map_err(|e| format!("walk_image: {e:?}"))?;
+        let expected = staged_expectations(tree);
+        for (path, (kind, size, target)) in &expected {
+            let got = nodes
+                .get(path)
+                .ok_or_else(|| format!("walk missing {path}"))?;
+            match kind {
+                StagedKind::Dir => {
+                    if got.kind != NodeKind::Directory {
+                        return Err(format!("path {path} kind {:?}", got.kind));
+                    }
+                }
+                StagedKind::File => {
+                    if got.kind != NodeKind::RegularFile {
+                        return Err(format!("path {path} kind {:?}", got.kind));
+                    }
+                    if got.size != *size {
+                        return Err(format!("file {path} size {}, want {size}", got.size));
+                    }
+                }
+                StagedKind::Link => {
+                    if got.kind != NodeKind::Symlink {
+                        return Err(format!("path {path} kind {:?}", got.kind));
+                    }
+                    if got.link_target.as_deref() != target.as_deref() {
+                        return Err(format!(
+                            "link {path} target {:?}, want {target:?}",
+                            got.link_target
+                        ));
+                    }
+                }
+            }
+        }
+        for k in nodes.keys() {
+            if k == "/lost+found" {
+                continue;
+            }
+            if !expected.contains_key(k) {
+                return Err(format!("walk returned unexpected path {k}"));
+            }
+        }
+        Ok(())
     }
 
     // ---- decoder parametrization unit tests -------------------------------
