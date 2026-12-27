@@ -153,6 +153,10 @@ whose strings carry raw bytes.
 Directory names also follow the kernel `xfs_dir2_namecheck`: the
 empty name and names containing '/' or NUL fail with `BadName`,
 so an entry can never smuggle a path separator into a walk key.
+Xattr names follow the kernel `xfs_attr_namecheck`: NUL fails,
+while '/' stays legal in the xattr namespace. Symlink targets may
+not contain NUL; the kernel reader does not check this, a recorded
+divergence.
 
 Symlink sizes are bounded to 1..=1024 bytes, the kernel
 `xfs_readlink` range (`XFS_SYMLINK_MAXLEN`). Local-format targets
