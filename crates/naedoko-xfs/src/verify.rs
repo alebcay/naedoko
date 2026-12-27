@@ -2632,8 +2632,15 @@ impl<'a> Walker<'a> {
     }
 
     fn check_nlink(&self) -> Result<(), XfsError> {
+        // The real-time bitmap and summary inodes carry a link count
+        // that no directory references. Their numbers come from the
+        // superblock, as xfs_repair's link-count phase reads them; the
+        // writer pins 129/130, but mkfs places them elsewhere (rootino
+        // 64 puts them at 65/66).
+        let rbmino = self.sb.rbmino.get();
+        let rsumino = self.sb.rsumino.get();
         for (ino, rec) in &self.inodes {
-            if *ino == 129 || *ino == 130 {
+            if *ino == rbmino || *ino == rsumino {
                 continue;
             }
             let refs = self.dir_refs.get(ino).copied().unwrap_or(0) as u32;
