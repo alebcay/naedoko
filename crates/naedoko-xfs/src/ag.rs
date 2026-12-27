@@ -46,6 +46,56 @@ fn agblklog(agblocks: u32) -> u8 {
     (32 - v.leading_zeros()) as u8
 }
 
+/// Inode-btree geometry shared by the AGI header and the inobt encoder.
+///
+/// `build_agi` stores the level, root and `iblocks` and `build_inobt`
+/// lays out the blocks; both must agree, so one function derives all
+/// four values from the chunk count (`inobt_recs` produces exactly one
+/// record per chunk, so `recs.len() == chunks_needed`).
+#[derive(Clone, Copy, Debug)]
+struct InobtGeometry {
+    /// Leaf blocks needed for the chunk records.
+    n_leaf: usize,
+    /// Btree level stored in the AGI: 1 = single leaf, 2 = leaves plus root.
+    level: u32,
+    /// `iblocks`: leaves plus the optional root.
+    iblocks: u32,
+    /// agbno of the root; leaves occupy 3..3+n_leaf.
+    root: u32,
+}
+
+/// Derives the inode-btree geometry for `chunks_needed` chunks.
+///
+/// Invariant: MIN_DATABLOCKS guarantees at least one chunk (nrecs>=1);
+/// the `n_leaf == 0` fallback is defensive.
+fn inobt_geometry(chunks_needed: u64) -> Result<InobtGeometry, XfsError> {
+    let nrecs = chunks_needed as usize;
+    let mut n_leaf = nrecs.div_ceil(MAX_INOBT_REC);
+    if n_leaf == 0 {
+        n_leaf = 1;
+    }
+    let level: u32 = if n_leaf > 1 { 2 } else { 1 };
+    let iblocks: u32 = if n_leaf > 1 {
+        (n_leaf as u32) + 1
+    } else {
+        n_leaf as u32
+    };
+    if iblocks > 13 {
+        return Err(XfsError::NoSpace {
+            detail: format!(
+                "too many inodes for inode btree metadata ({} chunks)",
+                chunks_needed
+            ),
+        });
+    }
+    Ok(InobtGeometry {
+        n_leaf,
+        level,
+        iblocks,
+        root: 3 + iblocks - 1,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // CRC helper: compute over block with CRC field zeroed
 // ---------------------------------------------------------------------------
@@ -276,30 +326,7 @@ pub fn build_agi(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
     }
     let chunks_needed = plan.chunks_needed;
     let (icount, ifree) = icount_ifree(plan)?;
-
-    // inobt params
-    // Invariant: MIN_DATABLOCKS guarantees at least one chunk (nrecs>=1); the n_leaf==0 fallback is defensive.
-    let nrecs = chunks_needed as usize;
-    let max_rec = MAX_INOBT_REC;
-    let mut n_leaf = nrecs.div_ceil(max_rec);
-    if n_leaf == 0 {
-        n_leaf = 1;
-    }
-    let inobt_level: u32 = if n_leaf > 1 { 2 } else { 1 };
-    let num_inode_blocks: u32 = if n_leaf > 1 {
-        (n_leaf as u32) + 1
-    } else {
-        n_leaf as u32
-    };
-    if num_inode_blocks > 13 {
-        return Err(XfsError::NoSpace {
-            detail: format!(
-                "too many inodes for inode btree metadata ({} chunks)",
-                chunks_needed
-            ),
-        });
-    }
-    let inobt_root = 3 + num_inode_blocks - 1;
+    let inobt = inobt_geometry(chunks_needed)?;
 
     let unlinked = [zerocopy::byteorder::big_endian::U32::new(NULL_AGBLOCK); 64];
 
@@ -309,8 +336,8 @@ pub fn build_agi(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
         seqno: zerocopy::byteorder::big_endian::U32::new(0),
         length: zerocopy::byteorder::big_endian::U32::new(dblocks as u32),
         count: zerocopy::byteorder::big_endian::U32::new(icount as u32),
-        root: zerocopy::byteorder::big_endian::U32::new(inobt_root),
-        level: zerocopy::byteorder::big_endian::U32::new(inobt_level),
+        root: zerocopy::byteorder::big_endian::U32::new(inobt.root),
+        level: zerocopy::byteorder::big_endian::U32::new(inobt.level),
         freecount: zerocopy::byteorder::big_endian::U32::new(ifree as u32),
         newino: zerocopy::byteorder::big_endian::U32::new(128),
         dirino: zerocopy::byteorder::big_endian::U32::new(NULL_AGBLOCK),
@@ -321,7 +348,7 @@ pub fn build_agi(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
         lsn: zerocopy::byteorder::big_endian::U64::new(0),
         free_root: zerocopy::byteorder::big_endian::U32::new(NULL_AGBLOCK),
         free_level: zerocopy::byteorder::big_endian::U32::new(0),
-        iblocks: zerocopy::byteorder::big_endian::U32::new(num_inode_blocks),
+        iblocks: zerocopy::byteorder::big_endian::U32::new(inobt.iblocks),
         fblocks: zerocopy::byteorder::big_endian::U32::new(0),
         _pad_tail: [0u8; 168],
     };
@@ -543,26 +570,9 @@ fn inobt_recs(plan: &Plan) -> Vec<InobtRec> {
 /// Mirrors `xfs_write.go:280-328`.
 pub fn build_inobt(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<(u32, Vec<u8>)>, XfsError> {
     let recs = inobt_recs(plan);
+    let inobt = inobt_geometry(plan.chunks_needed)?;
+    let n_leaf = inobt.n_leaf;
     let max_rec = MAX_INOBT_REC;
-    // Invariant: MIN_DATABLOCKS guarantees at least one chunk (nrecs>=1); the n_leaf==0 fallback is defensive.
-    let mut n_leaf = recs.len().div_ceil(max_rec);
-    if n_leaf == 0 {
-        n_leaf = 1;
-    }
-    let num_inode_blocks: u32 = if n_leaf > 1 {
-        n_leaf as u32 + 1
-    } else {
-        n_leaf as u32
-    };
-    if num_inode_blocks > 13 {
-        return Err(XfsError::NoSpace {
-            detail: format!(
-                "too many inodes for inode btree metadata ({} chunks)",
-                plan.chunks_needed
-            ),
-        });
-    }
-    let _inobt_root = 3 + num_inode_blocks - 1;
 
     let mut out = Vec::new();
 
@@ -604,7 +614,7 @@ pub fn build_inobt(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<(u32, Vec<u8>)>,
     }
 
     if n_leaf > 1 {
-        // root at _inobt_root
+        // root at inobt.root
         let root_agbno = (3 + n_leaf) as u32;
         let block = root_agbno as u64 * 8;
         // keys and ptrs
