@@ -169,6 +169,88 @@ impl WalkBudget {
 // CRC helpers
 // ---------------------------------------------------------------------------
 
+/// Which allocation btree a record loop reads: the bnobt orders by
+/// start block and must be disjoint, the cntbt orders by block count.
+#[derive(Clone, Copy)]
+enum AllocTree {
+    Bno,
+    Cnt,
+}
+
+/// Reads `nrecs` 8-byte `[startblock, blockcount]` records from an
+/// allocation btree leaf, checking truncation, the AG range, and the
+/// tree's ordering rule per record in the loop's original order.
+fn read_alloc_records(
+    raw: &[u8],
+    nrecs: usize,
+    ag_len: u64,
+    ag: u32,
+    tree: AllocTree,
+) -> Result<Vec<[u64; 2]>, XfsError> {
+    let mut recs: Vec<[u64; 2]> = Vec::new();
+    for i in 0..nrecs {
+        let off = 56 + i * 8;
+        if off + 8 > raw.len() {
+            return Err(XfsError::Truncated {
+                needed: (off + 8) as u64,
+                have: raw.len() as u64,
+            });
+        }
+        let start = be32(raw, off) as u64;
+        let count = be32(raw, off + 4) as u64;
+        if start + count > ag_len {
+            return Err(XfsError::InvalidGeometry {
+                detail: match tree {
+                    AllocTree::Bno => format!(
+                        "ag {ag} bnobt rec {i} out of range: [{start}, {})",
+                        start + count
+                    ),
+                    AllocTree::Cnt => format!("ag {ag} cntbt rec {i} out of range"),
+                },
+            });
+        }
+        if let Some(&prev) = recs.last() {
+            match tree {
+                AllocTree::Bno => {
+                    if start < prev[0] {
+                        return Err(XfsError::InvalidGeometry {
+                            detail: format!(
+                                "ag {ag} bnobt rec {} out of order by startblock",
+                                recs.len()
+                            ),
+                        });
+                    }
+                    // Free extents are sorted and disjoint (kernel
+                    // xfs_allocbt records); each record must start at
+                    // or after the previous end.
+                    let prev_end = prev[0] + prev[1];
+                    if start < prev_end {
+                        return Err(XfsError::InvalidGeometry {
+                            detail: format!(
+                                "ag {ag} bnobt rec {i} overlaps rec {}: [{}, {}) then [{}, {})",
+                                i - 1,
+                                prev[0],
+                                prev_end,
+                                start,
+                                start + count
+                            ),
+                        });
+                    }
+                }
+                AllocTree::Cnt => {
+                    if count < prev[1] || (count == prev[1] && start < prev[0]) {
+                        return Err(XfsError::InvalidGeometry {
+                            detail: format!("ag {ag} cntbt rec {} out of order", recs.len()),
+                        });
+                    }
+                }
+            }
+        }
+        recs.push([start, count]);
+    }
+    Ok(recs)
+}
+
 fn verify_crc(block: &[u8], crc_off: usize, what: &'static str) -> Result<(), XfsError> {
     if block.len() < crc_off + 4 {
         return Err(XfsError::Truncated {
@@ -903,57 +985,14 @@ impl<'a> Walker<'a> {
                 });
             }
             // Validate bnobt records
-            let mut free_sum: u64 = 0;
-            let mut bno_recs: Vec<[u64; 2]> = Vec::new();
-            let bnobt_nrecs = bnobt_hdr.numrecs.get() as usize;
-            for i in 0..bnobt_nrecs {
-                let off = 56 + i * 8;
-                if off + 8 > bnobt_raw.len() {
-                    return Err(XfsError::Truncated {
-                        needed: (off + 8) as u64,
-                        have: bnobt_raw.len() as u64,
-                    });
-                }
-                let start = be32(&bnobt_raw, off) as u64;
-                let count = be32(&bnobt_raw, off + 4) as u64;
-                if start + count > ag_len {
-                    return Err(XfsError::InvalidGeometry {
-                        detail: format!(
-                            "ag {ag} bnobt rec {i} out of range: [{start}, {})",
-                            start + count
-                        ),
-                    });
-                }
-                if !bno_recs.is_empty() {
-                    let prev = bno_recs[bno_recs.len() - 1];
-                    if start < prev[0] {
-                        return Err(XfsError::InvalidGeometry {
-                            detail: format!(
-                                "ag {ag} bnobt rec {} out of order by startblock",
-                                bno_recs.len()
-                            ),
-                        });
-                    }
-                    // Free extents are sorted and disjoint (kernel
-                    // xfs_allocbt records); each record must start at
-                    // or after the previous end.
-                    let prev_end = prev[0] + prev[1];
-                    if start < prev_end {
-                        return Err(XfsError::InvalidGeometry {
-                            detail: format!(
-                                "ag {ag} bnobt rec {i} overlaps rec {}: [{}, {}) then [{}, {})",
-                                i - 1,
-                                prev[0],
-                                prev_end,
-                                start,
-                                start + count
-                            ),
-                        });
-                    }
-                }
-                bno_recs.push([start, count]);
-                free_sum += count;
-            }
+            let bno_recs = read_alloc_records(
+                &bnobt_raw,
+                bnobt_hdr.numrecs.get() as usize,
+                ag_len,
+                ag,
+                AllocTree::Bno,
+            )?;
+            let free_sum: u64 = bno_recs.iter().map(|r| r[1]).sum();
             if free_sum != u64::from(agf.freeblks.get()) {
                 return Err(XfsError::InvalidGeometry {
                     detail: format!(
@@ -963,37 +1002,13 @@ impl<'a> Walker<'a> {
                 });
             }
             // cntbt
-            let cntbt_nrecs = cntbt_hdr.numrecs.get() as usize;
-            let mut cnt_recs: Vec<[u64; 2]> = Vec::new();
-            for i in 0..cntbt_nrecs {
-                let off = 56 + i * 8;
-                if off + 8 > cntbt_raw.len() {
-                    return Err(XfsError::Truncated {
-                        needed: (off + 8) as u64,
-                        have: cntbt_raw.len() as u64,
-                    });
-                }
-                let start = be32(&cntbt_raw, off) as u64;
-                let count = be32(&cntbt_raw, off + 4) as u64;
-                if start + count > ag_len {
-                    return Err(XfsError::InvalidGeometry {
-                        detail: format!("ag {ag} cntbt rec {i} out of range"),
-                    });
-                }
-                cnt_recs.push([start, count]);
-                if cnt_recs.len() >= 2 {
-                    let prev = cnt_recs[cnt_recs.len() - 2];
-                    let cur = cnt_recs[cnt_recs.len() - 1];
-                    if cur[1] < prev[1] || (cur[1] == prev[1] && cur[0] < prev[0]) {
-                        return Err(XfsError::InvalidGeometry {
-                            detail: format!(
-                                "ag {ag} cntbt rec {} out of order",
-                                cnt_recs.len() - 1
-                            ),
-                        });
-                    }
-                }
-            }
+            let cnt_recs = read_alloc_records(
+                &cntbt_raw,
+                cntbt_hdr.numrecs.get() as usize,
+                ag_len,
+                ag,
+                AllocTree::Cnt,
+            )?;
             if cnt_recs.len() != bno_recs.len() {
                 return Err(XfsError::InvalidGeometry {
                     detail: format!(
