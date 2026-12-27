@@ -120,6 +120,12 @@ pub const FMT_EXTENTS: u8 = 2;
 /// Inode format btree (`xfs_format.go:87`).
 pub const FMT_BTREE: u8 = 3;
 
+/// XFS_MAX_BMBT_EXTLEN: the largest block count one bmbt extent
+/// record can describe. The record stores `blockcount` in the low 21
+/// bits of its second 64-bit word (kernel
+/// `fs/xfs/libxfs/xfs_format.h`, `xfs_bmbt_rec_64_t`).
+pub const MAX_BMBT_EXTLEN: u64 = (1 << 21) - 1;
+
 /// XFS_ATTR_ROOT: the attribute belongs to the `trusted.` namespace
 /// (kernel `fs/xfs/libxfs/xfs_da_format.h`).
 pub const ATTR_ROOT: u8 = 1 << 1;

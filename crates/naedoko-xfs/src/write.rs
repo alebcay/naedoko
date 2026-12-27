@@ -1188,4 +1188,53 @@ mod tests {
             sb.dblocks.get() - u64::from(sb.logblocks.get())
         );
     }
+
+    /// A device that counts writes and stores nothing, so oversized
+    /// fixtures never touch real memory.
+    struct CountingDev {
+        size: u64,
+        writes: usize,
+    }
+
+    impl BlockDevice for CountingDev {
+        fn size(&self) -> u64 {
+            self.size
+        }
+        fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> std::io::Result<()> {
+            self.writes += 1;
+            Ok(())
+        }
+    }
+
+    // A file of 2^21 blocks or more fails inside plan(), before the
+    // writer touches the device. The content is all zeros and never
+    // read, so the oversized fixture stays cheap.
+    #[test]
+    fn write_image_rejects_oversize_file_before_device_write() {
+        let content = vec![0u8; ((1u64 << 21) * BLOCK_SIZE as u64) as usize];
+        let spec = XfsSpec::new(
+            10 << 30,
+            uuid(),
+            vec![
+                EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
+                EntrySpec::File(FileSpec::new("/big", 0o644, 0, 0, content)),
+            ],
+        );
+        let mut dev = CountingDev {
+            size: 10 << 30,
+            writes: 0,
+        };
+        let err = write_image(&mut dev, &spec).expect_err("oversize file must fail");
+        assert!(
+            err.to_string().contains("file too large"),
+            "error must name the oversize file, got {err}"
+        );
+        assert_eq!(
+            dev.writes, 0,
+            "the failure must fire before any device write"
+        );
+    }
 }

@@ -21,6 +21,7 @@ use crate::dir::{
 use crate::format::{
     ATTR_ROOT, ATTR_SECURE, BLOCK_SIZE, DIR_FREE_DBLK, DIR_LEAF_DBLK, FMT_EXTENTS, FMT_LOCAL,
     FT_DIR, FT_REG_FILE, FT_SYMLINK, INODE_LITERAL_SIZE, INODES_PER_CHUNK, LOG_BLOCKS,
+    MAX_BMBT_EXTLEN,
 };
 use crate::inode::Extent;
 use crate::spec::{EntrySpec, XfsSpec, validate_xfs_name};
@@ -442,7 +443,10 @@ pub fn layout(spec: &XfsSpec, plan: &mut Plan) -> Result<Layout, XfsError> {
             continue;
         }
         // Regular file: one extent per file, blocks from the bump
-        // allocator (`xfs_layout.go:235-252`).
+        // allocator (`xfs_layout.go:235-252`). One extent per file is
+        // the pinned design; plan() rejects files over
+        // `MAX_BMBT_EXTLEN` blocks, so the 21-bit blockcount field
+        // never wraps.
         let len = plan.entries[ei]
             .file_content
             .as_ref()
@@ -885,6 +889,24 @@ pub fn data_fork_bytes(xattrs: &BTreeMap<String, Vec<u8>>) -> Result<usize, XfsE
 // Planning helpers
 // ---------------------------------------------------------------------------
 
+/// Rejects a regular file whose block count exceeds the bmbt
+/// per-extent maximum (`XFS_MAX_BMBT_EXTLEN`, 2^21 - 1 blocks).
+///
+/// The bmbt record stores `blockcount` in 21 bits and the writer
+/// emits one extent per file, so a larger file cannot be represented;
+/// it fails here at plan time instead of silently wrapping the stored
+/// count. Divergence from the Go anchor, which wraps.
+pub(crate) fn check_file_extent_limit(path: &str, len: u64) -> Result<(), XfsError> {
+    if len.div_ceil(BLOCK_SIZE as u64) > MAX_BMBT_EXTLEN {
+        return Err(XfsError::FileTooLarge {
+            path: path.to_string(),
+            size: len,
+            max: MAX_BMBT_EXTLEN * BLOCK_SIZE as u64,
+        });
+    }
+    Ok(())
+}
+
 fn parent_of_rel(rel: &str) -> String {
     if let Some(idx) = rel.rfind('/') {
         rel[..idx].to_string()
@@ -963,6 +985,18 @@ pub fn plan(spec: &XfsSpec) -> Result<Plan, XfsError> {
         build_xattr_list(e.xattrs())?;
         // Data fork space.
         data_fork_bytes(e.xattrs())?;
+        // Extent limit for regular files: the writer emits one extent
+        // per file, so the content is bounded by the 21-bit bmbt
+        // blockcount. Hardlink aliases share the representative's
+        // data, so only representatives are checked.
+        if let EntrySpec::File(f) = e
+            && f.hardlink_to.is_none()
+        {
+            let len = match &f.content {
+                crate::spec::FileContent::Bytes(b) => b.len() as u64,
+            };
+            check_file_extent_limit(p, len)?;
+        }
         // Symlink target length vs data fork (as Go does in layout).
         if let EntrySpec::Symlink(s) = e {
             let fork = data_fork_bytes(e.xattrs())?;
@@ -1798,5 +1832,98 @@ mod tests {
         let dblocks = (16 + 1024 - 1) as u64; // one less than floor
         let err = xfs_check_log_geometry(dblocks).expect_err("log inside metadata must fail");
         assert!(err.to_string().to_lowercase().contains("too small"));
+    }
+
+    // The bmbt record stores blockcount in 21 bits and the writer emits
+    // one extent per file, so the representable range ends at
+    // XFS_MAX_BMBT_EXTLEN blocks exactly.
+    #[test]
+    fn file_extent_limit_boundaries() {
+        let limit = MAX_BMBT_EXTLEN * BLOCK_SIZE as u64;
+        check_file_extent_limit("/f", 0).expect("an empty file is representable");
+        check_file_extent_limit("/f", BLOCK_SIZE as u64)
+            .expect("a one-block file is representable");
+        check_file_extent_limit("/f", limit).expect("exactly 2^21 - 1 blocks is representable");
+        let err = check_file_extent_limit("/f", limit + 1).expect_err("one byte over must fail");
+        assert!(
+            matches!(err, XfsError::FileTooLarge { size, max, .. }
+                if size == limit + 1 && max == limit),
+            "expected FileTooLarge at the boundary, got {err}"
+        );
+        check_file_extent_limit("/f", limit + BLOCK_SIZE as u64)
+            .expect_err("one block over the limit must fail");
+    }
+
+    // A file of 2^21 blocks or more fails inside plan(), before the
+    // content is cloned or any block is allocated. The content is all
+    // zeros and never read, so the oversized fixture stays cheap.
+    #[test]
+    fn plan_rejects_file_at_and_over_bmbt_extent_limit() {
+        for len in [(1u64 << 21) * 4096, (1u64 << 21) * 4096 + 4096] {
+            let entries = vec![
+                EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
+                EntrySpec::File(FileSpec::new("/big", 0o644, 0, 0, vec![0u8; len as usize])),
+            ];
+            let spec = XfsSpec::new(10 << 30, uuid(), entries);
+            let err = plan(&spec).expect_err("a file of 2^21 blocks or more must fail");
+            assert!(
+                matches!(err, XfsError::FileTooLarge { size, max, .. }
+                    if size == len && max == MAX_BMBT_EXTLEN * BLOCK_SIZE as u64),
+                "expected FileTooLarge with size {len}, got {err}"
+            );
+        }
+    }
+
+    // The just-under case emits: a file of exactly (2^21 - 1) blocks
+    // lays out as one extent whose blockcount the 21-bit field holds
+    // without wrapping. A hand-built plan keeps the test cheap: layout
+    // reads only the content length, so the zero pages are never
+    // touched.
+    #[test]
+    fn layout_emits_file_just_under_bmbt_extent_limit() {
+        let len = (MAX_BMBT_EXTLEN * BLOCK_SIZE as u64) as usize;
+        let ino = 131u64;
+        let entry = PlannedEntry {
+            path: "/big".to_string(),
+            rel: "big".to_string(),
+            ino,
+            is_dir: false,
+            is_symlink: false,
+            hl_group: None,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            xattrs: BTreeMap::new(),
+            file_content: Some(vec![0u8; len]),
+            symlink_target: None,
+        };
+        let dblocks = MAX_BMBT_EXTLEN + 1024 + 64;
+        let mut p = Plan {
+            entries: vec![entry],
+            by_ino: BTreeMap::from([(ino, "/big".to_string())]),
+            by_path: BTreeMap::from([("/big".to_string(), ino)]),
+            alloc: XfsAllocator::new(dblocks, 24).expect("valid allocator"),
+            chunks_needed: 1,
+            hl_groups: Vec::new(),
+            children_map: BTreeMap::from([(String::new(), vec!["big".to_string()])]),
+        };
+        let spec = XfsSpec::new(dblocks * BLOCK_SIZE as u64, uuid(), Vec::new());
+        let lay = layout(&spec, &mut p).expect("a file just under the limit must lay out");
+        let le = lay.by_ino.get(&ino).expect("layout entry");
+        assert_eq!(
+            le.extents.len(),
+            1,
+            "one extent per file is the pinned design"
+        );
+        assert_eq!(le.extents[0].block_count, MAX_BMBT_EXTLEN);
+        assert_eq!(le.nblocks, MAX_BMBT_EXTLEN);
+        assert_eq!(le.size, len as u64);
+        let rec = crate::inode::encode_extent(&le.extents[0]);
+        let l1 = u64::from_be_bytes(rec[8..16].try_into().unwrap());
+        assert_eq!(l1 & MAX_BMBT_EXTLEN, MAX_BMBT_EXTLEN);
+        assert_eq!(
+            le.extents[0].start_block + le.extents[0].block_count,
+            p.alloc.next
+        );
     }
 }

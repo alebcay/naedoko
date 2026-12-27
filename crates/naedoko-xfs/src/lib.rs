@@ -99,6 +99,26 @@ pub enum XfsError {
     #[error("no space left on device")]
     NoSpace,
 
+    /// A regular file exceeds what one bmbt extent can describe.
+    ///
+    /// The bmbt record stores `blockcount` in 21 bits
+    /// (`XFS_MAX_BMBT_EXTLEN`), and the writer emits one extent per
+    /// file. A file of `2^21` blocks or more cannot be represented, so
+    /// the planner rejects it instead of silently wrapping the stored
+    /// count. EROFS reports the same condition with a variant of this
+    /// shape.
+    #[error(
+        "file too large for {path:?}: {size} bytes exceeds the {max}-byte maximum for one bmbt extent ((2^21 - 1) blocks of 4096 bytes)"
+    )]
+    FileTooLarge {
+        /// The path of the file.
+        path: String,
+        /// The file size in bytes.
+        size: u64,
+        /// The largest representable file size in bytes.
+        max: u64,
+    },
+
     /// The tree walk spent one of its budgets: entries, path bytes
     /// or device reads.
     #[error("budget of {budget} exceeded at {path:?}")]
