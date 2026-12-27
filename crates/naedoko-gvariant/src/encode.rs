@@ -312,7 +312,6 @@ fn encode_array(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, E
         }
         Ok(out)
     } else {
-        // Variable-element array not implemented in Task 1 (except empty).
         Err(EncodeError::TypeMismatch {
             expected: ty.as_str().to_string(),
             found: value_kind(value),
@@ -357,5 +356,46 @@ fn append_offset(buf: &mut Vec<u8>, value: u64, width: usize) {
             buf.extend_from_slice(&value.to_le_bytes());
         }
         _ => unreachable!("offset width must be 1,2,4,8"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::Type;
+    use crate::Value;
+
+    #[test]
+    fn depth_cap_exceeded_direct() {
+        let ty = Type::parse("y").unwrap();
+        let value = Value::Byte(1);
+        let err = encode_at(&ty, &value, MAX_DEPTH + 1).unwrap_err();
+        assert_eq!(err, EncodeError::DepthCapExceeded);
+    }
+
+    #[test]
+    fn depth_at_cap_succeeds() {
+        let ty = Type::parse("y").unwrap();
+        let value = Value::Byte(1);
+        let out = encode_at(&ty, &value, MAX_DEPTH).unwrap();
+        assert_eq!(out, vec![1]);
+    }
+
+    #[test]
+    fn depth_cap_exceeded_via_nested_tuple() {
+        let ty = Type::parse("(y)").unwrap();
+        let value = Value::Tuple(vec![Value::Byte(1)]);
+        let err = encode_at(&ty, &value, MAX_DEPTH).unwrap_err();
+        assert_eq!(err, EncodeError::DepthCapExceeded);
+    }
+
+    #[test]
+    fn depth_cap_exceeded_via_array() {
+        let ty = Type::parse("ay").unwrap();
+        let value = Value::Bytes(b"hi");
+        let err = encode_at(&ty, &value, MAX_DEPTH + 1).unwrap_err();
+        assert_eq!(err, EncodeError::DepthCapExceeded);
     }
 }
