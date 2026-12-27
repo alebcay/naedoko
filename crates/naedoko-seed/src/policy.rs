@@ -244,7 +244,7 @@ impl Policy {
     /// answered; `Some(type)` with `false` means only a subtree-root
     /// catch-all answered; `None` with `true` is a `<<none>>` suppression;
     /// `None` with `false` is no match.
-    fn match_with_specific(&self, path: &str, is_dir: bool) -> (Option<String>, bool) {
+    pub(crate) fn match_with_specific(&self, path: &str, is_dir: bool) -> (Option<String>, bool) {
         if self.entries.is_empty() {
             return (None, false);
         }
@@ -303,6 +303,84 @@ impl Policy {
     pub fn entry_count(&self) -> usize {
         self.entries.len()
     }
+}
+
+/// Loads the image's SELinux policy from the tree.
+///
+/// Reads the policy selected by `SELINUXTYPE` in
+/// `deploy_usr_etc/selinux/config`, or falls back to the first policy
+/// directory in the tree preferring `targeted`. Returns `None` when no
+/// policy is present. The companions `file_contexts.local`,
+/// `file_contexts.subs_dist` and `file_contexts.subs` are loaded
+/// alongside the main file.
+pub fn load_policy(tree: &naedoko_stage::Tree, deploy_usr_etc: &str) -> Option<Policy> {
+    let read = |p: &str| -> Vec<u8> {
+        if let Some(n) = tree.node(p)
+            && n.kind == naedoko_stage::NodeKind::File
+        {
+            return n.content.to_vec();
+        }
+        Vec::new()
+    };
+
+    let mut policy_dir = String::new();
+
+    let cfg = read(&format!("{deploy_usr_etc}/selinux/config"));
+    if !cfg.is_empty() {
+        let text = String::from_utf8_lossy(&cfg);
+        for line in text.split('\n') {
+            let trimmed = line.trim();
+            if let Some(v) = trimmed.strip_prefix("SELINUXTYPE=") {
+                policy_dir = format!("{deploy_usr_etc}/selinux/{}", v.trim());
+                break;
+            }
+        }
+    }
+
+    if policy_dir.is_empty() {
+        // No config: fall back to a policy directory in the tree.
+        // Prefer targeted, the Fedora-family default.
+        let marker = "/contexts/files/file_contexts";
+        let mut fallback = String::new();
+        // Tree paths are sorted; iterate in order so first-seen wins
+        // unless targeted overrides.
+        for p in tree.paths() {
+            let Some(idx) = p.rfind(marker) else {
+                continue;
+            };
+            if idx == 0 {
+                continue;
+            }
+            let prefix = &p[..idx];
+            if !prefix.contains("/selinux/") {
+                continue;
+            }
+            let dir = prefix.to_string();
+            if dir.ends_with("/targeted") {
+                fallback = dir;
+                break;
+            }
+            if fallback.is_empty() {
+                fallback = dir;
+            }
+        }
+        policy_dir = fallback;
+    }
+
+    if policy_dir.is_empty() {
+        return None;
+    }
+
+    let files = format!("{policy_dir}/contexts/files/");
+    let main = read(&format!("{files}file_contexts"));
+    if main.is_empty() {
+        return None;
+    }
+    let local = read(&format!("{files}file_contexts.local"));
+    let subs_dist = read(&format!("{files}file_contexts.subs_dist"));
+    let subs = read(&format!("{files}file_contexts.subs"));
+
+    Some(Policy::new(&main, &local, &subs_dist, &subs))
 }
 
 #[cfg(test)]

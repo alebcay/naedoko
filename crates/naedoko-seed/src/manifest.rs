@@ -183,6 +183,47 @@ pub enum SeedError {
         /// Underlying error.
         source: Box<SeedError>,
     },
+
+    /// BLS entry is missing or not a file.
+    #[error("seed: {path} is missing, cannot add the machine-id kernel argument")]
+    BlsMissing {
+        /// BLS entry path.
+        path: String,
+    },
+
+    /// BLS entry has no options line.
+    #[error("seed: {path} has no options line")]
+    BlsNoOptions {
+        /// BLS entry path.
+        path: String,
+    },
+
+    /// Image declares a transient `/etc`.
+    #[error(
+        "seed: the image declares a transient /etc (prepare-root.conf), and the booted system never reads the deployment /etc; put the files under /var/ instead: {path}"
+    )]
+    TransientEtc {
+        /// Offending stanza path.
+        path: String,
+    },
+
+    /// Failed to create a directory.
+    #[error("seed: create directory {path}: {reason}")]
+    CreateDirectory {
+        /// Directory path.
+        path: String,
+        /// Reason.
+        reason: String,
+    },
+
+    /// Failed to write a file.
+    #[error("seed: write {path}: {reason}")]
+    WriteFile {
+        /// File path.
+        path: String,
+        /// Reason.
+        reason: String,
+    },
 }
 
 /// One file of a machine.
