@@ -920,6 +920,22 @@ impl<'a> Walker<'a> {
                             ),
                         });
                     }
+                    // Free extents are sorted and disjoint (kernel
+                    // xfs_allocbt records); each record must start at
+                    // or after the previous end.
+                    let prev_end = prev[0] + prev[1];
+                    if start < prev_end {
+                        return Err(XfsError::InvalidGeometry {
+                            detail: format!(
+                                "ag {ag} bnobt rec {i} overlaps rec {}: [{}, {}) then [{}, {})",
+                                i - 1,
+                                prev[0],
+                                prev_end,
+                                start,
+                                start + count
+                            ),
+                        });
+                    }
                 }
                 bno_recs.push([start, count]);
                 free_sum += count;
@@ -981,6 +997,24 @@ impl<'a> Walker<'a> {
                         bno_recs.len()
                     ),
                 });
+            }
+            // The cntbt is sorted by block count, so adjacency says
+            // nothing about space. Disjointness is checked on a
+            // start-sorted copy before the trees are compared.
+            {
+                let mut cnt_by_start = cnt_recs.clone();
+                cnt_by_start.sort_unstable();
+                for w in cnt_by_start.windows(2) {
+                    let prev_end = w[0][0] + w[0][1];
+                    if w[1][0] < prev_end {
+                        return Err(XfsError::InvalidGeometry {
+                            detail: format!(
+                                "ag {ag} cntbt records overlap: [{}, {}) covers the start of the record at {}",
+                                w[0][0], prev_end, w[1][0]
+                            ),
+                        });
+                    }
+                }
             }
             // multiset check
             {
@@ -5096,5 +5130,361 @@ mod tests {
         );
         let err2 = walk_image(&bad).expect_err("walk must also fail");
         assert!(matches!(err2, XfsError::InvalidGeometry { .. }));
+    }
+
+    // ---- Strict UTF-8 names and symlink targets -----------------------------
+    //
+    // XFS names are raw bytes, but this reader returns String, so a
+    // non-UTF-8 name fails as BadName. This is the recorded
+    // divergence from the Go reader, whose strings carry raw bytes.
+
+    fn expect_bad_name(dev: &InMemory, want_fragment: &str) {
+        let err = walk_image(dev).expect_err("a non-UTF-8 name must fail the walk");
+        assert!(
+            matches!(err, XfsError::BadName { .. }),
+            "want BadName, got {err:?}"
+        );
+        let msg = format!("{err}");
+        assert!(
+            msg.contains(want_fragment),
+            "error must mention {want_fragment:?}: {err}"
+        );
+        assert!(
+            msg.contains("lossy"),
+            "error must carry the lossy rendering: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_non_utf8_shortform_name() {
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let root_off = 16 * crate::format::BLOCK_SIZE;
+        let pos = bytes[root_off + 176..root_off + 512]
+            .windows(5)
+            .position(|w| w == b"empty")
+            .expect("root shortform must name the /empty entry");
+        bytes[root_off + 176 + pos] = 0xff;
+        fix_inode_crc(&mut bytes[root_off..root_off + 512]);
+        expect_bad_name(&bytes_to_dev(bytes), "shortform");
+    }
+
+    #[test]
+    fn rejects_non_utf8_block_dir_name() {
+        let dev = build_image(block_format_entries(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let mut dir_off: Option<usize> = None;
+        for off in (0..bytes.len()).step_by(crate::format::BLOCK_SIZE) {
+            if off + 4 <= bytes.len()
+                && u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+                    == DIR3_BLOCK_MAGIC
+            {
+                dir_off = Some(off);
+                break;
+            }
+        }
+        let off = dir_off.expect("the /many block dir must exist");
+        let pos = bytes[off + 64..off + crate::format::BLOCK_SIZE]
+            .windows(6)
+            .position(|w| w == b"file00")
+            .expect("block dir must name file00");
+        bytes[off + 64 + pos] = 0xff;
+        let mut blk = bytes[off..off + crate::format::BLOCK_SIZE].to_vec();
+        blk[4..8].copy_from_slice(&[0, 0, 0, 0]);
+        let crc = crate::format::crc32c(&blk);
+        blk[4..8].copy_from_slice(&crc.to_le_bytes());
+        bytes[off..off + crate::format::BLOCK_SIZE].copy_from_slice(&blk);
+        expect_bad_name(&bytes_to_dev(bytes), "dir data entry");
+    }
+
+    #[test]
+    fn rejects_non_utf8_symlink_target() {
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let ino_off = inode_slot_offset(planned_ino("/bin"));
+        assert_eq!(
+            bytes[ino_off + 0x05],
+            crate::format::FMT_LOCAL,
+            "/bin must be an inline symlink for this mutation"
+        );
+        bytes[ino_off + 176] = 0xff; // first byte of "usr/bin"
+        fix_inode_crc(&mut bytes[ino_off..ino_off + 512]);
+        expect_bad_name(&bytes_to_dev(bytes), "symlink target");
+    }
+
+    #[test]
+    fn rejects_non_utf8_xattr_name() {
+        // The mkfs corpus stages no xattrs, so the xattr name decode
+        // is covered through writer round-trips with crafted bytes.
+        let dev = build_image(xattr_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let ino_off = find_xattr_inode_offset(&bytes).expect("an xattr inode");
+        let forkoff = bytes[ino_off + 0x52];
+        assert!(forkoff > 0, "the xattr inode must carry a fork offset");
+        // Shortform header is 4 bytes, then namelen/valuelen/flags,
+        // then the name bytes of the first entry.
+        let name_off = ino_off + 176 + usize::from(forkoff) * 8 + 4 + 3;
+        bytes[name_off] = 0xff;
+        fix_inode_crc(&mut bytes[ino_off..ino_off + 512]);
+        expect_bad_name(&bytes_to_dev(bytes), "xattr");
+    }
+
+    // ---- nlink exemption follows the superblock -----------------------------
+
+    #[test]
+    fn nlink_exemption_follows_superblock() {
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        // Point sb_rbmino away from the writer's 129. The synthetic
+        // inode 129 keeps nlink 1 and no directory references, so the
+        // nlink check must now reject it.
+        bytes[0x40..0x48].copy_from_slice(&9999u64.to_be_bytes());
+        bytes[crate::format::SUPERBLOCK_CRC_OFFSET..crate::format::SUPERBLOCK_CRC_OFFSET + 4]
+            .copy_from_slice(&[0, 0, 0, 0]);
+        let crc = crate::format::crc32c(&bytes[..512]);
+        bytes[crate::format::SUPERBLOCK_CRC_OFFSET..crate::format::SUPERBLOCK_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_le_bytes());
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("moving rbmino must fail the nlink check");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("ino 129"),
+            "error must name the now-checked inode 129: {err}"
+        );
+        // walk_image performs no cross-inode nlink check; the clean
+        // image must still verify end to end.
+        verify_image(&build_image(basic_files(), 64 * 1024 * 1024)).expect("clean image verifies");
+    }
+
+    // ---- verify_fsb uses the true per-AG length ------------------------------
+
+    #[test]
+    fn verify_fsb_bounds_last_ag_tail() {
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let (sb, mut geom) = decode_superblock(&dev).expect("decode");
+        let half = geom.dblocks / 2;
+        // Two AGs, the last one 10 blocks shorter than agblocks.
+        geom.agcount = 2;
+        geom.agblocks = u32::try_from(half + 10).unwrap();
+        let w = Walker::new(&dev, sb, geom, Vec::new());
+        let shift = w.geom.agblklog as u64;
+        let ag1 = |agbno: u64| (1u64 << shift) | agbno;
+        // Inside the last AG's true length: accepted.
+        w.verify_fsb("t", ag1(half - 11))
+            .expect("block inside the last AG");
+        // In the short tail: the old agblocks bound accepted this.
+        let err = w
+            .verify_fsb("t", ag1(half - 5))
+            .expect_err("a block in the short tail must fail");
+        assert!(matches!(err, XfsError::InvalidGeometry { .. }));
+        assert!(
+            format!("{err}").contains("holds"),
+            "error must name the AG length: {err}"
+        );
+        // Past agblocks: still rejected.
+        w.verify_fsb("t", ag1(half + 20))
+            .expect_err("a block past agblocks must fail");
+        // A whole extent reaching into the tail: rejected by the last
+        // block of the extent.
+        let err = w
+            .verify_extent_fsb(
+                "t",
+                &Extent {
+                    start_off: 0,
+                    start_block: ag1(half - 11),
+                    block_count: 6,
+                    unwritten: false,
+                },
+            )
+            .expect_err("an extent reaching into the tail must fail");
+        assert!(matches!(err, XfsError::InvalidGeometry { .. }));
+        // Past the AG count: rejected.
+        w.verify_fsb("t", 2u64 << shift)
+            .expect_err("an AG number past agcount must fail");
+    }
+
+    // ---- kernel geometry bounds (xfs_validate_sb_common) ---------------------
+
+    #[test]
+    fn rejects_geometry_outside_kernel_bounds() {
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let clean = dev_to_bytes(&dev);
+        let case = |field: &str, mutate: &dyn Fn(&mut [u8])| {
+            let mut bytes = clean.clone();
+            mutate(&mut bytes);
+            bytes[crate::format::SUPERBLOCK_CRC_OFFSET..crate::format::SUPERBLOCK_CRC_OFFSET + 4]
+                .copy_from_slice(&[0, 0, 0, 0]);
+            let crc = crate::format::crc32c(&bytes[..512]);
+            bytes[crate::format::SUPERBLOCK_CRC_OFFSET..crate::format::SUPERBLOCK_CRC_OFFSET + 4]
+                .copy_from_slice(&crc.to_le_bytes());
+            let bad = bytes_to_dev(bytes);
+            let err = verify_image(&bad).expect_err(&format!("{field} must be rejected"));
+            assert!(
+                matches!(err, XfsError::InvalidGeometry { .. }),
+                "want InvalidGeometry for {field}, got {err:?}"
+            );
+            assert!(
+                format!("{err}").contains(field),
+                "error must name {field}: {err}"
+            );
+        };
+        // blocksize 256: a power of two below the kernel floor.
+        case("blocksize", &|b: &mut [u8]| {
+            b[0x04..0x08].copy_from_slice(&256u32.to_be_bytes());
+        });
+        // blocksize 128 KiB: above the kernel ceiling.
+        case("blocksize", &|b: &mut [u8]| {
+            b[0x04..0x08].copy_from_slice(&131072u32.to_be_bytes());
+        });
+        // inodesize 248: below the 256-byte inode floor.
+        case("inodesize", &|b: &mut [u8]| {
+            b[0x68..0x6a].copy_from_slice(&248u16.to_be_bytes());
+        });
+        // inopb 7: the declared inodes per block no longer match
+        // blocksize / inodesize.
+        case("inopb", &|b: &mut [u8]| {
+            b[0x6a..0x6c].copy_from_slice(&7u16.to_be_bytes());
+        });
+        // agblocks above the agblklog mask.
+        case("agblocks", &|b: &mut [u8]| {
+            b[0x54..0x58].copy_from_slice(&20000u32.to_be_bytes());
+        });
+    }
+
+    #[test]
+    fn free_index_bests_capacity_is_guarded() {
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let (sb, mut geom) = decode_superblock(&dev).expect("decode");
+        geom.blocksize = 32;
+        let w = Walker::new(&dev, sb, geom, Vec::new());
+        let err = w
+            .max_free_bests()
+            .expect_err("a 32-byte directory block must fail the bests guard");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("64-byte"),
+            "error must name the header bound: {err}"
+        );
+        let (sb, mut geom) = decode_superblock(&dev).expect("decode");
+        geom.blocksize = 65;
+        let w = Walker::new(&dev, sb, geom, Vec::new());
+        let err = w
+            .max_free_bests()
+            .expect_err("a 65-byte directory block yields a zero divisor");
+        assert!(matches!(err, XfsError::InvalidGeometry { .. }));
+        assert!(
+            format!("{err}").contains("no free-index"),
+            "error must name the zero capacity: {err}"
+        );
+        // The writer geometry: (4096 - 64) / 2 bests entries.
+        let (sb, geom) = decode_superblock(&dev).expect("decode");
+        let w = Walker::new(&dev, sb, geom, Vec::new());
+        assert_eq!(w.max_free_bests().expect("writer geometry"), 2016);
+    }
+
+    // ---- free-space btree record disjointness --------------------------------
+
+    #[test]
+    fn rejects_overlapping_bnobt_records() {
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let bno_root =
+            u32::from_be_bytes(bytes[512 + 0x10..512 + 0x14].try_into().unwrap()) as usize;
+        let off = bno_root * crate::format::BLOCK_SIZE;
+        let mut blk = bytes[off..off + crate::format::BLOCK_SIZE].to_vec();
+        // The writer image holds one free record; add a second that
+        // starts inside the first. Both are in range, and the order
+        // check passes because the start blocks are equal.
+        blk[6..8].copy_from_slice(&2u16.to_be_bytes());
+        blk[56..60].copy_from_slice(&44u32.to_be_bytes());
+        blk[60..64].copy_from_slice(&10_000u32.to_be_bytes());
+        blk[64..68].copy_from_slice(&44u32.to_be_bytes());
+        blk[68..72].copy_from_slice(&200u32.to_be_bytes());
+        blk[crate::format::BTREE_CRC_OFFSET..crate::format::BTREE_CRC_OFFSET + 4]
+            .copy_from_slice(&[0, 0, 0, 0]);
+        let crc = crate::format::crc32c(&blk);
+        blk[crate::format::BTREE_CRC_OFFSET..crate::format::BTREE_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_le_bytes());
+        bytes[off..off + crate::format::BLOCK_SIZE].copy_from_slice(&blk);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("overlapping bnobt records must fail");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("overlap"),
+            "error must name the overlap: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_overlapping_cntbt_records() {
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        // The cntbt is sorted by block count, so two records that
+        // share a start block are in count order but overlap in
+        // space. The bnobt is rewritten disjoint with a matching
+        // record count and freeblks sum, so the disagreement of the
+        // trees is not what fails: the cntbt overlap is.
+        let bno_root =
+            u32::from_be_bytes(bytes[512 + 0x10..512 + 0x14].try_into().unwrap()) as usize;
+        let off = bno_root * crate::format::BLOCK_SIZE;
+        let mut blk = bytes[off..off + crate::format::BLOCK_SIZE].to_vec();
+        blk[6..8].copy_from_slice(&2u16.to_be_bytes());
+        blk[56..60].copy_from_slice(&44u32.to_be_bytes());
+        blk[60..64].copy_from_slice(&100u32.to_be_bytes());
+        blk[64..68].copy_from_slice(&200u32.to_be_bytes());
+        blk[68..72].copy_from_slice(&50u32.to_be_bytes());
+        blk[crate::format::BTREE_CRC_OFFSET..crate::format::BTREE_CRC_OFFSET + 4]
+            .copy_from_slice(&[0, 0, 0, 0]);
+        let crc = crate::format::crc32c(&blk);
+        blk[crate::format::BTREE_CRC_OFFSET..crate::format::BTREE_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_le_bytes());
+        bytes[off..off + crate::format::BLOCK_SIZE].copy_from_slice(&blk);
+
+        let cnt_root =
+            u32::from_be_bytes(bytes[512 + 0x14..512 + 0x18].try_into().unwrap()) as usize;
+        let off = cnt_root * crate::format::BLOCK_SIZE;
+        let mut blk = bytes[off..off + crate::format::BLOCK_SIZE].to_vec();
+        blk[6..8].copy_from_slice(&2u16.to_be_bytes());
+        blk[56..60].copy_from_slice(&44u32.to_be_bytes());
+        blk[60..64].copy_from_slice(&100u32.to_be_bytes());
+        blk[64..68].copy_from_slice(&44u32.to_be_bytes());
+        blk[68..72].copy_from_slice(&10_000u32.to_be_bytes());
+        blk[crate::format::BTREE_CRC_OFFSET..crate::format::BTREE_CRC_OFFSET + 4]
+            .copy_from_slice(&[0, 0, 0, 0]);
+        let crc = crate::format::crc32c(&blk);
+        blk[crate::format::BTREE_CRC_OFFSET..crate::format::BTREE_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_le_bytes());
+        bytes[off..off + crate::format::BLOCK_SIZE].copy_from_slice(&blk);
+
+        // agf.freeblks must match the rewritten bnobt sum (150).
+        let mut agf = bytes[512..1024].to_vec();
+        agf[0x34..0x38].copy_from_slice(&150u32.to_be_bytes());
+        agf[crate::format::AGF_CRC_OFFSET..crate::format::AGF_CRC_OFFSET + 4]
+            .copy_from_slice(&[0, 0, 0, 0]);
+        let crc = crate::format::crc32c(&agf);
+        agf[crate::format::AGF_CRC_OFFSET..crate::format::AGF_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_le_bytes());
+        bytes[512..1024].copy_from_slice(&agf);
+
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("overlapping cntbt records must fail");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("cntbt records overlap"),
+            "error must name the cntbt overlap: {err}"
+        );
     }
 }
