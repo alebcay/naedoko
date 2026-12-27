@@ -785,8 +785,9 @@ mod tests {
         // the node root at dblock 8388608 and the free index at dblock
         // 16777216 (TestXFSImageNodeFormatDir :285).
         let root_ino = plan.by_path["/"];
-        // chunk_slot_offset addresses the chunk region only: the
-        // buffer starts at fsb 16, which it leaves out.
+        // chunk_slot_offset addresses the chunk region only; the
+        // chunks buffer excludes the 16 metadata blocks that precede
+        // it in the image.
         let abs_off = chunk_slot_offset(root_ino);
         let bytes: [u8; 512] = chunks[abs_off..abs_off + 512].try_into().unwrap();
         let din = Dinode::read_from_bytes(&bytes).unwrap();

@@ -1,9 +1,9 @@
 //! Shared helpers for the crate's unit-test modules.
 //!
-//! Every test module used to carry its own copy of the pinned UUID,
-//! the basic spec, the CRC recomputation and the inode slot math.
-//! They live here once. The helpers assume the writer's pinned
-//! geometry (4096-byte blocks, 512-byte inodes).
+//! One copy of the pinned UUID, the basic spec, the CRC
+//! recomputation and the inode slot math, instead of one per test
+//! module. The helpers assume the writer's pinned geometry
+//! (4096-byte blocks, 512-byte inodes).
 
 use crate::format::{BLOCK_SIZE, INODE_SIZE, INODES_PER_BLOCK, INODES_PER_CHUNK, crc32c};
 use crate::spec::{DirSpec, EntrySpec, FileSpec, SymlinkSpec, XfsSpec};
