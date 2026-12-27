@@ -511,8 +511,8 @@ mod tests {
         assert_eq!(din.gid.get(), 0, "root gid");
         assert_eq!(
             din.nlink.get(),
-            planned.nlink_for_path("/"),
-            "root nlink 2+child dirs"
+            6,
+            "root nlink 2+child dirs (etc, empty, usr, lost+found)"
         );
         // Root is shortform: size is the encoded payload length, not 0
         assert!(
@@ -759,14 +759,15 @@ mod tests {
             ],
         );
         let plan = plan(&spec).expect("plan");
-        let entry = plan.entry_for_path("/lnk").unwrap();
+        // Pinned from SymlinkSpec::new: mode 0o777, uid/gid 0.
+        let ino = plan.by_path["/lnk"];
         let params = InodeParams {
             path: "/lnk".to_string(),
-            ino: entry.ino,
-            mode: st_mode_for_entry(entry.is_symlink, false, entry.mode),
+            ino,
+            mode: st_mode_for_entry(true, false, 0o777),
             nlink: 1,
-            uid: clamp_id(entry.uid),
-            gid: clamp_id(entry.gid),
+            uid: clamp_id(0),
+            gid: clamp_id(0),
             format: FMT_LOCAL,
             size: target.len() as u64,
             nblocks: 0,

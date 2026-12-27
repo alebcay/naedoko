@@ -186,8 +186,8 @@ pub struct PlannedEntry {
 pub struct Plan {
     /// Planned entries (one per spec entry plus synthetic `lost+found`).
     pub entries: Vec<PlannedEntry>,
-    /// Inode → path map for lookups.
-    pub by_ino: BTreeMap<u64, String>,
+    /// Distinct inode numbers assigned by the plan.
+    pub by_ino: BTreeSet<u64>,
     /// Path → inode map.
     pub by_path: BTreeMap<String, u64>,
     /// Allocator (with reserved windows).
@@ -204,80 +204,6 @@ pub struct Plan {
     /// Key is parent `rel` (`""` for root), value is child `rel`s in
     /// deterministic order.
     pub children_map: BTreeMap<String, Vec<String>>,
-}
-
-impl Plan {
-    /// Returns the `nlink` count for the entry at `path`.
-    ///
-    /// Directories: `2 + child_dirs`. Hardlinked files/symlinks:
-    /// group size. Others: `1`.
-    #[must_use]
-    pub fn nlink_for_path(&self, path: &str) -> u32 {
-        // Find entry.
-        let Some(entry) = self.entries.iter().find(|e| e.path == path) else {
-            return 1;
-        };
-        if entry.is_dir {
-            // Count child dirs via children_map.
-            let rel = if path == "/" {
-                String::new()
-            } else {
-                path.strip_prefix('/').unwrap_or(path).to_string()
-            };
-            let n_child_dirs = self
-                .children_map
-                .get(&rel)
-                .map(|kids| {
-                    kids.iter()
-                        .filter(|child_rel| {
-                            let child_path = if child_rel.is_empty() {
-                                "/".to_string()
-                            } else {
-                                format!("/{child_rel}")
-                            };
-                            self.entries
-                                .iter()
-                                .find(|e| e.path == child_path)
-                                .is_some_and(|e| e.is_dir)
-                        })
-                        .count()
-                })
-                .unwrap_or(0);
-            return 2 + n_child_dirs as u32;
-        }
-        if let Some(group_idx) = entry.hl_group
-            && let Some(group) = self.hl_groups.get(group_idx)
-        {
-            return group.len() as u32;
-        }
-        // Also check if path is member of a group where it is representative but
-        // entry.hl_group is set — covered above. For safety, scan groups.
-        for g in &self.hl_groups {
-            if g.contains(&path.to_string()) {
-                return g.len() as u32;
-            }
-        }
-        1
-    }
-
-    /// Returns the planned entry for `path`, if any.
-    #[must_use]
-    pub fn entry_for_path(&self, path: &str) -> Option<&PlannedEntry> {
-        self.entries.iter().find(|e| e.path == path)
-    }
-
-    /// Returns the distinct inode numbers including the reserved
-    /// metadata inodes 129 and 130.
-    #[must_use]
-    pub fn distinct_inos(&self) -> std::collections::BTreeSet<u64> {
-        let mut s = std::collections::BTreeSet::new();
-        s.insert(129);
-        s.insert(130);
-        for ino in self.by_ino.keys() {
-            s.insert(*ino);
-        }
-        s
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -952,7 +878,6 @@ fn path_for_rel(rel: &str) -> String {
 }
 
 // Internal mutable plan entry used during BFS.
-#[allow(dead_code)] // tasks 3-6 consume these fields
 #[derive(Clone, Debug)]
 struct InternalEntry {
     path: String,
@@ -1326,12 +1251,12 @@ pub fn plan(spec: &XfsSpec) -> Result<Plan, XfsError> {
 
     // Build output maps.
     let mut by_path = BTreeMap::new();
-    let mut by_ino = BTreeMap::new();
+    let mut by_ino = BTreeSet::new();
     let mut entries_out = Vec::new();
     for e in &internal {
         by_path.insert(e.path.clone(), e.ino);
-        // by_ino may have duplicates for hardlinks; keep first.
-        by_ino.entry(e.ino).or_insert_with(|| e.path.clone());
+        // Hardlink aliases share an inode; the set keeps one member.
+        by_ino.insert(e.ino);
         entries_out.push(PlannedEntry {
             path: e.path.clone(),
             rel: e.rel.clone(),
@@ -2026,7 +1951,7 @@ mod tests {
         let dblocks = MAX_BMBT_EXTLEN + 1024 + 64;
         let mut p = Plan {
             entries: vec![entry],
-            by_ino: BTreeMap::from([(ino, "/big".to_string())]),
+            by_ino: BTreeSet::from([ino]),
             by_path: BTreeMap::from([("/big".to_string(), ino)]),
             alloc: XfsAllocator::new(dblocks, 24).expect("valid allocator"),
             chunks_needed: 1,

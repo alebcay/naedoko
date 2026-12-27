@@ -451,23 +451,10 @@ struct Geom {
     agblklog: u8,
     dblocks: u64,
     dirblklog: u8,
-    #[allow(dead_code)]
     inopb: u16,
-    #[allow(dead_code)]
-    blocklog: u8,
-    #[allow(dead_code)]
-    inodelog: u8,
-    #[allow(dead_code)]
-    inopblog: u8,
     logstart: u64,
     logblocks: u32,
     rootino: u64,
-    #[allow(dead_code)]
-    versionnum: u16,
-    #[allow(dead_code)]
-    features2: u32,
-    #[allow(dead_code)]
-    features_incompat: u32,
     features_rocompat: u32,
 }
 
@@ -510,15 +497,9 @@ fn decode_superblock(dev: &dyn BlockDevice) -> Result<(Superblock, Geom), XfsErr
         dblocks: sb.dblocks.get(),
         dirblklog: sb.dirblklog,
         inopb: sb.inopb.get(),
-        blocklog: sb.blocklog,
-        inodelog: sb.inodelog,
-        inopblog: sb.inopblog,
         logstart: sb.logstart.get(),
         logblocks: sb.logblocks.get(),
         rootino: sb.rootino.get(),
-        versionnum: sb.versionnum.get(),
-        features2: sb.features2.get(),
-        features_incompat: sb.features_incompat.get(),
         features_rocompat: sb.features_rocompat.get(),
     };
     // Basic geometry sanity
@@ -691,11 +672,9 @@ struct Walker<'a> {
     agi_cache: Vec<Agi>,
     // Inode maps
     inodes: BTreeMap<u64, InodeRec>,
-    raw_inodes: BTreeMap<u64, Vec<u8>>,
-    offs: BTreeMap<u64, u64>,
     // Walk state
     extent_set: Vec<[u64; 2]>,
-    path_to_ino: BTreeMap<String, u64>,
+    path_to_ino: BTreeSet<String>,
     nodes: BTreeMap<String, NodeInfo>,
     dir_refs: BTreeMap<u64, usize>,
     seen_for_extents: BTreeSet<u64>,
@@ -709,13 +688,7 @@ struct InodeRec {
     uid: u32,
     gid: u32,
     size: u64,
-    #[allow(dead_code)]
-    nblocks: u64,
     format: u8,
-    #[allow(dead_code)]
-    forkoff: u8,
-    #[allow(dead_code)]
-    aformat: u8,
     extents: Vec<Extent>,
     local_data: Vec<u8>,
     xattrs: BTreeMap<String, Vec<u8>>,
@@ -744,10 +717,8 @@ impl<'a> Walker<'a> {
             geom,
             agi_cache: Vec::new(),
             inodes: BTreeMap::new(),
-            raw_inodes: BTreeMap::new(),
-            offs: BTreeMap::new(),
             extent_set: Vec::new(),
-            path_to_ino: BTreeMap::new(),
+            path_to_ino: BTreeSet::new(),
             nodes: BTreeMap::new(),
             dir_refs: BTreeMap::new(),
             seen_for_extents: BTreeSet::new(),
@@ -1235,8 +1206,6 @@ impl<'a> Walker<'a> {
                         continue;
                     }
                     self.inodes.insert(rec.ino, rec.clone());
-                    self.raw_inodes.insert(rec.ino, raw);
-                    self.offs.insert(rec.ino, off);
                 }
             }
         }
@@ -2410,14 +2379,11 @@ impl<'a> Walker<'a> {
                 xattrs: rec.xattrs.clone(),
                 link_target,
             };
-            if self.nodes.contains_key(&full_path) {
-                // duplicate path is error in Go walker
-                return Err(XfsError::InvalidGeometry {
-                    detail: format!("duplicate path {full_path:?}"),
-                });
-            }
             self.nodes.insert(full_path.clone(), node);
-            self.path_to_ino.insert(full_path.clone(), it.ino);
+            // The enqueue-time reservation covers every child path; this
+            // insert only reserves the root, which is never enqueued as
+            // a child.
+            self.path_to_ino.insert(full_path.clone());
 
             if rec.is_dir {
                 let entries = self.read_dir_all(&rec, &mut budget, &full_path)?;
@@ -2481,13 +2447,14 @@ impl<'a> Walker<'a> {
                         format!("{}/{}", base_path, e.name)
                     };
                     let key = format!("/{full}");
-                    if self.path_to_ino.contains_key(&key) {
+                    if self.path_to_ino.contains(&key) {
                         return Err(XfsError::InvalidGeometry {
                             detail: format!("duplicate path {key:?}"),
                         });
                     }
-                    // Reserve path_to_ino now to detect duplicates early
-                    self.path_to_ino.insert(key.clone(), e.ino);
+                    // Reserve the path at enqueue: this is the single
+                    // duplicate-path mechanism.
+                    self.path_to_ino.insert(key.clone());
                     *self.dir_refs.entry(e.ino).or_insert(0) += 1;
                     let child =
                         self.inodes
@@ -2756,9 +2723,6 @@ fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
     let size = u64::from_be_bytes([
         raw[0x38], raw[0x39], raw[0x3a], raw[0x3b], raw[0x3c], raw[0x3d], raw[0x3e], raw[0x3f],
     ]);
-    let nblocks = u64::from_be_bytes([
-        raw[0x40], raw[0x41], raw[0x42], raw[0x43], raw[0x44], raw[0x45], raw[0x46], raw[0x47],
-    ]);
     let nextents = u32::from_be_bytes([raw[0x4c], raw[0x4d], raw[0x4e], raw[0x4f]]);
     let forkoff = raw[0x52];
     let aformat = raw[0x53];
@@ -2987,10 +2951,7 @@ fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
         uid,
         gid,
         size,
-        nblocks,
         format,
-        forkoff,
-        aformat,
         extents,
         local_data,
         xattrs,
