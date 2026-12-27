@@ -175,12 +175,6 @@ impl XfsSpec {
             entries,
         }
     }
-
-    /// Returns the path of each entry, in order.
-    #[must_use]
-    pub fn paths(&self) -> Vec<&str> {
-        self.entries.iter().map(|e| e.path()).collect()
-    }
 }
 
 // Convenience constructors used by tests and the pipeline adapter (phase 5).
@@ -300,11 +294,6 @@ pub fn validate_path(path: &str) -> Result<(), crate::XfsError> {
     Ok(())
 }
 
-/// Validates a single XFS name component length (≤ 255 bytes).
-pub fn validate_name_component(component: &str) -> Result<(), crate::XfsError> {
-    validate_xfs_name(component)
-}
-
 /// Validates an XFS relative path (as stored in the plan, without
 /// leading `/`): each component ≤ 255 bytes, no NUL.
 pub fn validate_xfs_name(rel: &str) -> Result<(), crate::XfsError> {
@@ -342,7 +331,8 @@ mod tests {
             uuid(),
             vec![EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0))],
         );
-        assert_eq!(spec.paths(), vec!["/"]);
+        let paths: Vec<&str> = spec.entries.iter().map(|e| e.path()).collect();
+        assert_eq!(paths, vec!["/"]);
     }
 
     #[test]

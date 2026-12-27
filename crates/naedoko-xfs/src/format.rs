@@ -27,9 +27,6 @@ pub const BLOCK_SIZE: usize = 4096;
 /// Block size as a log2.
 pub const BLOCK_SIZE_BITS: u8 = 12;
 
-/// Block size shift for directory blocks.
-pub const BLOCK_SIZE_LOG: u8 = 12;
-
 /// Number of 512-byte inodes per block.
 ///
 /// `xfs_format.go:61` (`xfsInodesPerBlock = 8`).

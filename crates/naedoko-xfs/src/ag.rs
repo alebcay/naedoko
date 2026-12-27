@@ -14,7 +14,7 @@ use crate::format::{
 };
 use crate::plan::{Plan, xfs_log_start_rel};
 use crate::spec::XfsSpec;
-use zerocopy::{FromBytes, IntoBytes};
+use zerocopy::IntoBytes;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -391,12 +391,12 @@ fn icount_ifree(plan: &Plan) -> Result<(u64, u64), XfsError> {
             detail: "icount overflow".to_string(),
         })?;
     let mut distinct = plan.by_ino.len() as u64;
-    if !plan.by_ino.contains_key(&129) {
+    if !plan.by_ino.contains(&129) {
         distinct = distinct.checked_add(1).ok_or(XfsError::InvalidGeometry {
             detail: "distinct overflow".to_string(),
         })?;
     }
-    if !plan.by_ino.contains_key(&130) {
+    if !plan.by_ino.contains(&130) {
         distinct = distinct.checked_add(1).ok_or(XfsError::InvalidGeometry {
             detail: "distinct overflow".to_string(),
         })?;
@@ -529,13 +529,13 @@ struct InobtRec {
 ///
 /// Mirrors `xfs_write.go:196-209`.
 fn inobt_recs(plan: &Plan) -> Vec<InobtRec> {
-    // distinct set includes 129,130 plus plan.by_ino keys
+    // distinct set includes 129,130 plus the plan's inodes
     use std::collections::BTreeSet;
     let mut distinct: BTreeSet<u64> = BTreeSet::new();
     distinct.insert(129);
     distinct.insert(130);
-    for ino in plan.by_ino.keys() {
-        distinct.insert(*ino);
+    for &ino in &plan.by_ino {
+        distinct.insert(ino);
     }
     let chunks_needed = plan.chunks_needed;
     let mut recs = Vec::with_capacity(chunks_needed as usize);
@@ -746,32 +746,6 @@ pub fn check_agfl(agf: &Agf, agfl: &Agfl, ag_len: u32) -> Result<(), XfsError> {
     }
 
     Ok(())
-}
-
-/// Validates AGFL bytes (CRC already verified by caller).
-///
-/// Helper for tests that start from raw 512-byte buffers.
-pub fn check_agfl_bytes(agf_bytes: &[u8], agfl_bytes: &[u8], ag_len: u32) -> Result<(), XfsError> {
-    if agf_bytes.len() < 512 {
-        return Err(XfsError::Truncated {
-            needed: 512,
-            have: agf_bytes.len() as u64,
-        });
-    }
-    if agfl_bytes.len() < 512 {
-        return Err(XfsError::Truncated {
-            needed: 512,
-            have: agfl_bytes.len() as u64,
-        });
-    }
-    let agf = Agf::read_from_bytes(&agf_bytes[..512]).map_err(|_| XfsError::InvalidGeometry {
-        detail: "agf decode failed".to_string(),
-    })?;
-    let agfl =
-        Agfl::read_from_bytes(&agfl_bytes[..512]).map_err(|_| XfsError::InvalidGeometry {
-            detail: "agfl decode failed".to_string(),
-        })?;
-    check_agfl(&agf, &agfl, ag_len)
 }
 
 // ---------------------------------------------------------------------------
@@ -1251,8 +1225,8 @@ mod tests {
         let mut distinct = std::collections::BTreeSet::new();
         distinct.insert(129u64);
         distinct.insert(130u64);
-        for ino in p.by_ino.keys() {
-            distinct.insert(*ino);
+        for &ino in &p.by_ino {
+            distinct.insert(ino);
         }
 
         // collect all inobt records from leaves
@@ -1350,7 +1324,7 @@ mod tests {
             SUPERBLOCK_CRC_OFFSET,
         };
         use crate::plan::{Plan, XfsAllocator};
-        use std::collections::BTreeMap;
+        use std::collections::{BTreeMap, BTreeSet};
 
         // 300 chunks = 19200 inodes = ceil(300/252)=2 leaves + root.
         let n_chunks: u64 = 300;
@@ -1359,7 +1333,7 @@ mod tests {
         let alloc = XfsAllocator::new(dblocks, chunk_end).expect("alloc 300 chunks");
         let plan = Plan {
             entries: Vec::new(),
-            by_ino: BTreeMap::new(),
+            by_ino: BTreeSet::new(),
             by_path: BTreeMap::new(),
             alloc,
             chunks_needed: n_chunks,
@@ -1458,12 +1432,12 @@ mod tests {
     #[test]
     fn build_agi_rejects_distinct_over_icount() {
         use crate::plan::XfsAllocator;
-        use std::collections::BTreeMap;
+        use std::collections::{BTreeMap, BTreeSet};
 
         let dblocks: u64 = 64 * 1024 * 1024 / BLOCK_SIZE as u64;
-        let mut by_ino = BTreeMap::new();
+        let mut by_ino = BTreeSet::new();
         for i in 0..70u64 {
-            by_ino.insert(131 + i, format!("/f{i}"));
+            by_ino.insert(131 + i);
         }
         let plan = Plan {
             entries: Vec::new(),
@@ -1498,7 +1472,7 @@ mod tests {
     /// Plan seam as inobt_multi_leaf_split.
     fn fragmented_free_plan(n_free: u64) -> Plan {
         use crate::plan::XfsAllocator;
-        use std::collections::BTreeMap;
+        use std::collections::{BTreeMap, BTreeSet};
 
         let dblocks = 16 + 2 * n_free + 1024;
         let mut used = vec![[0u64, 16u64]];
@@ -1510,7 +1484,7 @@ mod tests {
         used.push([16 + 2 * n_free, dblocks]);
         Plan {
             entries: Vec::new(),
-            by_ino: BTreeMap::new(),
+            by_ino: BTreeSet::new(),
             by_path: BTreeMap::new(),
             alloc: XfsAllocator {
                 dblocks,

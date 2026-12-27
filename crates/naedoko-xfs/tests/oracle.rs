@@ -463,7 +463,6 @@ enum ExpectedKind {
     Symlink,
 }
 
-#[allow(dead_code)]
 struct ExpectedEntry {
     kind: ExpectedKind,
     content: Vec<u8>,
