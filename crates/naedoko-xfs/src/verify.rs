@@ -600,7 +600,6 @@ struct InodeRec {
 
 #[derive(Clone, Debug)]
 struct Extent {
-    #[allow(dead_code)]
     start_off: u64,
     start_block: u64,
     block_count: u64,
@@ -1325,6 +1324,13 @@ impl<'a> Walker<'a> {
         match level {
             1 => leaf_ags.push(root_agbno),
             2 => {
+                if u64::from(root_agbno) + 1 > ag_len {
+                    return Err(XfsError::InvalidGeometry {
+                        detail: format!(
+                            "ag {ag} inobt root agbno {root_agbno} out of range (ag has {ag_len} blocks)"
+                        ),
+                    });
+                }
                 let blocksize = u64::from(self.geom.blocksize);
                 let root_off = base + u64::from(root_agbno) * blocksize;
                 let raw = read_at_exact(self.dev, root_off, blocksize as usize)?;
@@ -1576,6 +1582,89 @@ impl<'a> Walker<'a> {
             .ok_or_else(|| XfsError::InvalidGeometry {
                 detail: format!("{path}: fsb {fsb} byte offset overflows"),
             })
+    }
+
+    /// Reads the target of an extent-format symlink: `size` bytes
+    /// concatenated from the data-fork extents in logical-offset
+    /// order. Called from the walk after the extent checks passed, so
+    /// every extent is validated; the read bounds are re-derived here
+    /// so a hostile bmbt cannot reach past the image or device.
+    fn read_symlink_target(&self, path: &str, rec: &InodeRec) -> Result<Vec<u8>, XfsError> {
+        let blocksize = u64::from(self.geom.blocksize);
+        let image_bytes =
+            self.geom
+                .dblocks
+                .checked_mul(blocksize)
+                .ok_or_else(|| XfsError::InvalidGeometry {
+                    detail: format!("{path}: image size overflows"),
+                })?;
+        let mut sorted: Vec<&Extent> = rec.extents.iter().collect();
+        sorted.sort_by_key(|ex| ex.start_off);
+        let mut out: Vec<u8> = Vec::new();
+        let mut covered: u64 = 0;
+        for ex in sorted {
+            let start =
+                ex.start_off
+                    .checked_mul(blocksize)
+                    .ok_or_else(|| XfsError::InvalidGeometry {
+                        detail: format!("{path}: symlink extent logical offset overflows"),
+                    })?;
+            if start > covered {
+                return Err(XfsError::InvalidGeometry {
+                    detail: format!(
+                        "{path}: symlink data fork has a hole at logical byte {start} (covered {covered} of {})",
+                        rec.size
+                    ),
+                });
+            }
+            if start < covered {
+                return Err(XfsError::InvalidGeometry {
+                    detail: format!(
+                        "{path}: symlink extents overlap at logical byte {start} (covered {covered})"
+                    ),
+                });
+            }
+            let need = rec.size.saturating_sub(covered);
+            if need == 0 {
+                break;
+            }
+            let len =
+                ex.block_count
+                    .checked_mul(blocksize)
+                    .ok_or_else(|| XfsError::InvalidGeometry {
+                        detail: format!("{path}: symlink extent length overflows"),
+                    })?;
+            let take = len.min(need);
+            let off = self.fsb_offset(path, ex.start_block)?;
+            let end = off
+                .checked_add(take)
+                .ok_or_else(|| XfsError::InvalidGeometry {
+                    detail: format!("{path}: symlink extent read end overflows"),
+                })?;
+            // The read length is attacker-scaled, so bound it by the
+            // device before the buffer is allocated; the image bound
+            // above keeps the read inside the filesystem.
+            if end > image_bytes || end > self.dev.size() {
+                return Err(XfsError::InvalidGeometry {
+                    detail: format!("{path}: symlink extent read out of image"),
+                });
+            }
+            out.extend_from_slice(&read_at_exact(self.dev, off, take as usize)?);
+            covered = covered
+                .checked_add(len)
+                .ok_or_else(|| XfsError::InvalidGeometry {
+                    detail: format!("{path}: symlink coverage overflows"),
+                })?;
+        }
+        if covered < rec.size {
+            return Err(XfsError::InvalidGeometry {
+                detail: format!(
+                    "{path}: symlink extents cover {covered} bytes, target size {}",
+                    rec.size
+                ),
+            });
+        }
+        Ok(out)
     }
 
     /// Filesystem blocks per directory block.
@@ -2270,7 +2359,28 @@ impl<'a> Walker<'a> {
                 NodeKind::RegularFile
             };
             let link_target = if rec.is_symlink {
-                Some(String::from_utf8_lossy(&rec.local_data).to_string())
+                let data = if rec.format == FMT_EXTENTS {
+                    let data = self.read_symlink_target(&full_path, &rec)?;
+                    // Extent reads do device work the entries leg never
+                    // counts; the bytes leg bounds it by the image size.
+                    budget.charge_bytes(data.len() as u64, &full_path)?;
+                    data
+                } else if rec.format == FMT_LOCAL {
+                    rec.local_data.clone()
+                } else {
+                    return Err(XfsError::InvalidGeometry {
+                        detail: format!(
+                            "{full_path}: symlink inode has data fork format {}, want local or extents",
+                            rec.format
+                        ),
+                    });
+                };
+                if data.contains(&0) {
+                    return Err(XfsError::InvalidGeometry {
+                        detail: format!("{full_path}: symlink target contains a NUL byte"),
+                    });
+                }
+                Some(String::from_utf8_lossy(&data).to_string())
             } else {
                 None
             };
@@ -4430,5 +4540,184 @@ mod tests {
             format!("{err}").contains("totsize"),
             "error must name totsize: {err}"
         );
+    }
+
+    // ---- Extent-format symlinks and the inobt root window -------------
+
+    /// Rewrites /bigfile into an extent-format symlink. Its single
+    /// 16-block extent becomes two bmbt records stored out of logical
+    /// order, skipping `hole` blocks after the first run, and the root
+    /// shortform entry's ftype flips to symlink. Returns the byte
+    /// offset of the first target data block.
+    fn make_extent_symlink(bytes: &mut [u8], size: u64, second: u64, hole: u64) -> usize {
+        let big_off = inode_slot_offset(planned_ino("/bigfile"));
+        let root_off = inode_slot_offset(planned_ino("/"));
+        assert_eq!(
+            bytes[big_off + 0x05],
+            FMT_EXTENTS,
+            "/bigfile must start as extents"
+        );
+        assert_eq!(bytes[big_off + 0x52], 0, "/bigfile must have no attr fork");
+        assert_eq!(
+            bytes[root_off + 0x05],
+            FMT_LOCAL,
+            "root dir must be shortform for the ftype flip"
+        );
+        let l0 = u64::from_be_bytes(bytes[big_off + 176..big_off + 184].try_into().unwrap());
+        let l1 = u64::from_be_bytes(bytes[big_off + 184..big_off + 192].try_into().unwrap());
+        let start_block = ((l0 & 0x1ff) << 43) | (l1 >> 21);
+        let count = l1 & ((1u64 << 21) - 1);
+        assert_eq!(count, 16, "/bigfile must hold one 16-block extent");
+        let rec = |start_off: u64, blk: u64, cnt: u64| -> [u8; 16] {
+            let l0 = (start_off << 9) | (blk >> 43);
+            let l1 = ((blk & ((1u64 << 43) - 1)) << 21) | cnt;
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&l0.to_be_bytes());
+            b[8..].copy_from_slice(&l1.to_be_bytes());
+            b
+        };
+        let second_off = second + hole;
+        assert!(
+            second >= 1 && second_off <= 15,
+            "runs must stay inside 16 blocks"
+        );
+        bytes[big_off + 176..big_off + 192].copy_from_slice(&rec(
+            second_off,
+            start_block + second_off,
+            16 - second_off,
+        ));
+        bytes[big_off + 192..big_off + 208].copy_from_slice(&rec(0, start_block, second));
+        bytes[big_off + 0x4c..big_off + 0x50].copy_from_slice(&2u32.to_be_bytes());
+        bytes[big_off + 0x02..big_off + 0x04].copy_from_slice(&(0o120000u16 | 0o777).to_be_bytes());
+        bytes[big_off + 0x38..big_off + 0x40].copy_from_slice(&size.to_be_bytes());
+        fix_inode_crc(&mut bytes[big_off..big_off + crate::format::INODE_SIZE]);
+        // Flip the root shortform entry's ftype so the walk resolves
+        // /bigfile as a symlink inode.
+        let sf = &mut bytes[root_off + 176..root_off + crate::format::INODE_SIZE];
+        let i8 = sf[1] != 0;
+        let ino_len = if i8 { 8 } else { 4 };
+        let mut off = 2 + ino_len;
+        let mut flipped = false;
+        for _ in 0..sf[0] as usize {
+            let name_len = sf[off] as usize;
+            off += 3;
+            let name = &sf[off..off + name_len];
+            off += name_len;
+            let ftype_off = off;
+            off += 1 + ino_len;
+            if name == b"bigfile" {
+                sf[ftype_off] = crate::format::FT_SYMLINK;
+                flipped = true;
+            }
+        }
+        assert!(flipped, "root shortform must hold the bigfile entry");
+        fix_inode_crc(&mut bytes[root_off..root_off + crate::format::INODE_SIZE]);
+        start_block as usize * 4096
+    }
+
+    #[test]
+    fn extent_format_symlink_decodes() {
+        // An extent-format symlink used to yield an empty target; the
+        // target must come from the extent chain, in logical-offset
+        // order even when the bmbt records are stored out of order.
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let target_blk = make_extent_symlink(&mut bytes, 32, 1, 0);
+        assert_eq!(
+            &bytes[target_blk..target_blk + 32],
+            b"0123456789abcdef".repeat(2)
+        );
+        let bad = bytes_to_dev(bytes);
+        verify_image(&bad).expect("split extents keep the image valid");
+        let nodes = walk_image(&bad).expect("walk must pass");
+        let bf = nodes.get("/bigfile").expect("/bigfile missing");
+        assert_eq!(bf.kind, NodeKind::Symlink);
+        assert_eq!(
+            bf.link_target.as_deref(),
+            Some("0123456789abcdef0123456789abcdef"),
+            "target must come from the extent chain"
+        );
+    }
+
+    #[test]
+    fn local_symlink_still_roundtrips() {
+        // The writer only emits local symlinks; the dispatch must keep
+        // their decode unchanged.
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let nodes = walk_image(&dev).expect("walk must pass");
+        let bin = nodes.get("/bin").expect("/bin missing");
+        assert_eq!(bin.kind, NodeKind::Symlink);
+        assert_eq!(bin.link_target.as_deref(), Some("usr/bin"));
+    }
+
+    #[test]
+    fn rejects_nul_in_extent_symlink_target() {
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let target_blk = make_extent_symlink(&mut bytes, 32, 1, 0);
+        bytes[target_blk] = 0; // file data blocks carry no CRC
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("NUL in the target must fail");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("NUL"),
+            "error must name the NUL byte: {err}"
+        );
+        let err2 = walk_image(&bad).expect_err("walk must also fail");
+        assert_eq!(format!("{err2}"), format!("{err}"));
+    }
+
+    #[test]
+    fn rejects_symlink_extent_hole() {
+        // The second record starts at logical block 2 while the first
+        // covers block 0 only: block 1 is a hole, so the target cannot
+        // be read continuously.
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        make_extent_symlink(&mut bytes, 61_440, 1, 1);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("a hole in the target must fail");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("hole"),
+            "error must name the hole: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_level2_inobt_root_out_of_window() {
+        // The level-2 root block used to be read before any AG-window
+        // check, so a hostile AGI could point it anywhere in the
+        // device.
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let mut agi_raw = bytes[1024..1536].to_vec();
+        agi_raw[0x14..0x18].copy_from_slice(&u32::MAX.to_be_bytes()); // root
+        agi_raw[0x18..0x1c].copy_from_slice(&2u32.to_be_bytes()); // level
+        agi_raw[crate::format::AGI_CRC_OFFSET..crate::format::AGI_CRC_OFFSET + 4]
+            .copy_from_slice(&[0, 0, 0, 0]);
+        let crc = crate::format::crc32c(&agi_raw);
+        agi_raw[crate::format::AGI_CRC_OFFSET..crate::format::AGI_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_le_bytes());
+        bytes[1024..1536].copy_from_slice(&agi_raw);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("out-of-window inobt root must fail");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, not an Io error from the blind read: {err:?}"
+        );
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("inobt root") && msg.contains("out of range"),
+            "error must name the inobt root window: {err}"
+        );
+        let err2 = walk_image(&bad).expect_err("walk must also fail");
+        assert!(matches!(err2, XfsError::InvalidGeometry { .. }));
     }
 }
