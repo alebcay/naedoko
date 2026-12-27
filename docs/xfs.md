@@ -98,20 +98,69 @@ feature policy and keeps CRC verification mandatory.
 
 ## Reader robustness notes
 
-Reader carries entry budget (4 per effective inode, floor and ceiling,
-adapted from composefs walker) and depth cap. Every allocation
-derives from image-bounded quantities, never declared sizes alone.
-Geometry fields validated before trust (bounds, magics, AG window).
-Checked arithmetic everywhere, no unsafe, ordered collections only.
+The walk charges two legs at enqueue time. Every discovered child
+costs one entry against the entry budget, and every queued item
+costs its full path length against a bytes ceiling. The entry
+budget stays 4 per effective inode with a floor and a ceiling,
+adapted from the composefs walker. The bytes ceiling is derived
+from the image, `dblocks * blocksize` under checked arithmetic,
+because paths repeat parent prefixes, so queued path bytes grow
+quadratically with depth while the names cost image bytes only
+once. The depth cap is 512 and fires at enqueue, before the queue
+materializes; a deeper child fails with `DepthCapExceeded`. A
+writer-legal image with very deep nesting and long names, far
+beyond bootc root shapes, can fail the walk with `BudgetExceeded`.
+This is deliberate. The budget follows the erofs decode cap
+(`docs/erofs.md`): the reader allocates no more than the image
+can hold.
 
-Names and symlink targets must be valid UTF-8. XFS stores raw bytes,
-but the reader returns String and the pipeline compares UTF-8 paths,
-so a non-UTF-8 name fails with the named `BadName` error instead of
-a lossy conversion. This is a recorded divergence from the Go reader,
+Every allocation derives from image-bounded quantities, never
+declared sizes alone. Fork offsets are bounded by the literal area
+and local payloads by the inode slot, the kernel
+`xfs_dinode_verify_forkoff` rule. Superblock geometry is held to
+the kernel `xfs_validate_sb_common` bounds: blocksize a power of
+two in 512..=65536, inodesize a power of two in 256..=65536,
+declared `inopb` equal to `blocksize / inodesize`, `agblocks` at
+most `2^agblklog`, `dblocks` inside `agcount * agblocks`, and
+`dblocks * blocksize` inside the device. Per-AG structures are
+checked against the true per-AG length, and inode numbers are
+checked for AG base overflow. Free-space btree records must be
+disjoint within each tree, and the two trees must agree: the bnobt
+and the cntbt carry the same record multiset, and the bnobt total
+equals `agf.freeblks`. Checked arithmetic everywhere, no unsafe,
+ordered collections only.
+
+Data-fork extents of all node kinds join one disjointness set:
+regular files, directories and symlinks. Hardlink aliases insert
+once. For extent-format forks of any kind, the declared size must
+fit inside the data-fork extent bytes.
+
+Names and symlink targets must be valid UTF-8. XFS stores raw
+bytes, but the reader returns String and the pipeline compares
+UTF-8 paths, so a non-UTF-8 name fails with the named `BadName`
+error instead of a lossy conversion. The check covers directory
+data entries, shortform directories, shortform xattr names and
+symlink targets. This is a recorded divergence from the Go reader,
 whose strings carry raw bytes.
 
-The nlink check exempts the real-time bitmap and summary inodes that
-the superblock names, not fixed inode numbers.
+Symlink sizes are bounded to 1..=1024 bytes, the kernel
+`xfs_readlink` range (`XFS_SYMLINK_MAXLEN`). Local-format targets
+read from the inode. Extent-format targets read from the data
+fork, and the extents must cover the declared size without holes
+or overlaps.
+
+The attribute fork decodes only `FMT_LOCAL` shortform entries.
+`FMT_EXTENTS` and `FMT_BTREE` fail with `UnsupportedFeature`; no
+silent misparse. Namespaces follow the kernel. `XFS_ATTR_ROOT`
+maps to `trusted.`, `XFS_ATTR_SECURE` maps to `security.`, and an
+entry with no namespace bit maps to `user.`. The parent-pointer
+bit `XFS_ATTR_PARENT` (0x08) fails with `UnsupportedFeature`. Any
+bit outside the namespace mask, or `XFS_ATTR_ROOT` and
+`XFS_ATTR_SECURE` together, fails with `InvalidGeometry`.
+
+The nlink check exempts the real-time bitmap and summary inodes
+that the superblock names (`sb.rbmino`, `sb.rsumino`), not fixed
+inode numbers.
 
 ## mkfs corpus
 
