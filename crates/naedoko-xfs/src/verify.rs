@@ -4652,8 +4652,6 @@ mod tests {
     fn xattr_namespaces_roundtrip() {
         // The reader must return the namespaces the writer wrote:
         // XFS_ATTR_ROOT is trusted., XFS_ATTR_SECURE is security.
-        // The old mapping returned security.* for trusted.* and
-        // user.* for security.*.
         let dev = build_image(xattr_files(), 64 * 1024 * 1024);
         verify_image(&dev).expect("verify must pass");
         let nodes = walk_image(&dev).expect("walk must pass");
@@ -4815,9 +4813,9 @@ mod tests {
 
     #[test]
     fn rejects_fork_offset_filling_literal_area() {
-        // The kernel rejects forkoff >= literal area >> 3; the old
-        // forkoff * 8 > literal area check accepted the boundary
-        // value 42, which leaves zero bytes for the attr fork.
+        // The kernel rejects forkoff >= literal area >> 3: a fork
+        // offset that fills the literal area leaves zero bytes for
+        // the attr fork.
         let dev = build_image(basic_files(), 64 * 1024 * 1024);
         let mut bytes = dev_to_bytes(&dev);
         let off = inode_slot_offset(planned_ino("/bigfile"));
@@ -5440,7 +5438,8 @@ mod tests {
         // Inside the last AG's true length: accepted.
         w.verify_fsb("t", ag1(half - 11))
             .expect("block inside the last AG");
-        // In the short tail: the old agblocks bound accepted this.
+        // In the short tail: the bound is the last AG's true length,
+        // not the nominal agblocks.
         let err = w
             .verify_fsb("t", ag1(half - 5))
             .expect_err("a block in the short tail must fail");
