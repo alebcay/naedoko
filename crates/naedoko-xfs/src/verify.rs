@@ -135,10 +135,13 @@ impl WalkBudget {
     }
 
     fn charge_into(used: &mut u64, limit: u64, n: u64, path: &str) -> Result<(), XfsError> {
+        // The add-overflow arm is exhaustion like the limit arm: both
+        // mean the walk cannot pay for what it is about to do.
         *used = used
             .checked_add(n)
-            .ok_or_else(|| XfsError::InvalidGeometry {
-                detail: "walk budget overflow".to_string(),
+            .ok_or_else(|| XfsError::BudgetExceeded {
+                budget: limit,
+                path: path.to_string(),
             })?;
         if *used > limit {
             return Err(XfsError::BudgetExceeded {
@@ -166,7 +169,7 @@ impl WalkBudget {
 // CRC helpers
 // ---------------------------------------------------------------------------
 
-fn verify_crc(block: &[u8], crc_off: usize, what: &str) -> Result<(), XfsError> {
+fn verify_crc(block: &[u8], crc_off: usize, what: &'static str) -> Result<(), XfsError> {
     if block.len() < crc_off + 4 {
         return Err(XfsError::Truncated {
             needed: (crc_off + 4) as u64,
@@ -183,9 +186,7 @@ fn verify_crc(block: &[u8], crc_off: usize, what: &str) -> Result<(), XfsError> 
     zeroed[crc_off..crc_off + 4].copy_from_slice(&[0, 0, 0, 0]);
     let computed = crate::format::crc32c(&zeroed);
     if computed != stored {
-        return Err(XfsError::InvalidGeometry {
-            detail: format!("{what} crc mismatch: stored {stored:#010x} computed {computed:#010x}"),
-        });
+        return Err(XfsError::Crc { what });
     }
     Ok(())
 }
@@ -383,7 +384,7 @@ fn decode_data_entries(
 
 fn decode_dir_index_block(
     blk: &[u8],
-    label: &str,
+    label: &'static str,
     blocksize: usize,
 ) -> Result<(Vec<DirLeafEntry>, u16), XfsError> {
     if blk.len() < blocksize {
@@ -394,7 +395,7 @@ fn decode_dir_index_block(
             ),
         });
     }
-    verify_crc(blk, 12, &format!("{label} block"))?;
+    verify_crc(blk, 12, label)?;
     if blk.len() < 60 {
         return Err(XfsError::BadDir {
             path: format!("{label} block too small"),
@@ -847,11 +848,7 @@ impl<'a> Walker<'a> {
                 });
             }
             // AGFL freelist check
-            crate::ag::check_agfl(&agf, &agfl, ag_len as u32).map_err(|e| {
-                XfsError::InvalidGeometry {
-                    detail: e.to_string(),
-                }
-            })?;
+            crate::ag::check_agfl(&agf, &agfl, ag_len as u32)?;
 
             // Free space btrees: the roots sit at the AGF-declared
             // blocks, not at fixed AG blocks. mkfs writes roots 1 and 2
@@ -943,8 +940,9 @@ impl<'a> Walker<'a> {
             for i in 0..bnobt_nrecs {
                 let off = 56 + i * 8;
                 if off + 8 > bnobt_raw.len() {
-                    return Err(XfsError::InvalidGeometry {
-                        detail: format!("ag {ag} bnobt rec {i} truncated"),
+                    return Err(XfsError::Truncated {
+                        needed: (off + 8) as u64,
+                        have: bnobt_raw.len() as u64,
                     });
                 }
                 let start = u32::from_be_bytes([
@@ -1011,8 +1009,9 @@ impl<'a> Walker<'a> {
             for i in 0..cntbt_nrecs {
                 let off = 56 + i * 8;
                 if off + 8 > cntbt_raw.len() {
-                    return Err(XfsError::InvalidGeometry {
-                        detail: format!("ag {ag} cntbt rec {i} truncated"),
+                    return Err(XfsError::Truncated {
+                        needed: (off + 8) as u64,
+                        have: cntbt_raw.len() as u64,
                     });
                 }
                 let start = u32::from_be_bytes([
@@ -1303,8 +1302,9 @@ impl<'a> Walker<'a> {
                 for i in 0..hdr.numrecs.get() as usize {
                     let off = recs_start + i * 4;
                     if off + 4 > raw.len() {
-                        return Err(XfsError::InvalidGeometry {
-                            detail: format!("ag {ag} inobt root key {i} truncated"),
+                        return Err(XfsError::Truncated {
+                            needed: (off + 4) as u64,
+                            have: raw.len() as u64,
                         });
                     }
                     let k =
@@ -1315,8 +1315,9 @@ impl<'a> Walker<'a> {
                 for i in 0..hdr.numrecs.get() as usize {
                     let off = ptr_base + i * 4;
                     if off + 4 > raw.len() {
-                        return Err(XfsError::InvalidGeometry {
-                            detail: format!("ag {ag} inobt root ptr {i} truncated"),
+                        return Err(XfsError::Truncated {
+                            needed: (off + 4) as u64,
+                            have: raw.len() as u64,
                         });
                     }
                     let p =
@@ -1399,8 +1400,9 @@ impl<'a> Walker<'a> {
             for i in 0..hdr.numrecs.get() as usize {
                 let off = 56 + i * 16;
                 if off + 16 > raw.len() {
-                    return Err(XfsError::InvalidGeometry {
-                        detail: format!("ag {ag} inobt leaf {li} rec {i} truncated"),
+                    return Err(XfsError::Truncated {
+                        needed: (off + 16) as u64,
+                        have: raw.len() as u64,
                     });
                 }
                 let start =
@@ -2283,7 +2285,7 @@ impl<'a> Walker<'a> {
             for ex in &rec.extents {
                 self.verify_extent_fsb(&full_path, ex)?;
                 if ex.unwritten {
-                    return Err(XfsError::InvalidGeometry {
+                    return Err(XfsError::UnsupportedFeature {
                         detail: format!("{full_path}: unwritten extent"),
                     });
                 }
@@ -2379,7 +2381,7 @@ impl<'a> Walker<'a> {
                 } else if rec.format == FMT_LOCAL {
                     rec.local_data.clone()
                 } else {
-                    return Err(XfsError::InvalidGeometry {
+                    return Err(XfsError::UnsupportedFeature {
                         detail: format!(
                             "{full_path}: symlink inode has data fork format {}, want local or extents",
                             rec.format
@@ -2733,8 +2735,9 @@ fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
     // slot length; the decode itself uses geom_inodesize, so foreign
     // 256-byte inodes decode correctly.
     if raw.len() < crate::format::INODE_SIZE && raw.len() < 256 {
-        return Err(XfsError::InvalidGeometry {
-            detail: "inode truncated".to_string(),
+        return Err(XfsError::Truncated {
+            needed: 256,
+            have: raw.len() as u64,
         });
     }
     let magic = u16::from_be_bytes([raw[0], raw[1]]);
@@ -2784,8 +2787,9 @@ fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
     // rejects a size of 0 or above XFS_SYMLINK_MAXLEN; the cap also
     // bounds the extent-format read's total allocation.
     if is_symlink && (size == 0 || size > SYMLINK_MAXLEN) {
-        return Err(XfsError::InvalidGeometry {
-            detail: format!("inode {ino}: symlink size {size} outside 1..={SYMLINK_MAXLEN} bytes"),
+        return Err(XfsError::BadInode {
+            ino,
+            detail: format!("symlink size {size} outside 1..={SYMLINK_MAXLEN} bytes"),
         });
     }
     match format {
@@ -2797,9 +2801,10 @@ fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
                 geom_fork
             };
             if size > data_fork_size || size > slot_fork {
-                return Err(XfsError::InvalidGeometry {
+                return Err(XfsError::BadInode {
+                    ino,
                     detail: format!(
-                        "inode {ino}: local data size {size} exceeds data fork {data_fork_size} (slot literal area {slot_fork})"
+                        "local data size {size} exceeds data fork {data_fork_size} (slot literal area {slot_fork})"
                     ),
                 });
             }
@@ -2810,8 +2815,9 @@ fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
             for i in 0..nextents as usize {
                 let off = 176 + i * 16;
                 if off + 16 > raw.len() {
-                    return Err(XfsError::InvalidGeometry {
-                        detail: format!("inode {ino}: extent {i} out of literal area"),
+                    return Err(XfsError::BadInode {
+                        ino,
+                        detail: format!("extent {i} out of literal area"),
                     });
                 }
                 let l0 = u64::from_be_bytes([
@@ -2850,8 +2856,8 @@ fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
             // free inode already filtered, but allow
         }
         _ => {
-            return Err(XfsError::InvalidGeometry {
-                detail: format!("inode {ino}: unsupported format {format}"),
+            return Err(XfsError::UnsupportedFeature {
+                detail: format!("data fork format {format}"),
             });
         }
     }
@@ -2867,9 +2873,10 @@ fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
         match aformat {
             FMT_LOCAL => {
                 if attr_slice.len() < 4 {
-                    return Err(XfsError::InvalidGeometry {
+                    return Err(XfsError::BadInode {
+                        ino,
                         detail: format!(
-                            "inode {ino}: attr fork holds {} bytes, shortform header needs 4",
+                            "attr fork holds {} bytes, shortform header needs 4",
                             attr_slice.len()
                         ),
                     });
@@ -2879,9 +2886,10 @@ fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
                 // xfs_attr_shortform_verify).
                 let totsize = u16::from_be_bytes([attr_slice[0], attr_slice[1]]) as usize;
                 if totsize > attr_slice.len() {
-                    return Err(XfsError::InvalidGeometry {
+                    return Err(XfsError::BadInode {
+                        ino,
                         detail: format!(
-                            "inode {ino}: xattr totsize {totsize} exceeds the attr fork {} bytes",
+                            "xattr totsize {totsize} exceeds the attr fork {} bytes",
                             attr_slice.len()
                         ),
                     });
@@ -2890,8 +2898,9 @@ fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
                 let mut off = 4;
                 for idx in 0..count {
                     if off + 3 > totsize {
-                        return Err(XfsError::InvalidGeometry {
-                            detail: format!("inode {ino}: truncated xattr entry {idx} header"),
+                        return Err(XfsError::BadInode {
+                            ino,
+                            detail: format!("truncated xattr entry {idx} header"),
                         });
                     }
                     let name_len = attr_slice[off] as usize;
@@ -2899,14 +2908,16 @@ fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
                     let flags = attr_slice[off + 2];
                     off += 3;
                     if name_len == 0 {
-                        return Err(XfsError::InvalidGeometry {
-                            detail: format!("inode {ino}: xattr entry {idx}: empty name"),
+                        return Err(XfsError::BadInode {
+                            ino,
+                            detail: format!("xattr entry {idx}: empty name"),
                         });
                     }
                     if off + name_len + val_len > totsize {
-                        return Err(XfsError::InvalidGeometry {
+                        return Err(XfsError::BadInode {
+                            ino,
                             detail: format!(
-                                "inode {ino}: truncated xattr entry {idx} name_len {name_len} val_len {val_len}"
+                                "truncated xattr entry {idx} name_len {name_len} val_len {val_len}"
                             ),
                         });
                     }
@@ -2925,9 +2936,10 @@ fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
                     }
                     let ns = flags & (ATTR_ROOT | ATTR_SECURE);
                     if flags & !(ATTR_ROOT | ATTR_SECURE) != 0 || ns == (ATTR_ROOT | ATTR_SECURE) {
-                        return Err(XfsError::InvalidGeometry {
+                        return Err(XfsError::BadInode {
+                            ino,
                             detail: format!(
-                                "inode {ino}: xattr entry {idx}: invalid namespace flags {flags:#04x}"
+                                "xattr entry {idx}: invalid namespace flags {flags:#04x}"
                             ),
                         });
                     }
@@ -2947,10 +2959,9 @@ fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
                     xattrs.insert(full, value);
                 }
                 if off != totsize {
-                    return Err(XfsError::InvalidGeometry {
-                        detail: format!(
-                            "inode {ino}: xattr entries end at {off}, totsize {totsize}"
-                        ),
+                    return Err(XfsError::BadInode {
+                        ino,
+                        detail: format!("xattr entries end at {off}, totsize {totsize}"),
                     });
                 }
             }
@@ -2962,8 +2973,9 @@ fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
                 });
             }
             _ => {
-                return Err(XfsError::InvalidGeometry {
-                    detail: format!("inode {ino}: invalid attribute fork format {aformat}"),
+                return Err(XfsError::BadInode {
+                    ino,
+                    detail: format!("invalid attribute fork format {aformat}"),
                 });
             }
         }
@@ -4870,11 +4882,8 @@ mod tests {
             "error must mention xattr/truncated: {err}"
         );
         assert!(
-            matches!(
-                err,
-                XfsError::InvalidGeometry { .. } | XfsError::BadInode { .. }
-            ),
-            "want InvalidGeometry or BadInode, got {err:?}"
+            matches!(err, XfsError::BadInode { .. }),
+            "want BadInode, got {err:?}"
         );
     }
 
@@ -4932,8 +4941,8 @@ mod tests {
             let err =
                 verify_image(&bad).expect_err("invalid namespace flags must fail, not misparse");
             assert!(
-                matches!(err, XfsError::InvalidGeometry { .. }),
-                "want InvalidGeometry, got {err:?}"
+                matches!(err, XfsError::BadInode { .. }),
+                "want BadInode, got {err:?}"
             );
             assert!(
                 format!("{err}").contains("namespace flags"),
@@ -4995,8 +5004,8 @@ mod tests {
                 );
             } else {
                 assert!(
-                    matches!(err, XfsError::InvalidGeometry { .. }),
-                    "want InvalidGeometry for aformat {aformat}, got {err:?}"
+                    matches!(err, XfsError::BadInode { .. }),
+                    "want BadInode for aformat {aformat}, got {err:?}"
                 );
             }
             assert!(
@@ -5089,8 +5098,8 @@ mod tests {
         let bad = bytes_to_dev(bytes);
         let err = verify_image(&bad).expect_err("totsize past the fork must fail");
         assert!(
-            matches!(err, XfsError::InvalidGeometry { .. }),
-            "want InvalidGeometry, got {err:?}"
+            matches!(err, XfsError::BadInode { .. }),
+            "want BadInode, got {err:?}"
         );
         assert!(
             format!("{err}").contains("totsize"),
@@ -5121,8 +5130,8 @@ mod tests {
         let bad = bytes_to_dev(bytes);
         let err = verify_image(&bad).expect_err("totsize slack must fail");
         assert!(
-            matches!(err, XfsError::InvalidGeometry { .. }),
-            "want InvalidGeometry, got {err:?}"
+            matches!(err, XfsError::BadInode { .. }),
+            "want BadInode, got {err:?}"
         );
         let msg = format!("{err}");
         assert!(
@@ -5146,8 +5155,8 @@ mod tests {
         let bad = bytes_to_dev(bytes);
         let err = verify_image(&bad).expect_err("empty xattr name must fail");
         assert!(
-            matches!(err, XfsError::InvalidGeometry { .. }),
-            "want InvalidGeometry, got {err:?}"
+            matches!(err, XfsError::BadInode { .. }),
+            "want BadInode, got {err:?}"
         );
         assert!(
             format!("{err}").contains("empty name"),
@@ -5297,8 +5306,8 @@ mod tests {
         let bad = bytes_to_dev(bytes);
         let err = verify_image(&bad).expect_err("a size-0 symlink is corrupt");
         assert!(
-            matches!(err, XfsError::InvalidGeometry { .. }),
-            "want InvalidGeometry, got {err:?}"
+            matches!(err, XfsError::BadInode { .. }),
+            "want BadInode, got {err:?}"
         );
         assert!(
             format!("{err}").contains("symlink size"),
@@ -5338,8 +5347,8 @@ mod tests {
         let bad = bytes_to_dev(bytes);
         let err = verify_image(&bad).expect_err("a 1025-byte symlink is corrupt");
         assert!(
-            matches!(err, XfsError::InvalidGeometry { .. }),
-            "want InvalidGeometry, got {err:?}"
+            matches!(err, XfsError::BadInode { .. }),
+            "want BadInode, got {err:?}"
         );
         assert!(
             format!("{err}").contains("symlink size"),

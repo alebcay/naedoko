@@ -311,7 +311,7 @@ pub fn build_agi(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
         n_leaf as u32
     };
     if num_inode_blocks > 13 {
-        return Err(XfsError::InvalidGeometry {
+        return Err(XfsError::NoSpace {
             detail: format!(
                 "too many inodes for inode btree metadata ({} chunks)",
                 chunks_needed
@@ -448,7 +448,7 @@ pub fn build_bnobt(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
     let free_extents = plan.alloc.free_extents();
     let n = free_extents.len();
     if n > MAX_ALLOCBT_REC {
-        return Err(XfsError::InvalidGeometry {
+        return Err(XfsError::NoSpace {
             detail: format!(
                 "bnobt holds {n} free-space records; one 4096-byte leaf holds at most {MAX_ALLOCBT_REC}"
             ),
@@ -489,7 +489,7 @@ pub fn build_cntbt(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
     });
     let n = cnt_recs.len();
     if n > MAX_ALLOCBT_REC {
-        return Err(XfsError::InvalidGeometry {
+        return Err(XfsError::NoSpace {
             detail: format!(
                 "cntbt holds {n} free-space records; one 4096-byte leaf holds at most {MAX_ALLOCBT_REC}"
             ),
@@ -577,7 +577,7 @@ pub fn build_inobt(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<(u32, Vec<u8>)>,
         n_leaf as u32
     };
     if num_inode_blocks > 13 {
-        return Err(XfsError::InvalidGeometry {
+        return Err(XfsError::NoSpace {
             detail: format!(
                 "too many inodes for inode btree metadata ({} chunks)",
                 plan.chunks_needed
@@ -752,9 +752,16 @@ pub fn check_agfl(agf: &Agf, agfl: &Agfl, ag_len: u32) -> Result<(), XfsError> {
 ///
 /// Helper for tests that start from raw 512-byte buffers.
 pub fn check_agfl_bytes(agf_bytes: &[u8], agfl_bytes: &[u8], ag_len: u32) -> Result<(), XfsError> {
-    if agf_bytes.len() < 512 || agfl_bytes.len() < 512 {
-        return Err(XfsError::InvalidGeometry {
-            detail: "agf/agfl truncated".to_string(),
+    if agf_bytes.len() < 512 {
+        return Err(XfsError::Truncated {
+            needed: 512,
+            have: agf_bytes.len() as u64,
+        });
+    }
+    if agfl_bytes.len() < 512 {
+        return Err(XfsError::Truncated {
+            needed: 512,
+            have: agfl_bytes.len() as u64,
         });
     }
     let agf = Agf::read_from_bytes(&agf_bytes[..512]).map_err(|_| XfsError::InvalidGeometry {

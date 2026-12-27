@@ -164,12 +164,8 @@ pub fn encode_shortform_dir(entries: &[DirEntry], parent: u64) -> Result<Vec<u8>
     }
     let mut offset: u64 = SF_OFFSET_BASE;
     for e in entries {
-        let name_len_u8 = u8::try_from(e.name.len()).map_err(|_| XfsError::InvalidGeometry {
-            detail: format!(
-                "directory entry {:?} name length {} exceeds 255",
-                e.name,
-                e.name.len()
-            ),
+        let name_len_u8 = u8::try_from(e.name.len()).map_err(|_| XfsError::NameTooLong {
+            name: e.name.clone(),
         })?;
         sf.push(name_len_u8);
         let offset_u16 = u16::try_from(offset).map_err(|_| XfsError::InvalidGeometry {
@@ -390,7 +386,7 @@ pub fn pack_dir_data_blocks(
                 detail: format!("directory entry {:?} size overflow: 64 + {size}", e.name),
             })?;
         if need > BLOCK_SIZE {
-            return Err(XfsError::InvalidGeometry {
+            return Err(XfsError::NoSpace {
                 detail: format!(
                     "directory entry {:?} does not fit a data block: encoded size {size} bytes",
                     e.name
@@ -579,7 +575,7 @@ pub fn encode_dir_block_format(
                 detail: format!("directory block offset overflow: {off} + {pace}"),
             })?;
         if off_plus > BLOCK_SIZE {
-            return Err(XfsError::InvalidGeometry {
+            return Err(XfsError::NoSpace {
                 detail: "directory too big for shortform/block format".to_string(),
             });
         }
@@ -623,7 +619,7 @@ pub fn encode_dir_block_format(
                 detail: format!("directory leaf start overflow: {leaf_start_tmp} - {leaf_bytes}"),
             })?;
     if leaf_start < data_end {
-        return Err(XfsError::InvalidGeometry {
+        return Err(XfsError::NoSpace {
             detail: "directory too big for shortform/block format".to_string(),
         });
     }
@@ -722,7 +718,7 @@ pub fn encode_dir_leaf_block(
             detail: format!("directory leaf need overflow: {need1} + {tail}"),
         })?;
     if need > BLOCK_SIZE {
-        return Err(XfsError::InvalidGeometry {
+        return Err(XfsError::NoSpace {
             detail: format!(
                 "directory leaf block overflow: {} entries plus a {tail}-byte tail need {need} bytes of one block",
                 entries.len(),
@@ -840,7 +836,7 @@ pub fn encode_dir_node_block(
             detail: format!("directory node need overflow: 64 + {keys_bytes}"),
         })?;
     if need > BLOCK_SIZE {
-        return Err(XfsError::InvalidGeometry {
+        return Err(XfsError::NoSpace {
             detail: format!(
                 "directory node block overflow: {} keys exceed one block",
                 keys.len()
@@ -895,7 +891,7 @@ pub fn encode_dir_free_block(
     uuid: [u8; 16],
 ) -> Result<Vec<u8>, XfsError> {
     if bests.len() > DIR_FREE_BESTS_MAX {
-        return Err(XfsError::InvalidGeometry {
+        return Err(XfsError::NoSpace {
             detail: format!(
                 "free index block overflow: {} bests exceed the {}-entry block",
                 bests.len(),

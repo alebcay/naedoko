@@ -80,7 +80,8 @@ via workspace `crc` crate). Polynomial `0x82F63B78` is the reflected
 Castagnoli polynomial. Rust helper `crc32c` matches the Go table
 exactly; workspace `crc` crate is used directly without the ext4
 seed-continuation workaround because XFS blocks use the plain
-checksum over the zeroed block.
+checksum over the zeroed block. A block whose stored CRC does not
+match the computed one fails verification with the `Crc` error.
 
 ## Determinism rules
 
@@ -109,7 +110,9 @@ an empty symlink target and NUL in a symlink target (kernel
 `xfs_readlink` requires 1..=1024 bytes), and a regular file whose
 block count exceeds the bmbt per-extent maximum `XFS_MAX_BMBT_EXTLEN`
 (`FileTooLarge`, since the writer emits one extent per file; the Go
-anchor wraps the 21-bit count instead).
+anchor wraps the 21-bit count instead). A tree, payload, or
+metadata set that does not fit its fixed area (the image, an inode
+fork, one directory block) fails with `NoSpace`.
 
 ## Reader robustness notes
 
@@ -176,10 +179,11 @@ not contain NUL; the kernel reader does not check this, a recorded
 divergence.
 
 Symlink sizes are bounded to 1..=1024 bytes, the kernel
-`xfs_readlink` range (`XFS_SYMLINK_MAXLEN`). Local-format targets
-read from the inode. Extent-format targets read from the data
-fork, and the extents must cover the declared size without holes
-or overlaps.
+`xfs_readlink` range (`XFS_SYMLINK_MAXLEN`); a violation fails
+with `BadInode`, because the inode itself is malformed.
+Local-format targets read from the inode. Extent-format targets
+read from the data fork, and the extents must cover the declared
+size without holes or overlaps.
 
 The attribute fork decodes only `FMT_LOCAL` shortform entries.
 `FMT_EXTENTS` and `FMT_BTREE` fail with `UnsupportedFeature`; no
@@ -188,7 +192,7 @@ maps to `trusted.`, `XFS_ATTR_SECURE` maps to `security.`, and an
 entry with no namespace bit maps to `user.`. The parent-pointer
 bit `XFS_ATTR_PARENT` (0x08) fails with `UnsupportedFeature`. Any
 bit outside the namespace mask, or `XFS_ATTR_ROOT` and
-`XFS_ATTR_SECURE` together, fails with `InvalidGeometry`.
+`XFS_ATTR_SECURE` together, fails with `BadInode`.
 
 The nlink check exempts the real-time bitmap and summary inodes
 that the superblock names (`sb.rbmino`, `sb.rsumino`), not fixed

@@ -292,11 +292,8 @@ pub fn validate_path(path: &str) -> Result<(), crate::XfsError> {
         }
         // Length check is done in validate_xfs_name; keep here for completeness.
         if comp.len() > 255 {
-            return Err(crate::XfsError::InvalidGeometry {
-                detail: format!(
-                    "name component is {} bytes; XFS limits name components to 255 bytes",
-                    comp.len()
-                ),
+            return Err(crate::XfsError::NameTooLong {
+                name: comp.to_string(),
             });
         }
     }
@@ -316,11 +313,8 @@ pub fn validate_xfs_name(rel: &str) -> Result<(), crate::XfsError> {
     }
     for comp in rel.split('/') {
         if comp.len() > 255 {
-            return Err(crate::XfsError::InvalidGeometry {
-                detail: format!(
-                    "name component is {} bytes; XFS limits name components to 255 bytes",
-                    comp.len()
-                ),
+            return Err(crate::XfsError::NameTooLong {
+                name: comp.to_string(),
             });
         }
         if comp.contains('\0') {

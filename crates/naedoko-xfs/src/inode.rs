@@ -143,13 +143,13 @@ pub fn encode_inode(params: &InodeParams, uuid: uuid::Uuid) -> Result<[u8; 512],
         let attr_bytes = crate::plan::serialize_sfattr(&attrs);
         let a_aligned = (attr_bytes.len() + 7) & !7;
         let n = INODE_LITERAL_SIZE;
-        let data_size = n.checked_sub(a_aligned).ok_or_else(|| XfsError::InvalidGeometry {
+        let data_size = n.checked_sub(a_aligned).ok_or_else(|| XfsError::NoSpace {
             detail: format!(
                 "shortform attribute fork of {a_aligned} bytes leaves no data fork space in the {n}-byte inode literal area"
             ),
         })?;
         if data_size < 8 {
-            return Err(XfsError::InvalidGeometry {
+            return Err(XfsError::NoSpace {
                 detail: format!(
                     "inode {} ({}): shortform attribute fork of {a_aligned} bytes does not fit the {n}-byte inode literal area",
                     params.ino, params.path
@@ -162,7 +162,7 @@ pub fn encode_inode(params: &InodeParams, uuid: uuid::Uuid) -> Result<[u8; 512],
             params.extents.len() * 16
         };
         if p_aligned > data_size {
-            return Err(XfsError::InvalidGeometry {
+            return Err(XfsError::NoSpace {
                 detail: format!(
                     "inode {}: data fork payload {p_aligned} bytes exceeds available {data_size} (attrs occupy {a_aligned})",
                     params.ino
@@ -184,7 +184,7 @@ pub fn encode_inode(params: &InodeParams, uuid: uuid::Uuid) -> Result<[u8; 512],
         FMT_LOCAL => {
             let end = DATA_FORK_OFFSET + params.local_data.len();
             if end > INODE_SIZE {
-                return Err(XfsError::InvalidGeometry {
+                return Err(XfsError::NoSpace {
                     detail: format!(
                         "inode {}: local data {} bytes exceeds data fork",
                         params.ino,
@@ -207,7 +207,7 @@ pub fn encode_inode(params: &InodeParams, uuid: uuid::Uuid) -> Result<[u8; 512],
             }
         }
         _ => {
-            return Err(XfsError::InvalidGeometry {
+            return Err(XfsError::UnsupportedFeature {
                 detail: format!("inode {}: unsupported format {}", params.ino, params.format),
             });
         }
@@ -845,7 +845,7 @@ mod tests {
             {
                 let mut m = BTreeMap::new();
                 m.insert(format!("user.{}", "n".repeat(300)), b"v".to_vec());
-                (m, "255")
+                (m, "name too long")
             },
             {
                 let mut many = BTreeMap::new();

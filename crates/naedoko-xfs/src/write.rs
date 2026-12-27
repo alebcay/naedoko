@@ -53,7 +53,7 @@ pub fn write_image<D: BlockDevice + ?Sized>(dev: &mut D, spec: &XfsSpec) -> Resu
                 detail: format!("image size {dblocks} blocks overflows the byte range"),
             })?;
     if dev.size() < image_bytes {
-        return Err(XfsError::InvalidGeometry {
+        return Err(XfsError::NoSpace {
             detail: format!(
                 "device holds {} bytes; the image needs {image_bytes} bytes",
                 dev.size()
