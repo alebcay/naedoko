@@ -215,6 +215,32 @@ pub(crate) fn put_le32(buf: &mut [u8], off: usize, v: u32) {
     buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
+// ---------------------------------------------------------------------------
+// Low-level endian read helpers
+// ---------------------------------------------------------------------------
+
+// Shared by every reader; the caller guarantees `off` is in bounds for
+// the width, same contract as the inline byte lists they replace.
+
+pub(crate) fn be16(buf: &[u8], off: usize) -> u16 {
+    u16::from_be_bytes([buf[off], buf[off + 1]])
+}
+pub(crate) fn be32(buf: &[u8], off: usize) -> u32 {
+    u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+pub(crate) fn be64(buf: &[u8], off: usize) -> u64 {
+    u64::from_be_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
 /// Stores the v5 CRC-32C of `buf` at `crc_offset`, little-endian.
 ///
 /// The caller guarantees the four bytes at `crc_offset` are zero when
