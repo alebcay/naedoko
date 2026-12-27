@@ -412,9 +412,12 @@ mod tests {
     fn dir_children(img: &InMemory, bytes: &[u8; 512], d: &Dinode) -> Vec<DirEntry> {
         if d.format == FMT_LOCAL {
             let n = d.size.get() as usize;
-            return decode_shortform_dir(&bytes[DATA_FORK_OFFSET..DATA_FORK_OFFSET + n])
-                .unwrap()
-                .1;
+            return decode_shortform_dir(
+                &bytes[DATA_FORK_OFFSET..DATA_FORK_OFFSET + n],
+                d.ino.get(),
+            )
+            .unwrap()
+            .1;
         }
         let mut out = Vec::new();
         let mut extents = decode_extents(bytes, d);
