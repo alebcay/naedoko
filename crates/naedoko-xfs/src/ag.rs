@@ -123,37 +123,7 @@ pub fn build_superblock(spec: &XfsSpec, plan: &Plan) -> Result<Vec<u8>, XfsError
     let log_start = log_rel as u64;
 
     // icount / ifree / fdblocks from plan
-    let chunks_needed = plan.chunks_needed;
-    let icount =
-        chunks_needed
-            .checked_mul(INODES_PER_CHUNK as u64)
-            .ok_or(XfsError::InvalidGeometry {
-                detail: "icount overflow".to_string(),
-            })?;
-    // distinct = by_ino keys + synthetic 129,130
-    // Defensive: plan guarantees 129/130 are never assigned (they are synthetic), but the check keeps emission robust if the invariant changes.
-    let distinct = {
-        let mut n = plan.by_ino.len() as u64;
-        let has_129 = plan.by_ino.contains_key(&129);
-        let has_130 = plan.by_ino.contains_key(&130);
-        if !has_129 {
-            n = n.checked_add(1).ok_or(XfsError::InvalidGeometry {
-                detail: "distinct overflow".to_string(),
-            })?;
-        }
-        if !has_130 {
-            n = n.checked_add(1).ok_or(XfsError::InvalidGeometry {
-                detail: "distinct overflow".to_string(),
-            })?;
-        }
-        n
-    };
-    if distinct > icount {
-        return Err(XfsError::InvalidGeometry {
-            detail: format!("distinct inodes {distinct} exceeds icount {icount}"),
-        });
-    }
-    let ifree = icount - distinct;
+    let (icount, ifree) = icount_ifree(plan)?;
 
     let free_extents = plan.alloc.free_extents();
     let mut fdblocks: u64 = 0;
@@ -318,24 +288,7 @@ pub fn build_agi(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
         });
     }
     let chunks_needed = plan.chunks_needed;
-    let icount =
-        chunks_needed
-            .checked_mul(INODES_PER_CHUNK as u64)
-            .ok_or(XfsError::InvalidGeometry {
-                detail: "icount overflow".to_string(),
-            })?;
-    let distinct = {
-        // Defensive: plan guarantees 129/130 are never assigned, but the check keeps emission robust if the invariant changes.
-        let mut n = plan.by_ino.len() as u64;
-        if !plan.by_ino.contains_key(&129) {
-            n += 1;
-        }
-        if !plan.by_ino.contains_key(&130) {
-            n += 1;
-        }
-        n
-    };
-    let ifree = icount - distinct;
+    let (icount, ifree) = icount_ifree(plan)?;
 
     // inobt params
     // Invariant: MIN_DATABLOCKS guarantees at least one chunk (nrecs>=1); the n_leaf==0 fallback is defensive.
@@ -415,6 +368,40 @@ pub fn build_agfl(uuid: uuid::Uuid) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 // Btree helpers
 // ---------------------------------------------------------------------------
+
+/// Computes `(icount, ifree)` for the plan, guarding the arithmetic
+/// both AG-header builders share (`xfs_write.go:100-105`).
+///
+/// distinct = the plan's entry inodes plus the synthetic inode 129/130
+/// when the plan does not assign them. The plan guarantees 129/130 are
+/// never assigned and distinct stays inside `chunks_needed * 64`, but
+/// the guard keeps emission robust if the invariant changes: an
+/// unchecked `icount - distinct` would wrap in release builds.
+fn icount_ifree(plan: &Plan) -> Result<(u64, u64), XfsError> {
+    let icount = plan
+        .chunks_needed
+        .checked_mul(INODES_PER_CHUNK as u64)
+        .ok_or(XfsError::InvalidGeometry {
+            detail: "icount overflow".to_string(),
+        })?;
+    let mut distinct = plan.by_ino.len() as u64;
+    if !plan.by_ino.contains_key(&129) {
+        distinct = distinct.checked_add(1).ok_or(XfsError::InvalidGeometry {
+            detail: "distinct overflow".to_string(),
+        })?;
+    }
+    if !plan.by_ino.contains_key(&130) {
+        distinct = distinct.checked_add(1).ok_or(XfsError::InvalidGeometry {
+            detail: "distinct overflow".to_string(),
+        })?;
+    }
+    if distinct > icount {
+        return Err(XfsError::InvalidGeometry {
+            detail: format!("distinct inodes {distinct} exceeds icount {icount}"),
+        });
+    }
+    Ok((icount, icount - distinct))
+}
 
 /// Encodes a 4 KiB v5 btree block with the given header and record writer.
 ///
@@ -1442,5 +1429,47 @@ mod tests {
         assert_eq!(key1, expect_key1, "root key1 startino 16256");
         assert_eq!(ptr0, 3, "root ptr0 -> leaf 3");
         assert_eq!(ptr1, 4, "root ptr1 -> leaf 4");
+    }
+
+    // ---- Checked ifree ------------------------------------------------------
+
+    // build_agi must guard icount - distinct like its build_superblock
+    // twin. The planner keeps distinct inside chunks_needed * 64, so
+    // the case is reached through the same synthetic Plan seam as
+    // inobt_multi_leaf_split: 70 entry inodes plus the synthetic
+    // 129/130 cannot fit one chunk of 64.
+    #[test]
+    fn build_agi_rejects_distinct_over_icount() {
+        use crate::plan::XfsAllocator;
+        use std::collections::BTreeMap;
+
+        let dblocks: u64 = 64 * 1024 * 1024 / BLOCK_SIZE as u64;
+        let mut by_ino = BTreeMap::new();
+        for i in 0..70u64 {
+            by_ino.insert(131 + i, format!("/f{i}"));
+        }
+        let plan = Plan {
+            entries: Vec::new(),
+            by_ino,
+            by_path: BTreeMap::new(),
+            alloc: XfsAllocator::new(dblocks, 16 + 8).expect("allocator"),
+            chunks_needed: 1,
+            hl_groups: Vec::new(),
+            children_map: BTreeMap::new(),
+        };
+        let err = build_agi(&plan, uuid()).expect_err("distinct > icount must fail");
+        assert!(
+            err.to_string()
+                .contains("distinct inodes 72 exceeds icount 64"),
+            "error must match the superblock twin, got {err}"
+        );
+        // The twin reports the same failure for the same plan.
+        let spec = XfsSpec::new(dblocks * BLOCK_SIZE as u64, uuid(), vec![]);
+        let err = build_superblock(&spec, &plan).expect_err("twin must fail too");
+        assert!(
+            err.to_string()
+                .contains("distinct inodes 72 exceeds icount 64"),
+            "superblock twin must agree, got {err}"
+        );
     }
 }
