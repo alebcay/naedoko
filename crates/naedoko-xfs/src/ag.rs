@@ -744,42 +744,8 @@ mod tests {
     use super::*;
     use crate::format::{Agf, Agfl, Agi, BtreeHeader, Superblock};
     use crate::plan::plan;
-    use crate::spec::{DirSpec, EntrySpec, FileSpec, XfsSpec};
+    use crate::test_support::{basic_spec, uuid, verify_crc};
     use zerocopy::FromBytes;
-
-    fn uuid() -> uuid::Uuid {
-        uuid::Uuid::parse_str("12345678-1234-4abc-8def-1234567890ab").unwrap()
-    }
-
-    fn basic_spec() -> XfsSpec {
-        let entries = vec![
-            EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
-            EntrySpec::Dir(DirSpec::new("/etc", 0o750, 0, 1000)),
-            EntrySpec::File(FileSpec::new(
-                "/etc/passwd",
-                0o640,
-                0,
-                1000,
-                b"root:x:0:0:root:/root:/bin/bash\n".to_vec(),
-            )),
-            EntrySpec::File(FileSpec::new(
-                "/etc/hostname",
-                0o644,
-                0,
-                0,
-                b"testbox\n".to_vec(),
-            )),
-            EntrySpec::Dir(DirSpec::new("/empty", 0o755, 0, 0)),
-            EntrySpec::File(FileSpec::new(
-                "/bigfile",
-                0o644,
-                1000,
-                1000,
-                vec![b'a'; 65536],
-            )),
-        ];
-        XfsSpec::new(64 * 1024 * 1024, uuid(), entries)
-    }
 
     fn decode_sb(b: &[u8]) -> Superblock {
         Superblock::read_from_bytes(&b[..512]).expect("decode sb")
@@ -792,13 +758,6 @@ mod tests {
     }
     fn decode_agfl(b: &[u8]) -> Agfl {
         Agfl::read_from_bytes(&b[..512]).expect("decode agfl")
-    }
-
-    fn verify_crc(bytes: &[u8], off: usize) -> bool {
-        let stored = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
-        let mut zeroed = bytes.to_vec();
-        zeroed[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
-        crate::format::crc32c(&zeroed) == stored
     }
 
     // ---- AGFL conformant -------------------------------------------------

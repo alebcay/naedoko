@@ -320,10 +320,7 @@ pub fn validate_xfs_name(rel: &str) -> Result<(), crate::XfsError> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-
-    fn uuid() -> uuid::Uuid {
-        uuid::Uuid::parse_str("12345678-1234-4abc-8def-1234567890ab").unwrap()
-    }
+    use crate::test_support::uuid;
 
     #[test]
     fn spec_paths_are_absolute() {

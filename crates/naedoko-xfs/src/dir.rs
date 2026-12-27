@@ -939,6 +939,7 @@ mod tests {
     use crate::format::DIR_LEAF_DBLK;
     use crate::plan::plan;
     use crate::spec::{DirSpec, EntrySpec, FileSpec, XfsSpec};
+    use crate::test_support::{uuid, verify_crc};
     use std::collections::BTreeMap;
 
     /// Directory format choice, mirroring the Go `layoutDir` thresholds.
@@ -987,24 +988,6 @@ mod tests {
             }
         }
         DirFormatChoice::Node
-    }
-
-    fn uuid() -> uuid::Uuid {
-        uuid::Uuid::parse_str("12345678-1234-4abc-8def-1234567890ab").unwrap()
-    }
-
-    fn verify_dir3_crc(block: &[u8]) -> bool {
-        let stored = u32::from_le_bytes(block[4..8].try_into().unwrap());
-        let mut zeroed = block.to_vec();
-        zeroed[4..8].copy_from_slice(&[0, 0, 0, 0]);
-        crate::format::crc32c(&zeroed) == stored
-    }
-
-    fn verify_da3_crc(block: &[u8]) -> bool {
-        let stored = u32::from_le_bytes(block[12..16].try_into().unwrap());
-        let mut zeroed = block.to_vec();
-        zeroed[12..16].copy_from_slice(&[0, 0, 0, 0]);
-        crate::format::crc32c(&zeroed) == stored
     }
 
     #[test]
@@ -1285,7 +1268,7 @@ mod tests {
         assert_eq!(block.len(), 4096, "block is 4096 bytes");
         let magic = u32::from_be_bytes(block[0..4].try_into().unwrap());
         assert_eq!(magic, crate::format::DIR3_BLOCK_MAGIC, "XDB3 magic");
-        assert!(verify_dir3_crc(&block), "XDB3 CRC");
+        assert!(verify_crc(&block, 4), "XDB3 CRC");
         // Choice should be Block, not Shortform
         // SF entries are 40 files
         let sf_entries: Vec<DirEntry> = (0..40)
@@ -1373,7 +1356,7 @@ mod tests {
         assert!(!blocks.is_empty(), "leaf needs data blocks");
         // Verify data block CRCs and headers
         for b in &blocks {
-            assert!(verify_dir3_crc(&b.data), "XDD3 CRC");
+            assert!(verify_crc(&b.data, 4), "XDD3 CRC");
             let magic = u32::from_be_bytes(b.data[0..4].try_into().unwrap());
             assert_eq!(magic, crate::format::DIR3_DATA_MAGIC, "XDD3 magic");
         }
@@ -1400,14 +1383,14 @@ mod tests {
         assert_eq!(leaf.len(), 4096);
         let magic = u16::from_be_bytes(leaf[8..10].try_into().unwrap());
         assert_eq!(magic, crate::format::DIR3_LEAF1_MAGIC, "leaf1 magic");
-        assert!(verify_da3_crc(&leaf), "leaf1 CRC");
+        assert!(verify_crc(&leaf, 12), "leaf1 CRC");
         // Free index
         let free_block = encode_dir_free_block(0, &bests, 200 * 8, bin_ino, *uuid().as_bytes())
             .expect("free block");
         assert_eq!(free_block.len(), 4096);
         let fmagic = u32::from_be_bytes(free_block[0..4].try_into().unwrap());
         assert_eq!(fmagic, crate::format::DIR3_FREE_MAGIC);
-        assert!(verify_dir3_crc(&free_block), "free CRC");
+        assert!(verify_crc(&free_block, 4), "free CRC");
         // Check bests mapping: free block firstdb 0 covers 0..2016, etc.
         let firstdb = u32::from_be_bytes(free_block[48..52].try_into().unwrap());
         assert_eq!(firstdb, 0);
@@ -1710,7 +1693,7 @@ mod tests {
             crate::format::DIR3_NODE_MAGIC,
             "node magic"
         );
-        assert!(verify_da3_crc(&node), "node CRC");
+        assert!(verify_crc(&node, 12), "node CRC");
         // forw/back zero: the root has no siblings
         assert_eq!(u32::from_be_bytes(node[0..4].try_into().unwrap()), 0);
         assert_eq!(u32::from_be_bytes(node[4..8].try_into().unwrap()), 0);

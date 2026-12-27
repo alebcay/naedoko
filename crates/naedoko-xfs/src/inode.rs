@@ -359,72 +359,8 @@ mod tests {
     };
     use crate::plan::{layout, plan};
     use crate::spec::{DirSpec, EntrySpec, FileSpec, SymlinkSpec, XfsSpec};
+    use crate::test_support::{basic_spec, chunk_slot_offset, uuid, verify_crc};
     use zerocopy::FromBytes;
-
-    fn uuid() -> uuid::Uuid {
-        uuid::Uuid::parse_str("12345678-1234-4abc-8def-1234567890ab").unwrap()
-    }
-
-    fn basic_spec() -> XfsSpec {
-        let entries = vec![
-            EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
-            EntrySpec::Dir(DirSpec::new("/etc", 0o750, 0, 1000)),
-            EntrySpec::File(FileSpec::new(
-                "/etc/passwd",
-                0o640,
-                0,
-                1000,
-                b"root:x:0:0:root:/root:/bin/bash\n".to_vec(),
-            )),
-            EntrySpec::File(FileSpec::new(
-                "/etc/hostname",
-                0o644,
-                0,
-                0,
-                b"testbox\n".to_vec(),
-            )),
-            EntrySpec::Dir(DirSpec::new("/empty", 0o755, 0, 0)),
-            EntrySpec::Symlink(SymlinkSpec::new("/bin", 0o777, 0, 0, "usr/bin")),
-            EntrySpec::Dir(DirSpec::new("/usr", 0o755, 0, 0)),
-            EntrySpec::Dir(DirSpec::new("/usr/bin", 0o755, 0, 0)),
-            EntrySpec::File(FileSpec::new(
-                "/usr/bin/bash",
-                0o755,
-                0,
-                0,
-                vec![b'x'; 1100],
-            )),
-            EntrySpec::File(FileSpec::new(
-                "/hardlink-a",
-                0o644,
-                0,
-                0,
-                b"shared content".to_vec(),
-            )),
-            EntrySpec::File(FileSpec::new(
-                "/hardlink-b",
-                0o644,
-                0,
-                0,
-                b"shared content".to_vec(),
-            )),
-            EntrySpec::File(FileSpec::new(
-                "/bigfile",
-                0o644,
-                1000,
-                1000,
-                vec![b'a'; 65536],
-            )),
-        ];
-        XfsSpec::new(64 * 1024 * 1024, uuid(), entries)
-    }
-
-    fn verify_crc(bytes: &[u8], off: usize) -> bool {
-        let stored = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
-        let mut zeroed = bytes.to_vec();
-        zeroed[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
-        crate::format::crc32c(&zeroed) == stored
-    }
 
     fn decode_dinode(bytes: &[u8; 512]) -> Dinode {
         Dinode::read_from_bytes(bytes).expect("decode dinode")
@@ -439,16 +375,8 @@ mod tests {
         let lay = layout(&spec, &mut planned).expect("layout");
         let chunks = build_inode_chunks(&spec, &planned, &lay).expect("chunks with shortform");
         let root_ino = planned.by_path["/"];
-        // Fetch root inode bytes
-        let c = (root_ino - 128) / crate::format::INODES_PER_CHUNK as u64;
-        let slot = (root_ino - 128) % crate::format::INODES_PER_CHUNK as u64;
-        let block_off =
-            (slot / crate::format::INODES_PER_BLOCK as u64) * crate::format::BLOCK_SIZE as u64;
-        let inode_off = (slot % crate::format::INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
-        let abs_off = c * 8 * crate::format::BLOCK_SIZE as u64 + block_off + inode_off;
-        let bytes: [u8; 512] = chunks[abs_off as usize..abs_off as usize + 512]
-            .try_into()
-            .unwrap();
+        let abs_off = chunk_slot_offset(root_ino);
+        let bytes: [u8; 512] = chunks[abs_off..abs_off + 512].try_into().unwrap();
         let din = decode_dinode(&bytes);
         assert_eq!(din.magic.get(), DINODE_MAGIC, "dinode magic IN");
         assert_eq!(din.version, 3, "version 3");
@@ -528,15 +456,8 @@ mod tests {
         let chunks = build_inode_chunks(&spec, &plan, &lay).expect("chunks");
         // Helper to fetch dinode bytes for a given ino
         let fetch = |ino: u64| -> Dinode {
-            let c = (ino - 128) / crate::format::INODES_PER_CHUNK as u64;
-            let slot = (ino - 128) % crate::format::INODES_PER_CHUNK as u64;
-            let block_off =
-                (slot / crate::format::INODES_PER_BLOCK as u64) * crate::format::BLOCK_SIZE as u64;
-            let inode_off = (slot % crate::format::INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
-            let abs_off = c * 8 * crate::format::BLOCK_SIZE as u64 + block_off + inode_off;
-            let bytes: [u8; 512] = chunks[abs_off as usize..abs_off as usize + 512]
-                .try_into()
-                .unwrap();
+            let abs_off = chunk_slot_offset(ino);
+            let bytes: [u8; 512] = chunks[abs_off..abs_off + 512].try_into().unwrap();
             assert!(verify_crc(&bytes, INODE_CRC_OFFSET), "CRC for ino {ino}");
             Dinode::read_from_bytes(&bytes).unwrap()
         };
@@ -608,18 +529,8 @@ mod tests {
 
         // Directory shortform round-trip: payload length correct and decodes
         let etc_ino = plan.by_path["/etc"];
-        let etc_bytes = {
-            let c = (etc_ino - 128) / crate::format::INODES_PER_CHUNK as u64;
-            let slot = (etc_ino - 128) % crate::format::INODES_PER_CHUNK as u64;
-            let block_off =
-                (slot / crate::format::INODES_PER_BLOCK as u64) * crate::format::BLOCK_SIZE as u64;
-            let inode_off = (slot % crate::format::INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
-            let abs_off = c * 8 * crate::format::BLOCK_SIZE as u64 + block_off + inode_off;
-            let bytes: [u8; 512] = chunks[abs_off as usize..abs_off as usize + 512]
-                .try_into()
-                .unwrap();
-            bytes
-        };
+        let etc_off = chunk_slot_offset(etc_ino);
+        let etc_bytes: [u8; 512] = chunks[etc_off..etc_off + 512].try_into().unwrap();
         let etc_din = Dinode::read_from_bytes(&etc_bytes).unwrap();
         assert_eq!(etc_din.format, FMT_LOCAL, "/etc dir format local");
         let etc_size = etc_din.size.get() as usize;
@@ -661,15 +572,8 @@ mod tests {
         let lay = layout(&spec, &mut planned).expect("layout with dir xattr");
         let chunks = build_inode_chunks(&spec, &planned, &lay).expect("chunks with dir xattr");
         let etc_ino = planned.by_path["/etc"];
-        let c = (etc_ino - 128) / crate::format::INODES_PER_CHUNK as u64;
-        let slot = (etc_ino - 128) % crate::format::INODES_PER_CHUNK as u64;
-        let block_off =
-            (slot / crate::format::INODES_PER_BLOCK as u64) * crate::format::BLOCK_SIZE as u64;
-        let inode_off = (slot % crate::format::INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
-        let abs_off = c * 8 * crate::format::BLOCK_SIZE as u64 + block_off + inode_off;
-        let bytes: [u8; 512] = chunks[abs_off as usize..abs_off as usize + 512]
-            .try_into()
-            .unwrap();
+        let abs_off = chunk_slot_offset(etc_ino);
+        let bytes: [u8; 512] = chunks[abs_off..abs_off + 512].try_into().unwrap();
         let din = Dinode::read_from_bytes(&bytes).expect("decode dir with xattr");
         assert_eq!(
             din.format, FMT_LOCAL,
@@ -881,16 +785,10 @@ mod tests {
         // the node root at dblock 8388608 and the free index at dblock
         // 16777216 (TestXFSImageNodeFormatDir :285).
         let root_ino = plan.by_path["/"];
-        let c = (root_ino - 128) / crate::format::INODES_PER_CHUNK as u64;
-        let slot = (root_ino - 128) % crate::format::INODES_PER_CHUNK as u64;
-        // The chunk buffer is the chunk region only: chunk c starts at
-        // buffer offset c*8 blocks (fsb 16 + c*8 in the image).
-        let abs_off = (c * 8 + slot / crate::format::INODES_PER_BLOCK as u64)
-            * crate::format::BLOCK_SIZE as u64
-            + (slot % crate::format::INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
-        let bytes: [u8; 512] = chunks[abs_off as usize..abs_off as usize + 512]
-            .try_into()
-            .unwrap();
+        // chunk_slot_offset addresses the chunk region only: the
+        // buffer starts at fsb 16, which it leaves out.
+        let abs_off = chunk_slot_offset(root_ino);
+        let bytes: [u8; 512] = chunks[abs_off..abs_off + 512].try_into().unwrap();
         let din = Dinode::read_from_bytes(&bytes).unwrap();
         assert_eq!(din.format, FMT_EXTENTS, "root format extents (node dir)");
         assert_eq!(din.nextents.get(), 4, "node dir carries four extents");
@@ -936,15 +834,8 @@ mod tests {
         let lay = layout(&spec, &mut plan).expect("layout basic");
         let chunks = build_inode_chunks(&spec, &plan, &lay).expect("chunks basic");
         let big_ino = plan.by_path["/bigfile"];
-        let c = (big_ino - 128) / crate::format::INODES_PER_CHUNK as u64;
-        let slot = (big_ino - 128) % crate::format::INODES_PER_CHUNK as u64;
-        let block_off =
-            (slot / crate::format::INODES_PER_BLOCK as u64) * crate::format::BLOCK_SIZE as u64;
-        let inode_off = (slot % crate::format::INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
-        let abs_off = c * 8 * crate::format::BLOCK_SIZE as u64 + block_off + inode_off;
-        let bytes: [u8; 512] = chunks[abs_off as usize..abs_off as usize + 512]
-            .try_into()
-            .unwrap();
+        let abs_off = chunk_slot_offset(big_ino);
+        let bytes: [u8; 512] = chunks[abs_off..abs_off + 512].try_into().unwrap();
         let din = Dinode::read_from_bytes(&bytes).unwrap();
         assert_eq!(din.format, FMT_EXTENTS, "bigfile format extents");
         assert_eq!(din.size.get(), 65536, "bigfile size 64k");
