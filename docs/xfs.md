@@ -104,6 +104,12 @@ derives from image-bounded quantities, never declared sizes alone.
 Geometry fields validated before trust (bounds, magics, AG window).
 Checked arithmetic everywhere, no unsafe, ordered collections only.
 
+Names and symlink targets must be valid UTF-8. XFS stores raw bytes,
+but the reader returns String and the pipeline compares UTF-8 paths,
+so a non-UTF-8 name fails with the named `BadName` error instead of
+a lossy conversion. This is a recorded divergence from the Go reader,
+whose strings carry raw bytes.
+
 ## mkfs corpus
 
 The committed mkfs.xfs fixtures are the 4 feasible cells of the

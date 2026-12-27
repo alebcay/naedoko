@@ -74,6 +74,19 @@ pub enum XfsError {
         name: String,
     },
 
+    /// A name or symlink target is not valid UTF-8.
+    ///
+    /// XFS stores names as raw bytes. This crate hands names to the
+    /// caller as `String`, so a name outside UTF-8 fails with this
+    /// error instead of being mangled. This is a recorded divergence
+    /// from the Go reader, whose strings carry the raw bytes.
+    #[error("bad name: {detail}")]
+    BadName {
+        /// Human-readable detail: the context, the lossy rendering of
+        /// the bytes, and the offset and value of the first bad byte.
+        detail: String,
+    },
+
     /// The image uses a feature this implementation does not support.
     #[error("unsupported feature: {detail}")]
     UnsupportedFeature {
