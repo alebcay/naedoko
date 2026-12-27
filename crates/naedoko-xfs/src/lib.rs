@@ -74,7 +74,8 @@ pub enum XfsError {
         name: String,
     },
 
-    /// A name or symlink target is not valid UTF-8.
+    /// A name or symlink target is not valid UTF-8, or a name fails
+    /// the kernel name checks.
     ///
     /// XFS stores names as raw bytes. This crate hands names to the
     /// caller as `String`, so a name outside UTF-8 fails with this

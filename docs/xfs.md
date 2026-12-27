@@ -150,6 +150,10 @@ data entries, shortform directories, shortform xattr names and
 symlink targets. This is a recorded divergence from the Go reader,
 whose strings carry raw bytes.
 
+Directory names also follow the kernel `xfs_dir2_namecheck`: the
+empty name and names containing '/' or NUL fail with `BadName`,
+so an entry can never smuggle a path separator into a walk key.
+
 Symlink sizes are bounded to 1..=1024 bytes, the kernel
 `xfs_readlink` range (`XFS_SYMLINK_MAXLEN`). Local-format targets
 read from the inode. Extent-format targets read from the data

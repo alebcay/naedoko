@@ -246,6 +246,28 @@ fn decode_name(bytes: &[u8], context: impl FnOnce() -> String) -> Result<String,
     }
 }
 
+/// Decodes a directory entry name, applying the kernel
+/// `xfs_dir2_namecheck` rules on top of the UTF-8 check: a name
+/// must be non-empty and contain neither '/' nor NUL.
+fn decode_dir_name(bytes: &[u8], context: impl FnOnce() -> String) -> Result<String, XfsError> {
+    let why = if bytes.is_empty() {
+        "empty name"
+    } else if bytes.contains(&b'/') {
+        "'/' in name"
+    } else if bytes.contains(&0) {
+        "NUL in name"
+    } else {
+        return decode_name(bytes, context);
+    };
+    Err(XfsError::BadName {
+        detail: format!(
+            "{}: {why}, rejected by xfs_dir2_namecheck (lossy rendering {:?})",
+            context(),
+            String::from_utf8_lossy(bytes),
+        ),
+    })
+}
+
 #[allow(clippy::collapsible_if)]
 fn decode_data_entries(
     blk: &[u8],
@@ -312,7 +334,7 @@ fn decode_data_entries(
                 path: format!("dir entry at {off:#x} malformed (namelen {name_len})"),
             });
         }
-        let name = decode_name(&blk[off + 9..off + 9 + name_len], || {
+        let name = decode_dir_name(&blk[off + 9..off + 9 + name_len], || {
             format!("dir data entry at byte offset {off:#x}")
         })?;
         let ftype = blk[off + 9 + name_len];
@@ -2893,7 +2915,7 @@ fn decode_shortform_dir(ino: u64, b: &[u8]) -> Result<(u64, Vec<DirEntry>), XfsE
                 path: format!("inode {ino}: shortform entry {i} name truncated"),
             });
         }
-        let name = decode_name(&b[off..off + name_len], || {
+        let name = decode_dir_name(&b[off..off + name_len], || {
             format!("inode {ino}: shortform dir entry {i}")
         })?;
         off += name_len;
@@ -5455,6 +5477,73 @@ mod tests {
         bytes[name_off] = 0xff;
         fix_inode_crc(&mut bytes[ino_off..ino_off + 512]);
         expect_bad_name(&bytes_to_dev(bytes), "xattr");
+    }
+
+    // ---- Kernel directory name checks ---------------------------------------
+    //
+    // xfs_dir2_namecheck rejects the empty name and names containing
+    // '/' or NUL; the name decode runs before a block's leaf-tail
+    // hash cross-check, so only the name check can fire.
+
+    #[test]
+    fn rejects_kernel_invalid_dir_block_names() {
+        for bad_byte in [b'/', 0u8] {
+            let dev = build_image(block_format_entries(), 64 * 1024 * 1024);
+            let mut bytes = dev_to_bytes(&dev);
+            let mut dir_off: Option<usize> = None;
+            for off in (0..bytes.len()).step_by(crate::format::BLOCK_SIZE) {
+                if off + 4 <= bytes.len()
+                    && u32::from_be_bytes([
+                        bytes[off],
+                        bytes[off + 1],
+                        bytes[off + 2],
+                        bytes[off + 3],
+                    ]) == DIR3_BLOCK_MAGIC
+                {
+                    dir_off = Some(off);
+                    break;
+                }
+            }
+            let off = dir_off.expect("the /many block dir must exist");
+            let pos = bytes[off + 64..off + crate::format::BLOCK_SIZE]
+                .windows(6)
+                .position(|w| w == b"file00")
+                .expect("block dir must name file00");
+            bytes[off + 64 + pos] = bad_byte;
+            let mut blk = bytes[off..off + crate::format::BLOCK_SIZE].to_vec();
+            blk[4..8].copy_from_slice(&[0, 0, 0, 0]);
+            let crc = crate::format::crc32c(&blk);
+            blk[4..8].copy_from_slice(&crc.to_le_bytes());
+            bytes[off..off + crate::format::BLOCK_SIZE].copy_from_slice(&blk);
+            expect_bad_name(&bytes_to_dev(bytes), "xfs_dir2_namecheck");
+        }
+    }
+
+    #[test]
+    fn rejects_kernel_invalid_shortform_names() {
+        // namelen 0 is the empty name; the byte mutations cover '/'
+        // and NUL inside a name.
+        enum NameMutation {
+            Empty,
+            Slash,
+            Nul,
+        }
+        for bad in [NameMutation::Empty, NameMutation::Slash, NameMutation::Nul] {
+            let dev = build_image(basic_files(), 64 * 1024 * 1024);
+            let mut bytes = dev_to_bytes(&dev);
+            let root_off = 16 * crate::format::BLOCK_SIZE;
+            let pos = bytes[root_off + 176..root_off + 512]
+                .windows(5)
+                .position(|w| w == b"empty")
+                .expect("root shortform must name the /empty entry");
+            match bad {
+                NameMutation::Empty => bytes[root_off + 176 + pos - 3] = 0,
+                NameMutation::Slash => bytes[root_off + 176 + pos] = b'/',
+                NameMutation::Nul => bytes[root_off + 176 + pos] = 0,
+            }
+            fix_inode_crc(&mut bytes[root_off..root_off + 512]);
+            expect_bad_name(&bytes_to_dev(bytes), "xfs_dir2_namecheck");
+        }
     }
 
     // ---- nlink exemption follows the superblock -----------------------------
