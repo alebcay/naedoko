@@ -19,8 +19,8 @@ use crate::dir::{
     encode_shortform_dir, leaf_entries_for, leaf1_capacity, pack_dir_data_blocks, split_leaf_even,
 };
 use crate::format::{
-    BLOCK_SIZE, DIR_FREE_DBLK, DIR_LEAF_DBLK, FMT_EXTENTS, FMT_LOCAL, FT_DIR, FT_REG_FILE,
-    FT_SYMLINK, INODE_LITERAL_SIZE, INODES_PER_CHUNK, LOG_BLOCKS,
+    ATTR_ROOT, ATTR_SECURE, BLOCK_SIZE, DIR_FREE_DBLK, DIR_LEAF_DBLK, FMT_EXTENTS, FMT_LOCAL,
+    FT_DIR, FT_REG_FILE, FT_SYMLINK, INODE_LITERAL_SIZE, INODES_PER_CHUNK, LOG_BLOCKS,
 };
 use crate::inode::Extent;
 use crate::spec::{EntrySpec, XfsSpec, validate_xfs_name};
@@ -756,9 +756,6 @@ pub(crate) struct XfsAttr {
     pub(crate) value: Vec<u8>,
     pub(crate) flags: u8,
 }
-
-pub(crate) const ATTR_ROOT: u8 = 1 << 1;
-pub(crate) const ATTR_SECURE: u8 = 1 << 2;
 
 fn xattr_flags_for(name: &str) -> Result<u8, XfsError> {
     if name.starts_with("security.") {
