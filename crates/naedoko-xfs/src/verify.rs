@@ -99,22 +99,45 @@ pub fn walk_budget_for_with_floor(
     with_floor.min(MAX_WALK_ENTRIES_CEILING)
 }
 
+/// Walk budget with two image-derived legs: enqueued entries and
+/// enqueued path bytes. Paths repeat parent prefixes, so queued path
+/// bytes grow quadratically with depth while the names cost image
+/// bytes only once; the bytes leg bounds that amplification by the
+/// image size.
 struct WalkBudget {
-    limit: u64,
-    used: u64,
+    entries_limit: u64,
+    entries_used: u64,
+    bytes_limit: u64,
+    bytes_used: u64,
 }
 
 impl WalkBudget {
     fn charge(&mut self, n: u64, path: &str) -> Result<(), XfsError> {
-        self.used = self
-            .used
-            .checked_add(n)
-            .ok_or_else(|| XfsError::InvalidGeometry {
-                detail: "walk budget overflow".to_string(),
-            })?;
-        if self.used > self.limit {
+        self.entries_used =
+            self.entries_used
+                .checked_add(n)
+                .ok_or_else(|| XfsError::InvalidGeometry {
+                    detail: "walk budget overflow".to_string(),
+                })?;
+        if self.entries_used > self.entries_limit {
             return Err(XfsError::BudgetExceeded {
-                budget: self.limit,
+                budget: self.entries_limit,
+                path: path.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn charge_bytes(&mut self, n: u64, path: &str) -> Result<(), XfsError> {
+        self.bytes_used =
+            self.bytes_used
+                .checked_add(n)
+                .ok_or_else(|| XfsError::InvalidGeometry {
+                    detail: "walk budget overflow".to_string(),
+                })?;
+        if self.bytes_used > self.bytes_limit {
+            return Err(XfsError::BudgetExceeded {
+                budget: self.bytes_limit,
                 path: path.to_string(),
             });
         }
@@ -2061,7 +2084,7 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn walk(&mut self, budget_limit: u64) -> Result<(), XfsError> {
+    fn walk(&mut self, entries_limit: u64) -> Result<(), XfsError> {
         let root_ino = self.geom.rootino;
         let root =
             self.inodes
@@ -2071,11 +2094,22 @@ impl<'a> Walker<'a> {
                     detail: format!("root inode {root_ino} not found"),
                 })?;
         let _ = root;
+        let image_bytes = self
+            .geom
+            .dblocks
+            .checked_mul(u64::from(self.geom.blocksize))
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: "image size overflows".to_string(),
+            })?;
         let mut budget = WalkBudget {
-            limit: budget_limit,
-            used: 0,
+            entries_limit,
+            entries_used: 0,
+            bytes_limit: image_bytes,
+            bytes_used: 0,
         };
         let mut queue: Vec<WalkItem> = Vec::new();
+        budget.charge(1, "/")?;
+        budget.charge_bytes(1, "/")?;
         queue.push(WalkItem {
             ino: root_ino,
             path: String::new(),
@@ -2086,10 +2120,6 @@ impl<'a> Walker<'a> {
         while qpos < queue.len() {
             let it = queue[qpos].clone();
             qpos += 1;
-            if it.depth > MAX_WALK_DEPTH {
-                return Err(XfsError::DepthCapExceeded);
-            }
-            budget.charge(1, &format!("/{}", it.path))?;
             let rec = self
                 .inodes
                 .get(&it.ino)
@@ -2255,9 +2285,6 @@ impl<'a> Walker<'a> {
                 *self.dir_refs.entry(it.ino).or_insert(0) += 1;
                 *self.dir_refs.entry(it.parent_ino).or_insert(0) += 1;
 
-                // charge for entries
-                budget.charge(rest.len() as u64, &full_path)?;
-
                 let base_path = it.path.clone();
                 for e in rest {
                     if e.name == "." || e.name == ".." {
@@ -2328,11 +2355,21 @@ impl<'a> Walker<'a> {
                             });
                         }
                     }
+                    // Charge and depth-check at enqueue: children count
+                    // against the budget the moment they are discovered,
+                    // and the depth cap fires before the queue
+                    // materializes.
+                    let child_depth = it.depth + 1;
+                    if child_depth > MAX_WALK_DEPTH {
+                        return Err(XfsError::DepthCapExceeded);
+                    }
+                    budget.charge(1, &key)?;
+                    budget.charge_bytes(key.len() as u64, &key)?;
                     queue.push(WalkItem {
                         ino: e.ino,
                         path: full,
                         parent_ino: it.ino,
-                        depth: it.depth + 1,
+                        depth: child_depth,
                     });
                 }
             }
@@ -2903,6 +2940,57 @@ mod tests {
         // normal: 4*131k=524k < floor 1M => floor
         let b3 = walk_budget_for(131072, 64 * 1024 * 1024, 512);
         assert_eq!(b3, MAX_WALK_ENTRIES);
+    }
+
+    // ---- Walk budget: bytes leg ---------------------------------------------
+
+    #[test]
+    fn walk_budget_bytes_leg() {
+        let mut b = WalkBudget {
+            entries_limit: 10,
+            entries_used: 0,
+            bytes_limit: 100,
+            bytes_used: 0,
+        };
+        b.charge(10, "/x").expect("entries at the limit");
+        b.charge_bytes(100, "/x").expect("bytes at the limit");
+        let err = b.charge_bytes(1, "/y").expect_err("bytes over the limit");
+        assert!(
+            matches!(err, XfsError::BudgetExceeded { budget: 100, .. }),
+            "got {err:?}"
+        );
+        let err = b.charge(1, "/y").expect_err("entries over the limit");
+        assert!(
+            matches!(err, XfsError::BudgetExceeded { budget: 10, .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn hostile_path_bytes_budget() {
+        // Pathological-but-legal spec: a 300-deep chain of 250-byte
+        // names in an 8 MiB image. Queued path bytes grow quadratically
+        // with depth, so they pass the image size long before the depth
+        // cap; the walk must stop with BudgetExceeded instead of
+        // materializing the queue.
+        let name = "d".repeat(250);
+        let mut entries = vec![EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0))];
+        let mut parent = String::new();
+        for _ in 0..300 {
+            let path = if parent.is_empty() {
+                format!("/{name}")
+            } else {
+                format!("{parent}/{name}")
+            };
+            entries.push(EntrySpec::Dir(DirSpec::new(path.clone(), 0o755, 0, 0)));
+            parent = path;
+        }
+        let dev = build_image(entries, 8 * 1024 * 1024);
+        let err = verify_image(&dev).expect_err("path bytes must exceed the budget");
+        assert!(
+            matches!(err, XfsError::BudgetExceeded { .. }),
+            "expected BudgetExceeded, got {err:?}"
+        );
     }
 
     // ---- Task 8: directory format round-trips -------------------------------
