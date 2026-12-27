@@ -197,6 +197,34 @@ fn read_at_exact(dev: &dyn BlockDevice, offset: u64, len: usize) -> Result<Vec<u
     Ok(buf)
 }
 
+/// Reads one allocation- or inode-btree block and its verified header.
+///
+/// `what` labels the CRC failure and the magic mismatch; the decode
+/// failure carries `decode_detail` because its text names the caller's
+/// tree. Level and sibling checks differ per tree and stay with the
+/// callers.
+fn read_btree_block(
+    dev: &dyn BlockDevice,
+    off: u64,
+    blocksize: usize,
+    magic: u32,
+    what: &'static str,
+    decode_detail: String,
+) -> Result<(BtreeHeader, Vec<u8>), XfsError> {
+    let raw = read_at_exact(dev, off, blocksize)?;
+    verify_crc(&raw, BTREE_CRC_OFFSET, what)?;
+    let hdr = BtreeHeader::read_from_bytes(&raw[..56]).map_err(|_| XfsError::InvalidGeometry {
+        detail: decode_detail,
+    })?;
+    if hdr.magic.get() != magic {
+        return Err(XfsError::BadMagic {
+            found: hdr.magic.get(),
+            what,
+        });
+    }
+    Ok((hdr, raw))
+}
+
 // ---------------------------------------------------------------------------
 // Directory helpers — ports `xfs_verify.go:468-641`
 // ---------------------------------------------------------------------------
@@ -836,19 +864,14 @@ impl<'a> Walker<'a> {
                 .ok_or_else(|| XfsError::InvalidGeometry {
                     detail: format!("ag {ag}: bnobt root offset overflow"),
                 })?;
-            let bnobt_raw = read_at_exact(self.dev, bnobt_off, blocksize as usize)?;
-            verify_crc(&bnobt_raw, BTREE_CRC_OFFSET, "bnobt")?;
-            let bnobt_hdr = BtreeHeader::read_from_bytes(&bnobt_raw[..56]).map_err(|_| {
-                XfsError::InvalidGeometry {
-                    detail: format!("ag {ag} bnobt header decode failed"),
-                }
-            })?;
-            if bnobt_hdr.magic.get() != ABTB_MAGIC {
-                return Err(XfsError::BadMagic {
-                    found: bnobt_hdr.magic.get(),
-                    what: "bnobt",
-                });
-            }
+            let (bnobt_hdr, bnobt_raw) = read_btree_block(
+                self.dev,
+                bnobt_off,
+                blocksize as usize,
+                ABTB_MAGIC,
+                "bnobt",
+                format!("ag {ag} bnobt header decode failed"),
+            )?;
             if bnobt_hdr.level.get() != 0 {
                 return Err(XfsError::InvalidGeometry {
                     detail: format!(
@@ -863,19 +886,14 @@ impl<'a> Walker<'a> {
                 .ok_or_else(|| XfsError::InvalidGeometry {
                     detail: format!("ag {ag}: cntbt root offset overflow"),
                 })?;
-            let cntbt_raw = read_at_exact(self.dev, cntbt_off, blocksize as usize)?;
-            verify_crc(&cntbt_raw, BTREE_CRC_OFFSET, "cntbt")?;
-            let cntbt_hdr = BtreeHeader::read_from_bytes(&cntbt_raw[..56]).map_err(|_| {
-                XfsError::InvalidGeometry {
-                    detail: format!("ag {ag} cntbt header decode failed"),
-                }
-            })?;
-            if cntbt_hdr.magic.get() != ABTC_MAGIC {
-                return Err(XfsError::BadMagic {
-                    found: cntbt_hdr.magic.get(),
-                    what: "cntbt",
-                });
-            }
+            let (cntbt_hdr, cntbt_raw) = read_btree_block(
+                self.dev,
+                cntbt_off,
+                blocksize as usize,
+                ABTC_MAGIC,
+                "cntbt",
+                format!("ag {ag} cntbt header decode failed"),
+            )?;
             if cntbt_hdr.level.get() != 0 {
                 return Err(XfsError::InvalidGeometry {
                     detail: format!(
@@ -1208,19 +1226,14 @@ impl<'a> Walker<'a> {
                 }
                 let blocksize = u64::from(self.geom.blocksize);
                 let root_off = base + u64::from(root_agbno) * blocksize;
-                let raw = read_at_exact(self.dev, root_off, blocksize as usize)?;
-                verify_crc(&raw, BTREE_CRC_OFFSET, "inobt root")?;
-                let hdr = BtreeHeader::read_from_bytes(&raw[..56]).map_err(|_| {
-                    XfsError::InvalidGeometry {
-                        detail: format!("ag {ag} inobt root header decode failed"),
-                    }
-                })?;
-                if hdr.magic.get() != IABT_MAGIC {
-                    return Err(XfsError::BadMagic {
-                        found: hdr.magic.get(),
-                        what: "inobt root",
-                    });
-                }
+                let (hdr, raw) = read_btree_block(
+                    self.dev,
+                    root_off,
+                    blocksize as usize,
+                    IABT_MAGIC,
+                    "inobt root",
+                    format!("ag {ag} inobt root header decode failed"),
+                )?;
                 if hdr.level.get() != 1 {
                     return Err(XfsError::InvalidGeometry {
                         detail: format!("ag {ag} inobt root level {}", hdr.level.get()),
@@ -1270,19 +1283,14 @@ impl<'a> Walker<'a> {
             }
             let blocksize = u64::from(self.geom.blocksize);
             let leaf_off = base + u64::from(agbno) * blocksize;
-            let raw = read_at_exact(self.dev, leaf_off, blocksize as usize)?;
-            verify_crc(&raw, BTREE_CRC_OFFSET, "inobt leaf")?;
-            let hdr = BtreeHeader::read_from_bytes(&raw[..56]).map_err(|_| {
-                XfsError::InvalidGeometry {
-                    detail: format!("ag {ag} inobt leaf {li} header decode failed"),
-                }
-            })?;
-            if hdr.magic.get() != IABT_MAGIC {
-                return Err(XfsError::BadMagic {
-                    found: hdr.magic.get(),
-                    what: "inobt leaf",
-                });
-            }
+            let (hdr, raw) = read_btree_block(
+                self.dev,
+                leaf_off,
+                blocksize as usize,
+                IABT_MAGIC,
+                "inobt leaf",
+                format!("ag {ag} inobt leaf {li} header decode failed"),
+            )?;
             if hdr.level.get() != 0 {
                 return Err(XfsError::InvalidGeometry {
                     detail: format!("ag {ag} inobt leaf {li} level {}", hdr.level.get()),
