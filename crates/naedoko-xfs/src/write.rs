@@ -1057,11 +1057,11 @@ mod tests {
                 );
             }
         }
-        // The extents must cross the old geometry's window edge at
-        // 2^11 blocks (Go :865-870).
+        // The extents must cross the 2^11-block AG window edge
+        // (Go :865-870).
         assert!(
             max_fsb >= 2048,
-            "greatest extent fsb = {max_fsb}; want at least 2048 (the old 2^11 window edge)"
+            "greatest extent fsb = {max_fsb}; want at least 2048 (the 2^11 window edge)"
         );
     }
 
