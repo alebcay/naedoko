@@ -3481,7 +3481,7 @@ mod tests {
         );
     }
 
-    // ---- Task 8: directory format round-trips -------------------------------
+    // ---- Directory format round-trips ---------------------------------------
 
     fn block_format_entries() -> Vec<EntrySpec> {
         let mut entries = vec![
