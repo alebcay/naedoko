@@ -110,6 +110,9 @@ so a non-UTF-8 name fails with the named `BadName` error instead of
 a lossy conversion. This is a recorded divergence from the Go reader,
 whose strings carry raw bytes.
 
+The nlink check exempts the real-time bitmap and summary inodes that
+the superblock names, not fixed inode numbers.
+
 ## mkfs corpus
 
 The committed mkfs.xfs fixtures are the 4 feasible cells of the
