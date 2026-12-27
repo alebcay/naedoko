@@ -91,8 +91,8 @@ every timestamp is epoch; nothing depends on wall-clock time. Image is
 pure function of spec, size and UUID on a zeroed device; the writer
 never clears file tails inside allocated extents, the reserved AG gap
 past the inode btree, or free space, so a reused non-zero device keeps
-stale bytes there and is out of contract. Two-build SHA-256 self-pins
-in final task.
+stale bytes there and is out of contract. A two-build SHA-256
+self-check pins determinism (`tests/determinism.rs`).
 
 ## v4 out of scope
 
@@ -116,17 +116,17 @@ fork, one directory block) fails with `NoSpace`.
 
 ## Reader robustness notes
 
-The walk charges two legs at enqueue time. Every discovered child
-costs one entry against the entry budget, and every queued item
-costs its full path length against a bytes ceiling. The entry
-budget stays 4 per effective inode with a floor and a ceiling,
-adapted from the composefs walker. The bytes ceiling is derived
-from the image, `dblocks * blocksize` under checked arithmetic,
-because paths repeat parent prefixes, so queued path bytes grow
-quadratically with depth while the names cost image bytes only
-once. A third leg charges every directory-block and symlink read
-against a reads ceiling of twice the image size: a legal walk
-reads each directory block about once because extents are
+The walk charges three image-derived budget legs. Two fire at
+enqueue time: every discovered child costs one entry against the
+entry budget, and every queued item costs its full path length
+against a bytes ceiling. The entry budget stays 4 per effective
+inode with a floor and a ceiling, adapted from the composefs walker.
+The bytes ceiling is derived from the image, `dblocks * blocksize`
+under checked arithmetic, because paths repeat parent prefixes, so
+queued path bytes grow quadratically with depth while the names cost
+image bytes only once. The third leg charges every directory-block
+and symlink read against a reads ceiling of twice the image size: a
+legal walk reads each directory block about once because extents are
 disjoint, so twice the image bytes leaves a constant factor of
 headroom, while a walk that re-reads one shared range across many
 inodes fails with `BudgetExceeded` during the walk, before the
@@ -170,9 +170,11 @@ data entries, shortform directories, shortform xattr names and
 symlink targets. This is a recorded divergence from the Go reader,
 whose strings carry raw bytes.
 
-Directory names also follow the kernel `xfs_dir2_namecheck`: the
-empty name and names containing '/' or NUL fail with `BadName`,
-so an entry can never smuggle a path separator into a walk key.
+Directory names follow the kernel `xfs_dir2_namecheck`: '/' and NUL
+fail with `BadName`. The kernel passes a length-0 name; rejecting
+the empty name is this reader's own stricter rule, so an entry can
+never smuggle a path separator or an empty component into a walk
+key.
 Xattr names follow the kernel `xfs_attr_namecheck`: NUL fails,
 while '/' stays legal in the xattr namespace. Symlink targets may
 not contain NUL; the kernel reader does not check this, a recorded
