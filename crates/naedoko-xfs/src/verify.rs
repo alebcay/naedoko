@@ -981,9 +981,26 @@ impl<'a> Walker<'a> {
                 if self.geom.logstart != 0 {
                     let agblklog = self.geom.agblklog as u64;
                     let chunk_start = (u64::from(ag) << agblklog) | agbno;
-                    let chunk_end = chunk_start + chunk_blocks;
+                    // logstart and logblocks are raw superblock fields;
+                    // both window ends use checked adds so a hostile
+                    // value near u64::MAX cannot overflow.
+                    let Some(chunk_end) = chunk_start.checked_add(chunk_blocks) else {
+                        return Err(XfsError::InvalidGeometry {
+                            detail: format!(
+                                "ag {ag}: inode chunk block {agbno} end overflows (fsb {chunk_start} + {chunk_blocks} blocks)"
+                            ),
+                        });
+                    };
                     let log_start = self.geom.logstart;
-                    let log_end = log_start + u64::from(self.geom.logblocks);
+                    let Some(log_end) = log_start.checked_add(u64::from(self.geom.logblocks))
+                    else {
+                        return Err(XfsError::InvalidGeometry {
+                            detail: format!(
+                                "ag {ag}: log window overflows (logstart {log_start} + logblocks {})",
+                                self.geom.logblocks
+                            ),
+                        });
+                    };
                     if chunk_start < log_end && log_start < chunk_end {
                         return Err(XfsError::InvalidGeometry {
                             detail: format!(
@@ -1081,15 +1098,26 @@ impl<'a> Walker<'a> {
         match format {
             1 => {
                 // FMT_LOCAL — data fork size from superblock geometry, not writer constants
-                let data_fork_size = if forkoff > 0 {
-                    forkoff as usize * 8
-                } else {
-                    u64::from(self.geom.inodesize) as usize - 176
-                };
-                if (size as usize) > data_fork_size {
+                let slot_fork = (raw.len() - 176) as u64;
+                let geom_fork = u64::from(self.geom.inodesize).saturating_sub(176);
+                if forkoff > 0 && u64::from(forkoff) * 8 > geom_fork {
+                    // A fork offset past the literal area is invalid
+                    // geometry (kernel xfs_dinode_verify_forkoff).
                     return Err(XfsError::InvalidGeometry {
                         detail: format!(
-                            "inode {ino}: local data size {size} exceeds data fork {data_fork_size}"
+                            "inode {ino}: fork offset {forkoff} exceeds the literal area {geom_fork} bytes",
+                        ),
+                    });
+                }
+                let data_fork_size = if forkoff > 0 {
+                    u64::from(forkoff) * 8
+                } else {
+                    geom_fork
+                };
+                if size > data_fork_size || size > slot_fork {
+                    return Err(XfsError::InvalidGeometry {
+                        detail: format!(
+                            "inode {ino}: local data size {size} exceeds data fork {data_fork_size} (slot literal area {slot_fork})"
                         ),
                     });
                 }
@@ -3832,6 +3860,71 @@ mod tests {
                 || msg.contains("too small"),
             "error must mention geometry: {err}"
         );
+        let err2 = walk_image(&bad).expect_err("walk must also fail");
+        assert!(matches!(err2, XfsError::InvalidGeometry { .. }));
+    }
+
+    #[test]
+    fn rejects_hostile_local_fork_offset() {
+        // forkoff=255 makes the forkoff-derived data fork 2040 bytes
+        // while the inode slot holds 512; size=1000 passed the old
+        // fork check and the raw[176..1176] slice panicked. The fork
+        // offset must be rejected as invalid geometry.
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let ino_off = 16 * crate::format::BLOCK_SIZE;
+        assert_eq!(
+            bytes[ino_off + 0x05],
+            crate::format::FMT_LOCAL,
+            "root inode must be FMT_LOCAL for this mutation"
+        );
+        bytes[ino_off + 0x52] = 255; // forkoff
+        bytes[ino_off + 0x38..ino_off + 0x40].copy_from_slice(&1000u64.to_be_bytes()); // size
+        let mut raw = bytes[ino_off..ino_off + crate::format::INODE_SIZE].to_vec();
+        raw[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET + 4]
+            .copy_from_slice(&[0, 0, 0, 0]);
+        let crc = crate::format::crc32c(&raw);
+        raw[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_le_bytes());
+        bytes[ino_off..ino_off + crate::format::INODE_SIZE].copy_from_slice(&raw);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("hostile fork offset must fail, not panic");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        let msg = format!("{err}").to_lowercase();
+        assert!(
+            msg.contains("fork"),
+            "error must name the fork limit: {err}"
+        );
+        let err2 = walk_image(&bad).expect_err("walk must also fail");
+        assert!(matches!(err2, XfsError::InvalidGeometry { .. }));
+    }
+
+    #[test]
+    fn rejects_hostile_logstart_overflow() {
+        // logstart near u64::MAX: the log-window end add overflowed
+        // and panicked; it must fail with a named error.
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let mut sb_raw = bytes[0..512].to_vec();
+        // logstart at 0x30; logblocks stays at the writer's 1024
+        sb_raw[0x30..0x38].copy_from_slice(&(u64::MAX - 1).to_be_bytes());
+        sb_raw[crate::format::SUPERBLOCK_CRC_OFFSET..crate::format::SUPERBLOCK_CRC_OFFSET + 4]
+            .copy_from_slice(&[0, 0, 0, 0]);
+        let crc = crate::format::crc32c(&sb_raw);
+        sb_raw[crate::format::SUPERBLOCK_CRC_OFFSET..crate::format::SUPERBLOCK_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_le_bytes());
+        bytes[0..512].copy_from_slice(&sb_raw);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("hostile logstart must fail, not panic");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        let msg = format!("{err}").to_lowercase();
+        assert!(msg.contains("log"), "error must name the log window: {err}");
         let err2 = walk_image(&bad).expect_err("walk must also fail");
         assert!(matches!(err2, XfsError::InvalidGeometry { .. }));
     }
