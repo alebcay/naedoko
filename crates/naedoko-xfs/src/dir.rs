@@ -1,11 +1,13 @@
-//! Directory encoding: shortform, single-block XDB3, leaf XDD3/XDF3
+//! Directory format: shortform, single-block XDB3, leaf XDD3/XDF3
 //! and the DA3 node block.
 //!
 //! Ports `internal/disk/xfs_dir.go` (dir formats, entry layouts,
 //! bests, the node block) plus `xfs_layout.go:116-149` (`dirEntryLists`)
-//! and `455-472` (`splitLeafEven`). The module produces block buffers
-//! and in-inode payloads; the allocating pass lives in
-//! [`crate::plan::layout`].
+//! and `455-472` (`splitLeafEven`). The module holds both sides of
+//! the format: the encoders that produce block buffers and in-inode
+//! payloads (the allocating pass lives in [`crate::plan::layout`]),
+//! and the reader-side name checks and shortform decoder that the
+//! verifier and the writer self-check share.
 
 #![allow(missing_docs)]
 
@@ -200,9 +202,10 @@ pub(crate) fn decode_name(
     }
 }
 
-/// Decodes a directory entry name, applying the kernel
-/// `xfs_dir2_namecheck` rules on top of the UTF-8 check: a name
-/// must be non-empty and contain neither '/' nor NUL.
+/// Decodes a directory entry name on top of the UTF-8 check. The
+/// kernel `xfs_dir2_namecheck` rules reject '/' and NUL; the kernel
+/// passes a length-0 name, so the empty-name rejection is this
+/// reader's own rule: an empty component cannot form a path key.
 pub(crate) fn decode_dir_name(
     bytes: &[u8],
     context: impl FnOnce() -> String,
@@ -227,9 +230,9 @@ pub(crate) fn decode_dir_name(
 
 /// Decodes a shortform directory, mirroring `decodeShortformDir`.
 ///
-/// `ino` labels the errors. Names go through the kernel's
-/// `xfs_dir2_namecheck`, so the writer self-check and the
-/// hostile-input reader share one accept set.
+/// `ino` labels the errors. Names go through `decode_dir_name`, so
+/// the writer self-check and the hostile-input reader share one
+/// accept set.
 pub fn decode_shortform_dir(b: &[u8], ino: u64) -> Result<(u64, Vec<DirEntry>), XfsError> {
     if b.len() < 3 {
         return Err(XfsError::BadDir {

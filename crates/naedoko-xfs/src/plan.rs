@@ -985,8 +985,9 @@ pub fn plan(spec: &XfsSpec) -> Result<Plan, XfsError> {
             }
             let rep_path = spec.entries[rep_idx].path().to_string();
             let alias_path = e.path().to_string();
-            // Rep must not itself be an alias (no transitive chains).
-            // We defer check until after collecting all aliases.
+            // Rep must not itself be an alias (no transitive
+            // chains); the check runs after all aliases are
+            // collected.
             rep_of_alias.insert(alias_path.clone(), rep_path);
             alias_paths.insert(alias_path);
         }
@@ -1467,8 +1468,8 @@ mod tests {
     #[test]
     fn hardlink_validation_rejects_dir_mix() {
         let mut spec = basic_spec();
-        // Create hardlink group mixing dir and file: /etc (dir) and /hardlink-a (file)
-        // We model this by setting hardlink_to on the second entry to point at dir
+        // Mix kinds inside one group: /hardlink-a (file) aliases the
+        // directory /etc through hardlink_to.
         let etc_idx = spec
             .entries
             .iter()

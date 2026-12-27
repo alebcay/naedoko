@@ -506,7 +506,8 @@ struct Geom {
 
 fn decode_superblock(dev: &dyn BlockDevice) -> Result<(Superblock, Geom, Vec<u8>), XfsError> {
     let raw = read_at_exact(dev, 0, 512)?;
-    // Magic check before CRC? Go does magic then CRC.
+    // Magic precedes CRC, the Go reader's order: a wrong-magic block
+    // fails before the hash work.
     let magic = be32(&raw, 0);
     if magic != SUPER_MAGIC {
         return Err(XfsError::BadMagic {
@@ -2756,8 +2757,9 @@ pub fn walk_image(dev: &dyn BlockDevice) -> Result<BTreeMap<String, NodeInfo>, X
 fn compute_budget(w: &Walker) -> u64 {
     let image_bytes = w.dev.size();
     let inode_size = u64::from(w.geom.inodesize);
-    // effective inode count bounded by image size / inode size, floor and ceiling, hostile chains fail
-    // Use sb.icount as declared inodes, or sum of agi counts? sb.icount is total.
+    // sb.icount is the declared inode total; capping it by
+    // image_bytes / inode_size keeps the budget image-derived, so a
+    // hostile icount cannot buy budget the image cannot hold.
     let declared = w.sb.icount.get();
     #[allow(clippy::manual_checked_ops)]
     let effective = declared.min(if inode_size == 0 {
@@ -2890,7 +2892,6 @@ mod tests {
         let lf = nodes.get("/lost+found").expect("lost+found missing");
         assert_eq!(lf.kind, NodeKind::Directory);
         assert_eq!(lf.mode & 0o7777, 0o700);
-        // file content via size? walk doesn't return content, but size should match
         let pw = nodes.get("/etc/passwd").unwrap();
         assert_eq!(pw.size as usize, b"root:x:0:0:root:/root:/bin/bash\n".len());
         assert_eq!(pw.mode & 0o7777, 0o640);
@@ -2898,9 +2899,8 @@ mod tests {
         let bin = nodes.get("/bin").unwrap();
         assert_eq!(bin.kind, NodeKind::Symlink);
         assert_eq!(bin.link_target.as_deref(), Some("usr/bin"));
-        // xattrs: check /usr/bin/bash has xattrs? walk returns xattrs via inode
-        // The spec for basic_files had no xattrs for bash? Actually we omitted xattrs for brevity
-        // Check /etc xattrs? also omitted. But we can check that nodes have xattrs field.
+        // basic_files stages no xattrs, so the walk has none to assert
+        // here; the xattr round-trips live in the xattr tests below.
         // Hardlink
         let ha = nodes.get("/hardlink-a").unwrap();
         let hb = nodes.get("/hardlink-b").unwrap();
@@ -3043,23 +3043,21 @@ mod tests {
     fn hostile_budget_same_nid_revisit() {
         let dev = build_image(basic_files(), 64 * 1024 * 1024);
         let mut bytes = dev_to_bytes(&dev);
-        // Craft self-loop: mutate root's shortform entry for "empty" to point to root ino 128
-        // Locate root inode at 16*4096, slot 0, size at 0x38, fork data at 176
+        // Self-loop: point the root's shortform entry for "empty" back
+        // at the root ino 128. The root inode sits at 16*4096, slot 0;
+        // size at 0x38, fork payload at 176.
         let root_off = 16 * 4096;
         let root_raw = &mut bytes[root_off..root_off + 512];
         let root_size = u64::from_be_bytes(root_raw[0x38..0x40].try_into().unwrap()) as usize;
         let payload = &mut root_raw[176..176 + root_size];
-        // Decode shortform to find offset of "empty" entry
-        // payload: [count, i8, parent(4), entry0...]
-        // We know it has i8=0, parent 4 bytes, entries with nameLen+offset2+name+ftype+ino4
-        // Simpler: search for "empty" name bytes in payload
+        // Shortform payload: [count, i8, parent(4), entry0...] with
+        // entries laid out nameLen+offset2+name+ftype+ino4, so the
+        // "empty" entry's ino field follows its name and ftype.
         let target_name = b"empty";
         if let Some(pos) = payload
             .windows(target_name.len())
             .position(|w| w == target_name)
         {
-            // entry structure: before name is offset2, after name is ftype then ino
-            // Name at pos, ftype at pos+len, ino at pos+len+1..pos+len+5
             let ino_off = pos + target_name.len() + 1;
             if ino_off + 4 <= payload.len() {
                 let bytes_mut = &mut bytes[root_off + 176 + ino_off..root_off + 176 + ino_off + 4];
@@ -3074,8 +3072,9 @@ mod tests {
         }
         let bad = bytes_to_dev(bytes);
         let err = verify_image(&bad).expect_err("self-loop must exceed budget or depth");
-        // The chain deterministically fires DepthCapExceeded at depth 513
-        // (each level charges 1+entries ≈ 7 against the 1<<20 floor).
+        // The self-loop chain reaches depth 513 well inside the entry
+        // budget (the 1<<20 floor dwarfs the few entries each level
+        // enqueues), so the depth cap is the error that fires.
         assert!(
             matches!(err, XfsError::DepthCapExceeded),
             "expected DepthCapExceeded, got {err:?}"
@@ -3596,10 +3595,9 @@ mod tests {
     fn leaf_vs_data_mismatch_is_detected() {
         let dev = build_image(leaf_format_entries(), 64 * 1024 * 1024);
         let mut bytes = dev_to_bytes(&dev);
-        // Find leaf block via inode extents: decode root-agnostic walk to find leaf
-        // We know /usr/bin is leaf format: its leaf extent is at dblock 8388608
-        // Locate inode for /usr/bin via brute-force scan of inode chunk area
-        // Simpler: find LEAF1 magic 0x3df1 in image and corrupt hash
+        // The /usr/bin directory is leaf format: its leaf extent sits
+        // at dblock 8388608. Find the LEAF1 block by its magic at
+        // offset 8 and corrupt the first entry hash.
         let mut leaf_off: Option<usize> = None;
         for off in (0..bytes.len()).step_by(4096) {
             if off + 512 <= bytes.len() {
@@ -3666,8 +3664,8 @@ mod tests {
     // Only supports shortform dirs (no directory blocks) so the data fork
     // stays inside the inode. This proves the reader parametrizes
     // blocksize/inodesize/agcount from the superblock.
-    // These fixtures exercise shortform dirs and AG header geometry only,
-    // NOT directory-btree foreign geometry — task 9's mkfs fixtures carry that.
+    // These fixtures exercise shortform dirs and AG header geometry only;
+    // directory-btree foreign geometry is covered by the mkfs corpus.
     // Inobt masks are minimal synthetic holes, not full mkfs replicas.
     fn foreign_geom_image(blocksize: u32, inodesize: u16, agcount: u32) -> InMemory {
         assert_eq!(
@@ -4088,8 +4086,8 @@ mod tests {
         let decoded =
             decode_data_entries(&blk, Some(blocksize - 8), blocksize).expect("decode 1024");
         assert_eq!(decoded.len(), 0);
-        // The same buffer decoded with 4096 would look at wrong leaf_start and fail/crc mismatch
-        // We at least prove the helper respects blocksize param.
+        // The leaf_start this helper uses comes from the blocksize
+        // parameter, not a hard-coded 4096.
         assert_eq!(blocksize, 1024);
     }
 
@@ -4431,9 +4429,9 @@ mod tests {
 
     #[test]
     fn rejects_hostile_geometry_inconsistent_dblocks() {
-        // Crafted hostile geometry: valid superblock CRC, dblocks=1, agcount=3,
-        // agblocks=4. Old code reached ag_base_len last-AG subtraction and
-        // panicked; new code fails in decode_superblock with InvalidGeometry.
+        // Crafted hostile geometry: valid superblock CRC, dblocks=1,
+        // agcount=3, agblocks=4. decode_superblock must reject the
+        // inconsistent set with InvalidGeometry.
         let dev = build_image(basic_files(), 64 * 1024 * 1024);
         let mut bytes = dev_to_bytes(&dev);
         let mut sb_raw = bytes[0..512].to_vec();
@@ -4468,9 +4466,9 @@ mod tests {
     #[test]
     fn rejects_hostile_local_fork_offset() {
         // forkoff=255 makes the forkoff-derived data fork 2040 bytes
-        // while the inode slot holds 512; size=1000 passed the old
-        // fork check and the raw[176..1176] slice panicked. The fork
-        // offset must be rejected as invalid geometry.
+        // while the inode slot holds 512; with size=1000 the fork
+        // offset must be rejected as invalid geometry instead of
+        // slicing past the inode.
         let dev = build_image(basic_files(), 64 * 1024 * 1024);
         let mut bytes = dev_to_bytes(&dev);
         let ino_off = 16 * crate::format::BLOCK_SIZE;
@@ -4505,8 +4503,8 @@ mod tests {
 
     #[test]
     fn rejects_hostile_logstart_overflow() {
-        // logstart near u64::MAX: the log-window end add overflowed
-        // and panicked; it must fail with a named error.
+        // logstart near u64::MAX: the log-window end add must fail
+        // with a named error.
         let dev = build_image(basic_files(), 64 * 1024 * 1024);
         let mut bytes = dev_to_bytes(&dev);
         let mut sb_raw = bytes[0..512].to_vec();
@@ -4733,9 +4731,9 @@ mod tests {
 
     #[test]
     fn rejects_hostile_fork_offset_extents_inode() {
-        // forkoff validation used to run only in the FMT_LOCAL arm, so
-        // an extents-format inode with a hostile fork offset silently
-        // skipped the attr fork instead of failing.
+        // forkoff validation must run for every fork format: an
+        // extents-format inode with a hostile fork offset must fail
+        // instead of silently skipping the attr fork.
         let dev = build_image(basic_files(), 64 * 1024 * 1024);
         let mut bytes = dev_to_bytes(&dev);
         let off = inode_slot_offset(planned_ino("/bigfile"));
@@ -4798,8 +4796,8 @@ mod tests {
 
     #[test]
     fn rejects_xattr_totsize_past_fork() {
-        // totsize used to be read and discarded; a value past the
-        // attr fork payload must fail instead of passing unused.
+        // totsize must fit inside the attr fork; a value past the fork
+        // fails instead of passing unused.
         let dev = build_image(xattr_files(), 64 * 1024 * 1024);
         let mut bytes = dev_to_bytes(&dev);
         let off = find_xattr_inode_offset(&bytes).expect("xattr inode");
@@ -4964,9 +4962,8 @@ mod tests {
 
     #[test]
     fn extent_format_symlink_decodes() {
-        // An extent-format symlink used to yield an empty target; the
-        // target must come from the extent chain, in logical-offset
-        // order even when the bmbt records are stored out of order.
+        // The target must come from the extent chain in logical-offset
+        // order, even when the bmbt records are stored out of order.
         let dev = build_image(basic_files(), 64 * 1024 * 1024);
         let mut bytes = dev_to_bytes(&dev);
         let target_blk = make_extent_symlink(&mut bytes, 32, 1, 0, 0);
@@ -5001,7 +4998,7 @@ mod tests {
     fn rejects_symlink_size_zero() {
         // xfs_readlink rejects a target of 0 bytes; the bound applies
         // to local and extent formats alike, so it runs at decode
-        // time. A size-0 symlink used to walk as an empty target.
+        // time.
         let dev = build_image(basic_files(), 64 * 1024 * 1024);
         let mut bytes = dev_to_bytes(&dev);
         let off = inode_slot_offset(planned_ino("/bin"));
@@ -5115,8 +5112,8 @@ mod tests {
 
     #[test]
     fn rejects_level2_inobt_root_out_of_window() {
-        // The level-2 root block used to be read before any AG-window
-        // check, so a hostile AGI could point it anywhere in the
+        // The AG-window check must run before the level-2 root block
+        // is read, so a hostile AGI cannot point it anywhere in the
         // device.
         let dev = build_image(basic_files(), 64 * 1024 * 1024);
         let mut bytes = dev_to_bytes(&dev);
@@ -5240,9 +5237,10 @@ mod tests {
 
     // ---- Kernel directory name checks ---------------------------------------
     //
-    // xfs_dir2_namecheck rejects the empty name and names containing
-    // '/' or NUL; the name decode runs before a block's leaf-tail
-    // hash cross-check, so only the name check can fire.
+    // The kernel xfs_dir2_namecheck rejects '/' and NUL; rejecting
+    // the empty name is this reader's own rule, because the kernel
+    // passes a length-0 name. The name decode runs before a block's
+    // leaf-tail hash cross-check, so only the name check can fire.
 
     #[test]
     fn rejects_kernel_invalid_dir_block_names() {
@@ -5461,8 +5459,7 @@ mod tests {
         case("inodesize", &|b: &mut [u8]| {
             b[0x68..0x6a].copy_from_slice(&248u16.to_be_bytes());
         });
-        // inopb 7: the declared inodes per block no longer match
-        // blocksize / inodesize.
+        // inopb 7 disagrees with blocksize / inodesize.
         case("inopb", &|b: &mut [u8]| {
             b[0x6a..0x6c].copy_from_slice(&7u16.to_be_bytes());
         });
