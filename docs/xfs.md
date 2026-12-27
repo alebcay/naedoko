@@ -106,7 +106,14 @@ adapted from the composefs walker. The bytes ceiling is derived
 from the image, `dblocks * blocksize` under checked arithmetic,
 because paths repeat parent prefixes, so queued path bytes grow
 quadratically with depth while the names cost image bytes only
-once. The depth cap is 512 and fires at enqueue, before the queue
+once. A third leg charges every directory-block and symlink read
+against a reads ceiling of twice the image size: a legal walk
+reads each directory block about once because extents are
+disjoint, so twice the image bytes leaves a constant factor of
+headroom, while a walk that re-reads one shared range across many
+inodes fails with `BudgetExceeded` during the walk, before the
+post-walk disjointness check. The depth cap is 512 and fires at
+enqueue, before the queue
 materializes; a deeper child fails with `DepthCapExceeded`. A
 writer-legal image with very deep nesting and long names, far
 beyond bootc root shapes, can fail the walk with `BudgetExceeded`.
