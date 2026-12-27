@@ -121,32 +121,31 @@ cat >/tmp/xfs-get.awk <<'AWK'
 END { if (!found) exit 3 }
 AWK
 
+# Parse one [xfs] key into $value: empty when the key is absent
+# (gawk exit 3). Any other failure (a missing gawk, an unreadable
+# manifest) must abort rather than silently regenerate at the
+# default geometry.
 xfs_value() {
 	rc=0
-	v=$(gawk -v key="$1" -f /tmp/xfs-get.awk "$manifest" 2>/dev/null) || rc=$?
-	# gawk exits 3 when the key is absent: fall back to the default.
-	# Any other failure (a missing gawk, an unreadable manifest) must
-	# abort rather than silently regenerate at the default geometry.
+	value=$(gawk -v key="$1" -f /tmp/xfs-get.awk "$manifest" 2>/dev/null) || rc=$?
 	if [ "$rc" -eq 3 ]; then
-		v=""
+		value=''
 	elif [ "$rc" -ne 0 ]; then
 		die "cannot read [xfs] $1 from $manifest (gawk exit $rc)"
 	fi
-	printf '%s\n' "$v"
 }
 
 # Parse manifest keys with defaults.
-block_size=$(xfs_value block_size)
-agcount=$(xfs_value agcount)
-inode_size=$(xfs_value inode_size)
-size_mb=$(xfs_value size_mb)
-crc=$(xfs_value crc)
-
-if [ -z "$block_size" ]; then block_size=4096; fi
-if [ -z "$agcount" ]; then agcount=4; fi
-if [ -z "$inode_size" ]; then inode_size=512; fi
-if [ -z "$size_mb" ]; then size_mb=400; fi
-if [ -z "$crc" ]; then crc=1; fi
+xfs_value block_size
+block_size=${value:-4096}
+xfs_value agcount
+agcount=${value:-4}
+xfs_value inode_size
+inode_size=${value:-512}
+xfs_value size_mb
+size_mb=${value:-400}
+xfs_value crc
+crc=${value:-1}
 
 case $block_size in
 	1024|4096) ;;
@@ -192,69 +191,39 @@ find "$staging" -name .gitkeep -delete
 # Build proto file from staging tree.
 
 cat > /tmp/gen_proto.py <<'PY'
-import os, pathlib, sys
+import os, pathlib, stat, sys
 staging = pathlib.Path("/staging")
 proto = pathlib.Path("/tmp/proto")
 
-def collect_tree(staging):
-    tree = {}
-    stack = [pathlib.Path(".")]
-    while stack:
-        rel = stack.pop()
-        full = staging if str(rel) == "." else staging / rel
-        try:
-            entries = list(full.iterdir())
-        except Exception as e:
-            print(f"xfs-gen: cannot list {full}: {e}", file=sys.stderr)
-            sys.exit(1)
-        entries = sorted(entries, key=lambda p: p.name)
-        child_rels = []
-        for e in entries:
-            name = e.name
-            if str(rel) == ".":
-                child_rel = pathlib.Path(name)
-            else:
-                child_rel = rel / name
-            if e.is_symlink():
-                pass
-            elif e.is_dir():
-                stack.append(child_rel)
-            child_rels.append((name, e))
-        tree[str(rel)] = child_rels
-    return tree
+def mode_of(path):
+    st = os.lstat(path)
+    return oct(stat.S_IMODE(st.st_mode))[2:].zfill(3)
 
-tree = collect_tree(staging)
+def emit_dir(f, rel):
+    full = staging if str(rel) == "." else staging / rel
+    try:
+        entries = list(full.iterdir())
+    except Exception as e:
+        print(f"xfs-gen: cannot list {full}: {e}", file=sys.stderr)
+        sys.exit(1)
+    entries = sorted(entries, key=lambda p: p.name)
+    for e in entries:
+        if e.is_symlink():
+            target = os.readlink(e)
+            f.write(f"{e.name} l--777 0 0 {target}\n")
+        elif e.is_dir():
+            f.write(f"{e.name} d--{mode_of(e)} 0 0\n")
+            child = pathlib.Path(e.name) if str(rel) == "." else rel / e.name
+            emit_dir(f, child)
+            f.write("$\n")
+        elif e.is_file():
+            f.write(f"{e.name} ---{mode_of(e)} 0 0 {e}\n")
 
 with open(proto, "w") as f:
     f.write("boot\n")
     f.write("0 0\n")
     f.write("d--755 0 0\n")
-    def emit_dir(rel):
-        children = tree.get(rel, [])
-        if children is None:
-            return
-        for name, full in children:
-            if full.is_symlink():
-                target = os.readlink(full)
-                f.write(f"{name} l--777 0 0 {target}\n")
-            elif full.is_dir() and not full.is_symlink():
-                st = os.lstat(full)
-                import stat
-                mode = oct(stat.S_IMODE(st.st_mode))[2:].zfill(3)
-                f.write(f"{name} d--{mode} 0 0\n")
-                if rel == ".":
-                    next_rel = str(pathlib.Path(name))
-                else:
-                    next_rel = str(pathlib.Path(rel) / name)
-                emit_dir(next_rel)
-                f.write("$\n")
-            elif full.is_file():
-                st = os.lstat(full)
-                import stat
-                mode = oct(stat.S_IMODE(st.st_mode))[2:].zfill(3)
-                host_path = str(full)
-                f.write(f"{name} ---{mode} 0 0 {host_path}\n")
-    emit_dir(".")
+    emit_dir(f, pathlib.Path("."))
     f.write("$\n")
 
 print("proto generated", proto.stat().st_size, file=sys.stderr)
