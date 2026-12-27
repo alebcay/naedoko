@@ -11,13 +11,7 @@ use std::path::{Path, PathBuf};
 // Discovery: NAEDOKO_XFSPROGS env dir → PATH → podman fedora:41 fallback
 // ---------------------------------------------------------------------------
 
-fn xfsprogs_bin(name: &str) -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("NAEDOKO_XFSPROGS") {
-        let p = PathBuf::from(&dir).join(name);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
+fn find_in_path(name: &str) -> Option<PathBuf> {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in path_var.split(':') {
             if dir.is_empty() {
@@ -32,17 +26,24 @@ fn xfsprogs_bin(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn podman_bin() -> Option<PathBuf> {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in path_var.split(':') {
-            if dir.is_empty() {
-                continue;
-            }
-            let p = PathBuf::from(dir).join("podman");
-            if p.is_file() {
-                return Some(p);
-            }
+fn xfsprogs_bin(name: &str) -> Option<PathBuf> {
+    // An empty value would resolve relative to the test's working
+    // directory; treat it as unset.
+    if let Some(dir) = std::env::var("NAEDOKO_XFSPROGS")
+        .ok()
+        .filter(|dir| !dir.is_empty())
+    {
+        let p = PathBuf::from(dir).join(name);
+        if p.is_file() {
+            return Some(p);
         }
+    }
+    find_in_path(name)
+}
+
+fn podman_bin() -> Option<PathBuf> {
+    if let Some(p) = find_in_path("podman") {
+        return Some(p);
     }
     for prefix in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
         let p = PathBuf::from(prefix).join("podman");
@@ -51,6 +52,58 @@ fn podman_bin() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Runs `script` with sh in fedora:41, the image's parent directory
+/// mounted read-only at /mnt.
+///
+/// A podman-level failure (exit status 125, for example the image
+/// pull) and an environment failure inside the container (the
+/// script's XFSORACLE_ENV marker) are skips: that output is not an
+/// xfsprogs verdict, and only a genuine tool run's output is
+/// returned.
+fn run_in_podman(
+    podman: &Path,
+    image_path: &Path,
+    what: &str,
+    script: &str,
+) -> Option<std::process::Output> {
+    let parent = image_path.parent().unwrap();
+    let out = match std::process::Command::new(podman)
+        .args([
+            "run",
+            "--rm",
+            "--security-opt",
+            "label=disable",
+            "-v",
+            &format!("{}:/mnt:ro", parent.display()),
+            "fedora:41",
+            "sh",
+            "-c",
+            script,
+        ])
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("skip: podman not found at {}: {e}", podman.display());
+            return None;
+        }
+        Err(e) => panic!("spawn podman for {what}: {e}"),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let combined = format!("{stdout}{stderr}");
+    if out.status.code() == Some(125) || combined.contains("XFSORACLE_ENV") {
+        eprintln!(
+            "skip: podman {what} on {} failed before xfsprogs ran (status {}): {}",
+            image_path.display(),
+            out.status,
+            combined.trim()
+        );
+        return None;
+    }
+    Some(out)
 }
 
 fn run_xfs_repair(image_path: &Path) -> Option<std::process::Output> {
@@ -87,32 +140,14 @@ fn run_xfs_repair(image_path: &Path) -> Option<std::process::Output> {
     }
     if let Some(podman) = podman_bin() {
         println!("oracle: xfs_repair via podman {}", podman.display());
-        let parent = image_path.parent().unwrap();
         let file_name = image_path.file_name().unwrap().to_str().unwrap();
-        // Run with fallback to force_geometry
-        let out = match std::process::Command::new(&podman)
-            .args([
-                "run",
-                "--rm",
-                "--security-opt",
-                "label=disable",
-                "-v",
-                &format!("{}:/mnt:ro", parent.display()),
-                "fedora:41",
-                "sh",
-                "-c",
-                &format!("dnf -y install xfsprogs >/dev/null 2>&1 && (xfs_repair -n /mnt/{file_name} || xfs_repair -n -o force_geometry /mnt/{file_name})"),
-            ])
-            .output()
-        {
-            Ok(o) => o,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                println!("skip: podman not found at {}: {e}", podman.display());
-                return None;
-            }
-            Err(e) => panic!("spawn podman xfs_repair: {e}"),
-        };
-        return Some(out);
+        // The dnf failure branch marks an environment failure: it must
+        // skip, not read as an xfs_repair verdict. The tool itself runs
+        // with the -o force_geometry fallback for 1 AG images.
+        let script = format!(
+            "dnf -y install xfsprogs >/dev/null 2>&1 || {{ echo \"XFSORACLE_ENV: dnf install xfsprogs failed\"; exit 125; }}; (xfs_repair -n /mnt/{file_name} || xfs_repair -n -o force_geometry /mnt/{file_name})"
+        );
+        return run_in_podman(&podman, image_path, "xfs_repair", &script);
     }
     println!("skip: xfs_repair not found; install xfsprogs or podman to run this test");
     None
@@ -139,36 +174,13 @@ fn run_xfs_db(image_path: &Path, cmds: &[&str]) -> Option<std::process::Output> 
     }
     if let Some(podman) = podman_bin() {
         println!("oracle: xfs_db via podman {}", podman.display());
-        let parent = image_path.parent().unwrap();
         let file_name = image_path.file_name().unwrap().to_str().unwrap();
         let db_cmds: Vec<String> = cmds.iter().map(|c| format!("-c \"{c}\"")).collect();
-        let cmd_str = format!(
-            "dnf -y install xfsprogs >/dev/null 2>&1 && xfs_db -r {} /mnt/{file_name}",
+        let script = format!(
+            "dnf -y install xfsprogs >/dev/null 2>&1 || {{ echo \"XFSORACLE_ENV: dnf install xfsprogs failed\"; exit 125; }}; xfs_db -r {} /mnt/{file_name}",
             db_cmds.join(" ")
         );
-        let out = match std::process::Command::new(&podman)
-            .args([
-                "run",
-                "--rm",
-                "--security-opt",
-                "label=disable",
-                "-v",
-                &format!("{}:/mnt:ro", parent.display()),
-                "fedora:41",
-                "sh",
-                "-c",
-                &cmd_str,
-            ])
-            .output()
-        {
-            Ok(o) => o,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                println!("skip: podman not found at {}: {e}", podman.display());
-                return None;
-            }
-            Err(e) => panic!("spawn podman xfs_db: {e}"),
-        };
-        return Some(out);
+        return run_in_podman(&podman, image_path, "xfs_db", &script);
     }
     println!("skip: xfs_db not found; install xfsprogs or podman to run this test");
     None
