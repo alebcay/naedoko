@@ -29,6 +29,12 @@ const MAX_INOBT_REC: usize = (BLOCK_SIZE - BTREE_HEADER_LEN) / 16;
 /// Maximum inode-btree keys per root (`(4096-56)/8`).
 const MAX_INOBT_ROOT: usize = (BLOCK_SIZE - BTREE_HEADER_LEN) / 8;
 
+/// Maximum free-space-btree records per 4 KiB leaf
+/// (`(4096-56)/8`, 505): one `xfs_alloc_rec_t` is two `__be32`
+/// fields, and `xfs_allocbt_maxrecs` derives the same bound from
+/// `blocksize` and the 56-byte header.
+const MAX_ALLOCBT_REC: usize = (BLOCK_SIZE - BTREE_HEADER_LEN) / 8;
+
 /// `agblklog` for a single AG (`bits.Len(agblocks-1)`).
 fn agblklog(agblocks: u32) -> u8 {
     if agblocks <= 1 {
@@ -441,9 +447,11 @@ fn encode_btree_block_v5(
 pub fn build_bnobt(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
     let free_extents = plan.alloc.free_extents();
     let n = free_extents.len();
-    if n > u16::MAX as usize {
+    if n > MAX_ALLOCBT_REC {
         return Err(XfsError::InvalidGeometry {
-            detail: "bnobt too many records".to_string(),
+            detail: format!(
+                "bnobt holds {n} free-space records; one 4096-byte leaf holds at most {MAX_ALLOCBT_REC}"
+            ),
         });
     }
     let block = 8u64;
@@ -480,9 +488,11 @@ pub fn build_cntbt(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
         la.cmp(&lb).then_with(|| a[0].cmp(&b[0]))
     });
     let n = cnt_recs.len();
-    if n > u16::MAX as usize {
+    if n > MAX_ALLOCBT_REC {
         return Err(XfsError::InvalidGeometry {
-            detail: "cntbt too many records".to_string(),
+            detail: format!(
+                "cntbt holds {n} free-space records; one 4096-byte leaf holds at most {MAX_ALLOCBT_REC}"
+            ),
         });
     }
     let block = 16u64;
@@ -1470,6 +1480,68 @@ mod tests {
             err.to_string()
                 .contains("distinct inodes 72 exceeds icount 64"),
             "superblock twin must agree, got {err}"
+        );
+    }
+
+    // ---- Alloc-btree record capacity ---------------------------------------
+
+    /// Builds a plan whose allocator reports `n_free` one-block free
+    /// extents. The bump allocator yields one free extent, so the
+    /// record-capacity guard is reached through the same synthetic
+    /// Plan seam as inobt_multi_leaf_split.
+    fn fragmented_free_plan(n_free: u64) -> Plan {
+        use crate::plan::XfsAllocator;
+        use std::collections::BTreeMap;
+
+        let dblocks = 16 + 2 * n_free + 1024;
+        let mut used = vec![[0u64, 16u64]];
+        for i in 0..n_free {
+            used.push([17 + 2 * i, 18 + 2 * i]);
+        }
+        // The log reservation starts where the fragments end, so it
+        // adds no extra free extent.
+        used.push([16 + 2 * n_free, dblocks]);
+        Plan {
+            entries: Vec::new(),
+            by_ino: BTreeMap::new(),
+            by_path: BTreeMap::new(),
+            alloc: XfsAllocator {
+                dblocks,
+                next: 16,
+                limit: 16,
+                used,
+            },
+            chunks_needed: 0,
+            hl_groups: Vec::new(),
+            children_map: BTreeMap::new(),
+        }
+    }
+
+    // One 4 KiB leaf holds 505 eight-byte records; the guard fires at
+    // 506 before the record writer runs past the block.
+    #[test]
+    fn allocbt_record_capacity() {
+        let p505 = fragmented_free_plan(505);
+        let bno = build_bnobt(&p505, uuid()).expect("505 records fit one leaf");
+        let cnt = build_cntbt(&p505, uuid()).expect("505 records fit one leaf");
+        for (name, b) in [("bnobt", &bno), ("cntbt", &cnt)] {
+            assert_eq!(
+                u16::from_be_bytes([b[6], b[7]]),
+                505,
+                "{name}: nrecs must be stored in full"
+            );
+        }
+
+        let p506 = fragmented_free_plan(506);
+        let err = build_bnobt(&p506, uuid()).expect_err("506 bnobt records must fail");
+        assert!(
+            err.to_string().contains("bnobt") && err.to_string().contains("506"),
+            "error must name the tree and the count, got {err}"
+        );
+        let err = build_cntbt(&p506, uuid()).expect_err("506 cntbt records must fail");
+        assert!(
+            err.to_string().contains("cntbt") && err.to_string().contains("506"),
+            "error must name the tree and the count, got {err}"
         );
     }
 }
