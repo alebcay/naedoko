@@ -19,6 +19,9 @@
 # members. Any other path to libc still fails, and -sys crates are
 # never allowed.
 #
+# uuid v4 (seed machine-id) pulls in getrandom, which links libc for
+# OS RNG. That path is approved: libc -> getrandom -> uuid -> workspace.
+#
 # Exits non-zero and prints every offending dependency line.
 set -eu
 
@@ -29,32 +32,72 @@ sys_bad=$(printf '%s\n' "$tree" | grep -E '^[^ ]+-sys v' || true)
 libc_line=$(printf '%s\n' "$tree" | grep -E '^libc v' || true)
 libc_bad=""
 
+# Helper: check that every parent of $1 matches the workspace pattern.
+workspace_parents_only() {
+	pkgs="$1"
+	workspace_pkgs=$(cargo tree --workspace -e normal --depth 0 --prefix none 2>/dev/null | cut -d' ' -f1 | grep -v '^$' || true)
+	workspace_pat=$(printf '%s\n' "$workspace_pkgs" | paste -sd'|' - 2>/dev/null || printf '%s' "$workspace_pkgs" | tr '\n' '|' | sed 's/|$//')
+	if [ -z "$workspace_pat" ]; then
+		return 1
+	fi
+	if printf '%s\n' "$pkgs" | grep -v -E "^($workspace_pat) v" | grep -q .; then
+		return 1
+	fi
+	return 0
+}
+
 if [ -n "$libc_line" ]; then
-	# Verify the only path to libc is libc -> cpufeatures -> sha2 -> workspace.
 	libc_parents=$(cargo tree -i libc -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
-	libc_parent_count=$(printf '%s\n' "$libc_parents" | grep -c . || true)
-	if [ "$libc_parent_count" -ne 1 ] || ! printf '%s\n' "$libc_parents" | grep -qE '^cpufeatures v'; then
-		libc_bad="$libc_line"
-	else
-		cpu_parents=$(cargo tree -i cpufeatures -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
-		cpu_parent_count=$(printf '%s\n' "$cpu_parents" | grep -c . || true)
-		if [ "$cpu_parent_count" -ne 1 ] || ! printf '%s\n' "$cpu_parents" | grep -qE '^sha2 v'; then
-			libc_bad="$libc_line"
-		else
-			sha2_parents=$(cargo tree -i sha2 -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
-			sha2_parent_count=$(printf '%s\n' "$sha2_parents" | grep -c . || true)
-			if [ "$sha2_parent_count" -eq 0 ]; then
-				libc_bad="$libc_line"
-			else
-				workspace_pkgs=$(cargo tree --workspace -e normal --depth 0 --prefix none 2>/dev/null | cut -d' ' -f1 | grep -v '^$' || true)
-				workspace_pat=$(printf '%s\n' "$workspace_pkgs" | paste -sd'|' - 2>/dev/null || printf '%s' "$workspace_pkgs" | tr '\n' '|' | sed 's/|$//')
-				if [ -z "$workspace_pat" ]; then
-					libc_bad="$libc_line"
-				elif printf '%s\n' "$sha2_parents" | grep -v -E "^($workspace_pat) v" | grep -q .; then
-					libc_bad="$libc_line"
+	# Check each parent of libc is an approved path.
+	libc_ok=true
+	for parent in $(printf '%s\n' "$libc_parents" | cut -d' ' -f1); do
+		case "$parent" in
+			cpufeatures)
+				# Approved: libc -> cpufeatures -> sha2 -> workspace.
+				cpu_parents=$(cargo tree -i cpufeatures -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
+				cpu_parent_count=$(printf '%s\n' "$cpu_parents" | grep -c . || true)
+				if [ "$cpu_parent_count" -ne 1 ] || ! printf '%s\n' "$cpu_parents" | grep -qE '^sha2 v'; then
+					libc_ok=false
+					break
 				fi
-			fi
-		fi
+				sha2_parents=$(cargo tree -i sha2 -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
+				sha2_parent_count=$(printf '%s\n' "$sha2_parents" | grep -c . || true)
+				if [ "$sha2_parent_count" -eq 0 ]; then
+					libc_ok=false
+					break
+				fi
+				if ! workspace_parents_only "$sha2_parents"; then
+					libc_ok=false
+					break
+				fi
+				;;
+			getrandom)
+				# Approved: libc -> getrandom -> uuid -> workspace.
+				getrandom_parents=$(cargo tree -i getrandom -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
+				getrandom_parent_count=$(printf '%s\n' "$getrandom_parents" | grep -c . || true)
+				if [ "$getrandom_parent_count" -ne 1 ] || ! printf '%s\n' "$getrandom_parents" | grep -qE '^uuid v'; then
+					libc_ok=false
+					break
+				fi
+				uuid_parents=$(cargo tree -i uuid -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
+				uuid_parent_count=$(printf '%s\n' "$uuid_parents" | grep -c . || true)
+				if [ "$uuid_parent_count" -eq 0 ]; then
+					libc_ok=false
+					break
+				fi
+				if ! workspace_parents_only "$uuid_parents"; then
+					libc_ok=false
+					break
+				fi
+				;;
+			*)
+				libc_ok=false
+				break
+				;;
+		esac
+	done
+	if [ "$libc_ok" != "true" ]; then
+		libc_bad="$libc_line"
 	fi
 fi
 
