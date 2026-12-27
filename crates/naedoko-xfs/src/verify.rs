@@ -9,7 +9,7 @@
 //! random access (`&dyn BlockDevice`) — never materializes the image.
 //! v4 (CRC-less) images fail with `UnsupportedFeature`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use naedoko_block::BlockDevice;
 
@@ -2111,19 +2111,16 @@ impl<'a> Walker<'a> {
                 detail: "image size overflows".to_string(),
             })?;
         let mut budget = WalkBudget::new(entries_limit, image_bytes);
-        let mut queue: Vec<WalkItem> = Vec::new();
+        let mut queue: VecDeque<WalkItem> = VecDeque::new();
         budget.charge(1, "/")?;
         budget.charge_bytes(1, "/")?;
-        queue.push(WalkItem {
+        queue.push_back(WalkItem {
             ino: root_ino,
             path: String::new(),
             parent_ino: root_ino,
             depth: 0,
         });
-        let mut qpos = 0;
-        while qpos < queue.len() {
-            let it = queue[qpos].clone();
-            qpos += 1;
+        while let Some(it) = queue.pop_front() {
             let rec = self
                 .inodes
                 .get(&it.ino)
@@ -2320,7 +2317,7 @@ impl<'a> Walker<'a> {
                 *self.dir_refs.entry(it.ino).or_insert(0) += 1;
                 *self.dir_refs.entry(it.parent_ino).or_insert(0) += 1;
 
-                let base_path = it.path.clone();
+                let base_path = it.path;
                 for e in rest {
                     if e.name == "." || e.name == ".." {
                         return Err(XfsError::BadDir {
@@ -2401,7 +2398,7 @@ impl<'a> Walker<'a> {
                     }
                     budget.charge(1, &key)?;
                     budget.charge_bytes(key.len() as u64, &key)?;
-                    queue.push(WalkItem {
+                    queue.push_back(WalkItem {
                         ino: e.ino,
                         path: full,
                         parent_ino: it.ino,
@@ -2464,7 +2461,6 @@ impl<'a> Walker<'a> {
     }
 }
 
-#[derive(Clone, Debug)]
 struct WalkItem {
     ino: u64,
     path: String,
