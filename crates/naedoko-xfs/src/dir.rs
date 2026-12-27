@@ -12,7 +12,7 @@
 use crate::XfsError;
 use crate::format::{
     BLOCK_SIZE, DIR_ADDR_SHIFT, DIR3_BLOCK_MAGIC, DIR3_DATA_MAGIC, DIR3_FREE_MAGIC,
-    DIR3_LEAF1_MAGIC, DIR3_LEAFN_MAGIC, DIR3_NODE_MAGIC,
+    DIR3_LEAF1_MAGIC, DIR3_LEAFN_MAGIC, DIR3_NODE_MAGIC, put_be16, put_be32, put_be64, put_le32,
 };
 
 // ---------------------------------------------------------------------------
@@ -30,23 +30,6 @@ pub const DIR_LEAF_N_MAX: usize = (BLOCK_SIZE - 64) / 8;
 
 /// Tail reserve for LEAF1: bestcount BE32.
 pub const DIR_LEAF1_TAIL_RESERVE: usize = 4;
-
-// ---------------------------------------------------------------------------
-// Low-level endian helpers
-// ---------------------------------------------------------------------------
-
-fn put_be16(buf: &mut [u8], off: usize, v: u16) {
-    buf[off..off + 2].copy_from_slice(&v.to_be_bytes());
-}
-fn put_be32(buf: &mut [u8], off: usize, v: u32) {
-    buf[off..off + 4].copy_from_slice(&v.to_be_bytes());
-}
-fn put_be64(buf: &mut [u8], off: usize, v: u64) {
-    buf[off..off + 8].copy_from_slice(&v.to_be_bytes());
-}
-fn put_le32(buf: &mut [u8], off: usize, v: u32) {
-    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
 
 // ---------------------------------------------------------------------------
 // Entry types
