@@ -1522,47 +1522,33 @@ mod tests {
     // TestXFSImageRejectsOverlongNames :538
     #[test]
     fn rejects_overlong_names() {
-        for name_len in [256, 300, 5000] {
-            let long = "x".repeat(name_len);
-            let spec = XfsSpec::new(
+        let spec_for = |name: String| {
+            XfsSpec::new(
                 64 * 1024 * 1024,
                 uuid(),
                 vec![
                     EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
                     EntrySpec::Dir(DirSpec::new("/d", 0o755, 0, 0)),
                     EntrySpec::File(FileSpec::new(
-                        format!("/d/{long}"),
+                        format!("/d/{name}"),
                         0o644,
                         0,
                         0,
                         b"x".to_vec(),
                     )),
                 ],
-            );
-            let err = plan(&spec).expect_err(&format!("name of {name_len} bytes must be rejected"));
+            )
+        };
+        for name_len in [256, 300, 5000] {
+            let err = plan(&spec_for("x".repeat(name_len)))
+                .expect_err(&format!("name of {name_len} bytes must be rejected"));
             assert!(
                 matches!(err, XfsError::NameTooLong { .. }),
                 "name len {name_len}: want NameTooLong, got {err:?}"
             );
         }
         // Exactly 255 bytes must succeed
-        let name = "y".repeat(255);
-        let spec_ok = XfsSpec::new(
-            64 * 1024 * 1024,
-            uuid(),
-            vec![
-                EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
-                EntrySpec::Dir(DirSpec::new("/d", 0o755, 0, 0)),
-                EntrySpec::File(FileSpec::new(
-                    format!("/d/{name}"),
-                    0o644,
-                    0,
-                    0,
-                    b"x".to_vec(),
-                )),
-            ],
-        );
-        plan(&spec_ok).expect("255-byte name must be accepted");
+        plan(&spec_for("y".repeat(255))).expect("255-byte name must be accepted");
     }
 
     // TestXFSImageXattrForkTooBigFailsCleanly :482
@@ -1619,21 +1605,24 @@ mod tests {
         );
     }
 
+    /// Plans the root plus one entry and returns the plan error; the
+    /// rejection tests below share that spec shape.
+    fn plan_err(entry: EntrySpec, what: &str) -> XfsError {
+        let spec = XfsSpec::new(
+            64 * 1024 * 1024,
+            uuid(),
+            vec![EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)), entry],
+        );
+        plan(&spec).expect_err(what)
+    }
+
     // TestXFSImageRejectsSystemXattrs :771
     #[test]
     fn rejects_system_xattrs() {
         let mut f = FileSpec::new("/f", 0o644, 0, 0, b"x".to_vec());
         f.xattrs
             .insert("system.posix_acl_access".to_string(), vec![1, 2, 3]);
-        let spec = XfsSpec::new(
-            64 * 1024 * 1024,
-            uuid(),
-            vec![
-                EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
-                EntrySpec::File(f),
-            ],
-        );
-        let err = plan(&spec).expect_err("system.* xattr must fail");
+        let err = plan_err(EntrySpec::File(f), "system.* xattr must fail");
         assert!(
             err.to_string().contains("system."),
             "system xattr error must mention system., got: {}",
@@ -1648,15 +1637,7 @@ mod tests {
         for prefix in ["user.", "security.", "trusted."] {
             let mut f = FileSpec::new("/f", 0o644, 0, 0, b"x".to_vec());
             f.xattrs.insert(prefix.to_string(), vec![1, 2, 3]);
-            let spec = XfsSpec::new(
-                64 * 1024 * 1024,
-                uuid(),
-                vec![
-                    EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
-                    EntrySpec::File(f),
-                ],
-            );
-            let err = plan(&spec).expect_err("a bare namespace prefix must fail");
+            let err = plan_err(EntrySpec::File(f), "a bare namespace prefix must fail");
             let msg = err.to_string();
             assert!(
                 msg.contains(prefix) && msg.contains("empty"),
@@ -1671,15 +1652,7 @@ mod tests {
     fn rejects_nul_in_xattr_name() {
         let mut f = FileSpec::new("/f", 0o644, 0, 0, b"x".to_vec());
         f.xattrs.insert("user.a\0b".to_string(), vec![1, 2, 3]);
-        let spec = XfsSpec::new(
-            64 * 1024 * 1024,
-            uuid(),
-            vec![
-                EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
-                EntrySpec::File(f),
-            ],
-        );
-        let err = plan(&spec).expect_err("NUL in an xattr name must fail");
+        let err = plan_err(EntrySpec::File(f), "NUL in an xattr name must fail");
         assert!(
             matches!(err, XfsError::BadName { .. }),
             "expected BadName like the reader, got {err}"
@@ -1694,15 +1667,10 @@ mod tests {
     // twin fires at plan time with the same wording.
     #[test]
     fn rejects_nul_in_symlink_target() {
-        let spec = XfsSpec::new(
-            64 * 1024 * 1024,
-            uuid(),
-            vec![
-                EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
-                EntrySpec::Symlink(SymlinkSpec::new("/link", 0o777, 0, 0, "a\0b")),
-            ],
+        let err = plan_err(
+            EntrySpec::Symlink(SymlinkSpec::new("/link", 0o777, 0, 0, "a\0b")),
+            "NUL in a symlink target must fail",
         );
-        let err = plan(&spec).expect_err("NUL in a symlink target must fail");
         assert!(
             err.to_string().contains("NUL"),
             "error must name the NUL byte, got {err}"
@@ -1713,15 +1681,10 @@ mod tests {
     // the writer twin fires at plan time with the same bound.
     #[test]
     fn rejects_empty_symlink_target() {
-        let spec = XfsSpec::new(
-            64 * 1024 * 1024,
-            uuid(),
-            vec![
-                EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
-                EntrySpec::Symlink(SymlinkSpec::new("/link", 0o777, 0, 0, "")),
-            ],
+        let err = plan_err(
+            EntrySpec::Symlink(SymlinkSpec::new("/link", 0o777, 0, 0, "")),
+            "empty symlink target must fail",
         );
-        let err = plan(&spec).expect_err("empty symlink target must fail");
         assert!(
             matches!(err, XfsError::InvalidGeometry { .. }),
             "expected InvalidGeometry like the NUL twin, got {err}"
