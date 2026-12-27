@@ -1114,14 +1114,15 @@ impl<'a> Walker<'a> {
             raw[0x98], raw[0x99], raw[0x9a], raw[0x9b], raw[0x9c], raw[0x9d], raw[0x9e], raw[0x9f],
         ]);
         // The fork offset applies to every data-fork format, not only
-        // FMT_LOCAL: a value past the literal area puts the attr fork
-        // outside the inode (kernel xfs_dinode_verify_forkoff).
+        // FMT_LOCAL. The kernel rejects forkoff >= literal area >> 3:
+        // a fork offset that fills the literal area leaves zero bytes
+        // for the attr fork (kernel xfs_dinode_verify_forkoff).
         let slot_fork = (raw.len() - 176) as u64;
         let geom_fork = u64::from(self.geom.inodesize).saturating_sub(176);
-        if forkoff > 0 && u64::from(forkoff) * 8 > geom_fork {
+        if forkoff > 0 && u64::from(forkoff) >= geom_fork >> 3 {
             return Err(XfsError::InvalidGeometry {
                 detail: format!(
-                    "inode {ino}: fork offset {forkoff} exceeds the literal area {geom_fork} bytes",
+                    "inode {ino}: fork offset {forkoff} fills the literal area {geom_fork} bytes",
                 ),
             });
         }
@@ -4581,6 +4582,41 @@ mod tests {
         );
         let err2 = walk_image(&bad).expect_err("walk must also fail");
         assert!(matches!(err2, XfsError::InvalidGeometry { .. }));
+    }
+
+    #[test]
+    fn rejects_fork_offset_filling_literal_area() {
+        // The kernel rejects forkoff >= literal area >> 3; the old
+        // forkoff * 8 > literal area check accepted the boundary
+        // value 42, which leaves zero bytes for the attr fork.
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let off = inode_slot_offset(planned_ino("/bigfile"));
+        let boundary = (crate::format::INODE_SIZE - 176) / 8;
+        bytes[off + 0x52] = boundary as u8;
+        fix_inode_crc(&mut bytes[off..off + crate::format::INODE_SIZE]);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("forkoff filling the literal area must fail");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("fork offset"),
+            "error must name the fork offset: {err}"
+        );
+        // One below the boundary passes the fork gate and fails in
+        // the attr fork decode instead, proving the boundary is exact.
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        bytes[off + 0x52] = (boundary - 1) as u8;
+        fix_inode_crc(&mut bytes[off..off + crate::format::INODE_SIZE]);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("an attr fork past the data fork must still fail");
+        assert!(
+            !format!("{err}").contains("fork offset"),
+            "fork gate must accept one below the boundary: {err}"
+        );
     }
 
     #[test]
