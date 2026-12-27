@@ -196,6 +196,26 @@ pub fn crc32c(data: &[u8]) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
+// Low-level endian put helpers
+// ---------------------------------------------------------------------------
+
+// Shared by every writer module; the caller guarantees `off` is in bounds
+// for the width, same contract as the former per-module copies.
+
+pub(crate) fn put_be16(buf: &mut [u8], off: usize, v: u16) {
+    buf[off..off + 2].copy_from_slice(&v.to_be_bytes());
+}
+pub(crate) fn put_be32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_be_bytes());
+}
+pub(crate) fn put_be64(buf: &mut [u8], off: usize, v: u64) {
+    buf[off..off + 8].copy_from_slice(&v.to_be_bytes());
+}
+pub(crate) fn put_le32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+// ---------------------------------------------------------------------------
 // On-disk structs
 // ---------------------------------------------------------------------------
 

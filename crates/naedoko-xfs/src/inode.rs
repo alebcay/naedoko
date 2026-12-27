@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use crate::XfsError;
 use crate::format::{
     DATA_FORK_OFFSET, DINODE_MAGIC, FMT_EXTENTS, FMT_LOCAL, INODE_CRC_OFFSET, INODE_LITERAL_SIZE,
-    INODE_SIZE, MAX_BMBT_EXTLEN,
+    INODE_SIZE, MAX_BMBT_EXTLEN, put_be16, put_be32, put_be64, put_le32,
 };
 use crate::plan::Plan;
 use crate::spec::XfsSpec;
@@ -65,19 +65,6 @@ pub struct InodeParams {
 // ---------------------------------------------------------------------------
 // Low-level helpers
 // ---------------------------------------------------------------------------
-
-fn put_be16(buf: &mut [u8], off: usize, v: u16) {
-    buf[off..off + 2].copy_from_slice(&v.to_be_bytes());
-}
-fn put_be32(buf: &mut [u8], off: usize, v: u32) {
-    buf[off..off + 4].copy_from_slice(&v.to_be_bytes());
-}
-fn put_be64(buf: &mut [u8], off: usize, v: u64) {
-    buf[off..off + 8].copy_from_slice(&v.to_be_bytes());
-}
-fn put_le32(buf: &mut [u8], off: usize, v: u32) {
-    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
 
 /// Clamps an ID into the unsigned 32-bit range; negative becomes 0 (`xfs_write.go:378-385`).
 #[must_use]

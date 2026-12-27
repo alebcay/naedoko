@@ -11,6 +11,7 @@ use crate::format::{
     ABTB_MAGIC, ABTC_MAGIC, AGF_CRC_OFFSET, AGF_MAGIC, AGFL_CRC_OFFSET, AGFL_MAGIC, AGI_CRC_OFFSET,
     AGI_MAGIC, Agf, Agfl, Agi, BLOCK_SIZE, BTREE_CRC_OFFSET, IABT_MAGIC, INODES_PER_BLOCK,
     INODES_PER_CHUNK, LOG_BLOCKS, NULL_AGBLOCK, SUPER_MAGIC, SUPERBLOCK_CRC_OFFSET, Superblock,
+    put_be16, put_be32, put_be64, put_le32,
 };
 use crate::plan::{Plan, xfs_log_start_rel};
 use crate::spec::XfsSpec;
@@ -43,23 +44,6 @@ fn agblklog(agblocks: u32) -> u8 {
     // bits.Len for u32: 32 - leading_zeros(agblocks-1)
     let v = agblocks - 1;
     (32 - v.leading_zeros()) as u8
-}
-
-// ---------------------------------------------------------------------------
-// Helpers for big/little endian puts
-// ---------------------------------------------------------------------------
-
-fn put_be16(buf: &mut [u8], off: usize, v: u16) {
-    buf[off..off + 2].copy_from_slice(&v.to_be_bytes());
-}
-fn put_be32(buf: &mut [u8], off: usize, v: u32) {
-    buf[off..off + 4].copy_from_slice(&v.to_be_bytes());
-}
-fn put_be64(buf: &mut [u8], off: usize, v: u64) {
-    buf[off..off + 8].copy_from_slice(&v.to_be_bytes());
-}
-fn put_le32(buf: &mut [u8], off: usize, v: u32) {
-    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
 // ---------------------------------------------------------------------------
