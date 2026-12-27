@@ -268,6 +268,23 @@ fn decode_dir_name(bytes: &[u8], context: impl FnOnce() -> String) -> Result<Str
     })
 }
 
+/// Decodes an xattr name, applying the kernel `xfs_attr_namecheck`
+/// rule on top of the UTF-8 check: names may contain '/' (legal in
+/// the xattr namespace) but not NUL. The empty name is rejected
+/// with the entry header before this runs.
+fn decode_attr_name(bytes: &[u8], context: impl FnOnce() -> String) -> Result<String, XfsError> {
+    if bytes.contains(&0) {
+        return Err(XfsError::BadName {
+            detail: format!(
+                "{}: NUL in name, rejected by xfs_attr_namecheck (lossy rendering {:?})",
+                context(),
+                String::from_utf8_lossy(bytes),
+            ),
+        });
+    }
+    decode_name(bytes, context)
+}
+
 #[allow(clippy::collapsible_if)]
 fn decode_data_entries(
     blk: &[u8],
@@ -1439,7 +1456,7 @@ impl<'a> Walker<'a> {
                                 ),
                             });
                         }
-                        let name = decode_name(&attr_slice[off..off + name_len], || {
+                        let name = decode_attr_name(&attr_slice[off..off + name_len], || {
                             format!("inode {ino}: xattr entry {idx}")
                         })?;
                         off += name_len;
@@ -5544,6 +5561,49 @@ mod tests {
             fix_inode_crc(&mut bytes[root_off..root_off + 512]);
             expect_bad_name(&bytes_to_dev(bytes), "xfs_dir2_namecheck");
         }
+    }
+
+    // ---- Kernel xattr name checks -------------------------------------------
+
+    #[test]
+    fn rejects_nul_in_xattr_name() {
+        // Kernel xfs_attr_namecheck rejects NUL; the empty name is
+        // already rejected with the entry header.
+        let dev = build_image(xattr_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let ino_off = find_xattr_inode_offset(&bytes).expect("an xattr inode");
+        let forkoff = bytes[ino_off + 0x52];
+        assert!(forkoff > 0, "the xattr inode must carry a fork offset");
+        let name_off = ino_off + 176 + usize::from(forkoff) * 8 + 4 + 3;
+        bytes[name_off] = 0;
+        fix_inode_crc(&mut bytes[ino_off..ino_off + 512]);
+        expect_bad_name(&bytes_to_dev(bytes), "xfs_attr_namecheck");
+    }
+
+    #[test]
+    fn accepts_slash_in_xattr_name() {
+        // '/' is legal in the xattr namespace, so a writer-legal
+        // user.a/b attribute must round-trip instead of failing the
+        // directory name check.
+        let mut entries = basic_files();
+        for e in &mut entries {
+            if e.path() == "/etc/passwd"
+                && let crate::spec::EntrySpec::File(f) = e
+            {
+                let mut m = std::collections::BTreeMap::new();
+                m.insert("user.a/b".to_string(), b"slash-value".to_vec());
+                f.xattrs = m;
+            }
+        }
+        let dev = build_image(entries, 64 * 1024 * 1024);
+        verify_image(&dev).expect("a '/' xattr name must verify");
+        let nodes = walk_image(&dev).expect("a '/' xattr name must walk");
+        let pw = nodes.get("/etc/passwd").expect("/etc/passwd missing");
+        assert_eq!(
+            pw.xattrs.get("user.a/b").map(Vec::as_slice),
+            Some(&b"slash-value"[..]),
+            "the '/' xattr name must round-trip"
+        );
     }
 
     // ---- nlink exemption follows the superblock -----------------------------
