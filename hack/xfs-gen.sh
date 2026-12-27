@@ -73,10 +73,21 @@ img_gz=/scenario/$name.img.gz
 staging=/staging
 proto=/tmp/proto
 
+# A failed run must leave no fixture-shaped file behind: the raw
+# image is scratch, and the .gz lands only through a completed
+# rename.
+trap 'rm -f "$img" "$img_gz.part"' EXIT HUP INT TERM
+
 die() {
 	echo "xfs-gen: $*" >&2
 	exit 1
 }
+
+# The manifest parse needs gawk and the image build needs xfsprogs:
+# install before parsing, so a missing tool is a loud failure instead
+# of a silent regeneration at the default geometry.
+dnf -y install xfsprogs gawk python3 gzip >/dev/null 2>&1 \
+	|| die "dnf install xfsprogs gawk python3 gzip failed"
 
 # xfs-get.awk prints one [xfs] key's value, or exits 3.
 cat >/tmp/xfs-get.awk <<'AWK'
@@ -111,7 +122,16 @@ END { if (!found) exit 3 }
 AWK
 
 xfs_value() {
-	v=$(gawk -v key="$1" -f /tmp/xfs-get.awk "$manifest" 2>/dev/null) || v=""
+	rc=0
+	v=$(gawk -v key="$1" -f /tmp/xfs-get.awk "$manifest" 2>/dev/null) || rc=$?
+	# gawk exits 3 when the key is absent: fall back to the default.
+	# Any other failure (a missing gawk, an unreadable manifest) must
+	# abort rather than silently regenerate at the default geometry.
+	if [ "$rc" -eq 3 ]; then
+		v=""
+	elif [ "$rc" -ne 0 ]; then
+		die "cannot read [xfs] $1 from $manifest (gawk exit $rc)"
+	fi
 	printf '%s\n' "$v"
 }
 
@@ -164,8 +184,6 @@ if [ "$inode_size" = "256" ] && [ "$crc" = "1" ]; then
 	need_patch=1
 fi
 
-dnf -y install xfsprogs gawk python3 gzip >/dev/null 2>&1
-
 mkdir -p "$staging"
 cp -a /scenario/tree/. "$staging"
 chown -R 0:0 "$staging"
@@ -186,8 +204,9 @@ def collect_tree(staging):
         full = staging if str(rel) == "." else staging / rel
         try:
             entries = list(full.iterdir())
-        except:
-            continue
+        except Exception as e:
+            print(f"xfs-gen: cannot list {full}: {e}", file=sys.stderr)
+            sys.exit(1)
         entries = sorted(entries, key=lambda p: p.name)
         child_rels = []
         for e in entries:
@@ -259,8 +278,7 @@ mkfs_flags="$mkfs_flags -m crc=$crc"
 mkfs_flags="$mkfs_flags -m finobt=0 -m rmapbt=0 -m reflink=0 -m bigtime=0 -m inobtcount=0"
 mkfs_flags="$mkfs_flags -i sparse=0 -i nrext64=0"
 echo "xfs-gen: mkfs.xfs -f -p /tmp/proto$mkfs_flags $img"
-mkfs.xfs -f -p /tmp/proto $mkfs_flags "$img" 2>&1
-echo "xfs-gen: mkfs exit $?"
+mkfs.xfs -f -p /tmp/proto $mkfs_flags "$img" 2>&1 || die "mkfs.xfs failed for $img"
 ls -lh "$img"
 echo "xfs-gen: xfs_info of generated image:"
 xfs_info "$img" 2>&1 || true
@@ -378,9 +396,11 @@ echo "xfs-gen: xfs_repair -n -o force_geometry $img (for 1 AG images)"
 xfs_repair -n -o force_geometry "$img" 2>&1 | head -n 50
 echo "force_geometry exit ${PIPESTATUS[0]}"
 
-# Compress deterministically: gzip -9n
+# Compress deterministically: gzip -9n. Write through a temp name so
+# a failure cannot leave a truncated committed .gz.
 echo "xfs-gen: compressing $img to $img_gz with gzip -9n"
-gzip -9n -c "$img" > "$img_gz"
+gzip -9n -c "$img" > "$img_gz.part"
+mv "$img_gz.part" "$img_gz"
 rm -f "$img"
 ls -lh "$img_gz"
 echo "xfs-gen: wrote $img_gz size $(stat -c %s "$img_gz")"
