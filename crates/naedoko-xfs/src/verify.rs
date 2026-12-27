@@ -5871,4 +5871,105 @@ mod tests {
             "error must name the cntbt overlap: {err}"
         );
     }
+
+    /// Rewrites a free-space btree root in place: numrecs, the
+    /// records, then a fixed block CRC.
+    fn rewrite_btree_root(bytes: &mut [u8], root_blk: usize, recs: &[[u32; 2]]) {
+        let off = root_blk * crate::format::BLOCK_SIZE;
+        let blk = &mut bytes[off..off + crate::format::BLOCK_SIZE];
+        blk[6..8].copy_from_slice(&(recs.len() as u16).to_be_bytes());
+        for (i, rec) in recs.iter().enumerate() {
+            let r = 56 + i * 8;
+            blk[r..r + 4].copy_from_slice(&rec[0].to_be_bytes());
+            blk[r + 4..r + 8].copy_from_slice(&rec[1].to_be_bytes());
+        }
+        blk[crate::format::BTREE_CRC_OFFSET..crate::format::BTREE_CRC_OFFSET + 4]
+            .copy_from_slice(&[0, 0, 0, 0]);
+        let crc = crate::format::crc32c(blk);
+        blk[crate::format::BTREE_CRC_OFFSET..crate::format::BTREE_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_le_bytes());
+    }
+
+    fn set_agf_freeblks(bytes: &mut [u8], freeblks: u32) {
+        let mut agf = bytes[512..1024].to_vec();
+        agf[0x34..0x38].copy_from_slice(&freeblks.to_be_bytes());
+        agf[crate::format::AGF_CRC_OFFSET..crate::format::AGF_CRC_OFFSET + 4]
+            .copy_from_slice(&[0, 0, 0, 0]);
+        let crc = crate::format::crc32c(&agf);
+        agf[crate::format::AGF_CRC_OFFSET..crate::format::AGF_CRC_OFFSET + 4]
+            .copy_from_slice(&crc.to_le_bytes());
+        bytes[512..1024].copy_from_slice(&agf);
+    }
+
+    #[test]
+    fn rejects_bnobt_cntbt_count_mismatch() {
+        // Both trees are individually valid (order, range,
+        // disjointness, freeblks sum), but they disagree on the
+        // record count, so only the cross-tree count check can fire.
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let bno_root =
+            u32::from_be_bytes(bytes[512 + 0x10..512 + 0x14].try_into().unwrap()) as usize;
+        rewrite_btree_root(&mut bytes, bno_root, &[[44, 100], [200, 50]]);
+        let cnt_root =
+            u32::from_be_bytes(bytes[512 + 0x14..512 + 0x18].try_into().unwrap()) as usize;
+        rewrite_btree_root(&mut bytes, cnt_root, &[[44, 100]]);
+        set_agf_freeblks(&mut bytes, 150);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("a record count mismatch must fail");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("cntbt has 1 records, bnobt has 2"),
+            "error must name the count mismatch: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_bnobt_cntbt_multiset_mismatch() {
+        // Equal counts and per-tree validity, but the trees describe
+        // different free-space multisets. The first variant holds a
+        // cntbt record the bnobt lacks; the second duplicates a
+        // zero-length cntbt record until the bnobt copy count runs
+        // out, pinning both multiset arms.
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let clean = dev_to_bytes(&dev);
+        let bno_root =
+            u32::from_be_bytes(clean[512 + 0x10..512 + 0x14].try_into().unwrap()) as usize;
+        let cnt_root =
+            u32::from_be_bytes(clean[512 + 0x14..512 + 0x18].try_into().unwrap()) as usize;
+
+        let mut bytes = clean.clone();
+        rewrite_btree_root(&mut bytes, bno_root, &[[44, 100], [200, 50]]);
+        // Count order first (40 below 100), so the cntbt sorts.
+        rewrite_btree_root(&mut bytes, cnt_root, &[[210, 40], [44, 100]]);
+        set_agf_freeblks(&mut bytes, 150);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("a multiset mismatch must fail");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("not in bnobt"),
+            "error must name the missing bnobt record: {err}"
+        );
+
+        let mut bytes = clean;
+        rewrite_btree_root(&mut bytes, bno_root, &[[44, 0], [200, 50]]);
+        rewrite_btree_root(&mut bytes, cnt_root, &[[44, 0], [44, 0]]);
+        set_agf_freeblks(&mut bytes, 50);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("a duplicated cntbt record must fail");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("not present in bnobt"),
+            "error must name the exhausted bnobt copy count: {err}"
+        );
+    }
 }
