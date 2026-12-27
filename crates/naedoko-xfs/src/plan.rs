@@ -1904,4 +1904,42 @@ mod tests {
             p.alloc.next
         );
     }
+
+    // plan() validates every entry's xattrs unprefixed, so the pin
+    // drives layout() itself: plan with a fork that fits, swap in an
+    // overflow, and the directory wrapper must name the directory.
+    #[test]
+    fn dir_fork_error_names_the_directory() {
+        let mut d = DirSpec::new("/d", 0o755, 0, 0);
+        d.xattrs.insert("user.a".to_string(), b"v".to_vec());
+        let spec = XfsSpec::new(
+            64 * 1024 * 1024,
+            uuid(),
+            vec![
+                EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
+                EntrySpec::Dir(d),
+            ],
+        );
+        let mut p = plan(&spec).expect("a small xattr must plan");
+        let entry = p
+            .entries
+            .iter_mut()
+            .find(|e| e.path == "/d")
+            .expect("/d entry");
+        let mut overflow = BTreeMap::new();
+        for name in ["user.a", "user.b"] {
+            overflow.insert(name.to_string(), vec![b'v'; 255]);
+        }
+        entry.xattrs = overflow;
+        let err = layout(&spec, &mut p).expect_err("a fork overflow must fail");
+        assert!(
+            matches!(err, XfsError::NoSpace { .. }),
+            "want NoSpace, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("directory \"/d\": shortform attribute fork"),
+            "the fork error must name the directory, got: {msg}"
+        );
+    }
 }
