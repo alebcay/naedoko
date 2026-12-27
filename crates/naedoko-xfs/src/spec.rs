@@ -6,12 +6,13 @@
 //! aliasing semantics in `internal/disk/xfs.go:35-287`. The planner
 //! builds parent/child relationships from the flat list.
 //!
-//! `fileentry.go` inspection: `FileEntry` carries `Data []byte`,
+//! `FileEntry` (`internal/disk/fileentry.go`) carries `Data []byte`,
 //! `Mode uint32`, `SymlinkTarget string`, `UID int`, `GID int`,
 //! `Xattrs map[string][]byte`, `IsDir bool` — no sparse runs, no
 //! separate whiteout type. `FileContent` mirrors that with a single
-//! `Bytes` variant; overlayfs whiteouts are not synthesized by the XFS
-//! writer (they travel as regular entries when present in the input).
+//! `Bytes` variant; overlayfs whiteouts are not synthesized by the
+//! XFS writer (they travel as regular entries when present in the
+//! input).
 
 use std::collections::BTreeMap;
 

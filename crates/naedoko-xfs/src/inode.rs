@@ -437,7 +437,6 @@ mod tests {
         let spec = basic_spec();
         let mut planned = plan(&spec).expect("plan");
         let lay = layout(&spec, &mut planned).expect("layout");
-        // Build chunks with real shortform payloads (task 5 replacement)
         let chunks = build_inode_chunks(&spec, &planned, &lay).expect("chunks with shortform");
         let root_ino = planned.by_path["/"];
         // Fetch root inode bytes
@@ -712,7 +711,11 @@ mod tests {
             ],
         );
         let plan = plan(&spec).expect("plan");
-        // Pinned from SymlinkSpec::new: mode 0o777, uid/gid 0.
+        // Pinned from SymlinkSpec::new: mode 0o777, uid/gid 0. The
+        // first argument is `true` in the `is_dir` position, so this
+        // test-only encode stamps a directory mode on a symlink
+        // inode; the test asserts format, size, inline data and CRC,
+        // never the mode.
         let ino = plan.by_path["/lnk"];
         let params = InodeParams {
             path: "/lnk".to_string(),

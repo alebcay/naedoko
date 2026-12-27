@@ -350,11 +350,11 @@ pub struct AgCounters {
 
 /// Computes the AG counters for `spec`/`plan` (`xfs_write.go:100-105`).
 ///
-/// The guards run in the order `emit_ag`'s builders used to run them
-/// (superblock, then AGF, then AGI), so a plan that fails several at
-/// once reports the same first failure as before. The plan keeps
-/// distinct inside `chunks_needed * 64`, but the `icount - distinct`
-/// guard stays: an unchecked subtraction would wrap in release builds.
+/// The guards run in superblock, AGF, AGI order, so a plan that
+/// fails several at once reports its superblock failure first. The
+/// plan keeps `distinct` inside `chunks_needed * 64`, but the
+/// `icount - distinct` guard stays: an unchecked subtraction would
+/// wrap in release builds.
 fn ag_counters(spec: &XfsSpec, plan: &Plan) -> Result<AgCounters, XfsError> {
     let dblocks = spec.size / BLOCK_SIZE as u64;
     if dblocks == 0 {
@@ -859,8 +859,7 @@ mod tests {
     /// kernel's `xfs_agfl_needs_reset` rule, and an AGFL entry outside
     /// the allocation group. The kernel keeps such a filesystem online
     /// with a warning and a leak; the verifier must catch it before
-    /// any kernel does. Emission-side the test constructs the
-    /// inconsistency the task-7 reader will catch.
+    /// any kernel does.
     #[test]
     fn agfl_rejects_inconsistent() {
         let spec = basic_spec();
@@ -884,8 +883,8 @@ mod tests {
             // re-encode manually via struct -> raw + CRC
             let mut raw = [0u8; 512];
             raw.copy_from_slice(agf.as_bytes());
-            // CRC is at 0xd8, need to zero? agf.as_bytes() has crc zero? we set it zero previously, but mutate kept old CRC
-            // Ensure CRC field zero before compute
+            // The re-encoded struct carries the CRC it decoded with;
+            // zero the field before hashing.
             raw[AGF_CRC_OFFSET..AGF_CRC_OFFSET + 4].copy_from_slice(&[0, 0, 0, 0]);
             let crc = crate::format::crc32c(&raw);
             raw[AGF_CRC_OFFSET..AGF_CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
@@ -1302,8 +1301,8 @@ mod tests {
     /// This drives the split via a synthetic `Plan` with `chunks_needed=300`
     /// rather than crafting 19k spec entries at unit scale. The synthetic
     /// seam is `Plan`'s public fields and `XfsAllocator::new`, which is the
-    /// same chunk-record boundary the spec-driven planner uses; a full
-    /// spec-driven >252-chunk corpus lands in task 9.
+    /// same chunk-record boundary the spec-driven planner uses; the mkfs
+    /// corpus covers the spec-driven path at multi-chunk scale.
     #[test]
     fn inobt_multi_leaf_split() {
         use crate::format::{

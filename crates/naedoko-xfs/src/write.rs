@@ -323,8 +323,8 @@ mod tests {
 
     // ------------------------------------------------------------------
     // Test-side parsers. These read the image back without the crate's
-    // verification reader (tasks 7-8): dinode slots, extent forks,
-    // shortform payloads, data-block entries and attr forks.
+    // verification reader: dinode slots, extent forks, shortform
+    // payloads, data-block entries and attr forks.
     // ------------------------------------------------------------------
 
     fn read_bytes(img: &InMemory, off: u64, len: usize) -> Vec<u8> {

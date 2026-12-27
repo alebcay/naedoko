@@ -4,9 +4,9 @@
 //! (superblock) and `xfs_ag.go:13-236` (AG headers and btree header), with
 //! explicit padding fields and big-endian wrappers except the CRC fields
 //! which are little-endian per `xfs_format.go:121-122` and the per-AG CRC
-//! comments at `xfs_ag.go:8-11`. The dinode core from `xfs_inode.go:9-34`
-//! lands in task 4. The const size assertions pin the struct sizes that the
-//! Go `encode` methods assume (512-byte sectors and 56-byte btree header).
+//! comments at `xfs_ag.go:8-11`. The dinode core reproduces
+//! `xfs_inode.go:9-34`. The const size assertions pin the struct sizes
+//! that the Go `encode` methods assume (512-byte sectors and 56-byte btree header).
 //! Line citations refer to the Go first-party writer; kernel citations
 //! refer to `fs/xfs/libxfs/xfs_format.h` as a facts-only reference.
 
