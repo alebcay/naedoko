@@ -126,7 +126,9 @@ declared sizes alone. Fork offsets are bounded by the literal area
 and local payloads by the inode slot, the kernel
 `xfs_dinode_verify_forkoff` rule. Superblock geometry is held to
 the kernel `xfs_validate_sb_common` bounds: blocksize a power of
-two in 512..=65536, inodesize a power of two in 256..=65536,
+two in 1024..=65536, the v5 CRC floor of
+`XFS_MIN_CRC_BLOCKSIZE` (the kernel accepts 512 only for v4, and
+this reader accepts v5 only), inodesize a power of two in 256..=65536,
 declared `inopb` equal to `blocksize / inodesize`, `agblocks` at
 most `2^agblklog`, `dblocks` inside `agcount * agblocks`, and
 `dblocks * blocksize` inside the device. Per-AG structures are

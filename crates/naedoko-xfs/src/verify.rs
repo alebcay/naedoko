@@ -532,13 +532,15 @@ fn decode_superblock(dev: &dyn BlockDevice) -> Result<(Superblock, Geom), XfsErr
         });
     }
     // Kernel xfs_validate_sb_common: block size 512..=65536, inode
-    // size a power of two in 256..=65536. The inode size may exceed
-    // the block size only for hostile input; load_inodes rejects
-    // that case when it derives inodes per block.
-    if geom.blocksize < 512 || geom.blocksize > 64 * 1024 {
+    // size a power of two in 256..=65536. CRC filesystems need
+    // XFS_MIN_CRC_BLOCKSIZE (1024), and this reader accepts only v5,
+    // so the floor is 1024 here. The inode size may exceed the
+    // block size only for hostile input; load_inodes rejects that
+    // case when it derives inodes per block.
+    if geom.blocksize < 1024 || geom.blocksize > 64 * 1024 {
         return Err(XfsError::InvalidGeometry {
             detail: format!(
-                "blocksize {} outside the kernel range 512..=65536",
+                "blocksize {} outside the kernel range 1024..=65536 for v5 CRC images",
                 geom.blocksize
             ),
         });
@@ -5712,6 +5714,11 @@ mod tests {
         // blocksize 256: a power of two below the kernel floor.
         case("blocksize", &|b: &mut [u8]| {
             b[0x04..0x08].copy_from_slice(&256u32.to_be_bytes());
+        });
+        // blocksize 512: legal for v4, below the v5 CRC floor of
+        // XFS_MIN_CRC_BLOCKSIZE.
+        case("blocksize", &|b: &mut [u8]| {
+            b[0x04..0x08].copy_from_slice(&512u32.to_be_bytes());
         });
         // blocksize 128 KiB: above the kernel ceiling.
         case("blocksize", &|b: &mut [u8]| {
