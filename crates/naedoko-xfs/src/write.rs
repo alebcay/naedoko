@@ -207,20 +207,16 @@ mod tests {
     use crate::format::{
         ATTR_ROOT, ATTR_SECURE, BLOCK_SIZE, DATA_FORK_OFFSET, DIR_FREE_DBLK, DIR_LEAF_DBLK,
         DIR3_BLOCK_MAGIC, DIR3_DATA_MAGIC, DIR3_FREE_MAGIC, DIR3_LEAF1_MAGIC, DIR3_LEAFN_MAGIC,
-        DIR3_NODE_MAGIC, Dinode, FMT_EXTENTS, FMT_LOCAL, INODE_SIZE, INODES_PER_BLOCK,
-        INODES_PER_CHUNK, Superblock,
+        DIR3_NODE_MAGIC, Dinode, FMT_EXTENTS, FMT_LOCAL, INODES_PER_CHUNK, Superblock,
     };
     use crate::inode::Extent;
     use crate::spec::{DirSpec, EntrySpec, FileSpec, SymlinkSpec};
+    use crate::test_support::{inode_slot_offset, uuid, verify_crc};
     use naedoko_block::InMemory;
     use std::collections::{BTreeMap, BTreeSet};
     use zerocopy::FromBytes;
 
     const TEST_SIZE: u64 = 64 * 1024 * 1024;
-
-    fn uuid() -> uuid::Uuid {
-        uuid::Uuid::parse_str("12345678-1234-4abc-8def-1234567890ab").unwrap()
-    }
 
     fn selinux(t: &str) -> BTreeMap<String, Vec<u8>> {
         let mut m = BTreeMap::new();
@@ -334,12 +330,8 @@ mod tests {
     }
 
     fn inode_bytes(img: &InMemory, ino: u64) -> [u8; 512] {
-        let chunk = (ino - 128) / INODES_PER_CHUNK as u64;
-        let slot = (ino - 128) % INODES_PER_CHUNK as u64;
-        let off = (16 + chunk * 8 + slot / INODES_PER_BLOCK as u64) * BLOCK_SIZE as u64
-            + (slot % INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
         let mut b = [0u8; 512];
-        img.read_at(off, &mut b).unwrap();
+        img.read_at(inode_slot_offset(ino) as u64, &mut b).unwrap();
         b
     }
 
@@ -556,20 +548,6 @@ mod tests {
             .filter(|c| c.name != "." && c.name != "..")
     }
 
-    fn verify_dir3_crc(block: &[u8]) -> bool {
-        let stored = u32::from_le_bytes(block[4..8].try_into().unwrap());
-        let mut zeroed = block.to_vec();
-        zeroed[4..8].copy_from_slice(&[0, 0, 0, 0]);
-        crate::format::crc32c(&zeroed) == stored
-    }
-
-    fn verify_da3_crc(block: &[u8]) -> bool {
-        let stored = u32::from_le_bytes(block[12..16].try_into().unwrap());
-        let mut zeroed = block.to_vec();
-        zeroed[12..16].copy_from_slice(&[0, 0, 0, 0]);
-        crate::format::crc32c(&zeroed) == stored
-    }
-
     fn decode_sb(img: &InMemory) -> Superblock {
         Superblock::read_from_bytes(&read_bytes(img, 0, 512)).unwrap()
     }
@@ -782,7 +760,7 @@ mod tests {
             DIR3_NODE_MAGIC,
             "DA3 node magic"
         );
-        assert!(verify_da3_crc(&node_blk), "node block CRC");
+        assert!(verify_crc(&node_blk, 12), "node block CRC");
         assert_eq!(
             u16::from_be_bytes(node_blk[58..60].try_into().unwrap()),
             1,
@@ -817,7 +795,7 @@ mod tests {
                 DIR3_LEAFN_MAGIC,
                 "LEAFN magic in leaf {i}"
             );
-            assert!(verify_da3_crc(&leaf), "leaf {i} CRC");
+            assert!(verify_crc(&leaf, 12), "leaf {i} CRC");
             let forw = u32::from_be_bytes(leaf[0..4].try_into().unwrap());
             let back = u32::from_be_bytes(leaf[4..8].try_into().unwrap());
             let want_forw = if i + 1 < nkeys {
@@ -875,7 +853,7 @@ mod tests {
             DIR3_FREE_MAGIC,
             "XDF3 magic"
         );
-        assert!(verify_dir3_crc(&free), "free block CRC");
+        assert!(verify_crc(&free, 4), "free block CRC");
         assert_eq!(
             u32::from_be_bytes(free[48..52].try_into().unwrap()),
             0,
@@ -905,7 +883,7 @@ mod tests {
                 DIR3_DATA_MAGIC,
                 "XDD3 magic in data block {i}"
             );
-            assert!(verify_dir3_crc(&blk), "data block {i} CRC");
+            assert!(verify_crc(&blk, 4), "data block {i} CRC");
         }
     }
 
@@ -980,7 +958,7 @@ mod tests {
             u16::from_be_bytes(node_blk[8..10].try_into().unwrap()),
             DIR3_NODE_MAGIC
         );
-        assert!(verify_da3_crc(&node_blk), "node CRC");
+        assert!(verify_crc(&node_blk, 12), "node CRC");
     }
 
     // ------------------------------------------------------------------
@@ -1114,7 +1092,7 @@ mod tests {
             DIR3_LEAF1_MAGIC,
             "LEAF1 magic"
         );
-        assert!(verify_da3_crc(&leaf_blk), "LEAF1 CRC");
+        assert!(verify_crc(&leaf_blk, 12), "LEAF1 CRC");
         assert_eq!(
             u32::from_be_bytes(leaf_blk[0..4].try_into().unwrap()),
             0,
@@ -1138,7 +1116,7 @@ mod tests {
                 DIR3_DATA_MAGIC,
                 "XDD3 magic in data block {i}"
             );
-            assert!(verify_dir3_crc(&blk), "data block {i} CRC");
+            assert!(verify_crc(&blk, 4), "data block {i} CRC");
         }
         for c in real_children(bin) {
             let f = &nodes[&format!("/usr/bin/{}", c.name)];

@@ -2781,11 +2781,8 @@ fn compute_budget(w: &Walker) -> u64 {
 mod tests {
     use super::*;
     use crate::spec::{DirSpec, EntrySpec, FileSpec, SymlinkSpec, XfsSpec};
+    use crate::test_support::{inode_slot_offset, uuid};
     use naedoko_block::InMemory;
-
-    fn uuid() -> uuid::Uuid {
-        uuid::Uuid::parse_str("12345678-1234-4abc-8def-1234567890ab").unwrap()
-    }
 
     fn basic_files() -> Vec<EntrySpec> {
         let mut entries = vec![
@@ -3367,14 +3364,6 @@ mod tests {
     }
 
     // ---- Directory extents join the disjointness set --------------------------
-
-    fn inode_slot_offset(ino: u64) -> usize {
-        let chunk = (ino - 128) / INODES_PER_CHUNK as u64;
-        let slot = (ino - 128) % INODES_PER_CHUNK as u64;
-        let inodes_per_block = crate::format::BLOCK_SIZE as u64 / crate::format::INODE_SIZE as u64;
-        ((16 + chunk * 8 + slot / inodes_per_block) * crate::format::BLOCK_SIZE as u64
-            + (slot % inodes_per_block) * crate::format::INODE_SIZE as u64) as usize
-    }
 
     fn fork_extent0_start(bytes: &[u8]) -> u64 {
         let l0 = u64::from_be_bytes(bytes[176..184].try_into().unwrap());

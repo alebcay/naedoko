@@ -1384,65 +1384,8 @@ fn assign_inodes(
 mod tests {
     use super::*;
     use crate::spec::{DirSpec, EntrySpec, FileSpec, SymlinkSpec, XfsSpec};
+    use crate::test_support::{basic_spec, uuid};
     use std::collections::BTreeMap;
-
-    fn uuid() -> uuid::Uuid {
-        uuid::Uuid::parse_str("12345678-1234-4abc-8def-1234567890ab").unwrap()
-    }
-
-    fn basic_spec() -> XfsSpec {
-        let entries = vec![
-            EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
-            EntrySpec::Dir(DirSpec::new("/etc", 0o750, 0, 1000)),
-            EntrySpec::File(FileSpec::new(
-                "/etc/passwd",
-                0o640,
-                0,
-                1000,
-                b"root:x:0:0:root:/root:/bin/bash\n".to_vec(),
-            )),
-            EntrySpec::File(FileSpec::new(
-                "/etc/hostname",
-                0o644,
-                0,
-                0,
-                b"testbox\n".to_vec(),
-            )),
-            EntrySpec::Dir(DirSpec::new("/empty", 0o755, 0, 0)),
-            EntrySpec::Symlink(SymlinkSpec::new("/bin", 0o777, 0, 0, "usr/bin")),
-            EntrySpec::Dir(DirSpec::new("/usr", 0o755, 0, 0)),
-            EntrySpec::Dir(DirSpec::new("/usr/bin", 0o755, 0, 0)),
-            EntrySpec::File(FileSpec::new(
-                "/usr/bin/bash",
-                0o755,
-                0,
-                0,
-                vec![b'x'; 1100],
-            )),
-            EntrySpec::File(FileSpec::new(
-                "/hardlink-a",
-                0o644,
-                0,
-                0,
-                b"shared content".to_vec(),
-            )),
-            EntrySpec::File(FileSpec::new(
-                "/hardlink-b",
-                0o644,
-                0,
-                0,
-                b"shared content".to_vec(),
-            )),
-            EntrySpec::File(FileSpec::new(
-                "/bigfile",
-                0o644,
-                1000,
-                1000,
-                vec![b'a'; 65536],
-            )),
-        ];
-        XfsSpec::new(64 * 1024 * 1024, uuid(), entries)
-    }
 
     // BFS shape from TestXFSImageBasicTree :54
     #[test]

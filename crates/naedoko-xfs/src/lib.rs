@@ -14,6 +14,11 @@ pub mod spec;
 pub mod verify;
 pub mod write;
 
+/// Shared helpers for the crate's unit-test modules.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod test_support;
+
 pub use format::{
     Agf, Agfl, Agi, BLOCK_SIZE, BLOCK_SIZE_BITS, BtreeHeader, DIR_ADDR_SHIFT, Dinode, INODE_SIZE,
     INODES_PER_BLOCK, INODES_PER_CHUNK, LOG_BLOCKS, Superblock, crc32c,
