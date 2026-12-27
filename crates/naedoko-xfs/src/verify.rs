@@ -3067,9 +3067,10 @@ mod tests {
         }
         let bad = bytes_to_dev(bytes);
         let err = verify_image(&bad).expect_err("self-loop must exceed budget or depth");
-        // The self-loop chain reaches depth 513 well inside the entry
-        // budget (the 1<<20 floor dwarfs the few entries each level
-        // enqueues), so the depth cap is the error that fires.
+        // The chain hits the depth cap at 513 while the entry budget
+        // stays nearly untouched (the 1<<20 floor dwarfs the one
+        // entry each level enqueues), so DepthCapExceeded is the
+        // error that fires.
         assert!(
             matches!(err, XfsError::DepthCapExceeded),
             "expected DepthCapExceeded, got {err:?}"
