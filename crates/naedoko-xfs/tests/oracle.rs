@@ -732,14 +732,14 @@ fn oracle_hostile_mutations_fail() {
     );
     assert!(data.len() >= 512, "image too small for mutation");
 
-    // Mutation 1: CRC flip at superblock CRC offset 0xe0 -> InvalidGeometry (crc mismatch)
+    // Mutation 1: CRC flip at superblock CRC offset 0xe0 -> Crc
     let mut mutated_crc = data.clone();
     mutated_crc[0xe0] ^= 0xFF;
     let dev_crc = InMemory::with_data(mutated_crc);
     let e_crc = naedoko_xfs::verify::verify_image(&dev_crc).expect_err("CRC flip must fail verify");
     assert!(
-        matches!(e_crc, naedoko_xfs::XfsError::InvalidGeometry { .. }),
-        "CRC flip must be InvalidGeometry, got {e_crc:?}"
+        matches!(e_crc, naedoko_xfs::XfsError::Crc { .. }),
+        "CRC flip must be Crc, got {e_crc:?}"
     );
     let msg_crc = format!("{e_crc}").to_lowercase();
     assert!(

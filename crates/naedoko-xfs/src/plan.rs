@@ -79,7 +79,7 @@ impl XfsAllocator {
         // The signed check above guarantees log_rel >=16.
         let log_rel_u = log_rel as u64;
         if chunk_end > log_rel_u {
-            return Err(XfsError::InvalidGeometry {
+            return Err(XfsError::NoSpace {
                 detail: format!(
                     "xfs image too small: {dblocks} blocks ({} bytes); the inode chunks end at block {chunk_end}, past the {}-block internal log at block {log_rel_u}",
                     dblocks * BLOCK_SIZE as u64,
@@ -98,20 +98,18 @@ impl XfsAllocator {
 
     /// Allocates `need` contiguous blocks, returning the first fsb.
     pub fn alloc(&mut self, need: u64) -> Result<u64, XfsError> {
-        // Checked addition for overflow safety.
-        let end = self
-            .next
-            .checked_add(need)
-            .ok_or(XfsError::InvalidGeometry {
-                detail: "allocator overflow".to_string(),
-            })?;
+        // Both arms are exhaustion: an add that cannot fit is as full
+        // as a next pointer at the limit.
+        let end = self.next.checked_add(need).ok_or(XfsError::NoSpace {
+            detail: "xfs image too small for the tree".to_string(),
+        })?;
         if end <= self.limit {
             let start = self.next;
             self.next = end;
             self.used.push([start, end]);
             Ok(start)
         } else {
-            Err(XfsError::InvalidGeometry {
+            Err(XfsError::NoSpace {
                 detail: "xfs image too small for the tree".to_string(),
             })
         }
@@ -527,8 +525,13 @@ fn layout_dir_entry(
     };
     let sf_entries = child_entries(plan, &entry.rel, idx_by_rel);
     let full_entries = dir_entry_lists(&sf_entries, self_ino, parent_ino).1;
-    let fork = data_fork_bytes(&entry.xattrs).map_err(|e| XfsError::InvalidGeometry {
-        detail: format!("directory {:?}: {e}", entry.path),
+    let fork = data_fork_bytes(&entry.xattrs).map_err(|e| match e {
+        // The directory path is the context the fork check lacks;
+        // the variant itself is propagated untouched.
+        XfsError::NoSpace { detail } => XfsError::NoSpace {
+            detail: format!("directory {:?}: {detail}", entry.path),
+        },
+        other => other,
     })?;
 
     // Shortform: the payload fits the data fork (`layoutDir:300-312`).
@@ -621,7 +624,7 @@ fn layout_dir_entry(
     // and the free index at dblock 16777216 (`layoutDir:372-452`).
     let nleaf = n_ent.div_ceil(DIR_LEAF_N_MAX);
     if nleaf > DIR_LEAF_N_MAX {
-        return Err(XfsError::InvalidGeometry {
+        return Err(XfsError::NoSpace {
             detail: format!(
                 "directory {:?} needs {nleaf} leaf blocks; the node root holds at most {DIR_LEAF_N_MAX}",
                 entry.path
@@ -818,12 +821,7 @@ pub(crate) fn build_xattr_list(
             });
         }
         if short.len() > 255 {
-            return Err(XfsError::InvalidGeometry {
-                detail: format!(
-                    "xattr {full:?}: name is {} bytes after the namespace prefix; shortform attribute names are limited to 255 bytes",
-                    short.len()
-                ),
-            });
+            return Err(XfsError::NameTooLong { name: full.clone() });
         }
         if val.len() > 255 {
             return Err(XfsError::InvalidGeometry {
@@ -884,13 +882,13 @@ pub fn data_fork_bytes(xattrs: &BTreeMap<String, Vec<u8>>) -> Result<usize, XfsE
     let attrs = build_xattr_list(xattrs)?;
     let total = serialize_sfattr_len(&attrs);
     let aligned = (total + 7) & !7;
-    let fork = n.checked_sub(aligned).ok_or_else(|| XfsError::InvalidGeometry {
+    let fork = n.checked_sub(aligned).ok_or_else(|| XfsError::NoSpace {
         detail: format!(
             "shortform attribute fork of {aligned} bytes leaves no data fork space in the {n}-byte inode literal area"
         ),
     })?;
     if fork < 8 {
-        return Err(XfsError::InvalidGeometry {
+        return Err(XfsError::NoSpace {
             detail: format!(
                 "shortform attribute fork of {aligned} bytes leaves no data fork space in the {n}-byte inode literal area"
             ),
@@ -1037,7 +1035,7 @@ pub fn plan(spec: &XfsSpec) -> Result<Plan, XfsError> {
             }
             let fork = data_fork_bytes(e.xattrs())?;
             if s.target.len() > fork {
-                return Err(XfsError::InvalidGeometry {
+                return Err(XfsError::NoSpace {
                     detail: format!(
                         "symlink {:?} target too long for inline storage ({} > {fork})",
                         p,
@@ -1663,9 +1661,8 @@ mod tests {
             );
             let err = plan(&spec).expect_err(&format!("name of {name_len} bytes must be rejected"));
             assert!(
-                err.to_string().contains("255"),
-                "name len {name_len} error must mention 255, got: {}",
-                err
+                matches!(err, XfsError::NameTooLong { .. }),
+                "name len {name_len}: want NameTooLong, got {err:?}"
             );
         }
         // Exactly 255 bytes must succeed
@@ -1726,9 +1723,8 @@ mod tests {
         m.insert(format!("user.{}", "n".repeat(300)), b"v".to_vec());
         let err = plan(&base_with(m)).expect_err("300-byte xattr name must fail");
         assert!(
-            err.to_string().contains("255"),
-            "300-byte name error must mention 255, got: {}",
-            err
+            matches!(err, XfsError::NameTooLong { .. }),
+            "300-byte name: want NameTooLong, got {err:?}"
         );
         // many small attrs overflow fork
         let mut many = BTreeMap::new();

@@ -37,6 +37,16 @@ pub enum XfsError {
         what: &'static str,
     },
 
+    /// A metadata block failed CRC-32C verification.
+    ///
+    /// Every metadata block class carries a CRC over the block with
+    /// the CRC field zeroed; a mismatch means the block is corrupt.
+    #[error("crc mismatch for {what}")]
+    Crc {
+        /// The structure whose CRC failed.
+        what: &'static str,
+    },
+
     /// The image is truncated.
     #[error("truncated: need {needed} bytes, have {have}")]
     Truncated {
@@ -53,11 +63,15 @@ pub enum XfsError {
         detail: String,
     },
 
-    /// An inode is malformed.
-    #[error("bad inode {ino}")]
+    /// An inode is malformed: its decode fails a kernel inode
+    /// verification rule (`xfs_dinode_verify`,
+    /// `xfs_attr_shortform_verify`, `xfs_readlink`).
+    #[error("bad inode {ino}: {detail}")]
     BadInode {
-        /// The inode number.
+        /// The inode number read from the slot.
         ino: u64,
+        /// Human-readable detail.
+        detail: String,
     },
 
     /// A directory is malformed.
@@ -95,9 +109,15 @@ pub enum XfsError {
         detail: String,
     },
 
-    /// The filesystem has no space left.
-    #[error("no space left on device")]
-    NoSpace,
+    /// The image, the device, or a fixed on-disk area has no room
+    /// for what must be stored in it: allocator exhaustion and every
+    /// does-not-fit condition of the writer.
+    #[error("no space left on device: {detail}")]
+    NoSpace {
+        /// Human-readable detail, phrased like the Go writer's
+        /// does-not-fit errors ("xfs image too small for the tree").
+        detail: String,
+    },
 
     /// A regular file exceeds what one bmbt extent can describe.
     ///
