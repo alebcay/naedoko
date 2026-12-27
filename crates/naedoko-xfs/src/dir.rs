@@ -910,59 +910,6 @@ pub fn split_leaf_even(entries: Vec<DirLeafEntry>, n: usize) -> Vec<Vec<DirLeafE
 }
 
 // ---------------------------------------------------------------------------
-// Threshold helper, mirroring `layoutDir` shortform vs block vs leaf logic
-// ---------------------------------------------------------------------------
-
-/// Directory format choice, mirroring the Go `layoutDir` thresholds.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DirFormatChoice {
-    /// Fits in the inode's data fork as shortform.
-    Shortform,
-    /// Fits in a single XDB3 block.
-    Block,
-    /// Needs LEAF1 (multi-block data + single leaf).
-    Leaf,
-    /// Needs NODE (multi-leaf + free index beyond leaf1 capacity).
-    Node,
-}
-
-/// Chooses the format for `full_entries` given `fork_bytes` and `uuid`/`owner`.
-///
-/// Mirrors `layoutDir` threshold arithmetic without allocation: shortform
-/// check via `sf.len() <= fork`, block via `encode_dir_block_format` with
-/// absolute base 0, leaf via `leaf1_capacity`. Callers that need real
-/// block numbers replace the `0` base with the allocator's result.
-#[must_use]
-pub fn choose_dir_format(
-    sf_entries: &[DirEntry],
-    full_entries: &[DirEntry],
-    parent: u64,
-    fork_bytes: usize,
-    owner: u64,
-    uuid: [u8; 16],
-) -> DirFormatChoice {
-    if let Ok(sf) = encode_shortform_dir(sf_entries, parent)
-        && sf.len() <= fork_bytes
-    {
-        return DirFormatChoice::Shortform;
-    }
-    if encode_dir_block_format(full_entries, owner, uuid, 0).is_ok() {
-        return DirFormatChoice::Block;
-    }
-    // Count data blocks via size pass
-    let packed = pack_dir_data_blocks(full_entries, owner, uuid, 0);
-    if let Ok((blocks, _)) = packed {
-        let ndata = blocks.len();
-        let n_ent = full_entries.len();
-        let c = leaf1_capacity(ndata);
-        if c > 0 && (n_ent as isize) <= c {
-            return DirFormatChoice::Leaf;
-        }
-    }
-    DirFormatChoice::Node
-}
-
-// ---------------------------------------------------------------------------
 // Helpers for directory entry lists, mirroring `dirEntryLists`
 // ---------------------------------------------------------------------------
 
@@ -997,6 +944,54 @@ mod tests {
     use crate::plan::plan;
     use crate::spec::{DirSpec, EntrySpec, FileSpec, XfsSpec};
     use std::collections::BTreeMap;
+
+    /// Directory format choice, mirroring the Go `layoutDir` thresholds.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum DirFormatChoice {
+        /// Fits in the inode's data fork as shortform.
+        Shortform,
+        /// Fits in a single XDB3 block.
+        Block,
+        /// Needs LEAF1 (multi-block data + single leaf).
+        Leaf,
+        /// Needs NODE (multi-leaf + free index beyond leaf1 capacity).
+        Node,
+    }
+
+    // plan.rs's layout is the production threshold cascade. This
+    // helper mirrors its arithmetic without allocation and exists only
+    // as that cascade's unit-test seam: shortform via `sf.len() <= fork`,
+    // block via `encode_dir_block_format` with base 0, leaf via
+    // `leaf1_capacity`. Tests that need real block numbers replace the
+    // `0` base with the allocator's result.
+    fn choose_dir_format(
+        sf_entries: &[DirEntry],
+        full_entries: &[DirEntry],
+        parent: u64,
+        fork_bytes: usize,
+        owner: u64,
+        uuid: [u8; 16],
+    ) -> DirFormatChoice {
+        if let Ok(sf) = encode_shortform_dir(sf_entries, parent)
+            && sf.len() <= fork_bytes
+        {
+            return DirFormatChoice::Shortform;
+        }
+        if encode_dir_block_format(full_entries, owner, uuid, 0).is_ok() {
+            return DirFormatChoice::Block;
+        }
+        // Count data blocks via size pass
+        let packed = pack_dir_data_blocks(full_entries, owner, uuid, 0);
+        if let Ok((blocks, _)) = packed {
+            let ndata = blocks.len();
+            let n_ent = full_entries.len();
+            let c = leaf1_capacity(ndata);
+            if c > 0 && (n_ent as isize) <= c {
+                return DirFormatChoice::Leaf;
+            }
+        }
+        DirFormatChoice::Node
+    }
 
     fn uuid() -> uuid::Uuid {
         uuid::Uuid::parse_str("12345678-1234-4abc-8def-1234567890ab").unwrap()
