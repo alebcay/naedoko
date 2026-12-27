@@ -1654,9 +1654,8 @@ impl<'a> Walker<'a> {
                 .ok_or_else(|| XfsError::InvalidGeometry {
                     detail: format!("{path}: symlink extent read end overflows"),
                 })?;
-            // The read length is attacker-scaled, so bound it by the
-            // device before the buffer is allocated; the image bound
-            // above keeps the read inside the filesystem.
+            // The read length is attacker-scaled, so bound the buffer
+            // by the image and the device before it is allocated.
             if end > image_bytes || end > self.dev.size() {
                 return Err(XfsError::InvalidGeometry {
                     detail: format!("{path}: symlink extent read out of image"),
