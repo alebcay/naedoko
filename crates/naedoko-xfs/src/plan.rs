@@ -1030,7 +1030,7 @@ pub fn plan(spec: &XfsSpec) -> Result<Plan, XfsError> {
                     ),
                 });
             }
-            if s.target.contains(' ') {
+            if s.target.contains('\0') {
                 return Err(XfsError::InvalidGeometry {
                     detail: format!("symlink {p:?} target contains a NUL byte"),
                 });
