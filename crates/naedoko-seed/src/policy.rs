@@ -387,6 +387,40 @@ pub fn load_policy(tree: &naedoko_stage::Tree, deploy_usr_etc: &str) -> Option<P
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use naedoko_stage::Tree;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    const SEED_TEST_DEPLOY_PREFIX: &str = "/ostree/deploy/default/deploy/abc.0";
+
+    fn new_deploy_tree() -> Tree {
+        let mut tree = Tree::new();
+        for d in [
+            SEED_TEST_DEPLOY_PREFIX,
+            &format!("{SEED_TEST_DEPLOY_PREFIX}/etc"),
+            &format!("{SEED_TEST_DEPLOY_PREFIX}/usr/etc"),
+        ] {
+            tree.add_directory(d, 0o755, 0, 0, BTreeMap::new()).unwrap();
+        }
+        tree
+    }
+
+    fn add_file_contexts(tree: &mut Tree, policy_name: &str, typ: &str) {
+        let path = format!(
+            "{SEED_TEST_DEPLOY_PREFIX}/usr/etc/selinux/{policy_name}/contexts/files/file_contexts"
+        );
+        let rule = format!("/etc/motd  system_u:object_r:{typ}:s0\n");
+        tree.add_file(
+            &path,
+            Arc::from(rule.into_bytes().into_boxed_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    }
 
     // Realistic Fedora-shaped policy (mirrors fcRealistic in policy_test.go).
     const FC_REALISTIC: &str = r#"# comment
@@ -744,6 +778,48 @@ mod tests {
         assert_eq!(
             p.match_path("/etc/motd", false).as_deref(),
             Some("second_t")
+        );
+    }
+
+    #[test]
+    fn load_policy_fallback_prefers_targeted() {
+        let mut tree = new_deploy_tree();
+        add_file_contexts(&mut tree, "mls", "mls_motd_t");
+        add_file_contexts(&mut tree, "targeted", "targeted_motd_t");
+        let p = load_policy(&tree, &format!("{SEED_TEST_DEPLOY_PREFIX}/usr/etc"))
+            .expect("load_policy found no policy");
+        let (got, specific) = p.match_with_specific("/etc/motd", false);
+        assert_eq!(
+            got.as_deref(),
+            Some("targeted_motd_t"),
+            "the config-less fallback resolved {got:?}, specific={specific}"
+        );
+        assert!(specific, "expected specific=true for targeted fallback");
+    }
+
+    #[test]
+    fn load_policy_config_selects_policy() {
+        let mut tree = new_deploy_tree();
+        add_file_contexts(&mut tree, "mls", "mls_motd_t");
+        add_file_contexts(&mut tree, "targeted", "targeted_motd_t");
+        let cfg = format!("{SEED_TEST_DEPLOY_PREFIX}/usr/etc/selinux/config");
+        tree.add_file(
+            &cfg,
+            Arc::from(b"SELINUXTYPE=mls\n".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let p = load_policy(&tree, &format!("{SEED_TEST_DEPLOY_PREFIX}/usr/etc"))
+            .expect("load_policy found no policy");
+        let got = p.match_path("/etc/motd", false);
+        assert_eq!(
+            got.as_deref(),
+            Some("mls_motd_t"),
+            "the config-selected policy lost: got {got:?}, want mls_motd_t"
         );
     }
 }
