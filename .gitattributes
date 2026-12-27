@@ -20,3 +20,9 @@ crates/naedoko-gvariant/fuzz/corpus/** -text
 # committed .img bytes and the tree/ files they were built from must
 # survive checkout unchanged on every platform.
 crates/naedoko-ext4/testdata/scenarios/** -text
+
+# The XFS scenario fixtures are byte-precise test input: the
+# committed .img.gz bytes, the tree/ files they were built from and
+# the manifest geometry must survive checkout unchanged on every
+# platform.
+crates/naedoko-xfs/testdata/** -text
