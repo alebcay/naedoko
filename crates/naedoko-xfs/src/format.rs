@@ -128,6 +128,11 @@ pub const ATTR_ROOT: u8 = 1 << 1;
 /// namespace (kernel `fs/xfs/libxfs/xfs_da_format.h`).
 pub const ATTR_SECURE: u8 = 1 << 2;
 
+/// XFS_SYMLINK_MAXLEN: the largest target the kernel reads from a
+/// symlink inode; `xfs_readlink` also rejects a target of 0 bytes
+/// (kernel `fs/xfs/libxfs/xfs_format.h`, `fs/xfs/xfs_symlink.c`).
+pub const SYMLINK_MAXLEN: u64 = 1024;
+
 /// Filetype regular (`xfs_format.go:88`).
 pub const FT_REG_FILE: u8 = 1;
 

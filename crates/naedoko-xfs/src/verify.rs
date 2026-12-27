@@ -22,7 +22,7 @@ use crate::format::{
     DIR_ADDR_SHIFT, DIR_FREE_DBLK, DIR_LEAF_DBLK, DIR3_BLOCK_MAGIC, DIR3_DATA_MAGIC,
     DIR3_FREE_MAGIC, DIR3_LEAF1_MAGIC, DIR3_LEAFN_MAGIC, DIR3_NODE_MAGIC, FMT_BTREE, FMT_EXTENTS,
     FMT_LOCAL, IABT_MAGIC, INODE_CRC_OFFSET, INODES_PER_CHUNK, NULL_AGBLOCK, SUPER_MAGIC,
-    SUPERBLOCK_CRC_OFFSET, Superblock,
+    SUPERBLOCK_CRC_OFFSET, SYMLINK_MAXLEN, Superblock,
 };
 
 // ---------------------------------------------------------------------------
@@ -1130,6 +1130,16 @@ impl<'a> Walker<'a> {
         let mut local_data = Vec::new();
         let is_dir = mode & 0xF000 == 0o040000;
         let is_symlink = mode & 0xF000 == 0o120000;
+        // xfs_readlink reads exactly di_size bytes as the target and
+        // rejects a size of 0 or above XFS_SYMLINK_MAXLEN; the cap also
+        // bounds the extent-format read's total allocation.
+        if is_symlink && (size == 0 || size > SYMLINK_MAXLEN) {
+            return Err(XfsError::InvalidGeometry {
+                detail: format!(
+                    "inode {ino}: symlink size {size} outside 1..={SYMLINK_MAXLEN} bytes"
+                ),
+            });
+        }
         match format {
             1 => {
                 // FMT_LOCAL — data fork size from superblock geometry, not writer constants
@@ -1602,6 +1612,8 @@ impl<'a> Walker<'a> {
     /// order. Called from the walk after the extent checks passed, so
     /// every extent is validated; the read bounds are re-derived here
     /// so a hostile bmbt cannot reach past the image or device.
+    /// `rec.size` is decode-capped at `SYMLINK_MAXLEN`, which bounds
+    /// the concatenated buffer.
     fn read_symlink_target(&self, path: &str, rec: &InodeRec) -> Result<Vec<u8>, XfsError> {
         let blocksize = u64::from(self.geom.blocksize);
         let image_bytes =
@@ -4617,10 +4629,17 @@ mod tests {
 
     /// Rewrites /bigfile into an extent-format symlink. Its single
     /// 16-block extent becomes two bmbt records stored out of logical
-    /// order, skipping `hole` blocks after the first run, and the root
-    /// shortform entry's ftype flips to symlink. Returns the byte
-    /// offset of the first target data block.
-    fn make_extent_symlink(bytes: &mut [u8], size: u64, second: u64, hole: u64) -> usize {
+    /// order: the first run starts at `first_off`, spans `second`
+    /// blocks, then `hole` blocks are skipped. The root shortform
+    /// entry's ftype flips to symlink. Returns the byte offset of the
+    /// first target data block.
+    fn make_extent_symlink(
+        bytes: &mut [u8],
+        size: u64,
+        second: u64,
+        hole: u64,
+        first_off: u64,
+    ) -> usize {
         let big_off = inode_slot_offset(planned_ino("/bigfile"));
         let root_off = inode_slot_offset(planned_ino("/"));
         assert_eq!(
@@ -4647,7 +4666,7 @@ mod tests {
             b[8..].copy_from_slice(&l1.to_be_bytes());
             b
         };
-        let second_off = second + hole;
+        let second_off = first_off + second + hole;
         assert!(
             second >= 1 && second_off <= 15,
             "runs must stay inside 16 blocks"
@@ -4657,7 +4676,11 @@ mod tests {
             start_block + second_off,
             16 - second_off,
         ));
-        bytes[big_off + 192..big_off + 208].copy_from_slice(&rec(0, start_block, second));
+        bytes[big_off + 192..big_off + 208].copy_from_slice(&rec(
+            first_off,
+            start_block + first_off,
+            second,
+        ));
         bytes[big_off + 0x4c..big_off + 0x50].copy_from_slice(&2u32.to_be_bytes());
         bytes[big_off + 0x02..big_off + 0x04].copy_from_slice(&(0o120000u16 | 0o777).to_be_bytes());
         bytes[big_off + 0x38..big_off + 0x40].copy_from_slice(&size.to_be_bytes());
@@ -4693,7 +4716,7 @@ mod tests {
         // order even when the bmbt records are stored out of order.
         let dev = build_image(basic_files(), 64 * 1024 * 1024);
         let mut bytes = dev_to_bytes(&dev);
-        let target_blk = make_extent_symlink(&mut bytes, 32, 1, 0);
+        let target_blk = make_extent_symlink(&mut bytes, 32, 1, 0, 0);
         assert_eq!(
             &bytes[target_blk..target_blk + 32],
             b"0123456789abcdef".repeat(2)
@@ -4722,10 +4745,85 @@ mod tests {
     }
 
     #[test]
+    fn rejects_symlink_size_zero() {
+        // xfs_readlink rejects a target of 0 bytes; the bound applies
+        // to local and extent formats alike, so it runs at decode
+        // time. A size-0 symlink used to walk as an empty target.
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let off = inode_slot_offset(planned_ino("/bin"));
+        assert_eq!(
+            u16::from_be_bytes(bytes[off + 0x02..off + 0x04].try_into().unwrap()) & 0xF000,
+            0o120000,
+            "/bin must be a symlink"
+        );
+        assert_eq!(
+            u64::from_be_bytes(bytes[off + 0x38..off + 0x40].try_into().unwrap()),
+            7,
+            "\"usr/bin\" is 7 bytes"
+        );
+        bytes[off + 0x38..off + 0x40].copy_from_slice(&0u64.to_be_bytes());
+        fix_inode_crc(&mut bytes[off..off + crate::format::INODE_SIZE]);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("a size-0 symlink is corrupt");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("symlink size"),
+            "error must name the symlink size: {err}"
+        );
+        let err2 = walk_image(&bad).expect_err("walk must also fail");
+        assert_eq!(format!("{err2}"), format!("{err}"));
+    }
+
+    #[test]
+    fn symlink_size_at_max_decodes() {
+        // XFS_SYMLINK_MAXLEN is inclusive: a 1024-byte target decodes
+        // through the extent chain like any smaller one.
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let target_blk = make_extent_symlink(&mut bytes, SYMLINK_MAXLEN, 1, 0, 0);
+        let want = b"0123456789abcdef".repeat(64);
+        assert_eq!(&bytes[target_blk..target_blk + 1024], &want[..]);
+        let bad = bytes_to_dev(bytes);
+        verify_image(&bad).expect("a 1024-byte symlink is valid");
+        let nodes = walk_image(&bad).expect("walk must pass");
+        let bf = nodes.get("/bigfile").expect("/bigfile missing");
+        assert_eq!(bf.kind, NodeKind::Symlink);
+        assert_eq!(bf.size, SYMLINK_MAXLEN);
+        let want_target = std::str::from_utf8(&want).expect("pattern is ASCII");
+        assert_eq!(bf.link_target.as_deref(), Some(want_target));
+    }
+
+    #[test]
+    fn rejects_symlink_size_above_max() {
+        // One byte past XFS_SYMLINK_MAXLEN is corrupt; the decode-time
+        // bound also caps the extent read's allocation before any
+        // device access.
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        make_extent_symlink(&mut bytes, SYMLINK_MAXLEN + 1, 1, 0, 0);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("a 1025-byte symlink is corrupt");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("symlink size"),
+            "error must name the symlink size: {err}"
+        );
+        let err2 = walk_image(&bad).expect_err("walk must also fail");
+        assert_eq!(format!("{err2}"), format!("{err}"));
+    }
+
+    #[test]
     fn rejects_nul_in_extent_symlink_target() {
         let dev = build_image(basic_files(), 64 * 1024 * 1024);
         let mut bytes = dev_to_bytes(&dev);
-        let target_blk = make_extent_symlink(&mut bytes, 32, 1, 0);
+        let target_blk = make_extent_symlink(&mut bytes, 32, 1, 0, 0);
         bytes[target_blk] = 0; // file data blocks carry no CRC
         let bad = bytes_to_dev(bytes);
         let err = verify_image(&bad).expect_err("NUL in the target must fail");
@@ -4743,12 +4841,13 @@ mod tests {
 
     #[test]
     fn rejects_symlink_extent_hole() {
-        // The second record starts at logical block 2 while the first
-        // covers block 0 only: block 1 is a hole, so the target cannot
-        // be read continuously.
+        // The first record starts at logical block 1, so logical byte
+        // 0 of the target is unmapped. Under the 1024-byte size cap a
+        // hole inside the first block cannot occur at blocksize 4096;
+        // the leading hole is the reachable case.
         let dev = build_image(basic_files(), 64 * 1024 * 1024);
         let mut bytes = dev_to_bytes(&dev);
-        make_extent_symlink(&mut bytes, 61_440, 1, 1);
+        make_extent_symlink(&mut bytes, SYMLINK_MAXLEN, 1, 0, 1);
         let bad = bytes_to_dev(bytes);
         let err = verify_image(&bad).expect_err("a hole in the target must fail");
         assert!(
