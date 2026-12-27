@@ -64,9 +64,11 @@ pub const MAX_TYPE_LEN: usize = 8192;
 pub const MAX_ELEMENTS: usize = 1_000_000;
 
 mod decode;
+mod encode;
 mod ty;
 mod value;
 
 pub use decode::{DecodeError, decode};
+pub use encode::{EncodeError, encode};
 pub use ty::{Kind, Type, TypeError};
 pub use value::Value;
