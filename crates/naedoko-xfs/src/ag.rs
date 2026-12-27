@@ -11,7 +11,7 @@ use crate::format::{
     ABTB_MAGIC, ABTC_MAGIC, AGF_CRC_OFFSET, AGF_MAGIC, AGFL_CRC_OFFSET, AGFL_MAGIC, AGI_CRC_OFFSET,
     AGI_MAGIC, Agf, Agfl, Agi, BLOCK_SIZE, BTREE_CRC_OFFSET, IABT_MAGIC, INODES_PER_BLOCK,
     INODES_PER_CHUNK, LOG_BLOCKS, NULL_AGBLOCK, SUPER_MAGIC, SUPERBLOCK_CRC_OFFSET, Superblock,
-    put_be16, put_be32, put_be64, put_le32,
+    put_be16, put_be32, put_be64, seal,
 };
 use crate::plan::{Plan, xfs_log_start_rel};
 use crate::spec::XfsSpec;
@@ -198,9 +198,7 @@ pub fn build_superblock(spec: &XfsSpec, plan: &Plan) -> Result<Vec<u8>, XfsError
 
     let mut raw = [0u8; 512];
     raw.copy_from_slice(sb.as_bytes());
-    // zero CRC window already zero
-    let crc = crate::format::crc32c(&raw);
-    put_le32(&mut raw, SUPERBLOCK_CRC_OFFSET, crc);
+    seal(&mut raw, SUPERBLOCK_CRC_OFFSET);
     Ok(raw.to_vec())
 }
 
@@ -262,8 +260,7 @@ pub fn build_agf(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
 
     let mut raw = [0u8; 512];
     raw.copy_from_slice(agf.as_bytes());
-    let crc = crate::format::crc32c(&raw);
-    put_le32(&mut raw, AGF_CRC_OFFSET, crc);
+    seal(&mut raw, AGF_CRC_OFFSET);
     Ok(raw.to_vec())
 }
 
@@ -331,8 +328,7 @@ pub fn build_agi(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
 
     let mut raw = [0u8; 512];
     raw.copy_from_slice(agi.as_bytes());
-    let crc = crate::format::crc32c(&raw);
-    put_le32(&mut raw, AGI_CRC_OFFSET, crc);
+    seal(&mut raw, AGI_CRC_OFFSET);
     Ok(raw.to_vec())
 }
 
@@ -350,8 +346,7 @@ pub fn build_agfl(uuid: uuid::Uuid) -> Vec<u8> {
     };
     let mut raw = [0u8; 512];
     raw.copy_from_slice(agfl.as_bytes());
-    let crc = crate::format::crc32c(&raw);
-    put_le32(&mut raw, AGFL_CRC_OFFSET, crc);
+    seal(&mut raw, AGFL_CRC_OFFSET);
     raw.to_vec()
 }
 
@@ -418,10 +413,9 @@ fn encode_btree_block_v5(
     put_be64(&mut b, 0x18, 0); // LSN
     b[0x20..0x30].copy_from_slice(uuid.as_bytes());
     put_be32(&mut b, 0x30, owner);
-    // crc at `BTREE_CRC_OFFSET` stays zero for now
+    // crc at `BTREE_CRC_OFFSET` stays zero until seal
     rec_write(&mut b[BTREE_HEADER_LEN..]);
-    let crc = crate::format::crc32c(&b);
-    put_le32(&mut b, BTREE_CRC_OFFSET, crc);
+    seal(&mut b, BTREE_CRC_OFFSET);
     b
 }
 
