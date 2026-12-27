@@ -3,6 +3,7 @@
 
 use naedoko_block::{BlockDevice, InMemory};
 use naedoko_xfs::spec::{DirSpec, EntrySpec, FileSpec, SymlinkSpec, XfsSpec};
+use naedoko_xfs::verify::NodeKind;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -315,19 +316,16 @@ fn assert_no_error_lines(output: &std::process::Output, context: &str) {
     let combined = format!("{stdout}{stderr}");
     let lower = combined.to_lowercase();
     // Clean xfs_repair output must not contain corruption or modification markers.
-
-    assert!(
-        !lower.contains("bad primary superblock"),
-        "xfs_repair {context} output contains error 'bad primary superblock': stdout: {stdout} stderr: {stderr}"
-    );
-    assert!(
-        !lower.contains("metadata corruption"),
-        "xfs_repair {context} output contains error 'metadata corruption': stdout: {stdout} stderr: {stderr}"
-    );
-    assert!(
-        !lower.contains("corruption detected"),
-        "xfs_repair {context} output contains error 'corruption detected': stdout: {stdout} stderr: {stderr}"
-    );
+    for phrase in [
+        "bad primary superblock",
+        "metadata corruption",
+        "corruption detected",
+    ] {
+        assert!(
+            !lower.contains(phrase),
+            "xfs_repair {context} output contains error '{phrase}': stdout: {stdout} stderr: {stderr}"
+        );
+    }
     if lower.contains("would have been modified") {
         panic!(
             "xfs_repair {context} output indicates needed modifications (not clean): stdout: {stdout} stderr: {stderr}"
@@ -585,24 +583,20 @@ fn oracle_walk_extracts_fixtures() {
                     path.display()
                 )
             });
+            let want_kind = match exp.kind {
+                ExpectedKind::Directory => NodeKind::Directory,
+                ExpectedKind::RegularFile => NodeKind::RegularFile,
+                ExpectedKind::Symlink => NodeKind::Symlink,
+            };
+            assert_eq!(
+                got.kind,
+                want_kind,
+                "path {} kind mismatch for {}",
+                exp_path,
+                path.display()
+            );
             match exp.kind {
-                ExpectedKind::Directory => {
-                    assert!(
-                        matches!(got.kind, naedoko_xfs::verify::NodeKind::Directory),
-                        "path {} kind mismatch: expected Directory got {:?} for {}",
-                        exp_path,
-                        got.kind,
-                        path.display()
-                    );
-                }
                 ExpectedKind::RegularFile => {
-                    assert!(
-                        matches!(got.kind, naedoko_xfs::verify::NodeKind::RegularFile),
-                        "path {} kind mismatch: expected RegularFile got {:?} for {}",
-                        exp_path,
-                        got.kind,
-                        path.display()
-                    );
                     assert_eq!(
                         got.size,
                         exp.content.len() as u64,
@@ -614,13 +608,6 @@ fn oracle_walk_extracts_fixtures() {
                     );
                 }
                 ExpectedKind::Symlink => {
-                    assert!(
-                        matches!(got.kind, naedoko_xfs::verify::NodeKind::Symlink),
-                        "path {} kind mismatch: expected Symlink got {:?} for {}",
-                        exp_path,
-                        got.kind,
-                        path.display()
-                    );
                     assert_eq!(
                         got.link_target.as_deref(),
                         exp.target.as_deref(),
@@ -629,6 +616,7 @@ fn oracle_walk_extracts_fixtures() {
                         path.display()
                     );
                 }
+                ExpectedKind::Directory => {}
             }
         }
         // Also ensure no unexpected extra paths beyond expected + lost+found

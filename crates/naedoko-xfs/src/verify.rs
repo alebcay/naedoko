@@ -2911,34 +2911,30 @@ mod tests {
     }
 
     // ---- Corruption detected ------------------------------------------------
-    #[test]
-    fn corruption_detected_superblock() {
+    /// One flipped byte anywhere in a metadata area must fail the
+    /// verify pass; each test names the area it corrupts.
+    fn corruption_detected_at(off: usize, what: &str) {
         let dev = build_image(basic_files(), 64 * 1024 * 1024);
         let mut bytes = dev_to_bytes(&dev);
-        bytes[100] ^= 0x40;
+        bytes[off] ^= 0x40;
         let bad = bytes_to_dev(bytes);
-        let err = verify_image(&bad).expect_err("corrupted superblock must fail");
+        let err = verify_image(&bad).expect_err(&format!("corrupted {what} must fail"));
         assert!(!format!("{err}").is_empty());
+    }
+
+    #[test]
+    fn corruption_detected_superblock() {
+        corruption_detected_at(100, "superblock");
     }
 
     #[test]
     fn corruption_detected_inode_chunk() {
-        let dev = build_image(basic_files(), 64 * 1024 * 1024);
-        let mut bytes = dev_to_bytes(&dev);
-        bytes[16 * 4096 + 123] ^= 0x40;
-        let bad = bytes_to_dev(bytes);
-        let err = verify_image(&bad).expect_err("corrupted inode block must fail");
-        assert!(!format!("{err}").is_empty());
+        corruption_detected_at(16 * 4096 + 123, "inode block");
     }
 
     #[test]
     fn corruption_detected_root_inode() {
-        let dev = build_image(basic_files(), 64 * 1024 * 1024);
-        let mut bytes = dev_to_bytes(&dev);
-        bytes[16 * 4096] ^= 0x40;
-        let bad = bytes_to_dev(bytes);
-        let err = verify_image(&bad).expect_err("corrupted root inode must fail");
-        assert!(!format!("{err}").is_empty());
+        corruption_detected_at(16 * 4096, "root inode");
     }
 
     // ---- AGFL inconsistency -------------------------------------------------
