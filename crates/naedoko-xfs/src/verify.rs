@@ -431,6 +431,7 @@ fn decode_data_entries(
 fn decode_dir_index_block(
     blk: &[u8],
     label: &'static str,
+    crc_what: &'static str,
     blocksize: usize,
 ) -> Result<(Vec<DirLeafEntry>, u16), XfsError> {
     if blk.len() < blocksize {
@@ -441,7 +442,7 @@ fn decode_dir_index_block(
             ),
         });
     }
-    verify_crc(blk, 12, label)?;
+    verify_crc(blk, 12, crc_what)?;
     if blk.len() < 60 {
         return Err(XfsError::BadDir {
             path: format!("{label} block too small"),
@@ -1719,29 +1720,30 @@ impl<'a> Walker<'a> {
     }
 
     /// Reads the entries of a directory index block, leaf or node:
-    /// one decode with two magics. `what` names the block kind in the
-    /// truncation and magic errors; `label` feeds the shared index
-    /// block decoder.
+    /// one decode with two magics. `label` names the block kind in
+    /// the BadDir messages; `crc_what` names it in the CRC error,
+    /// where it must stay distinct from the inobt leaf blocks the
+    /// reader also verifies.
     fn index_block_entries(
         &self,
         blk: &[u8],
         want: u16,
-        what: &'static str,
         label: &'static str,
+        crc_what: &'static str,
     ) -> Result<(Vec<DirLeafEntry>, u16), XfsError> {
         let dirblocksize = self.dir_blocksize();
         if blk.len() < 10 {
             return Err(XfsError::BadDir {
-                path: format!("{what} truncated"),
+                path: format!("{label} block truncated"),
             });
         }
         let magic = be16(blk, 8);
         if magic != want {
             return Err(XfsError::BadDir {
-                path: format!("{what} magic {magic:#06x}, want {want:#06x}"),
+                path: format!("{label} block magic {magic:#06x}, want {want:#06x}"),
             });
         }
-        decode_dir_index_block(blk, label, dirblocksize)
+        decode_dir_index_block(blk, label, crc_what, dirblocksize)
     }
 
     fn free_block_bests(&self, blk: &[u8]) -> Result<(u32, Vec<u16>), XfsError> {
@@ -1929,8 +1931,8 @@ impl<'a> Walker<'a> {
                         let (leaf_ents, _) = self.index_block_entries(
                             &leaf_blk,
                             DIR3_LEAF1_MAGIC,
-                            "leaf block",
                             "leaf",
+                            "directory leaf block",
                         )?;
                         if leaf_ents.len() != data_count {
                             return Err(XfsError::BadDir {
@@ -1956,8 +1958,8 @@ impl<'a> Walker<'a> {
                         let (keys, level) = self.index_block_entries(
                             &leaf_blk,
                             DIR3_NODE_MAGIC,
-                            "node block",
                             "node",
+                            "directory node block",
                         )?;
                         if level != 1 {
                             return Err(XfsError::BadDir {
@@ -1980,8 +1982,8 @@ impl<'a> Walker<'a> {
                             let (leaf_ents, _) = self.index_block_entries(
                                 &blk,
                                 DIR3_LEAFN_MAGIC,
-                                "leaf block",
                                 "leaf",
+                                "directory leaf block",
                             )?;
                             if leaf_ents.is_empty() {
                                 return Err(XfsError::BadDir {
@@ -3628,6 +3630,35 @@ mod tests {
     }
 
     #[test]
+    fn leaf_block_crc_corruption_names_the_block() {
+        let dev = build_image(leaf_format_entries(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        // Flip one byte of the LEAF1 block's stored CRC without
+        // recomputing it; the walk must fail with the Crc variant and
+        // name the directory leaf block, which stays distinct from the
+        // inobt leaf blocks the reader also verifies.
+        let mut leaf_off: Option<usize> = None;
+        for off in (0..bytes.len()).step_by(4096) {
+            if off + 10 < bytes.len() && be16(&bytes, off + 8) == crate::format::DIR3_LEAF1_MAGIC {
+                leaf_off = Some(off);
+                break;
+            }
+        }
+        let lo = leaf_off.expect("leaf block not found");
+        bytes[lo + 12] ^= 0xFF;
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("corrupted leaf CRC must fail");
+        assert!(
+            matches!(err, XfsError::Crc { .. }),
+            "want Crc for a corrupted leaf block, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("directory leaf block"),
+            "error must name the directory leaf block: {err}"
+        );
+    }
+
+    #[test]
     fn free_index_mismatch_is_detected() {
         let dev = build_image(node_format_entries(), 64 * 1024 * 1024);
         let mut bytes = dev_to_bytes(&dev);
@@ -4412,14 +4443,14 @@ mod tests {
         let crc = crate::format::crc32c(&blk);
         blk[12..16].copy_from_slice(&crc.to_le_bytes());
         // Decoding with correct blocksize must succeed and return the entry.
-        let (ents, _) =
-            decode_dir_index_block(&blk, "leaf", blocksize).expect("decode with 1024 must succeed");
+        let (ents, _) = decode_dir_index_block(&blk, "leaf", "directory leaf block", blocksize)
+            .expect("decode with 1024 must succeed");
         assert_eq!(ents.len(), 1);
         assert_eq!(ents[0].hash, hash);
         assert_eq!(ents[0].addr, addr);
         // Same buffer with blocksize 4096 must fail (truncated: have 1024, need 4096).
-        let err =
-            decode_dir_index_block(&blk, "leaf", 4096).expect_err("decode with 4096 must fail");
+        let err = decode_dir_index_block(&blk, "leaf", "directory leaf block", 4096)
+            .expect_err("decode with 4096 must fail");
         let msg = format!("{err}").to_ascii_lowercase();
         assert!(
             msg.contains("truncated") || msg.contains("need 4096") || msg.contains("4096"),
