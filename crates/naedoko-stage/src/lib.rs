@@ -9,6 +9,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// Key for hardlink grouping: object hash, mode, uid, gid, full xattr set.
+type HardlinkKey = (String, u32, u32, u32, BTreeMap<String, Vec<u8>>);
+
 use thiserror::Error;
 
 /// Kind of a tree node.
@@ -104,6 +107,20 @@ pub enum StageError {
         /// The path that is not a directory.
         path: String,
     },
+    /// Tree validation failed.
+    #[error("{reason}")]
+    ValidationFailed {
+        /// Reason for the failure.
+        reason: String,
+    },
+    /// Source and destination overlap.
+    #[error("source and destination overlap: {src} -> {dst}")]
+    Overlap {
+        /// Source prefix.
+        src: String,
+        /// Destination prefix.
+        dst: String,
+    },
 }
 
 /// Aggregate counts for the tree.
@@ -172,6 +189,25 @@ fn parent_of(path: &str) -> Option<String> {
         None => None,
         Some(0) => Some("/".to_string()),
         Some(idx) => Some(path[..idx].to_string()),
+    }
+}
+
+/// Returns whether `path` is `prefix` or is underneath it.
+fn is_under(path: &str, prefix: &str) -> bool {
+    path == prefix || path.starts_with(&format!("{prefix}/"))
+}
+
+/// Clones a node, sharing content via `Arc` and deep-copying xattrs.
+fn clone_node(node: &Node) -> Node {
+    Node {
+        kind: node.kind,
+        mode: node.mode,
+        uid: node.uid,
+        gid: node.gid,
+        xattrs: node.xattrs.clone(),
+        content: Arc::clone(&node.content),
+        target: node.target.clone(),
+        object_hash: node.object_hash.clone(),
     }
 }
 
@@ -709,6 +745,246 @@ impl Tree {
             root.gid = gid;
             root.xattrs = xattrs;
         }
+    }
+
+    /// Returns groups of file paths that reference the same backing object and
+    /// have identical mode, ownership and xattrs.
+    ///
+    /// Groups are sorted by their first path; paths inside a group are sorted
+    /// bytewise. Single-member groups are excluded.
+    pub fn hardlink_groups(&self) -> Vec<Vec<String>> {
+        let mut by_key: BTreeMap<HardlinkKey, Vec<String>> = BTreeMap::new();
+        for (path, node) in &self.nodes {
+            if node.kind != NodeKind::File {
+                continue;
+            }
+            let hash = match &node.object_hash {
+                Some(h) if !h.is_empty() => h.clone(),
+                _ => continue,
+            };
+            let key = (hash, node.mode, node.uid, node.gid, node.xattrs.clone());
+            by_key.entry(key).or_default().push(path.clone());
+        }
+        let mut groups: Vec<Vec<String>> = Vec::new();
+        for (_, mut paths) in by_key {
+            if paths.len() < 2 {
+                continue;
+            }
+            paths.sort();
+            groups.push(paths);
+        }
+        groups.sort_by(|a, b| a[0].cmp(&b[0]));
+        groups
+    }
+
+    /// Checks tree invariants: the root exists and is a directory, every
+    /// node's parent exists and is a directory, and paths are canonical.
+    pub fn validate(&self) -> Result<(), StageError> {
+        match self.nodes.get("/") {
+            Some(root) if root.kind == NodeKind::Directory => {}
+            Some(_) => {
+                return Err(StageError::ValidationFailed {
+                    reason: "root is not a directory".to_string(),
+                });
+            }
+            None => {
+                return Err(StageError::ValidationFailed {
+                    reason: "root is missing".to_string(),
+                });
+            }
+        }
+        for path in self.nodes.keys() {
+            match normalize(path) {
+                Ok(canonical) if canonical == *path => {}
+                Ok(_) => {
+                    return Err(StageError::ValidationFailed {
+                        reason: format!("path not canonical: {path}"),
+                    });
+                }
+                Err(e) => {
+                    return Err(StageError::ValidationFailed {
+                        reason: format!("invalid path {path}: {e}"),
+                    });
+                }
+            }
+            if path == "/" {
+                continue;
+            }
+            let parent = match parent_of(path) {
+                Some(p) => p,
+                None => continue,
+            };
+            match self.nodes.get(&parent) {
+                Some(pn) if pn.kind == NodeKind::Directory => {}
+                Some(_) => {
+                    return Err(StageError::ValidationFailed {
+                        reason: format!("{path}: parent {parent} is not a directory"),
+                    });
+                }
+                None => {
+                    return Err(StageError::ValidationFailed {
+                        reason: format!("{path}: missing parent {parent}"),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-creates every node under `src` at `dst` with its current content
+    /// and metadata; content is shared via `Arc`.
+    ///
+    /// Missing destination parents are created with mode `0o755` and root
+    /// ownership. If the destination root already exists as a directory,
+    /// its entry is kept and children are merged into it; any other
+    /// conflict overwrites per `cloneNode` parity.
+    pub fn clone_subtree(&mut self, src: &str, dst: &str) -> Result<(), StageError> {
+        let src_prefix = normalize(src)?;
+        let dst_prefix = normalize(dst)?;
+        let src_node =
+            self.nodes
+                .get(&src_prefix)
+                .cloned()
+                .ok_or_else(|| StageError::NotFound {
+                    path: src_prefix.clone(),
+                })?;
+        if src_node.kind != NodeKind::Directory {
+            return Err(StageError::NotDirectory {
+                path: src_prefix.clone(),
+            });
+        }
+        let paths = self.paths();
+        for p in paths {
+            if p != src_prefix && !is_under(&p, &src_prefix) {
+                continue;
+            }
+            let rel = &p[src_prefix.len()..];
+            let dst_path = format!("{dst_prefix}{rel}");
+            if let Some(existing) = self.nodes.get(&dst_path) {
+                let Some(node) = self.nodes.get(&p) else {
+                    continue;
+                };
+                if node.kind == NodeKind::Directory && existing.kind == NodeKind::Directory {
+                    continue;
+                }
+                let cloned = clone_node(node);
+                self.nodes.insert(dst_path, cloned);
+                continue;
+            }
+            let dst_norm = normalize(&dst_path)?;
+            self.ensure_parents(&dst_norm)?;
+            let Some(node) = self.nodes.get(&p) else {
+                continue;
+            };
+            let cloned = clone_node(node);
+            self.nodes.insert(dst_norm, cloned);
+        }
+        Ok(())
+    }
+
+    /// Re-keys every node under `src` to the matching path under `dst`.
+    ///
+    /// The source root itself stays; it is re-created at `dst` from the
+    /// source's attributes and its contents are re-keyed. Missing
+    /// destination parents are created with mode `0o755` and root
+    /// ownership. It is an error for a destination path to already exist
+    /// or for the prefixes to overlap.
+    pub fn move_subtree(&mut self, src: &str, dst: &str) -> Result<(), StageError> {
+        let src_prefix = normalize(src)?;
+        let dst_prefix = normalize(dst)?;
+        if src_prefix == dst_prefix
+            || is_under(&dst_prefix, &src_prefix)
+            || is_under(&src_prefix, &dst_prefix)
+        {
+            return Err(StageError::Overlap {
+                src: src_prefix.clone(),
+                dst: dst_prefix.clone(),
+            });
+        }
+        let src_node =
+            self.nodes
+                .get(&src_prefix)
+                .cloned()
+                .ok_or_else(|| StageError::NotFound {
+                    path: src_prefix.clone(),
+                })?;
+        let paths = self.paths();
+        let mut deletes: Vec<String> = Vec::new();
+        for p in &paths {
+            if p == &src_prefix {
+                continue;
+            }
+            if is_under(p, &src_prefix) {
+                deletes.push(p.clone());
+            }
+        }
+        if !self.nodes.contains_key(&dst_prefix) {
+            self.ensure_parents(&dst_prefix)?;
+            let new_node = Node {
+                kind: NodeKind::Directory,
+                mode: src_node.mode,
+                uid: src_node.uid,
+                gid: src_node.gid,
+                xattrs: src_node.xattrs.clone(),
+                content: Arc::from(Vec::new()),
+                target: String::new(),
+                object_hash: None,
+            };
+            self.nodes.insert(dst_prefix.clone(), new_node);
+        }
+        for p in deletes {
+            let Some(rel) = p.strip_prefix(&src_prefix) else {
+                continue;
+            };
+            let dst_path = format!("{dst_prefix}{rel}");
+            let dst_norm = normalize(&dst_path)?;
+            if self.nodes.contains_key(&dst_norm) {
+                return Err(StageError::PathExists { path: dst_norm });
+            }
+            if let Some(node) = self.nodes.remove(&p) {
+                self.nodes.insert(dst_norm, node);
+            }
+        }
+        Ok(())
+    }
+
+    /// Inserts every node of `other` into the receiver.
+    ///
+    /// Directory entries present in both are kept from the receiver; any
+    /// other collision is an error. The root of `other` is skipped.
+    pub fn merge(&mut self, other: &Tree) -> Result<(), StageError> {
+        for p in other.paths() {
+            if p == "/" {
+                continue;
+            }
+            let Some(other_node) = other.nodes.get(&p) else {
+                continue;
+            };
+            if let Some(existing) = self.nodes.get(&p) {
+                if existing.kind == NodeKind::Directory && other_node.kind == NodeKind::Directory {
+                    continue;
+                }
+                return Err(StageError::PathExists { path: p.clone() });
+            }
+            self.ensure_parents(&p)?;
+            let cloned = clone_node(other_node);
+            self.nodes.insert(p.clone(), cloned);
+        }
+        Ok(())
+    }
+
+    /// Clears the backing object hash of every node under `prefix`.
+    pub fn strip_object_hash(&mut self, prefix: &str) -> Result<(), StageError> {
+        let prefix_norm = normalize(prefix)?;
+        let paths = self.paths();
+        for p in paths {
+            if (p == prefix_norm || is_under(&p, &prefix_norm))
+                && let Some(node) = self.nodes.get_mut(&p)
+            {
+                node.object_hash = None;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1860,5 +2136,862 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tree2.len(), 3);
+    }
+
+    // Task 5: hardlink groups, subtree operations, validation
+
+    #[test]
+    fn hardlink_groups_by_object_hash() {
+        let mut tree = Tree::new();
+        let h = "ab".repeat(32);
+        for p in ["/one", "/two", "/three"] {
+            tree.add_file(
+                p,
+                Arc::from(b"shared".as_slice()),
+                0o644,
+                1000,
+                1000,
+                BTreeMap::new(),
+                Some(h.clone()),
+            )
+            .unwrap();
+        }
+        tree.add_file(
+            "/other",
+            Arc::from(b"other".as_slice()),
+            0o644,
+            1000,
+            1000,
+            BTreeMap::new(),
+            Some("cd".repeat(32)),
+        )
+        .unwrap();
+        let groups = tree.hardlink_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0], vec!["/one", "/three", "/two"]);
+    }
+
+    #[test]
+    fn hardlink_groups_require_matching_tuple() {
+        let mut tree = Tree::new();
+        let h = "ef".repeat(32);
+        for p in ["/own1", "/own2"] {
+            tree.add_file(
+                p,
+                Arc::from(b"shared".as_slice()),
+                0o644,
+                0,
+                0,
+                BTreeMap::new(),
+                Some(h.clone()),
+            )
+            .unwrap();
+        }
+        tree.add_file(
+            "/own3",
+            Arc::from(b"shared".as_slice()),
+            0o644,
+            1000,
+            1000,
+            BTreeMap::new(),
+            Some(h.clone()),
+        )
+        .unwrap();
+        let groups = tree.hardlink_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 2);
+        assert_eq!(groups[0], vec!["/own1", "/own2"]);
+    }
+
+    #[test]
+    fn hardlink_groups_differing_xattrs_no_group() {
+        let mut tree = Tree::new();
+        let h = "aa".repeat(32);
+        let mut xa1 = BTreeMap::new();
+        xa1.insert(
+            "security.selinux".to_string(),
+            b"system_u:object_r:bin_t:s0\\0".to_vec(),
+        );
+        let mut xa2 = BTreeMap::new();
+        xa2.insert(
+            "security.selinux".to_string(),
+            b"system_u:object_r:etc_t:s0\\0".to_vec(),
+        );
+        tree.add_file(
+            "/a",
+            Arc::from(b"x".as_slice()),
+            0o644,
+            0,
+            0,
+            xa1,
+            Some(h.clone()),
+        )
+        .unwrap();
+        tree.add_file(
+            "/b",
+            Arc::from(b"x".as_slice()),
+            0o644,
+            0,
+            0,
+            xa2,
+            Some(h.clone()),
+        )
+        .unwrap();
+        let groups = tree.hardlink_groups();
+        assert!(
+            groups.is_empty(),
+            "differing xattrs must not group: {groups:?}"
+        );
+    }
+
+    #[test]
+    fn hardlink_groups_exclude_singletons() {
+        let mut tree = Tree::new();
+        tree.add_file(
+            "/single",
+            Arc::from(b"x".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some("hash".to_string()),
+        )
+        .unwrap();
+        tree.add_file(
+            "/nohash1",
+            Arc::from(b"x".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        tree.add_file(
+            "/nohash2",
+            Arc::from(b"x".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let groups = tree.hardlink_groups();
+        assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn hardlink_groups_ignores_dirs_and_symlinks() {
+        let mut tree = Tree::new();
+        let h = "ff".repeat(32);
+        tree.add_directory("/d", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_symlink("/l", "/t", 0, 0, BTreeMap::new(), Some(h.clone()))
+            .unwrap();
+        tree.add_file(
+            "/f1",
+            Arc::from(b"x".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some(h.clone()),
+        )
+        .unwrap();
+        tree.add_file(
+            "/f2",
+            Arc::from(b"x".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some(h.clone()),
+        )
+        .unwrap();
+        let groups = tree.hardlink_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0], vec!["/f1", "/f2"]);
+    }
+
+    #[test]
+    fn hardlink_groups_mode_mismatch_splits() {
+        let mut tree = Tree::new();
+        let h = "11".repeat(32);
+        tree.add_file(
+            "/a",
+            Arc::from(b"x".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some(h.clone()),
+        )
+        .unwrap();
+        tree.add_file(
+            "/b",
+            Arc::from(b"x".as_slice()),
+            0o600,
+            0,
+            0,
+            BTreeMap::new(),
+            Some(h.clone()),
+        )
+        .unwrap();
+        let groups = tree.hardlink_groups();
+        assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn hardlink_groups_sorted() {
+        let mut tree = Tree::new();
+        let h1 = "aa".repeat(32);
+        let h2 = "bb".repeat(32);
+        // group 2 should sort before group 1 by first path
+        for p in ["/z1", "/z2"] {
+            tree.add_file(
+                p,
+                Arc::from(b"x".as_slice()),
+                0o644,
+                0,
+                0,
+                BTreeMap::new(),
+                Some(h1.clone()),
+            )
+            .unwrap();
+        }
+        for p in ["/a1", "/a2"] {
+            tree.add_file(
+                p,
+                Arc::from(b"y".as_slice()),
+                0o644,
+                0,
+                0,
+                BTreeMap::new(),
+                Some(h2.clone()),
+            )
+            .unwrap();
+        }
+        let groups = tree.hardlink_groups();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0], vec!["/a1", "/a2"]);
+        assert_eq!(groups[1], vec!["/z1", "/z2"]);
+    }
+
+    #[test]
+    fn validate_ok() {
+        let mut tree = Tree::new();
+        tree.add_directory("/usr", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            "/usr/motd",
+            Arc::from(b"x".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert!(tree.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_missing_parent() {
+        let mut tree = Tree::new();
+        // Manually inject a node with missing parent to simulate corruption.
+        tree.nodes.insert(
+            "/a/b".to_string(),
+            Node {
+                kind: NodeKind::File,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                xattrs: BTreeMap::new(),
+                content: Arc::from(b"x".as_slice()),
+                target: String::new(),
+                object_hash: None,
+            },
+        );
+        let err = tree.validate().unwrap_err();
+        assert!(matches!(err, StageError::ValidationFailed { .. }));
+    }
+
+    #[test]
+    fn validate_parent_not_directory() {
+        let mut tree = Tree::new();
+        tree.add_file(
+            "/a",
+            Arc::from(b"x".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        tree.nodes.insert(
+            "/a/b".to_string(),
+            Node {
+                kind: NodeKind::File,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                xattrs: BTreeMap::new(),
+                content: Arc::from(b"y".as_slice()),
+                target: String::new(),
+                object_hash: None,
+            },
+        );
+        let err = tree.validate().unwrap_err();
+        assert!(matches!(err, StageError::ValidationFailed { .. }));
+    }
+
+    #[test]
+    fn validate_root_not_directory() {
+        let mut tree = Tree::new();
+        // Replace root with a file.
+        tree.nodes.insert(
+            "/".to_string(),
+            Node {
+                kind: NodeKind::File,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                xattrs: BTreeMap::new(),
+                content: Arc::from(b"x".as_slice()),
+                target: String::new(),
+                object_hash: None,
+            },
+        );
+        let err = tree.validate().unwrap_err();
+        assert!(matches!(err, StageError::ValidationFailed { .. }));
+    }
+
+    #[test]
+    fn clone_subtree_basic() {
+        let mut tree = Tree::new();
+        tree.add_directory("/usr/etc", 0o755, 0, 0, {
+            let mut m = BTreeMap::new();
+            m.insert("security.selinux".to_string(), b"etc_t\\0".to_vec());
+            m
+        })
+        .unwrap();
+        tree.add_file(
+            "/usr/etc/hostname",
+            Arc::from(b"test\\n".as_slice()),
+            0o644,
+            0,
+            0,
+            {
+                let mut m = BTreeMap::new();
+                m.insert("security.selinux".to_string(), b"etc_t\\0".to_vec());
+                m
+            },
+            None,
+        )
+        .unwrap();
+        tree.add_symlink("/usr/etc/link", "/elsewhere", 0, 0, BTreeMap::new(), None)
+            .unwrap();
+        tree.clone_subtree("/usr/etc", "/etc").unwrap();
+        let n = tree.node("/etc/hostname").expect("cloned file missing");
+        assert_eq!(&*n.content, b"test\\n");
+        assert_eq!(n.xattrs.get("security.selinux").unwrap(), b"etc_t\\0");
+        let l = tree.node("/etc/link").expect("cloned symlink missing");
+        assert_eq!(l.target, "/elsewhere");
+        let d = tree.node("/etc").expect("cloned dir missing");
+        assert_eq!(d.xattrs.get("security.selinux").unwrap(), b"etc_t\\0");
+        assert!(tree.has("/usr/etc/hostname"));
+    }
+
+    #[test]
+    fn clone_subtree_shares_content() {
+        let mut tree = Tree::new();
+        let content: Arc<[u8]> = Arc::from(b"shared".as_slice());
+        tree.add_file(
+            "/src/file",
+            content.clone(),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some("h".to_string()),
+        )
+        .unwrap();
+        tree.add_directory("/src", 0o755, 0, 0, BTreeMap::new())
+            .unwrap_or(());
+        // Ensure /src exists as directory (add_directory may have already created parent)
+        tree.clone_subtree("/src", "/dst").unwrap();
+        let src_node = tree.node("/src/file").unwrap();
+        let dst_node = tree.node("/dst/file").unwrap();
+        assert!(Arc::ptr_eq(&src_node.content, &dst_node.content));
+    }
+
+    #[test]
+    fn clone_subtree_merge_existing_dir() {
+        let mut tree = Tree::new();
+        tree.add_directory("/src", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            "/src/a",
+            Arc::from(b"a".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        tree.add_directory("/dst", 0o700, 1000, 1000, BTreeMap::new())
+            .unwrap();
+        // dst directory already exists; clone should keep its metadata and merge children
+        tree.clone_subtree("/src", "/dst").unwrap();
+        let d = tree.node("/dst").unwrap();
+        assert_eq!(d.mode, 0o700);
+        assert_eq!(d.uid, 1000);
+        assert!(tree.has("/dst/a"));
+    }
+
+    #[test]
+    fn clone_subtree_overwrites_file() {
+        let mut tree = Tree::new();
+        tree.add_directory("/src", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            "/src/f",
+            Arc::from(b"new".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        tree.add_directory("/dst", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            "/dst/f",
+            Arc::from(b"old".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        tree.clone_subtree("/src", "/dst").unwrap();
+        assert_eq!(&*tree.node("/dst/f").unwrap().content, b"new");
+    }
+
+    #[test]
+    fn clone_subtree_missing_src_error() {
+        let mut tree = Tree::new();
+        let err = tree.clone_subtree("/nope", "/dst").unwrap_err();
+        assert!(matches!(err, StageError::NotFound { .. }));
+    }
+
+    #[test]
+    fn clone_subtree_src_not_directory_error() {
+        let mut tree = Tree::new();
+        tree.add_file(
+            "/f",
+            Arc::from(b"x".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let err = tree.clone_subtree("/f", "/dst").unwrap_err();
+        assert!(matches!(err, StageError::NotDirectory { .. }));
+    }
+
+    #[test]
+    fn move_subtree_basic() {
+        let mut tree = Tree::new();
+        tree.add_directory("/deploy/var", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_directory("/deploy/var/lib", 0o755, 0, 0, {
+            let mut m = BTreeMap::new();
+            m.insert("security.selinux".to_string(), b"var_t\\0".to_vec());
+            m
+        })
+        .unwrap();
+        tree.add_file(
+            "/deploy/var/lib/marker",
+            Arc::from(b"m".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some("11".repeat(32)),
+        )
+        .unwrap();
+        tree.move_subtree("/deploy/var", "/stateroot/var").unwrap();
+        assert!(!tree.has("/deploy/var/lib"));
+        assert!(!tree.has("/deploy/var/lib/marker"));
+        let n = tree
+            .node("/stateroot/var/lib/marker")
+            .expect("moved file missing");
+        assert_eq!(&*n.content, b"m");
+        assert_eq!(n.object_hash, Some("11".repeat(32)));
+        let d = tree.node("/stateroot/var/lib").expect("moved dir missing");
+        assert_eq!(d.xattrs.get("security.selinux").unwrap(), b"var_t\\0");
+        assert!(tree.has("/deploy/var"));
+    }
+
+    #[test]
+    fn move_subtree_shares_content() {
+        let mut tree = Tree::new();
+        let content: Arc<[u8]> = Arc::from(b"payload".as_slice());
+        tree.add_directory("/src", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            "/src/file",
+            content.clone(),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some("h".to_string()),
+        )
+        .unwrap();
+        tree.move_subtree("/src", "/dst").unwrap();
+        let dst_node = tree.node("/dst/file").unwrap();
+        assert!(Arc::ptr_eq(&content, &dst_node.content));
+    }
+
+    #[test]
+    fn move_subtree_missing_src_error() {
+        let mut tree = Tree::new();
+        let err = tree.move_subtree("/nope", "/dst").unwrap_err();
+        assert!(matches!(err, StageError::NotFound { .. }));
+    }
+
+    #[test]
+    fn move_subtree_existing_dst_error() {
+        let mut tree = Tree::new();
+        tree.add_directory("/src", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            "/src/a",
+            Arc::from(b"a".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        tree.add_directory("/dst", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            "/dst/a",
+            Arc::from(b"existing".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let err = tree.move_subtree("/src", "/dst").unwrap_err();
+        assert!(matches!(err, StageError::PathExists { .. }));
+    }
+
+    #[test]
+    fn move_subtree_overlap_same_prefix_error() {
+        let mut tree = Tree::new();
+        tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            "/a/f",
+            Arc::from(b"x".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let err = tree.move_subtree("/a", "/a").unwrap_err();
+        assert!(matches!(
+            err,
+            StageError::Overlap { .. } | StageError::PathExists { .. } | StageError::BadPath { .. }
+        ));
+    }
+
+    #[test]
+    fn move_subtree_overlap_child_of_src_error() {
+        let mut tree = Tree::new();
+        tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_directory("/a/b", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        let err = tree.move_subtree("/a", "/a/b").unwrap_err();
+        assert!(matches!(
+            err,
+            StageError::Overlap { .. } | StageError::PathExists { .. } | StageError::BadPath { .. }
+        ));
+    }
+
+    #[test]
+    fn move_subtree_overlap_parent_of_src_error() {
+        let mut tree = Tree::new();
+        tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_directory("/a/b", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        let err = tree.move_subtree("/a/b", "/a").unwrap_err();
+        assert!(matches!(
+            err,
+            StageError::Overlap { .. } | StageError::PathExists { .. } | StageError::BadPath { .. }
+        ));
+    }
+
+    #[test]
+    fn merge_basic() {
+        let mut tree = Tree::new();
+        tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            "/a/f",
+            Arc::from(b"orig".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let mut other = Tree::new();
+        other
+            .add_directory("/b", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        other
+            .add_file(
+                "/b/g",
+                Arc::from(b"new".as_slice()),
+                0o644,
+                0,
+                0,
+                BTreeMap::new(),
+                None,
+            )
+            .unwrap();
+        tree.merge(&other).unwrap();
+        assert!(tree.has("/a/f"));
+        assert!(tree.has("/b/g"));
+        assert_eq!(&*tree.node("/b/g").unwrap().content, b"new");
+    }
+
+    #[test]
+    fn merge_directory_collision_allowed() {
+        let mut tree = Tree::new();
+        tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            "/a/x",
+            Arc::from(b"x".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let mut other = Tree::new();
+        other
+            .add_directory("/a", 0o700, 1000, 1000, BTreeMap::new())
+            .unwrap();
+        other
+            .add_file(
+                "/a/y",
+                Arc::from(b"y".as_slice()),
+                0o644,
+                0,
+                0,
+                BTreeMap::new(),
+                None,
+            )
+            .unwrap();
+        tree.merge(&other).unwrap();
+        // existing directory kept, new child merged
+        assert_eq!(tree.node("/a").unwrap().mode, 0o755);
+        assert!(tree.has("/a/x"));
+        assert!(tree.has("/a/y"));
+    }
+
+    #[test]
+    fn merge_file_collision_error() {
+        let mut tree = Tree::new();
+        tree.add_file(
+            "/f",
+            Arc::from(b"a".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let mut other = Tree::new();
+        other
+            .add_file(
+                "/f",
+                Arc::from(b"b".as_slice()),
+                0o644,
+                0,
+                0,
+                BTreeMap::new(),
+                None,
+            )
+            .unwrap();
+        let err = tree.merge(&other).unwrap_err();
+        assert!(matches!(err, StageError::PathExists { .. }));
+    }
+
+    #[test]
+    fn merge_shares_content() {
+        let mut tree = Tree::new();
+        let content: Arc<[u8]> = Arc::from(b"shared".as_slice());
+        let mut other = Tree::new();
+        other
+            .add_file(
+                "/f",
+                content.clone(),
+                0o644,
+                0,
+                0,
+                BTreeMap::new(),
+                Some("h".to_string()),
+            )
+            .unwrap();
+        tree.merge(&other).unwrap();
+        let n = tree.node("/f").unwrap();
+        assert!(Arc::ptr_eq(&content, &n.content));
+    }
+
+    #[test]
+    fn strip_object_hash_clears_under_prefix() {
+        let mut tree = Tree::new();
+        tree.add_directory("/etc", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            "/etc/a",
+            Arc::from(b"a".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some("hash1".to_string()),
+        )
+        .unwrap();
+        tree.add_file(
+            "/etc/sub/b",
+            Arc::from(b"b".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some("hash2".to_string()),
+        )
+        .unwrap();
+        tree.add_file(
+            "/var/c",
+            Arc::from(b"c".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some("hash3".to_string()),
+        )
+        .unwrap();
+        tree.strip_object_hash("/etc").unwrap();
+        assert_eq!(tree.node("/etc/a").unwrap().object_hash, None);
+        assert_eq!(tree.node("/etc/sub/b").unwrap().object_hash, None);
+        assert_eq!(
+            tree.node("/var/c").unwrap().object_hash,
+            Some("hash3".to_string())
+        );
+    }
+
+    #[test]
+    fn strip_object_hash_leaves_outside() {
+        let mut tree = Tree::new();
+        tree.add_file(
+            "/a",
+            Arc::from(b"x".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some("h".to_string()),
+        )
+        .unwrap();
+        tree.strip_object_hash("/b").unwrap();
+        assert_eq!(tree.node("/a").unwrap().object_hash, Some("h".to_string()));
+    }
+
+    #[test]
+    fn strip_object_hash_on_deployment_etc() {
+        // Simulate deployment etc: /ostree/deploy/default/etc with hashed files
+        let mut tree = Tree::new();
+        tree.add_directory("/ostree", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_directory("/ostree/deploy", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_directory("/ostree/deploy/default", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_directory("/ostree/deploy/default/etc", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            "/ostree/deploy/default/etc/passwd",
+            Arc::from(b"root:x:0:0\\n".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some("abc".to_string()),
+        )
+        .unwrap();
+        tree.add_file(
+            "/ostree/deploy/default/etc/hostname",
+            Arc::from(b"host\\n".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some("def".to_string()),
+        )
+        .unwrap();
+        // Hardlink grouping before strip should see shared hash if same
+        // After strip, no groups should exist under etc
+        tree.strip_object_hash("/ostree/deploy/default/etc")
+            .unwrap();
+        assert_eq!(
+            tree.node("/ostree/deploy/default/etc/passwd")
+                .unwrap()
+                .object_hash,
+            None
+        );
+        assert_eq!(
+            tree.node("/ostree/deploy/default/etc/hostname")
+                .unwrap()
+                .object_hash,
+            None
+        );
+        // Breaks hardlink grouping for those files
+        let groups = tree.hardlink_groups();
+        // No groups because hashes cleared
+        assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn validate_parent_is_directory() {
+        // Already covered by validate_parent_not_directory, but ensure root passes
+        let tree = Tree::new();
+        assert!(tree.validate().is_ok());
     }
 }
