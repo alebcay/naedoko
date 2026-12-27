@@ -6,6 +6,7 @@ use naedoko_xfs::spec::{DirSpec, EntrySpec, FileSpec, SymlinkSpec, XfsSpec};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use zerocopy::FromBytes;
 
 // ---------------------------------------------------------------------------
 // Discovery: NAEDOKO_XFSPROGS env dir → PATH → podman fedora:41 fallback
@@ -232,6 +233,63 @@ fn decompress_to_temp(path: &Path) -> (PathBuf, tempfile::TempDir) {
     std::fs::write(&out_path, &data).expect("write temp image");
     // Caller holds TempDir to keep the file alive.
     (out_path, dir)
+}
+
+/// The `[xfs]` geometry a scenario manifest declares.
+struct ManifestXfs {
+    block_size: u32,
+    agcount: u32,
+    inode_size: u16,
+    size_mb: u64,
+}
+
+/// Parses the `[xfs]` table of a scenario manifest.
+///
+/// Strict: a duplicate key, a missing required key or a non-integer
+/// value is an error. The manifest is the oracle the fixture bytes
+/// are asserted against, so a malformed one is a broken test.
+fn parse_manifest_xfs(text: &str) -> Result<ManifestXfs, String> {
+    let mut in_xfs = false;
+    let mut values: BTreeMap<&str, u64> = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_xfs = line == "[xfs]";
+            continue;
+        }
+        if !in_xfs {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!("line {line:?} has no '='"));
+        };
+        let key = key.trim();
+        let value = value.trim();
+        let parsed: u64 = value
+            .parse()
+            .map_err(|_| format!("key {key}: value {value:?} is not an integer"))?;
+        if values.insert(key, parsed).is_some() {
+            return Err(format!("key {key} appears twice"));
+        }
+    }
+    let required = |name: &str| -> Result<u64, String> {
+        values
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("missing key {name}"))
+    };
+    Ok(ManifestXfs {
+        block_size: u32::try_from(required("block_size")?)
+            .map_err(|_| "block_size does not fit u32".to_string())?,
+        agcount: u32::try_from(required("agcount")?)
+            .map_err(|_| "agcount does not fit u32".to_string())?,
+        inode_size: u16::try_from(required("inode_size")?)
+            .map_err(|_| "inode_size does not fit u16".to_string())?,
+        size_mb: required("size_mb")?,
+    })
 }
 
 fn fixture_spec() -> XfsSpec {
@@ -489,6 +547,10 @@ fn build_expected_from_tree_dir(tree_dir: &Path) -> BTreeMap<String, ExpectedEnt
     out
 }
 
+/// The walk comparison covers kind for every staged tree entry, size
+/// for regular files and target for symlinks. File contents are not
+/// compared: NodeInfo carries no content, so byte-exact extraction
+/// stays unproven here (recorded for phase 5).
 #[test]
 fn oracle_walk_extracts_fixtures() {
     let fixtures = mkfs_fixtures();
@@ -589,6 +651,67 @@ fn oracle_walk_extracts_fixtures() {
             path.display(),
             nodes.len(),
             scenario_name
+        );
+    }
+}
+
+/// Every cell's manifest geometry must match its fixture's primary
+/// superblock, read through the crate's own decoder: a fixture
+/// regenerated at the wrong geometry fails here even when no
+/// xfsprogs oracle is installed.
+#[test]
+fn oracle_manifest_geometry_matches_superblock() {
+    let fixtures = mkfs_fixtures();
+    assert!(!fixtures.is_empty(), "no mkfs fixtures found in testdata/");
+    for path in fixtures {
+        let dir = path.parent().unwrap();
+        let manifest_path = dir.join("manifest.toml");
+        let text = std::fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display()));
+        let xfs = parse_manifest_xfs(&text)
+            .unwrap_or_else(|e| panic!("parse {}: {e}", manifest_path.display()));
+        let data = read_fixture_data(&path);
+        assert!(
+            data.len() >= 512,
+            "fixture {} is shorter than a superblock",
+            path.display()
+        );
+        let sb = naedoko_xfs::Superblock::read_from_bytes(&data[..512])
+            .unwrap_or_else(|e| panic!("decode superblock of {}: {e:?}", path.display()));
+        assert_eq!(
+            sb.blocksize.get(),
+            xfs.block_size,
+            "blocksize mismatch for {}",
+            path.display()
+        );
+        assert_eq!(
+            sb.agcount.get(),
+            xfs.agcount,
+            "agcount mismatch for {}",
+            path.display()
+        );
+        assert_eq!(
+            sb.inodesize.get(),
+            xfs.inode_size,
+            "inodesize mismatch for {}",
+            path.display()
+        );
+        // The manifest has no agblocks key: mkfs splits the declared
+        // image size evenly, so the per-AG block count follows from
+        // size_mb, agcount and block_size.
+        let expected_agblocks =
+            xfs.size_mb * 1024 * 1024 / (u64::from(xfs.agcount) * u64::from(xfs.block_size));
+        assert_eq!(
+            u64::from(sb.agblocks.get()),
+            expected_agblocks,
+            "agblocks mismatch for {}",
+            path.display()
+        );
+        assert_eq!(
+            data.len() as u64,
+            xfs.size_mb * 1024 * 1024,
+            "image size mismatch for {}",
+            path.display()
         );
     }
 }
