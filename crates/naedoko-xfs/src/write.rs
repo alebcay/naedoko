@@ -1219,6 +1219,7 @@ mod tests {
     // read, so the oversized fixture stays cheap.
     #[test]
     fn write_image_rejects_oversize_file_before_device_write() {
+        let _big = crate::plan::EXTENT_LIMIT_FIXTURE_LOCK.lock().unwrap();
         let content = vec![0u8; ((1u64 << 21) * BLOCK_SIZE as u64) as usize];
         let spec = XfsSpec::new(
             10 << 30,

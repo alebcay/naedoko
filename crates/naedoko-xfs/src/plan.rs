@@ -921,6 +921,13 @@ pub(crate) fn check_file_extent_limit(path: &str, len: u64) -> Result<(), XfsErr
     Ok(())
 }
 
+/// Serializes the tests that hold an 8-GiB zero-filled fixture. The
+/// pages are never read, only `.len()` is, but Windows charges the
+/// whole reservation against the commit limit, so one such allocation
+/// at a time keeps small CI runners inside their limits.
+#[cfg(test)]
+pub(crate) static EXTENT_LIMIT_FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn parent_of_rel(rel: &str) -> String {
     if let Some(idx) = rel.rfind('/') {
         rel[..idx].to_string()
@@ -1948,6 +1955,7 @@ mod tests {
     // zeros and never read, so the oversized fixture stays cheap.
     #[test]
     fn plan_rejects_file_at_and_over_bmbt_extent_limit() {
+        let _big = EXTENT_LIMIT_FIXTURE_LOCK.lock().unwrap();
         for len in [(1u64 << 21) * 4096, (1u64 << 21) * 4096 + 4096] {
             let entries = vec![
                 EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
@@ -1970,6 +1978,7 @@ mod tests {
     // touched.
     #[test]
     fn layout_emits_file_just_under_bmbt_extent_limit() {
+        let _big = EXTENT_LIMIT_FIXTURE_LOCK.lock().unwrap();
         let len = (MAX_BMBT_EXTLEN * BLOCK_SIZE as u64) as usize;
         let ino = 131u64;
         let entry = PlannedEntry {
