@@ -1772,49 +1772,30 @@ impl<'a> Walker<'a> {
         Ok(d)
     }
 
-    fn leaf_block_entries(
+    /// Reads the entries of a directory index block, leaf or node:
+    /// one decode with two magics. `what` names the block kind in the
+    /// truncation and magic errors; `label` feeds the shared index
+    /// block decoder.
+    fn index_block_entries(
         &self,
         blk: &[u8],
-        is_leaf1: bool,
-    ) -> Result<Vec<DirLeafEntry>, XfsError> {
+        want: u16,
+        what: &'static str,
+        label: &'static str,
+    ) -> Result<(Vec<DirLeafEntry>, u16), XfsError> {
         let dirblocksize = self.dir_blocksize();
         if blk.len() < 10 {
             return Err(XfsError::BadDir {
-                path: "leaf block truncated".to_string(),
+                path: format!("{what} truncated"),
             });
         }
         let magic = be16(blk, 8);
-        let want = if is_leaf1 {
-            DIR3_LEAF1_MAGIC
-        } else {
-            DIR3_LEAFN_MAGIC
-        };
         if magic != want {
             return Err(XfsError::BadDir {
-                path: format!("leaf block magic {magic:#06x}, want {want:#06x}"),
+                path: format!("{what} magic {magic:#06x}, want {want:#06x}"),
             });
         }
-        let (entries, _stale) = decode_dir_index_block(blk, "leaf", dirblocksize)?;
-        Ok(entries)
-    }
-
-    fn node_block_entries(&self, blk: &[u8]) -> Result<(Vec<DirLeafEntry>, u16), XfsError> {
-        let dirblocksize = self.dir_blocksize();
-        if blk.len() < 10 {
-            return Err(XfsError::BadDir {
-                path: "node block truncated".to_string(),
-            });
-        }
-        if be16(blk, 8) != DIR3_NODE_MAGIC {
-            return Err(XfsError::BadDir {
-                path: format!(
-                    "node block magic {:#06x}, want {:#06x}",
-                    be16(blk, 8),
-                    DIR3_NODE_MAGIC
-                ),
-            });
-        }
-        decode_dir_index_block(blk, "node", dirblocksize)
+        decode_dir_index_block(blk, label, dirblocksize)
     }
 
     fn free_block_bests(&self, blk: &[u8]) -> Result<(u32, Vec<u16>), XfsError> {
@@ -2000,7 +1981,12 @@ impl<'a> Walker<'a> {
                     }
                     let magic = be16(&leaf_blk, 8);
                     if magic == DIR3_LEAF1_MAGIC {
-                        let leaf_ents = self.leaf_block_entries(&leaf_blk, true)?;
+                        let (leaf_ents, _) = self.index_block_entries(
+                            &leaf_blk,
+                            DIR3_LEAF1_MAGIC,
+                            "leaf block",
+                            "leaf",
+                        )?;
                         if leaf_ents.len() != data_count {
                             return Err(XfsError::BadDir {
                                 path: format!(
@@ -2022,7 +2008,12 @@ impl<'a> Walker<'a> {
                             });
                         }
                     } else if magic == DIR3_NODE_MAGIC {
-                        let (keys, level) = self.node_block_entries(&leaf_blk)?;
+                        let (keys, level) = self.index_block_entries(
+                            &leaf_blk,
+                            DIR3_NODE_MAGIC,
+                            "node block",
+                            "node",
+                        )?;
                         if level != 1 {
                             return Err(XfsError::BadDir {
                                 path: format!("inode {}: node level = {level}, want 1", rec.ino),
@@ -2041,7 +2032,12 @@ impl<'a> Walker<'a> {
                                 budget,
                                 path,
                             )?;
-                            let leaf_ents = self.leaf_block_entries(&blk, false)?;
+                            let (leaf_ents, _) = self.index_block_entries(
+                                &blk,
+                                DIR3_LEAFN_MAGIC,
+                                "leaf block",
+                                "leaf",
+                            )?;
                             if leaf_ents.is_empty() {
                                 return Err(XfsError::BadDir {
                                     path: format!("inode {} leaf {i}: empty", rec.ino),
