@@ -26,3 +26,6 @@ crates/naedoko-ext4/testdata/scenarios/** -text
 # the manifest geometry must survive checkout unchanged on every
 # platform.
 crates/naedoko-xfs/testdata/** -text
+
+# The erofs fixtures follow the same xfs/ext4 precedent.
+crates/naedoko-erofs/testdata/** -text
