@@ -479,7 +479,7 @@ mod tests {
         let data_len = din.size.get() as usize;
         let payload = &bytes[DATA_FORK_OFFSET..DATA_FORK_OFFSET + data_len];
         let (parent, entries) =
-            crate::dir::decode_shortform_dir(payload).expect("decode shortform");
+            crate::dir::decode_shortform_dir(payload, din.ino.get()).expect("decode shortform");
         assert_eq!(parent, root_ino, "shortform parent is self for root");
         // Root has children: /etc, /empty, /usr, /hardlink-a, /hardlink-b, /bigfile, /bin, /lost+found
         // At least the known ones must be present
@@ -627,7 +627,8 @@ mod tests {
         assert!(etc_size > 0, "/etc dir size must be payload length");
         let etc_payload = &etc_bytes[DATA_FORK_OFFSET..DATA_FORK_OFFSET + etc_size];
         let (parent, etc_entries) =
-            crate::dir::decode_shortform_dir(etc_payload).expect("decode /etc shortform");
+            crate::dir::decode_shortform_dir(etc_payload, etc_din.ino.get())
+                .expect("decode /etc shortform");
         assert_eq!(parent, plan.by_path["/"], "/etc parent is root");
         assert_eq!(etc_entries.len(), 2, "/etc has 2 children");
     }
@@ -681,7 +682,7 @@ mod tests {
         assert!(size > 0, "dir payload not empty");
         let payload = &bytes[DATA_FORK_OFFSET..DATA_FORK_OFFSET + size];
         let (parent, entries) =
-            crate::dir::decode_shortform_dir(payload).expect("decode dir payload");
+            crate::dir::decode_shortform_dir(payload, din.ino.get()).expect("decode dir payload");
         assert_eq!(parent, planned.by_path["/"]);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "passwd");

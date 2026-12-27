@@ -12,7 +12,8 @@
 use crate::XfsError;
 use crate::format::{
     BLOCK_SIZE, DIR_ADDR_SHIFT, DIR3_BLOCK_MAGIC, DIR3_DATA_MAGIC, DIR3_FREE_MAGIC,
-    DIR3_LEAF1_MAGIC, DIR3_LEAFN_MAGIC, DIR3_NODE_MAGIC, put_be16, put_be32, put_be64, seal,
+    DIR3_LEAF1_MAGIC, DIR3_LEAFN_MAGIC, DIR3_NODE_MAGIC, be32, be64, put_be16, put_be32, put_be64,
+    seal,
 };
 
 // ---------------------------------------------------------------------------
@@ -173,33 +174,87 @@ pub fn encode_shortform_dir(entries: &[DirEntry], parent: u64) -> Result<Vec<u8>
     Ok(sf)
 }
 
+/// Decodes an XFS name or symlink target as strict UTF-8.
+///
+/// XFS names are raw bytes, but the pipelines return `String` and
+/// compare UTF-8 paths, so a non-UTF-8 name fails loudly with
+/// `BadName` instead of being mangled by lossy conversion. The
+/// context closure runs only on the error path.
+pub(crate) fn decode_name(
+    bytes: &[u8],
+    context: impl FnOnce() -> String,
+) -> Result<String, XfsError> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Ok(s.to_string()),
+        Err(e) => {
+            let at = e.valid_up_to();
+            Err(XfsError::BadName {
+                detail: format!(
+                    "{}: not valid UTF-8 at byte offset {at}: value {:#04x} (lossy rendering {:?})",
+                    context(),
+                    bytes[at],
+                    String::from_utf8_lossy(bytes),
+                ),
+            })
+        }
+    }
+}
+
+/// Decodes a directory entry name, applying the kernel
+/// `xfs_dir2_namecheck` rules on top of the UTF-8 check: a name
+/// must be non-empty and contain neither '/' nor NUL.
+pub(crate) fn decode_dir_name(
+    bytes: &[u8],
+    context: impl FnOnce() -> String,
+) -> Result<String, XfsError> {
+    let why = if bytes.is_empty() {
+        "empty name"
+    } else if bytes.contains(&b'/') {
+        "'/' in name"
+    } else if bytes.contains(&0) {
+        "NUL in name"
+    } else {
+        return decode_name(bytes, context);
+    };
+    Err(XfsError::BadName {
+        detail: format!(
+            "{}: {why}, rejected by xfs_dir2_namecheck (lossy rendering {:?})",
+            context(),
+            String::from_utf8_lossy(bytes),
+        ),
+    })
+}
+
 /// Decodes a shortform directory, mirroring `decodeShortformDir`.
-#[allow(clippy::unwrap_used)]
-pub fn decode_shortform_dir(b: &[u8]) -> Result<(u64, Vec<DirEntry>), XfsError> {
+///
+/// `ino` labels the errors. Names go through the kernel's
+/// `xfs_dir2_namecheck`, so the writer self-check and the
+/// hostile-input reader share one accept set.
+pub fn decode_shortform_dir(b: &[u8], ino: u64) -> Result<(u64, Vec<DirEntry>), XfsError> {
     if b.len() < 3 {
         return Err(XfsError::BadDir {
-            path: "shortform dir too small".to_string(),
+            path: format!("inode {ino}: shortform dir too small"),
         });
     }
     let count = b[0] as usize;
-    let i8 = b[1] != 0;
-    let mut off = 2usize;
-    let parent = if i8 {
+    let ino64 = b[1] != 0;
+    let mut off = 2;
+    let parent = if ino64 {
         if b.len() < off + 8 {
             return Err(XfsError::BadDir {
-                path: "shortform dir truncated at parent".to_string(),
+                path: format!("inode {ino}: shortform dir truncated at parent"),
             });
         }
-        let v = u64::from_be_bytes(b[off..off + 8].try_into().unwrap());
+        let v = be64(b, off);
         off += 8;
         v
     } else {
         if b.len() < off + 4 {
             return Err(XfsError::BadDir {
-                path: "shortform dir truncated at parent".to_string(),
+                path: format!("inode {ino}: shortform dir truncated at parent"),
             });
         }
-        let v = u32::from_be_bytes(b[off..off + 4].try_into().unwrap());
+        let v = be32(b, off);
         off += 4;
         u64::from(v)
     };
@@ -207,45 +262,51 @@ pub fn decode_shortform_dir(b: &[u8]) -> Result<(u64, Vec<DirEntry>), XfsError> 
     for i in 0..count {
         if off + 3 > b.len() {
             return Err(XfsError::BadDir {
-                path: format!("shortform entry {i} truncated"),
+                path: format!("inode {ino}: shortform entry {i} truncated"),
             });
         }
         let name_len = b[off] as usize;
         off += 3; // namelen + offset
         if off + name_len > b.len() {
             return Err(XfsError::BadDir {
-                path: format!("shortform entry {i} name truncated"),
+                path: format!("inode {ino}: shortform entry {i} name truncated"),
             });
         }
-        let name = String::from_utf8_lossy(&b[off..off + name_len]).to_string();
+        let name = decode_dir_name(&b[off..off + name_len], || {
+            format!("inode {ino}: shortform dir entry {i}")
+        })?;
         off += name_len;
         if off >= b.len() {
             return Err(XfsError::BadDir {
-                path: format!("shortform entry {i} ftype truncated"),
+                path: format!("inode {ino}: shortform entry {i} ftype truncated"),
             });
         }
         let ftype = b[off];
         off += 1;
-        let ino = if i8 {
+        let entry_ino = if ino64 {
             if off + 8 > b.len() {
                 return Err(XfsError::BadDir {
-                    path: format!("shortform entry {i} ino truncated"),
+                    path: format!("inode {ino}: shortform entry {i} ino truncated"),
                 });
             }
-            let v = u64::from_be_bytes(b[off..off + 8].try_into().unwrap());
+            let v = be64(b, off);
             off += 8;
             v
         } else {
             if off + 4 > b.len() {
                 return Err(XfsError::BadDir {
-                    path: format!("shortform entry {i} ino truncated"),
+                    path: format!("inode {ino}: shortform entry {i} ino truncated"),
                 });
             }
-            let v = u32::from_be_bytes(b[off..off + 4].try_into().unwrap());
+            let v = be32(b, off);
             off += 4;
             u64::from(v)
         };
-        out.push(DirEntry { name, ino, ftype });
+        out.push(DirEntry {
+            name,
+            ino: entry_ino,
+            ftype,
+        });
     }
     Ok((parent, out))
 }
@@ -995,7 +1056,7 @@ mod tests {
             sf.len()
         );
         // Decode round-trip
-        let (parent, decoded) = decode_shortform_dir(&sf).expect("decode");
+        let (parent, decoded) = decode_shortform_dir(&sf, root_ino).expect("decode");
         assert_eq!(parent, root_ino);
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0].name, "passwd");
@@ -1107,7 +1168,7 @@ mod tests {
         assert_eq!(sf[0], 4, "count");
         assert_eq!(sf[1], 3, "i8count is the exact count, not a boolean");
         assert_eq!(&sf[2..10], &parent.to_be_bytes(), "8-byte parent");
-        let (got_parent, got) = decode_shortform_dir(&sf).expect("decode");
+        let (got_parent, got) = decode_shortform_dir(&sf, 128).expect("decode");
         assert_eq!(got_parent, parent);
         assert_eq!(got, entries, "all entries widen to 8 bytes and round-trip");
     }
@@ -1129,7 +1190,7 @@ mod tests {
             &parent.to_be_bytes(),
             "parent widens to 8 bytes"
         );
-        let (got_parent, got) = decode_shortform_dir(&sf).expect("decode");
+        let (got_parent, got) = decode_shortform_dir(&sf, 128).expect("decode");
         assert_eq!(got_parent, parent);
         assert_eq!(got, entries);
     }
@@ -1153,7 +1214,7 @@ mod tests {
         let sf = encode_shortform_dir(&entries, 128).expect("encode");
         assert_eq!(sf[1], 0);
         assert_eq!(&sf[2..6], &128u32.to_be_bytes(), "4-byte parent");
-        let (parent, got) = decode_shortform_dir(&sf).expect("decode");
+        let (parent, got) = decode_shortform_dir(&sf, 128).expect("decode");
         assert_eq!(parent, 128);
         assert_eq!(got, entries);
     }

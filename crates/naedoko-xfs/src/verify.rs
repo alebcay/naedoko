@@ -16,6 +16,7 @@ use naedoko_block::BlockDevice;
 use zerocopy::FromBytes;
 
 use crate::XfsError;
+use crate::dir::{DirEntry, decode_dir_name, decode_name, decode_shortform_dir};
 use crate::format::{
     ABTB_MAGIC, ABTC_MAGIC, AGF_CRC_OFFSET, AGF_MAGIC, AGFL_CRC_OFFSET, AGFL_MAGIC, AGI_CRC_OFFSET,
     AGI_MAGIC, ATTR_PARENT, ATTR_ROOT, ATTR_SECURE, Agf, Agfl, Agi, BTREE_CRC_OFFSET, BtreeHeader,
@@ -332,51 +333,6 @@ fn dir_hash(name: &str) -> u32 {
 
 fn dir_data_entsize(name_len: usize) -> usize {
     crate::dir::dir_data_entsize(name_len)
-}
-
-/// Decodes an XFS name or symlink target as strict UTF-8.
-///
-/// XFS names are raw bytes, but this reader returns `String` and its
-/// pipeline compares UTF-8 paths, so a non-UTF-8 name fails loudly
-/// with `BadName` instead of being mangled by lossy conversion. The
-/// context closure runs only on the error path.
-fn decode_name(bytes: &[u8], context: impl FnOnce() -> String) -> Result<String, XfsError> {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => Ok(s.to_string()),
-        Err(e) => {
-            let at = e.valid_up_to();
-            Err(XfsError::BadName {
-                detail: format!(
-                    "{}: not valid UTF-8 at byte offset {at}: value {:#04x} (lossy rendering {:?})",
-                    context(),
-                    bytes[at],
-                    String::from_utf8_lossy(bytes),
-                ),
-            })
-        }
-    }
-}
-
-/// Decodes a directory entry name, applying the kernel
-/// `xfs_dir2_namecheck` rules on top of the UTF-8 check: a name
-/// must be non-empty and contain neither '/' nor NUL.
-fn decode_dir_name(bytes: &[u8], context: impl FnOnce() -> String) -> Result<String, XfsError> {
-    let why = if bytes.is_empty() {
-        "empty name"
-    } else if bytes.contains(&b'/') {
-        "'/' in name"
-    } else if bytes.contains(&0) {
-        "NUL in name"
-    } else {
-        return decode_name(bytes, context);
-    };
-    Err(XfsError::BadName {
-        detail: format!(
-            "{}: {why}, rejected by xfs_dir2_namecheck (lossy rendering {:?})",
-            context(),
-            String::from_utf8_lossy(bytes),
-        ),
-    })
 }
 
 /// Decodes an xattr name, applying the kernel `xfs_attr_namecheck`
@@ -1893,8 +1849,7 @@ impl<'a> Walker<'a> {
     ) -> Result<Vec<DirEntry>, XfsError> {
         match rec.format {
             1 => {
-                let (parent, entries) = decode_shortform_dir(rec.ino, &rec.local_data)?;
-                let _ = parent;
+                let (_, entries) = decode_shortform_dir(&rec.local_data, rec.ino)?;
                 Ok(entries)
             }
             2 => {
@@ -2529,94 +2484,6 @@ struct WalkItem {
     path: String,
     parent_ino: u64,
     depth: u32,
-}
-
-#[derive(Clone, Debug)]
-struct DirEntry {
-    name: String,
-    ino: u64,
-    ftype: u8,
-}
-
-fn decode_shortform_dir(ino: u64, b: &[u8]) -> Result<(u64, Vec<DirEntry>), XfsError> {
-    if b.len() < 3 {
-        return Err(XfsError::BadDir {
-            path: format!("inode {ino}: shortform dir too small"),
-        });
-    }
-    let count = b[0] as usize;
-    let i8 = b[1] != 0;
-    let mut off = 2;
-    let parent = if i8 {
-        if b.len() < off + 8 {
-            return Err(XfsError::BadDir {
-                path: format!("inode {ino}: shortform dir truncated at parent"),
-            });
-        }
-        let v = be64(b, off);
-        off += 8;
-        v
-    } else {
-        if b.len() < off + 4 {
-            return Err(XfsError::BadDir {
-                path: format!("inode {ino}: shortform dir truncated at parent"),
-            });
-        }
-        let v = be32(b, off);
-        off += 4;
-        u64::from(v)
-    };
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        if off + 3 > b.len() {
-            return Err(XfsError::BadDir {
-                path: format!("inode {ino}: shortform entry {i} truncated"),
-            });
-        }
-        let name_len = b[off] as usize;
-        off += 3; // namelen + offset
-        if off + name_len > b.len() {
-            return Err(XfsError::BadDir {
-                path: format!("inode {ino}: shortform entry {i} name truncated"),
-            });
-        }
-        let name = decode_dir_name(&b[off..off + name_len], || {
-            format!("inode {ino}: shortform dir entry {i}")
-        })?;
-        off += name_len;
-        if off >= b.len() {
-            return Err(XfsError::BadDir {
-                path: format!("inode {ino}: shortform entry {i} ftype truncated"),
-            });
-        }
-        let ftype = b[off];
-        off += 1;
-        let entry_ino = if i8 {
-            if off + 8 > b.len() {
-                return Err(XfsError::BadDir {
-                    path: format!("inode {ino}: shortform entry {i} ino truncated"),
-                });
-            }
-            let v = be64(b, off);
-            off += 8;
-            v
-        } else {
-            if off + 4 > b.len() {
-                return Err(XfsError::BadDir {
-                    path: format!("inode {ino}: shortform entry {i} ino truncated"),
-                });
-            }
-            let v = be32(b, off);
-            off += 4;
-            u64::from(v)
-        };
-        out.push(DirEntry {
-            name,
-            ino: entry_ino,
-            ftype,
-        });
-    }
-    Ok((parent, out))
 }
 
 /// Decodes one raw inode slot.
