@@ -504,7 +504,7 @@ struct Geom {
     features_rocompat: u32,
 }
 
-fn decode_superblock(dev: &dyn BlockDevice) -> Result<(Superblock, Geom), XfsError> {
+fn decode_superblock(dev: &dyn BlockDevice) -> Result<(Superblock, Geom, Vec<u8>), XfsError> {
     let raw = read_at_exact(dev, 0, 512)?;
     // Magic check before CRC? Go does magic then CRC.
     let magic = be32(&raw, 0);
@@ -669,7 +669,7 @@ fn decode_superblock(dev: &dyn BlockDevice) -> Result<(Superblock, Geom), XfsErr
             ),
         });
     }
-    Ok((sb, geom))
+    Ok((sb, geom, raw))
 }
 
 fn ag_base_len(geom: &Geom, agno: u32) -> Result<(u64, u64), XfsError> {
@@ -2736,17 +2736,24 @@ fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
 // Public API
 // ---------------------------------------------------------------------------
 
+/// Shared entry-point setup: decode the superblock, load the AG
+/// metadata, and run the walk to completion. verify_image adds the
+/// cross-inode checks on top; walk_image returns the extracted nodes.
+fn build_walker(dev: &dyn BlockDevice) -> Result<Walker<'_>, XfsError> {
+    let (sb, geom, sb_raw) = decode_superblock(dev)?;
+    let mut w = Walker::new(dev, sb, geom, sb_raw);
+    w.load_meta()?;
+    let budget = compute_budget(&w);
+    w.walk(budget)?;
+    Ok(w)
+}
+
 /// Verifies structural invariants: superblock, AG headers, btrees,
 /// inode chunks, extents disjointness, nlink consistency. A broken
 /// image fails the build. Reads via random access — XFS images are
 /// multi-GiB, so the reader never materializes the whole image.
 pub fn verify_image(dev: &dyn BlockDevice) -> Result<(), XfsError> {
-    let (sb, geom) = decode_superblock(dev)?;
-    let sb_raw = read_at_exact(dev, 0, 512)?;
-    let mut w = Walker::new(dev, sb, geom, sb_raw);
-    w.load_meta()?;
-    let budget = compute_budget(&w);
-    w.walk(budget)?;
+    let w = build_walker(dev)?;
     w.check_extents_disjoint()?;
     w.check_nlink()?;
     if !w.nodes.contains_key("/lost+found") {
@@ -2759,12 +2766,7 @@ pub fn verify_image(dev: &dyn BlockDevice) -> Result<(), XfsError> {
 
 /// Walks the tree, extracting every node.
 pub fn walk_image(dev: &dyn BlockDevice) -> Result<BTreeMap<String, NodeInfo>, XfsError> {
-    let (sb, geom) = decode_superblock(dev)?;
-    let sb_raw = read_at_exact(dev, 0, 512)?;
-    let mut w = Walker::new(dev, sb, geom, sb_raw);
-    w.load_meta()?;
-    let budget = compute_budget(&w);
-    w.walk(budget)?;
+    let w = build_walker(dev)?;
     // walk_image returns extracted nodes; cross-inode checks belong to verify_image.
     Ok(w.nodes)
 }
@@ -5393,7 +5395,7 @@ mod tests {
     #[test]
     fn verify_fsb_bounds_last_ag_tail() {
         let dev = build_image(basic_files(), 64 * 1024 * 1024);
-        let (sb, mut geom) = decode_superblock(&dev).expect("decode");
+        let (sb, mut geom, _) = decode_superblock(&dev).expect("decode");
         let half = geom.dblocks / 2;
         // Two AGs, the last one 10 blocks shorter than agblocks.
         geom.agcount = 2;
@@ -5491,7 +5493,7 @@ mod tests {
     #[test]
     fn free_index_bests_capacity_is_guarded() {
         let dev = build_image(basic_files(), 64 * 1024 * 1024);
-        let (sb, mut geom) = decode_superblock(&dev).expect("decode");
+        let (sb, mut geom, _) = decode_superblock(&dev).expect("decode");
         geom.blocksize = 32;
         let w = Walker::new(&dev, sb, geom, Vec::new());
         let err = w
@@ -5505,7 +5507,7 @@ mod tests {
             format!("{err}").contains("64-byte"),
             "error must name the header bound: {err}"
         );
-        let (sb, mut geom) = decode_superblock(&dev).expect("decode");
+        let (sb, mut geom, _) = decode_superblock(&dev).expect("decode");
         geom.blocksize = 65;
         let w = Walker::new(&dev, sb, geom, Vec::new());
         let err = w
@@ -5517,7 +5519,7 @@ mod tests {
             "error must name the zero capacity: {err}"
         );
         // The writer geometry: (4096 - 64) / 2 bests entries.
-        let (sb, geom) = decode_superblock(&dev).expect("decode");
+        let (sb, geom, _) = decode_superblock(&dev).expect("decode");
         let w = Walker::new(&dev, sb, geom, Vec::new());
         assert_eq!(w.max_free_bests().expect("writer geometry"), 2016);
     }
