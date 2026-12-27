@@ -140,17 +140,23 @@ pub fn encode_shortform_dir(entries: &[DirEntry], parent: u64) -> Result<Vec<u8>
             entries.len()
         ),
     })?;
-    let mut i8 = parent > 0xffff_ffff;
+    // Kernel `xfs_dir2_sf_verify` recomputes i8count as the parent
+    // plus every entry whose inode number exceeds
+    // XFS_DIR2_MAX_SHORT_INUM (0xffffffff), and requires the stored
+    // byte to match exactly. A nonzero i8count widens the parent and
+    // every entry to 8 bytes.
+    let mut i8count: usize = usize::from(parent > u32::MAX as u64);
     for e in entries {
-        if e.ino > 0xffff_ffff {
-            i8 = true;
-            break;
-        }
+        i8count += usize::from(e.ino > u32::MAX as u64);
     }
+    let i8count = u8::try_from(i8count).map_err(|_| XfsError::InvalidGeometry {
+        detail: format!("shortform directory i8count {i8count} exceeds 255"),
+    })?;
+    let i8 = i8count != 0;
     let total = sf_size(entries, i8);
     let mut sf = Vec::with_capacity(total);
     sf.push(count);
-    sf.push(if i8 { 1 } else { 0 });
+    sf.push(i8count);
     if i8 {
         sf.extend_from_slice(&parent.to_be_bytes());
     } else {
@@ -1185,6 +1191,110 @@ mod tests {
             *uuid().as_bytes(),
         );
         assert_eq!(choice, DirFormatChoice::Shortform);
+    }
+
+    // Kernel `xfs_dir2_sf_verify` requires i8count to equal the parent
+    // plus every entry whose ino exceeds XFS_DIR2_MAX_SHORT_INUM
+    // (0xffffffff). The stored byte is an exact count, not a boolean.
+    #[test]
+    fn shortform_i8count_is_exact_count() {
+        let entries = vec![
+            DirEntry {
+                name: "a".to_string(),
+                ino: 10,
+                ftype: crate::format::FT_REG_FILE,
+            },
+            DirEntry {
+                name: "b".to_string(),
+                ino: 1 << 32,
+                ftype: crate::format::FT_REG_FILE,
+            },
+            DirEntry {
+                name: "c".to_string(),
+                ino: 20,
+                ftype: crate::format::FT_REG_FILE,
+            },
+            DirEntry {
+                name: "d".to_string(),
+                ino: (1 << 32) + 5,
+                ftype: crate::format::FT_REG_FILE,
+            },
+        ];
+        // The parent above u32::MAX contributes one; entries b and d
+        // add two more.
+        let parent = (1u64 << 32) + 3;
+        let sf = encode_shortform_dir(&entries, parent).expect("encode");
+        assert_eq!(sf[0], 4, "count");
+        assert_eq!(sf[1], 3, "i8count is the exact count, not a boolean");
+        assert_eq!(&sf[2..10], &parent.to_be_bytes(), "8-byte parent");
+        let (got_parent, got) = decode_shortform_dir(&sf).expect("decode");
+        assert_eq!(got_parent, parent);
+        assert_eq!(got, entries, "all entries widen to 8 bytes and round-trip");
+    }
+
+    // One 8-byte entry widens the parent too: i8count is 1 and the
+    // parent occupies 8 bytes even though it fits u32.
+    #[test]
+    fn shortform_i8count_one_entry_widens_parent() {
+        let entries = vec![DirEntry {
+            name: "a".to_string(),
+            ino: 1 << 32,
+            ftype: crate::format::FT_REG_FILE,
+        }];
+        let parent = 128u64;
+        let sf = encode_shortform_dir(&entries, parent).expect("encode");
+        assert_eq!(sf[1], 1, "i8count counts the one 8-byte entry");
+        assert_eq!(
+            &sf[2..10],
+            &parent.to_be_bytes(),
+            "parent widens to 8 bytes"
+        );
+        let (got_parent, got) = decode_shortform_dir(&sf).expect("decode");
+        assert_eq!(got_parent, parent);
+        assert_eq!(got, entries);
+    }
+
+    // The reachable path: all inodes below 2^32 keep i8count 0 and the
+    // 4-byte layout, byte-identical to the previous output.
+    #[test]
+    fn shortform_i8count_zero_when_all_inos_fit_u32() {
+        let entries = vec![
+            DirEntry {
+                name: "a".to_string(),
+                ino: 10,
+                ftype: crate::format::FT_REG_FILE,
+            },
+            DirEntry {
+                name: "b".to_string(),
+                ino: 200_000,
+                ftype: crate::format::FT_REG_FILE,
+            },
+        ];
+        let sf = encode_shortform_dir(&entries, 128).expect("encode");
+        assert_eq!(sf[1], 0);
+        assert_eq!(&sf[2..6], &128u32.to_be_bytes(), "4-byte parent");
+        let (parent, got) = decode_shortform_dir(&sf).expect("decode");
+        assert_eq!(parent, 128);
+        assert_eq!(got, entries);
+    }
+
+    // 255 eight-byte entries plus an eight-byte parent need i8count
+    // 256, which the u8 field cannot hold; the encoder must fail
+    // instead of wrapping the count to 0.
+    #[test]
+    fn shortform_i8count_overflow_rejected() {
+        let entries: Vec<DirEntry> = (0..255u64)
+            .map(|i| DirEntry {
+                name: format!("e{i:03}"),
+                ino: (1 << 32) + i,
+                ftype: crate::format::FT_REG_FILE,
+            })
+            .collect();
+        let err = encode_shortform_dir(&entries, 1 << 32).expect_err("i8count 256 must fail");
+        assert!(
+            err.to_string().contains("i8count"),
+            "error must name i8count, got {err}"
+        );
     }
 
     #[test]
