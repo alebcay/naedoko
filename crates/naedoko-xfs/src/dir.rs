@@ -382,15 +382,7 @@ pub fn pack_dir_data_blocks(
                 detail: format!("directory data offset overflow: {off} + {size}"),
             })?;
         if off_plus > BLOCK_SIZE {
-            let finished = finish_dir_data_block(
-                cur,
-                cur_index,
-                off,
-                owner,
-                uuid,
-                abs_block_base,
-                DIR3_DATA_MAGIC,
-            )?;
+            let finished = finish_dir_data_block(cur, cur_index, off, owner, uuid, abs_block_base)?;
             blocks.push(finished);
             cur = DirDataBlock {
                 data: vec![0u8; BLOCK_SIZE],
@@ -421,15 +413,7 @@ pub fn pack_dir_data_blocks(
                 detail: format!("directory offset overflow: {off} + {size}"),
             })?;
     }
-    let finished = finish_dir_data_block(
-        cur,
-        cur_index,
-        off,
-        owner,
-        uuid,
-        abs_block_base,
-        DIR3_DATA_MAGIC,
-    )?;
+    let finished = finish_dir_data_block(cur, cur_index, off, owner, uuid, abs_block_base)?;
     blocks.push(finished);
     Ok((blocks, placements))
 }
@@ -441,7 +425,6 @@ fn finish_dir_data_block(
     owner: u64,
     uuid: [u8; 16],
     abs_block_base: u64,
-    magic: u32,
 ) -> Result<DirDataBlock, XfsError> {
     b.firstdb = index as u64;
     b.bestfree = [[0, 0]; 3];
@@ -480,7 +463,7 @@ fn finish_dir_data_block(
         .ok_or_else(|| XfsError::InvalidGeometry {
             detail: format!("directory block bytes overflow: {base_plus} * 8"),
         })?;
-    let hdr = encode_dir3_data_hdr(magic, blkno_bytes, owner, uuid, b.bestfree);
+    let hdr = encode_dir3_data_hdr(DIR3_DATA_MAGIC, blkno_bytes, owner, uuid, b.bestfree);
     b.data[..64].copy_from_slice(&hdr);
     finalize_dir3_block(&mut b.data);
     Ok(b)
@@ -721,10 +704,8 @@ pub fn encode_dir_leaf_block(
     // lsn 24 =0
     b[32..48].copy_from_slice(&uuid);
     put_be64(&mut b, 48, owner);
-    let count_u16 = u16::try_from(entries.len()).map_err(|_| XfsError::InvalidGeometry {
-        detail: format!("directory leaf entry count {} exceeds u16", entries.len()),
-    })?;
-    put_be16(&mut b, 56, count_u16);
+    // The capacity gate above bounds the count far below u16.
+    put_be16(&mut b, 56, entries.len() as u16);
     put_be16(&mut b, 58, 0);
     put_be32(&mut b, 60, 0);
     for (i, e) in entries.iter().enumerate() {
@@ -826,9 +807,6 @@ pub fn encode_dir_node_block(
             ),
         });
     }
-    let count_u16 = u16::try_from(keys.len()).map_err(|_| XfsError::InvalidGeometry {
-        detail: format!("directory node key count {} exceeds u16", keys.len()),
-    })?;
     let mut b = vec![0u8; BLOCK_SIZE];
     // forw/back at 0/4 stay 0: the root has no siblings
     put_be16(&mut b, 8, DIR3_NODE_MAGIC);
@@ -837,7 +815,8 @@ pub fn encode_dir_node_block(
     // lsn at 24 = 0
     b[32..48].copy_from_slice(&uuid);
     put_be64(&mut b, 48, owner);
-    put_be16(&mut b, 56, count_u16);
+    // The capacity gate above bounds the count far below u16.
+    put_be16(&mut b, 56, keys.len() as u16);
     put_be16(&mut b, 58, level);
     put_be32(&mut b, 60, 0); // pad
     for (i, (k, before)) in keys.iter().zip(befores.iter()).enumerate() {
@@ -987,15 +966,10 @@ pub fn choose_dir_format(
 // Helpers for directory entry lists, mirroring `dirEntryLists`
 // ---------------------------------------------------------------------------
 
-/// Builds the SF list (children only) and full list (`.`, `..`, children)
-/// for a directory given its children and parent inode.
+/// Builds the full entry list (`.`, `..`, children) for a directory
+/// given its children and parent inode.
 #[must_use]
-pub fn dir_entry_lists(
-    children: &[DirEntry],
-    self_ino: u64,
-    parent_ino: u64,
-) -> (Vec<DirEntry>, Vec<DirEntry>) {
-    let sf_entries = children.to_vec();
+pub fn dir_full_entries(children: &[DirEntry], self_ino: u64, parent_ino: u64) -> Vec<DirEntry> {
     let mut full = Vec::with_capacity(2 + children.len());
     full.push(DirEntry {
         name: ".".to_string(),
@@ -1007,8 +981,8 @@ pub fn dir_entry_lists(
         ino: parent_ino,
         ftype: crate::format::FT_DIR,
     });
-    full.extend(sf_entries.clone());
-    (sf_entries, full)
+    full.extend(children.iter().cloned());
+    full
 }
 
 // ---------------------------------------------------------------------------

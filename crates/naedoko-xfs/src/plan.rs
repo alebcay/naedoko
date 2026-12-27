@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::XfsError;
 use crate::dir::{
-    DIR_FREE_BESTS_MAX, DIR_LEAF_N_MAX, DirEntry, dir_bestfrees, dir_entry_lists,
+    DIR_FREE_BESTS_MAX, DIR_LEAF_N_MAX, DirEntry, dir_bestfrees, dir_full_entries,
     encode_dir_block_format, encode_dir_free_block, encode_dir_leaf_block, encode_dir_node_block,
     encode_shortform_dir, leaf_entries_for, leaf1_capacity, pack_dir_data_blocks, split_leaf_even,
 };
@@ -134,12 +134,10 @@ impl XfsAllocator {
         if prev < limit {
             free.push([prev, limit]);
         }
-        // Remove zero-length and merge adjacency (as Go does).
+        // Merge adjacency (as Go does): a zero-length used range can
+        // leave two adjacent gaps.
         let mut merged: Vec<[u64; 2]> = Vec::new();
         for r in free {
-            if r[1] <= r[0] {
-                continue;
-            }
             if let Some(last) = merged.last_mut()
                 && last[1] == r[0]
             {
@@ -450,7 +448,7 @@ fn layout_dir_entry(
         plan.by_path.get(&parent_path).copied().unwrap_or(self_ino)
     };
     let sf_entries = child_entries(plan, &entry.rel, idx_by_rel);
-    let full_entries = dir_entry_lists(&sf_entries, self_ino, parent_ino).1;
+    let full_entries = dir_full_entries(&sf_entries, self_ino, parent_ino);
     let fork = data_fork_bytes(&entry.xattrs).map_err(|e| match e {
         // The directory path is the context the fork check lacks;
         // the variant itself is propagated untouched.
