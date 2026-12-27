@@ -476,6 +476,48 @@ fn decode_superblock(dev: &dyn BlockDevice) -> Result<(Superblock, Geom), XfsErr
             detail: format!("blocksize {} is not a power of two", geom.blocksize),
         });
     }
+    // Kernel xfs_validate_sb_common: block size 512..=65536, inode
+    // size a power of two in 256..=65536. The inode size may exceed
+    // the block size only for hostile input; load_inodes rejects
+    // that case when it derives inodes per block.
+    if geom.blocksize < 512 || geom.blocksize > 64 * 1024 {
+        return Err(XfsError::InvalidGeometry {
+            detail: format!(
+                "blocksize {} outside the kernel range 512..=65536",
+                geom.blocksize
+            ),
+        });
+    }
+    if geom.inodesize.count_ones() != 1
+        || u32::from(geom.inodesize) < 256
+        || u32::from(geom.inodesize) > 64 * 1024
+    {
+        return Err(XfsError::InvalidGeometry {
+            detail: format!(
+                "inodesize {} outside the kernel range: a power of two in 256..=65536",
+                geom.inodesize
+            ),
+        });
+    }
+    // Declared inodes-per-block must match the derived value
+    // (kernel: sb_inopblock == howmany(blocksize, inodesize)).
+    if u64::from(geom.blocksize).div_ceil(u64::from(geom.inodesize)) != u64::from(geom.inopb) {
+        return Err(XfsError::InvalidGeometry {
+            detail: format!(
+                "inopb {} does not match blocksize {} / inodesize {}",
+                geom.inopb, geom.blocksize, geom.inodesize
+            ),
+        });
+    }
+    // The AG block number mask must cover the declared AG size.
+    if u64::from(geom.agblocks) > 1u64 << geom.agblklog {
+        return Err(XfsError::InvalidGeometry {
+            detail: format!(
+                "agblocks {} exceeds 2^agblklog {}",
+                geom.agblocks, geom.agblklog
+            ),
+        });
+    }
     // Directory blocks span 2^dirblklog fs blocks; the kernel caps the
     // directory block at 64 KiB.
     if geom.dirblklog > 6 || (u64::from(geom.blocksize) << geom.dirblklog) > 64 * 1024 {
@@ -1754,6 +1796,31 @@ impl<'a> Walker<'a> {
         (self.geom.blocksize as usize) << self.geom.dirblklog
     }
 
+    /// Bests entries a directory free block holds:
+    /// `(dirblocksize - 64) / 2`. Guarded here so a hostile geometry
+    /// cannot underflow the 64-byte header or yield a zero divisor at
+    /// the call sites; the superblock bounds make the error
+    /// unreachable for any image that decodes.
+    fn max_free_bests(&self) -> Result<u64, XfsError> {
+        let dirblocksize = self.dir_blocksize() as u64;
+        let cap = dirblocksize
+            .checked_sub(64)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: format!(
+                    "directory block size {dirblocksize} is below the 64-byte free-index header"
+                ),
+            })?
+            / 2;
+        if cap == 0 {
+            return Err(XfsError::InvalidGeometry {
+                detail: format!(
+                    "directory block size {dirblocksize} holds no free-index bests entries"
+                ),
+            });
+        }
+        Ok(cap)
+    }
+
     /// Reads directory block `dblk` of a fork.
     ///
     /// Foreign directories scatter their blocks across several
@@ -1971,7 +2038,6 @@ impl<'a> Walker<'a> {
     }
 
     fn free_block_bests(&self, blk: &[u8]) -> Result<(u32, Vec<u16>), XfsError> {
-        let dirblocksize = self.dir_blocksize();
         if blk.len() < 64 {
             return Err(XfsError::BadDir {
                 path: "free block truncated".to_string(),
@@ -1995,7 +2061,7 @@ impl<'a> Walker<'a> {
                 path: format!("free block nvalid {nvalid} != nused {nused}"),
             });
         }
-        let max = (dirblocksize - 64) / 2;
+        let max = self.max_free_bests()? as usize;
         if nvalid > max {
             return Err(XfsError::BadDir {
                 path: format!("free block nvalid {nvalid} exceeds the {max}-entry block"),
@@ -2221,8 +2287,8 @@ impl<'a> Walker<'a> {
                     }
                 }
                 if !free_extents.is_empty() {
-                    let max_bests = (dirblocksize - 64) / 2;
-                    let want_free = ndata.div_ceil(max_bests as u64);
+                    let max_bests = self.max_free_bests()?;
+                    let want_free = ndata.div_ceil(max_bests);
                     let mut free_end: u64 = 0;
                     for e in &free_extents {
                         let end = e.start_off.checked_add(e.block_count).ok_or_else(|| {
@@ -2251,7 +2317,7 @@ impl<'a> Walker<'a> {
                         let blk =
                             self.read_dir_block(rec.ino, &rec.extents, DIR_FREE_DBLK + k, "free")?;
                         let (firstdb, bests) = self.free_block_bests(&blk)?;
-                        let want = (k * max_bests as u64) as u32;
+                        let want = (k * max_bests) as u32;
                         if firstdb != want {
                             return Err(XfsError::BadDir {
                                 path: format!(
