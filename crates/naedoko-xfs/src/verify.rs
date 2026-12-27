@@ -2163,44 +2163,54 @@ impl<'a> Walker<'a> {
                     });
                 }
             }
-            // Extent disjointness accumulation (only for files, but collect for all to be safe)
-            if !rec.is_dir && !rec.is_symlink {
-                if !self.seen_for_extents.contains(&it.ino) {
-                    self.seen_for_extents.insert(it.ino);
-                    for ex in &rec.extents {
-                        self.extent_set
-                            .push([ex.start_block, ex.start_block + ex.block_count]);
-                    }
+            // Every node kind contributes its data-fork extents to the
+            // disjointness set, keyed per-inode so hardlink aliases
+            // insert once. Directory and symlink extents must join the
+            // set: a shared dir data range would let every sharer's
+            // read loop CRC the same blocks, work the entries leg never
+            // sees.
+            if !self.seen_for_extents.contains(&it.ino) {
+                self.seen_for_extents.insert(it.ino);
+                for ex in &rec.extents {
+                    let end = ex.start_block.checked_add(ex.block_count).ok_or_else(|| {
+                        XfsError::InvalidGeometry {
+                            detail: format!("{full_path}: extent end block overflows"),
+                        }
+                    })?;
+                    self.extent_set.push([ex.start_block, end]);
                 }
-                if let Some(first) = rec.extents.first() {
-                    // check file size vs extents
-                    let mut total_bytes: u64 = 0;
-                    for ex in &rec.extents {
-                        let extent_bytes = ex
-                            .block_count
-                            .checked_mul(u64::from(self.geom.blocksize))
-                            .ok_or_else(|| XfsError::InvalidGeometry {
-                                detail: format!(
-                                    "{full_path}: extent byte size overflows ({} * {})",
-                                    ex.block_count,
-                                    u64::from(self.geom.blocksize)
-                                ),
-                            })?;
-                        total_bytes = total_bytes.checked_add(extent_bytes).ok_or_else(|| {
-                            XfsError::InvalidGeometry {
-                                detail: format!("{full_path}: total file extent bytes overflow"),
-                            }
-                        })?;
-                    }
-                    if total_bytes < rec.size {
-                        return Err(XfsError::InvalidGeometry {
-                            detail: format!(
-                                "{full_path}: extents too short for file size {}",
-                                rec.size
-                            ),
-                        });
-                    }
-                    let _ = first;
+            }
+            // For FMT_EXTENTS the declared size must fit inside the
+            // data-fork extent bytes of every kind: regular files round
+            // up to whole blocks, and directory sizes (dir data bytes)
+            // stay below the combined data/leaf/free extents. FMT_LOCAL
+            // sizes count inline payload, which has no extents.
+            if rec.format != FMT_LOCAL {
+                let mut total_bytes: u64 = 0;
+                for ex in &rec.extents {
+                    let extent_bytes = ex
+                        .block_count
+                        .checked_mul(u64::from(self.geom.blocksize))
+                        .ok_or_else(|| XfsError::InvalidGeometry {
+                        detail: format!(
+                            "{full_path}: extent byte size overflows ({} * {})",
+                            ex.block_count,
+                            u64::from(self.geom.blocksize)
+                        ),
+                    })?;
+                    total_bytes = total_bytes.checked_add(extent_bytes).ok_or_else(|| {
+                        XfsError::InvalidGeometry {
+                            detail: format!("{full_path}: total extent bytes overflow"),
+                        }
+                    })?;
+                }
+                if total_bytes < rec.size {
+                    return Err(XfsError::InvalidGeometry {
+                        detail: format!(
+                            "{full_path}: extents too short for declared size {}",
+                            rec.size
+                        ),
+                    });
                 }
             }
             // Build NodeInfo
@@ -2990,6 +3000,106 @@ mod tests {
         assert!(
             matches!(err, XfsError::BudgetExceeded { .. }),
             "expected BudgetExceeded, got {err:?}"
+        );
+    }
+
+    // ---- Directory extents join the disjointness set --------------------------
+
+    fn inode_slot_offset(ino: u64) -> usize {
+        let chunk = (ino - 128) / INODES_PER_CHUNK as u64;
+        let slot = (ino - 128) % INODES_PER_CHUNK as u64;
+        let inodes_per_block = crate::format::BLOCK_SIZE as u64 / crate::format::INODE_SIZE as u64;
+        ((16 + chunk * 8 + slot / inodes_per_block) * crate::format::BLOCK_SIZE as u64
+            + (slot % inodes_per_block) * crate::format::INODE_SIZE as u64) as usize
+    }
+
+    fn fork_extent0_start(bytes: &[u8]) -> u64 {
+        let l0 = u64::from_be_bytes(bytes[176..184].try_into().unwrap());
+        let l1 = u64::from_be_bytes(bytes[184..192].try_into().unwrap());
+        ((l0 & 0x1ff) << 43) | (l1 >> 21)
+    }
+
+    fn set_extent0_start(bytes: &mut [u8], start_block: u64) {
+        let mut l0 = u64::from_be_bytes(bytes[176..184].try_into().unwrap());
+        let mut l1 = u64::from_be_bytes(bytes[184..192].try_into().unwrap());
+        l0 = (l0 & !0x1ffu64) | (start_block >> 43);
+        l1 = ((start_block & ((1u64 << 43) - 1)) << 21) | (l1 & ((1u64 << 21) - 1));
+        bytes[176..184].copy_from_slice(&l0.to_be_bytes());
+        bytes[184..192].copy_from_slice(&l1.to_be_bytes());
+    }
+
+    fn fix_inode_crc(bytes: &mut [u8]) {
+        bytes[INODE_CRC_OFFSET..INODE_CRC_OFFSET + 4].copy_from_slice(&[0, 0, 0, 0]);
+        let crc = crate::format::crc32c(bytes);
+        bytes[INODE_CRC_OFFSET..INODE_CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    #[test]
+    fn dir_extent_overlap_detected() {
+        // /d is a block-format directory; /copy is a regular file whose
+        // content is a byte copy of /d's data block, so pointing /d's
+        // data-fork extent at /copy's block keeps every walk check
+        // green and only the disjointness check can fail.
+        let mk_entries = |copy: Vec<u8>| {
+            let mut entries = vec![
+                EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
+                EntrySpec::Dir(DirSpec::new("/d", 0o755, 0, 0)),
+            ];
+            for i in 0..40 {
+                entries.push(EntrySpec::File(FileSpec::new(
+                    format!("/d/f{i:02}"),
+                    0o644,
+                    0,
+                    0,
+                    b"content".to_vec(),
+                )));
+            }
+            entries.push(EntrySpec::File(FileSpec::new("/copy", 0o644, 0, 0, copy)));
+            entries
+        };
+
+        // Plan the final spec once: the layout carries /d's encoded
+        // block bytes, and file content never affects allocation, so
+        // writing /copy with those bytes reproduces the same layout.
+        let spec = XfsSpec::new(64 * 1024 * 1024, uuid(), mk_entries(vec![0u8; 4096]));
+        let mut plan = crate::plan::plan(&spec).expect("plan");
+        let lay = crate::plan::layout(&spec, &mut plan).expect("layout");
+        let d_ino = *plan.by_path.get("/d").expect("/d in plan");
+        let copy_ino = *plan.by_path.get("/copy").expect("/copy in plan");
+        let d_ent = lay.by_ino.get(&d_ino).expect("/d layout");
+        assert_eq!(
+            d_ent.format,
+            crate::format::FMT_EXTENTS,
+            "/d is block format"
+        );
+        let block = d_ent.dir_blocks[0].clone();
+        let d_blk = d_ent.extents[0].start_block;
+
+        let dev = build_image(mk_entries(block.clone()), 64 * 1024 * 1024);
+        verify_image(&dev).expect("image must verify before mutation");
+        let mut bytes = dev_to_bytes(&dev);
+        let d_off = inode_slot_offset(d_ino);
+        let copy_off = inode_slot_offset(copy_ino);
+        let copy_blk = fork_extent0_start(&bytes[copy_off..copy_off + 512]);
+        assert_ne!(copy_blk, d_blk, "/copy must own a distinct block");
+        assert_eq!(
+            fork_extent0_start(&bytes[d_off..d_off + 512]),
+            d_blk,
+            "/d's data block must not move"
+        );
+        assert_eq!(
+            &bytes[d_blk as usize * 4096..d_blk as usize * 4096 + 4096],
+            block.as_slice(),
+            "/d's data block content must match the planned bytes"
+        );
+
+        set_extent0_start(&mut bytes[d_off..d_off + 512], copy_blk);
+        fix_inode_crc(&mut bytes[d_off..d_off + 512]);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("shared dir data block must fail");
+        assert!(
+            format!("{err}").contains("extents overlap"),
+            "expected the disjointness error, got {err:?}"
         );
     }
 
