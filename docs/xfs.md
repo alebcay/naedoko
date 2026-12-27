@@ -105,8 +105,9 @@ plan() rejects the inputs the reader would refuse on decode, with
 aligned error wording: an xattr name that is empty after its
 namespace prefix (kernel `xfs_attr_shortform_verify` rejects
 namelen 0), NUL in an xattr name (`xfs_attr_namecheck`, `BadName`),
-NUL in a symlink target, and a regular file whose block count
-exceeds the bmbt per-extent maximum `XFS_MAX_BMBT_EXTLEN`
+an empty symlink target and NUL in a symlink target (kernel
+`xfs_readlink` requires 1..=1024 bytes), and a regular file whose
+block count exceeds the bmbt per-extent maximum `XFS_MAX_BMBT_EXTLEN`
 (`FileTooLarge`, since the writer emits one extent per file; the Go
 anchor wraps the 21-bit count instead).
 

@@ -21,7 +21,7 @@ use crate::dir::{
 use crate::format::{
     ATTR_ROOT, ATTR_SECURE, BLOCK_SIZE, DIR_FREE_DBLK, DIR_LEAF_DBLK, FMT_EXTENTS, FMT_LOCAL,
     FT_DIR, FT_REG_FILE, FT_SYMLINK, INODE_LITERAL_SIZE, INODES_PER_CHUNK, LOG_BLOCKS,
-    MAX_BMBT_EXTLEN,
+    MAX_BMBT_EXTLEN, SYMLINK_MAXLEN,
 };
 use crate::inode::Extent;
 use crate::spec::{EntrySpec, XfsSpec, validate_xfs_name};
@@ -1020,9 +1020,17 @@ pub fn plan(spec: &XfsSpec) -> Result<Plan, XfsError> {
         }
         // Symlink target length vs data fork (as Go does in layout).
         if let EntrySpec::Symlink(s) = e {
-            // The reader rejects NUL in targets; reject at plan time so
-            // the writer never emits an image its own reader refuses.
-            if s.target.contains('\0') {
+            // The reader rejects empty and NUL-bearing targets; reject
+            // both at plan time so the writer never emits an image its
+            // own reader refuses.
+            if s.target.is_empty() {
+                return Err(XfsError::InvalidGeometry {
+                    detail: format!(
+                        "symlink {p:?} target is empty; xfs_readlink requires 1..={SYMLINK_MAXLEN} bytes"
+                    ),
+                });
+            }
+            if s.target.contains(' ') {
                 return Err(XfsError::InvalidGeometry {
                     detail: format!("symlink {p:?} target contains a NUL byte"),
                 });
@@ -1822,6 +1830,30 @@ mod tests {
         assert!(
             err.to_string().contains("NUL"),
             "error must name the NUL byte, got {err}"
+        );
+    }
+
+    // The reader rejects a size-0 symlink per kernel xfs_readlink;
+    // the writer twin fires at plan time with the same bound.
+    #[test]
+    fn rejects_empty_symlink_target() {
+        let spec = XfsSpec::new(
+            64 * 1024 * 1024,
+            uuid(),
+            vec![
+                EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
+                EntrySpec::Symlink(SymlinkSpec::new("/link", 0o777, 0, 0, "")),
+            ],
+        );
+        let err = plan(&spec).expect_err("empty symlink target must fail");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "expected InvalidGeometry like the NUL twin, got {err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("empty") && msg.contains("xfs_readlink"),
+            "error must name the empty target and cite xfs_readlink, got {msg}"
         );
     }
 
