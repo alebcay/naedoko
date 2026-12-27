@@ -86,8 +86,11 @@ checksum over the zeroed block.
 
 From `internal/disk/xfs.go:1-18` verbatim: log is zeros; inodes are
 assigned breadth-first from root; blocks come from a bump allocator;
-every timestamp is epoch; nothing depends on wall-clock time. Image
-is pure function of spec, size and UUID. Two-build SHA-256 self-pins
+every timestamp is epoch; nothing depends on wall-clock time. Image is
+pure function of spec, size and UUID on a zeroed device; the writer
+never clears file tails inside allocated extents, the reserved AG gap
+past the inode btree, or free space, so a reused non-zero device keeps
+stale bytes there and is out of contract. Two-build SHA-256 self-pins
 in final task.
 
 ## v4 out of scope

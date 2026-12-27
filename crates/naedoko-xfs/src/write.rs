@@ -9,10 +9,9 @@
 //! Write order, from the Go anchor: file data, directory blocks, inode
 //! chunks, the AG btrees, the all-zero internal log, and block 0
 //! (superblock, AGF, AGI, AGFL) last, so the superblock carries the
-//! final counters. The image is a pure function of the spec, the size
-//! and the UUID for the regions the writer writes; a reused non-zero
-//! device keeps stale bytes in free space (the Go truncated the whole
-//! file, this port does not, to preserve sparseness).
+//! final counters. The device must start zeroed; fresh devices from
+//! `SparseFile::create` and `InMemory::new` do. [`write_image`] states
+//! the full contract.
 
 use crate::XfsError;
 use crate::ag::emit_ag;
@@ -24,12 +23,18 @@ use naedoko_block::BlockDevice;
 
 /// Writes the bare XFS v5 image.
 ///
-/// The image is deterministic: a pure function of the spec, the size and the
-/// UUID for the regions it writes; a reused non-zero device keeps stale bytes
-/// in free space — the Go truncated the whole file, this port does not, to
-/// preserve sparseness. The writer streams region by region to the device. The
-/// device must hold the image: `spec.size` rounded down to whole filesystem
-/// blocks. A larger device accepts the image in its prefix.
+/// The device must start zeroed. Production devices do: `SparseFile::create`
+/// truncates and `InMemory::new` zeroes. The writer streams region by region
+/// and never clears what it does not write, so on a reused non-zero device
+/// stale bytes survive inside the tail of each file's last allocated block
+/// (only `content.len()` bytes of the extent are written), in the reserved AG
+/// gap past the inode btree (agbno up to 15), and in free space. The image is
+/// a pure function of the spec, the size and the UUID only under this
+/// fresh-device precondition. The Go anchor truncated the whole device, this
+/// port does not, to preserve sparseness.
+///
+/// The device must hold the image: `spec.size` rounded down to whole
+/// filesystem blocks. A larger device accepts the image in its prefix.
 ///
 /// The write order follows the Go anchor (`xfs_write.go:69-376`): file
 /// data, directory blocks, inode chunks, the AG btrees, the all-zero
