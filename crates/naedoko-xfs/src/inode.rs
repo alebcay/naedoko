@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use crate::XfsError;
 use crate::format::{
     DATA_FORK_OFFSET, DINODE_MAGIC, FMT_EXTENTS, FMT_LOCAL, INODE_CRC_OFFSET, INODE_LITERAL_SIZE,
-    INODE_SIZE,
+    INODE_SIZE, MAX_BMBT_EXTLEN,
 };
 use crate::plan::Plan;
 use crate::spec::XfsSpec;
@@ -109,7 +109,9 @@ pub fn encode_extent(e: &Extent) -> [u8; 16] {
     l0 |= (e.start_off & ((1u64 << 54) - 1)) << 9;
     l0 |= e.start_block >> 43;
     let mut l1: u64 = (e.start_block & ((1u64 << 43) - 1)) << 21;
-    l1 |= e.block_count & ((1u64 << 21) - 1);
+    // The plan-time extent-limit check guarantees the count fits;
+    // the mask keeps the kernel field width explicit.
+    l1 |= e.block_count & MAX_BMBT_EXTLEN;
     put_be64(&mut rec, 0, l0);
     put_be64(&mut rec, 8, l1);
     rec
