@@ -117,6 +117,17 @@ pub const FMT_LOCAL: u8 = 1;
 /// Inode format extents (`xfs_format.go:86`).
 pub const FMT_EXTENTS: u8 = 2;
 
+/// Inode format btree (`xfs_format.go:87`).
+pub const FMT_BTREE: u8 = 3;
+
+/// XFS_ATTR_ROOT: the attribute belongs to the `trusted.` namespace
+/// (kernel `fs/xfs/libxfs/xfs_da_format.h`).
+pub const ATTR_ROOT: u8 = 1 << 1;
+
+/// XFS_ATTR_SECURE: the attribute belongs to the `security.`
+/// namespace (kernel `fs/xfs/libxfs/xfs_da_format.h`).
+pub const ATTR_SECURE: u8 = 1 << 2;
+
 /// Filetype regular (`xfs_format.go:88`).
 pub const FT_REG_FILE: u8 = 1;
 

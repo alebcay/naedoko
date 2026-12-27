@@ -18,10 +18,11 @@ use zerocopy::FromBytes;
 use crate::XfsError;
 use crate::format::{
     ABTB_MAGIC, ABTC_MAGIC, AGF_CRC_OFFSET, AGF_MAGIC, AGFL_CRC_OFFSET, AGFL_MAGIC, AGI_CRC_OFFSET,
-    AGI_MAGIC, Agf, Agfl, Agi, BTREE_CRC_OFFSET, BtreeHeader, DINODE_MAGIC, DIR_ADDR_SHIFT,
-    DIR_FREE_DBLK, DIR_LEAF_DBLK, DIR3_BLOCK_MAGIC, DIR3_DATA_MAGIC, DIR3_FREE_MAGIC,
-    DIR3_LEAF1_MAGIC, DIR3_LEAFN_MAGIC, DIR3_NODE_MAGIC, FMT_LOCAL, IABT_MAGIC, INODE_CRC_OFFSET,
-    INODES_PER_CHUNK, NULL_AGBLOCK, SUPER_MAGIC, SUPERBLOCK_CRC_OFFSET, Superblock,
+    AGI_MAGIC, ATTR_ROOT, ATTR_SECURE, Agf, Agfl, Agi, BTREE_CRC_OFFSET, BtreeHeader, DINODE_MAGIC,
+    DIR_ADDR_SHIFT, DIR_FREE_DBLK, DIR_LEAF_DBLK, DIR3_BLOCK_MAGIC, DIR3_DATA_MAGIC,
+    DIR3_FREE_MAGIC, DIR3_LEAF1_MAGIC, DIR3_LEAFN_MAGIC, DIR3_NODE_MAGIC, FMT_BTREE, FMT_EXTENTS,
+    FMT_LOCAL, IABT_MAGIC, INODE_CRC_OFFSET, INODES_PER_CHUNK, NULL_AGBLOCK, SUPER_MAGIC,
+    SUPERBLOCK_CRC_OFFSET, Superblock,
 };
 
 // ---------------------------------------------------------------------------
@@ -1113,6 +1114,18 @@ impl<'a> Walker<'a> {
         let ino = u64::from_be_bytes([
             raw[0x98], raw[0x99], raw[0x9a], raw[0x9b], raw[0x9c], raw[0x9d], raw[0x9e], raw[0x9f],
         ]);
+        // The fork offset applies to every data-fork format, not only
+        // FMT_LOCAL: a value past the literal area puts the attr fork
+        // outside the inode (kernel xfs_dinode_verify_forkoff).
+        let slot_fork = (raw.len() - 176) as u64;
+        let geom_fork = u64::from(self.geom.inodesize).saturating_sub(176);
+        if forkoff > 0 && u64::from(forkoff) * 8 > geom_fork {
+            return Err(XfsError::InvalidGeometry {
+                detail: format!(
+                    "inode {ino}: fork offset {forkoff} exceeds the literal area {geom_fork} bytes",
+                ),
+            });
+        }
         // Data fork
         let mut extents = Vec::new();
         let mut local_data = Vec::new();
@@ -1121,17 +1134,6 @@ impl<'a> Walker<'a> {
         match format {
             1 => {
                 // FMT_LOCAL — data fork size from superblock geometry, not writer constants
-                let slot_fork = (raw.len() - 176) as u64;
-                let geom_fork = u64::from(self.geom.inodesize).saturating_sub(176);
-                if forkoff > 0 && u64::from(forkoff) * 8 > geom_fork {
-                    // A fork offset past the literal area is invalid
-                    // geometry (kernel xfs_dinode_verify_forkoff).
-                    return Err(XfsError::InvalidGeometry {
-                        detail: format!(
-                            "inode {ino}: fork offset {forkoff} exceeds the literal area {geom_fork} bytes",
-                        ),
-                    });
-                }
                 let data_fork_size = if forkoff > 0 {
                     u64::from(forkoff) * 8
                 } else {
@@ -1199,16 +1201,37 @@ impl<'a> Walker<'a> {
         // xattrs
         let mut xattrs = BTreeMap::new();
         if forkoff > 0 {
-            let attr_start = 176 + forkoff as usize * 8;
-            if attr_start < raw.len() {
-                // Decode shortform attrs
-                let attr_slice = &raw[attr_start..];
-                if attr_slice.len() >= 4 {
+            let attr_start = 176 + u64::from(forkoff) * 8;
+            let attr_slice =
+                raw.get(attr_start as usize..)
+                    .ok_or_else(|| XfsError::InvalidGeometry {
+                        detail: format!("inode {ino}: fork offset {forkoff} past the inode"),
+                    })?;
+            match aformat {
+                FMT_LOCAL => {
+                    if attr_slice.len() < 4 {
+                        return Err(XfsError::InvalidGeometry {
+                            detail: format!(
+                                "inode {ino}: attr fork holds {} bytes, shortform header needs 4",
+                                attr_slice.len()
+                            ),
+                        });
+                    }
+                    // totsize bounds every entry inside the attr fork
+                    // payload (kernel xfs_attr_shortform_verify).
                     let totsize = u16::from_be_bytes([attr_slice[0], attr_slice[1]]) as usize;
+                    if totsize > attr_slice.len() {
+                        return Err(XfsError::InvalidGeometry {
+                            detail: format!(
+                                "inode {ino}: xattr totsize {totsize} exceeds the attr fork {} bytes",
+                                attr_slice.len()
+                            ),
+                        });
+                    }
                     let count = attr_slice[2] as usize;
                     let mut off = 4;
                     for idx in 0..count {
-                        if off + 3 > attr_slice.len() {
+                        if off + 3 > totsize {
                             return Err(XfsError::InvalidGeometry {
                                 detail: format!("inode {ino}: truncated xattr entry {idx} header"),
                             });
@@ -1217,10 +1240,24 @@ impl<'a> Walker<'a> {
                         let val_len = attr_slice[off + 1] as usize;
                         let flags = attr_slice[off + 2];
                         off += 3;
-                        if off + name_len + val_len > attr_slice.len() {
+                        if off + name_len + val_len > totsize {
                             return Err(XfsError::InvalidGeometry {
                                 detail: format!(
                                     "inode {ino}: truncated xattr entry {idx} name_len {name_len} val_len {val_len}"
+                                ),
+                            });
+                        }
+                        // XFS_ATTR_ROOT and XFS_ATTR_SECURE are the only
+                        // bits a shortform entry defines, and they pick
+                        // different namespaces, so they exclude each
+                        // other (kernel xfs_da_format.h).
+                        let ns = flags & (ATTR_ROOT | ATTR_SECURE);
+                        if flags & !(ATTR_ROOT | ATTR_SECURE) != 0
+                            || ns == (ATTR_ROOT | ATTR_SECURE)
+                        {
+                            return Err(XfsError::InvalidGeometry {
+                                detail: format!(
+                                    "inode {ino}: xattr entry {idx}: invalid namespace flags {flags:#04x}"
                                 ),
                             });
                         }
@@ -1229,16 +1266,27 @@ impl<'a> Walker<'a> {
                         off += name_len;
                         let value = attr_slice[off..off + val_len].to_vec();
                         off += val_len;
-                        let full = if flags & 0x02 != 0 {
+                        let full = if ns == ATTR_SECURE {
                             format!("security.{name}")
-                        } else if flags & 0x01 != 0 {
+                        } else if ns == ATTR_ROOT {
                             format!("trusted.{name}")
                         } else {
                             format!("user.{name}")
                         };
                         xattrs.insert(full, value);
                     }
-                    let _ = totsize;
+                }
+                FMT_EXTENTS | FMT_BTREE => {
+                    return Err(XfsError::UnsupportedFeature {
+                        detail: format!(
+                            "inode {ino}: attribute fork format {aformat} is not supported; only shortform (FMT_LOCAL) attributes decode"
+                        ),
+                    });
+                }
+                _ => {
+                    return Err(XfsError::InvalidGeometry {
+                        detail: format!("inode {ino}: invalid attribute fork format {aformat}"),
+                    });
                 }
             }
         }
@@ -3034,6 +3082,35 @@ mod tests {
         bytes[INODE_CRC_OFFSET..INODE_CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
     }
 
+    /// Byte offset of the first inode that carries an attr fork.
+    fn find_xattr_inode_offset(bytes: &[u8]) -> Option<usize> {
+        let chunk_base = 16 * crate::format::BLOCK_SIZE as u64;
+        for slot in 0..crate::format::INODES_PER_CHUNK as u64 {
+            let off = chunk_base + slot * crate::format::INODE_SIZE as u64;
+            if off as usize + crate::format::INODE_SIZE > bytes.len() {
+                break;
+            }
+            let raw = &bytes[off as usize..off as usize + crate::format::INODE_SIZE];
+            if raw[0..2] != crate::format::DINODE_MAGIC.to_be_bytes() {
+                continue;
+            }
+            if raw[0x52] != 0 && raw[0x53] == crate::format::FMT_LOCAL {
+                return Some(off as usize);
+            }
+        }
+        None
+    }
+
+    /// Inode number the planner assigns to `path` in the basic tree.
+    fn planned_ino(path: &str) -> u64 {
+        let spec = XfsSpec::new(64 * 1024 * 1024, uuid(), basic_files());
+        let plan = crate::plan::plan(&spec).expect("plan");
+        *plan
+            .by_path
+            .get(path)
+            .unwrap_or_else(|| panic!("{path} must be planned"))
+    }
+
     #[test]
     fn dir_extent_overlap_detected() {
         // /d is a block-format directory; /copy is a regular file whose
@@ -4198,6 +4275,160 @@ mod tests {
                 XfsError::InvalidGeometry { .. } | XfsError::BadInode { .. }
             ),
             "want InvalidGeometry or BadInode, got {err:?}"
+        );
+    }
+
+    // ---- Xattr namespace flags and attr fork format ------------------------
+
+    fn xattr_files() -> Vec<EntrySpec> {
+        let mut entries = basic_files();
+        for e in &mut entries {
+            if e.path() == "/etc/passwd"
+                && let crate::spec::EntrySpec::File(f) = e
+            {
+                let mut m = std::collections::BTreeMap::new();
+                m.insert("user.u".to_string(), b"user-value".to_vec());
+                m.insert("trusted.t".to_string(), b"trusted-value".to_vec());
+                m.insert("security.s".to_string(), b"security-value".to_vec());
+                f.xattrs = m;
+            }
+        }
+        entries
+    }
+
+    #[test]
+    fn xattr_namespaces_roundtrip() {
+        // The reader must return the namespaces the writer wrote:
+        // XFS_ATTR_ROOT is trusted., XFS_ATTR_SECURE is security.
+        // The old mapping returned security.* for trusted.* and
+        // user.* for security.*.
+        let dev = build_image(xattr_files(), 64 * 1024 * 1024);
+        verify_image(&dev).expect("verify must pass");
+        let nodes = walk_image(&dev).expect("walk must pass");
+        let pw = nodes.get("/etc/passwd").expect("/etc/passwd missing");
+        let mut want = std::collections::BTreeMap::new();
+        want.insert("user.u".to_string(), b"user-value".to_vec());
+        want.insert("trusted.t".to_string(), b"trusted-value".to_vec());
+        want.insert("security.s".to_string(), b"security-value".to_vec());
+        assert_eq!(&pw.xattrs, &want, "xattr names and values must round-trip");
+    }
+
+    #[test]
+    fn rejects_invalid_xattr_namespace_flags() {
+        // 0x01 (XFS_ATTR_LOCAL) and 0x08 (XFS_ATTR_PARENT) are not
+        // namespace bits, and ROOT plus SECURE together contradict:
+        // none of them may silently pick a namespace.
+        for flags in [0x01u8, 0x03, 0x06, 0x08, 0xff] {
+            let dev = build_image(xattr_files(), 64 * 1024 * 1024);
+            let mut bytes = dev_to_bytes(&dev);
+            let off = find_xattr_inode_offset(&bytes).expect("xattr inode");
+            let forkoff = bytes[off + 0x52] as usize;
+            let attr_start = 176 + forkoff * 8;
+            let mut raw = bytes[off..off + crate::format::INODE_SIZE].to_vec();
+            raw[attr_start + 4 + 2] = flags; // entry 0 flags byte
+            fix_inode_crc(&mut raw);
+            bytes[off..off + crate::format::INODE_SIZE].copy_from_slice(&raw);
+            let bad = bytes_to_dev(bytes);
+            let err =
+                verify_image(&bad).expect_err("invalid namespace flags must fail, not misparse");
+            assert!(
+                matches!(err, XfsError::InvalidGeometry { .. }),
+                "want InvalidGeometry, got {err:?}"
+            );
+            assert!(
+                format!("{err}").contains("namespace flags"),
+                "error must name the flags byte: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_attr_fork_format() {
+        // aformat 2 (FMT_EXTENTS) and 3 (FMT_BTREE) are real formats
+        // the reader refuses to decode; 0 and 4 are no attr fork
+        // format at all.
+        for (aformat, unsupported) in [(2u8, true), (3, true), (0, false), (4, false)] {
+            let dev = build_image(xattr_files(), 64 * 1024 * 1024);
+            let mut bytes = dev_to_bytes(&dev);
+            let off = find_xattr_inode_offset(&bytes).expect("xattr inode");
+            let mut raw = bytes[off..off + crate::format::INODE_SIZE].to_vec();
+            raw[0x53] = aformat;
+            fix_inode_crc(&mut raw);
+            bytes[off..off + crate::format::INODE_SIZE].copy_from_slice(&raw);
+            let bad = bytes_to_dev(bytes);
+            let err = verify_image(&bad).expect_err("attr fork format must be rejected");
+            if unsupported {
+                assert!(
+                    matches!(err, XfsError::UnsupportedFeature { .. }),
+                    "want UnsupportedFeature for aformat {aformat}, got {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, XfsError::InvalidGeometry { .. }),
+                    "want InvalidGeometry for aformat {aformat}, got {err:?}"
+                );
+            }
+            assert!(
+                format!("{err}").contains("attribute fork format"),
+                "error must name the attr fork format: {err}"
+            );
+            let err2 = walk_image(&bad).expect_err("walk must also fail");
+            assert_eq!(format!("{err2}"), format!("{err}"));
+        }
+    }
+
+    #[test]
+    fn rejects_hostile_fork_offset_extents_inode() {
+        // forkoff validation used to run only in the FMT_LOCAL arm, so
+        // an extents-format inode with a hostile fork offset silently
+        // skipped the attr fork instead of failing.
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let off = inode_slot_offset(planned_ino("/bigfile"));
+        assert_eq!(
+            bytes[off + 0x05],
+            FMT_EXTENTS,
+            "/bigfile must be FMT_EXTENTS"
+        );
+        assert_eq!(bytes[off + 0x52], 0, "/bigfile must have no attr fork");
+        bytes[off + 0x52] = 255;
+        fix_inode_crc(&mut bytes[off..off + crate::format::INODE_SIZE]);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("hostile fork offset must fail");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("fork offset"),
+            "error must name the fork offset: {err}"
+        );
+        let err2 = walk_image(&bad).expect_err("walk must also fail");
+        assert!(matches!(err2, XfsError::InvalidGeometry { .. }));
+    }
+
+    #[test]
+    fn rejects_xattr_totsize_past_fork() {
+        // totsize used to be read and discarded; a value past the
+        // attr fork payload must fail instead of passing unused.
+        let dev = build_image(xattr_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let off = find_xattr_inode_offset(&bytes).expect("xattr inode");
+        let forkoff = bytes[off + 0x52] as usize;
+        let attr_start = 176 + forkoff * 8;
+        let mut raw = bytes[off..off + crate::format::INODE_SIZE].to_vec();
+        raw[attr_start..attr_start + 2].copy_from_slice(&u16::MAX.to_be_bytes());
+        fix_inode_crc(&mut raw);
+        bytes[off..off + crate::format::INODE_SIZE].copy_from_slice(&raw);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("totsize past the fork must fail");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("totsize"),
+            "error must name totsize: {err}"
         );
     }
 }

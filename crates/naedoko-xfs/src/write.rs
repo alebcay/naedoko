@@ -200,12 +200,12 @@ mod tests {
     use super::*;
     use crate::dir::{DIR_FREE_BESTS_MAX, DirEntry, decode_shortform_dir, dir_data_entsize};
     use crate::format::{
-        BLOCK_SIZE, DATA_FORK_OFFSET, DIR_FREE_DBLK, DIR_LEAF_DBLK, DIR3_BLOCK_MAGIC,
-        DIR3_DATA_MAGIC, DIR3_FREE_MAGIC, DIR3_LEAF1_MAGIC, DIR3_LEAFN_MAGIC, DIR3_NODE_MAGIC,
-        Dinode, FMT_EXTENTS, FMT_LOCAL, INODE_SIZE, INODES_PER_BLOCK, INODES_PER_CHUNK, Superblock,
+        ATTR_ROOT, ATTR_SECURE, BLOCK_SIZE, DATA_FORK_OFFSET, DIR_FREE_DBLK, DIR_LEAF_DBLK,
+        DIR3_BLOCK_MAGIC, DIR3_DATA_MAGIC, DIR3_FREE_MAGIC, DIR3_LEAF1_MAGIC, DIR3_LEAFN_MAGIC,
+        DIR3_NODE_MAGIC, Dinode, FMT_EXTENTS, FMT_LOCAL, INODE_SIZE, INODES_PER_BLOCK,
+        INODES_PER_CHUNK, Superblock,
     };
     use crate::inode::Extent;
-    use crate::plan::{ATTR_ROOT, ATTR_SECURE};
     use crate::spec::{DirSpec, EntrySpec, FileSpec, SymlinkSpec};
     use naedoko_block::InMemory;
     use std::collections::{BTreeMap, BTreeSet};
