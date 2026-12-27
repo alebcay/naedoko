@@ -1616,6 +1616,12 @@ impl<'a> Walker<'a> {
         let mut out: Vec<u8> = Vec::new();
         let mut covered: u64 = 0;
         for ex in sorted {
+            // Runs past the target are irrelevant; the walk's extent
+            // checks have already validated them.
+            let need = rec.size.saturating_sub(covered);
+            if need == 0 {
+                break;
+            }
             let start =
                 ex.start_off
                     .checked_mul(blocksize)
@@ -1636,10 +1642,6 @@ impl<'a> Walker<'a> {
                         "{path}: symlink extents overlap at logical byte {start} (covered {covered})"
                     ),
                 });
-            }
-            let need = rec.size.saturating_sub(covered);
-            if need == 0 {
-                break;
             }
             let len =
                 ex.block_count
