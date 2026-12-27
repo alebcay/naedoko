@@ -128,6 +128,11 @@ pub const ATTR_ROOT: u8 = 1 << 1;
 /// namespace (kernel `fs/xfs/libxfs/xfs_da_format.h`).
 pub const ATTR_SECURE: u8 = 1 << 2;
 
+/// XFS_ATTR_PARENT: the attribute belongs to the parent-pointer
+/// namespace, part of the kernel's `XFS_ATTR_NSP_ONDISK_MASK`
+/// (kernel `fs/xfs/libxfs/xfs_da_format.h`).
+pub const ATTR_PARENT: u8 = 1 << 3;
+
 /// XFS_SYMLINK_MAXLEN: the largest target the kernel reads from a
 /// symlink inode; `xfs_readlink` also rejects a target of 0 bytes
 /// (kernel `fs/xfs/libxfs/xfs_format.h`, `fs/xfs/xfs_symlink.c`).

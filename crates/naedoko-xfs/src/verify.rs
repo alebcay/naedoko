@@ -18,8 +18,8 @@ use zerocopy::FromBytes;
 use crate::XfsError;
 use crate::format::{
     ABTB_MAGIC, ABTC_MAGIC, AGF_CRC_OFFSET, AGF_MAGIC, AGFL_CRC_OFFSET, AGFL_MAGIC, AGI_CRC_OFFSET,
-    AGI_MAGIC, ATTR_ROOT, ATTR_SECURE, Agf, Agfl, Agi, BTREE_CRC_OFFSET, BtreeHeader, DINODE_MAGIC,
-    DIR_ADDR_SHIFT, DIR_FREE_DBLK, DIR_LEAF_DBLK, DIR3_BLOCK_MAGIC, DIR3_DATA_MAGIC,
+    AGI_MAGIC, ATTR_PARENT, ATTR_ROOT, ATTR_SECURE, Agf, Agfl, Agi, BTREE_CRC_OFFSET, BtreeHeader,
+    DINODE_MAGIC, DIR_ADDR_SHIFT, DIR_FREE_DBLK, DIR_LEAF_DBLK, DIR3_BLOCK_MAGIC, DIR3_DATA_MAGIC,
     DIR3_FREE_MAGIC, DIR3_LEAF1_MAGIC, DIR3_LEAFN_MAGIC, DIR3_NODE_MAGIC, FMT_BTREE, FMT_EXTENTS,
     FMT_LOCAL, IABT_MAGIC, INODE_CRC_OFFSET, INODES_PER_CHUNK, NULL_AGBLOCK, SUPER_MAGIC,
     SUPERBLOCK_CRC_OFFSET, SYMLINK_MAXLEN, Superblock,
@@ -1262,10 +1262,19 @@ impl<'a> Walker<'a> {
                                 ),
                             });
                         }
-                        // XFS_ATTR_ROOT and XFS_ATTR_SECURE are the only
-                        // bits a shortform entry defines, and they pick
+                        // The kernel's XFS_ATTR_NSP_ONDISK_MASK defines
+                        // ROOT, SECURE, and PARENT. ROOT and SECURE pick
                         // different namespaces, so they exclude each
-                        // other (kernel xfs_da_format.h).
+                        // other. The reader decodes no parent pointers;
+                        // mapping a PARENT entry to user. would misparse
+                        // it, so the bit fails as an unsupported feature.
+                        if flags & ATTR_PARENT != 0 {
+                            return Err(XfsError::UnsupportedFeature {
+                                detail: format!(
+                                    "inode {ino}: xattr entry {idx}: parent-pointer namespace (XFS_ATTR_PARENT, flags {flags:#04x}) is not supported"
+                                ),
+                            });
+                        }
                         let ns = flags & (ATTR_ROOT | ATTR_SECURE);
                         if flags & !(ATTR_ROOT | ATTR_SECURE) != 0
                             || ns == (ATTR_ROOT | ATTR_SECURE)
@@ -4451,10 +4460,10 @@ mod tests {
 
     #[test]
     fn rejects_invalid_xattr_namespace_flags() {
-        // 0x01 (XFS_ATTR_LOCAL) and 0x08 (XFS_ATTR_PARENT) are not
-        // namespace bits, and ROOT plus SECURE together contradict:
-        // none of them may silently pick a namespace.
-        for flags in [0x01u8, 0x03, 0x06, 0x08, 0xff] {
+        // 0x01 (XFS_ATTR_LOCAL) is not a namespace bit, and ROOT plus
+        // SECURE together contradict: none of them may silently pick
+        // a namespace.
+        for flags in [0x01u8, 0x03, 0x06] {
             let dev = build_image(xattr_files(), 64 * 1024 * 1024);
             let mut bytes = dev_to_bytes(&dev);
             let off = find_xattr_inode_offset(&bytes).expect("xattr inode");
@@ -4475,6 +4484,37 @@ mod tests {
                 format!("{err}").contains("namespace flags"),
                 "error must name the flags byte: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn rejects_parent_pointer_xattr_namespace() {
+        // XFS_ATTR_PARENT is inside the kernel's on-disk namespace
+        // mask, but the reader decodes no parent pointers; the bit
+        // must fail as an unsupported feature instead of mapping the
+        // entry to user., whatever other bits accompany it.
+        for flags in [0x08u8, 0x09, 0xff] {
+            let dev = build_image(xattr_files(), 64 * 1024 * 1024);
+            let mut bytes = dev_to_bytes(&dev);
+            let off = find_xattr_inode_offset(&bytes).expect("xattr inode");
+            let forkoff = bytes[off + 0x52] as usize;
+            let attr_start = 176 + forkoff * 8;
+            let mut raw = bytes[off..off + crate::format::INODE_SIZE].to_vec();
+            raw[attr_start + 4 + 2] = flags; // entry 0 flags byte
+            fix_inode_crc(&mut raw);
+            bytes[off..off + crate::format::INODE_SIZE].copy_from_slice(&raw);
+            let bad = bytes_to_dev(bytes);
+            let err = verify_image(&bad).expect_err("parent-pointer bit must fail, not misparse");
+            assert!(
+                matches!(err, XfsError::UnsupportedFeature { .. }),
+                "want UnsupportedFeature for flags {flags:#04x}, got {err:?}"
+            );
+            assert!(
+                format!("{err}").contains("parent-pointer"),
+                "error must name the parent-pointer namespace: {err}"
+            );
+            let err2 = walk_image(&bad).expect_err("walk must also fail");
+            assert_eq!(format!("{err2}"), format!("{err}"));
         }
     }
 
