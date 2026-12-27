@@ -1152,7 +1152,21 @@ impl<'a> Walker<'a> {
                         continue;
                     }
                     let rec = self.decode_inode(&raw, ag, start, slot, agino_log)?;
-                    let expected_ino = (u64::from(ag) << agino_log) | (start + slot);
+                    // The AG base of the inode number is ag <<
+                    // agino_log. Both operands come from the image,
+                    // so the shift is checked: a wide agino_log or a
+                    // large AG count pushes the base past u64.
+                    let ag_base = if agino_log >= u64::BITS || u64::from(ag) > u64::MAX >> agino_log
+                    {
+                        return Err(XfsError::InvalidGeometry {
+                            detail: format!(
+                                "ag {ag}: inode number base (ag << {agino_log}) overflows"
+                            ),
+                        });
+                    } else {
+                        u64::from(ag) << agino_log
+                    };
+                    let expected_ino = ag_base | (start + slot);
                     if rec.ino != expected_ino {
                         return Err(XfsError::InvalidGeometry {
                             detail: format!(
