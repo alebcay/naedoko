@@ -173,15 +173,15 @@ pub fn write_image<D: BlockDevice + ?Sized>(dev: &mut D, spec: &XfsSpec) -> Resu
 
     // --- the internal log is zeros (Go truncates the file; a
     //     BlockDevice has no truncate, so the writer streams zeros) ---
-    // plan() guarantees the log starts at block 16 or later.
+    // plan() guarantees the log starts at block 16 or later. LOG_BLOCKS
+    // is a multiple of 64, so every batch is full.
     let log_start = xfs_log_start_rel(dblocks) as u64;
     let log_end = log_start + u64::from(LOG_BLOCKS);
     let zeros = vec![0u8; BLOCK_SIZE * 64];
     let mut blk = log_start;
     while blk < log_end {
-        let n = (log_end - blk).min(64) as usize;
-        dev.write_at(blk * BLOCK_SIZE as u64, &zeros[..n * BLOCK_SIZE])?;
-        blk += n as u64;
+        dev.write_at(blk * BLOCK_SIZE as u64, &zeros)?;
+        blk += 64;
     }
 
     // --- block 0, written last: superblock with the final counters,
