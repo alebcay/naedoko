@@ -98,7 +98,8 @@ pub enum XfsError {
     #[error("no space left on device")]
     NoSpace,
 
-    /// The tree walk spent its entry budget.
+    /// The tree walk spent one of its budgets: entries, path bytes
+    /// or device reads.
     #[error("budget of {budget} exceeded at {path:?}")]
     BudgetExceeded {
         /// The budget limit that was exceeded.

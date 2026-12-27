@@ -100,49 +100,65 @@ pub fn walk_budget_for_with_floor(
     with_floor.min(MAX_WALK_ENTRIES_CEILING)
 }
 
-/// Walk budget with two image-derived legs: enqueued entries and
-/// enqueued path bytes. Paths repeat parent prefixes, so queued path
-/// bytes grow quadratically with depth while the names cost image
-/// bytes only once; the bytes leg bounds that amplification by the
-/// image size.
+/// Walk budget with three image-derived legs: enqueued entries,
+/// enqueued path bytes, and device reads. Paths repeat parent
+/// prefixes, so queued path bytes grow quadratically with depth
+/// while the names cost image bytes only once; the bytes leg bounds
+/// that amplification by the image size. Directory and symlink
+/// reads amplify the same way when extents are shared across
+/// inodes, so the reads leg bounds them before the post-walk
+/// disjointness check runs.
 struct WalkBudget {
     entries_limit: u64,
     entries_used: u64,
     bytes_limit: u64,
     bytes_used: u64,
+    reads_limit: u64,
+    reads_used: u64,
 }
 
 impl WalkBudget {
-    fn charge(&mut self, n: u64, path: &str) -> Result<(), XfsError> {
-        self.entries_used =
-            self.entries_used
-                .checked_add(n)
-                .ok_or_else(|| XfsError::InvalidGeometry {
-                    detail: "walk budget overflow".to_string(),
-                })?;
-        if self.entries_used > self.entries_limit {
+    /// Reads ceiling: a legal walk reads every directory block about
+    /// once because data-fork extents are disjoint, so total walk
+    /// reads stay under the image size; 2x image bytes keeps a
+    /// constant factor of headroom while hostile re-reads stay
+    /// linear in image bytes.
+    fn new(entries_limit: u64, image_bytes: u64) -> Self {
+        Self {
+            entries_limit,
+            entries_used: 0,
+            bytes_limit: image_bytes,
+            bytes_used: 0,
+            reads_limit: image_bytes.saturating_mul(2),
+            reads_used: 0,
+        }
+    }
+
+    fn charge_into(used: &mut u64, limit: u64, n: u64, path: &str) -> Result<(), XfsError> {
+        *used = used
+            .checked_add(n)
+            .ok_or_else(|| XfsError::InvalidGeometry {
+                detail: "walk budget overflow".to_string(),
+            })?;
+        if *used > limit {
             return Err(XfsError::BudgetExceeded {
-                budget: self.entries_limit,
+                budget: limit,
                 path: path.to_string(),
             });
         }
         Ok(())
     }
 
+    fn charge(&mut self, n: u64, path: &str) -> Result<(), XfsError> {
+        Self::charge_into(&mut self.entries_used, self.entries_limit, n, path)
+    }
+
     fn charge_bytes(&mut self, n: u64, path: &str) -> Result<(), XfsError> {
-        self.bytes_used =
-            self.bytes_used
-                .checked_add(n)
-                .ok_or_else(|| XfsError::InvalidGeometry {
-                    detail: "walk budget overflow".to_string(),
-                })?;
-        if self.bytes_used > self.bytes_limit {
-            return Err(XfsError::BudgetExceeded {
-                budget: self.bytes_limit,
-                path: path.to_string(),
-            });
-        }
-        Ok(())
+        Self::charge_into(&mut self.bytes_used, self.bytes_limit, n, path)
+    }
+
+    fn charge_reads(&mut self, n: u64, path: &str) -> Result<(), XfsError> {
+        Self::charge_into(&mut self.reads_used, self.reads_limit, n, path)
     }
 }
 
@@ -1880,9 +1896,16 @@ impl<'a> Walker<'a> {
         extents: &[Extent],
         dblk: u64,
         what: &str,
+        budget: &mut WalkBudget,
+        path: &str,
     ) -> Result<Vec<u8>, XfsError> {
         let dirblk_fs = self.dir_blk_fs();
         let dirblocksize = self.dir_blocksize();
+        // Directory reads do device work the entries leg never
+        // counts; the reads leg bounds it by the image size, so a
+        // walk that re-reads one shared range across many inodes
+        // fails here instead of burning unbounded CRC work.
+        budget.charge_reads(dirblocksize as u64, path)?;
         let fs_off = dblk
             .checked_mul(dirblk_fs)
             .ok_or_else(|| XfsError::BadDir {
@@ -2172,7 +2195,12 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
-    fn read_dir_all(&self, _ino: u64, rec: &InodeRec) -> Result<Vec<DirEntry>, XfsError> {
+    fn read_dir_all(
+        &self,
+        rec: &InodeRec,
+        budget: &mut WalkBudget,
+        path: &str,
+    ) -> Result<Vec<DirEntry>, XfsError> {
         match rec.format {
             1 => {
                 let (parent, entries) = decode_shortform_dir(rec.ino, &rec.local_data)?;
@@ -2230,7 +2258,8 @@ impl<'a> Walker<'a> {
 
                 // BLOCK format: one data dir block, no leaf or free regions.
                 if ndata == 1 && leaf_extents.is_empty() && free_extents.is_empty() {
-                    let blk = self.read_dir_block(rec.ino, &rec.extents, 0, "block-dir")?;
+                    let blk =
+                        self.read_dir_block(rec.ino, &rec.extents, 0, "block-dir", budget, path)?;
                     if blk.len() >= 4
                         && u32::from_be_bytes([blk[0], blk[1], blk[2], blk[3]]) == DIR3_BLOCK_MAGIC
                     {
@@ -2241,15 +2270,22 @@ impl<'a> Walker<'a> {
                 // Collect data entries from every data dir block.
                 let mut decoded: Vec<DecodedDirEntry> = Vec::new();
                 for db in 0..ndata {
-                    let blk = self.read_dir_block(rec.ino, &rec.extents, db, "data")?;
+                    let blk =
+                        self.read_dir_block(rec.ino, &rec.extents, db, "data", budget, path)?;
                     let mut d = self.data_block_entries(&blk, db)?;
                     decoded.append(&mut d);
                 }
                 let data_count = decoded.len();
                 // Hash index cross-check
                 if !leaf_extents.is_empty() {
-                    let leaf_blk =
-                        self.read_dir_block(rec.ino, &rec.extents, DIR_LEAF_DBLK, "leaf")?;
+                    let leaf_blk = self.read_dir_block(
+                        rec.ino,
+                        &rec.extents,
+                        DIR_LEAF_DBLK,
+                        "leaf",
+                        budget,
+                        path,
+                    )?;
                     if leaf_blk.len() < 10 {
                         return Err(XfsError::BadDir {
                             path: format!("inode {}: leaf block truncated", rec.ino),
@@ -2295,7 +2331,14 @@ impl<'a> Walker<'a> {
                         let mut all_leaf: Vec<DirLeafEntry> = Vec::new();
                         for (i, key) in keys.iter().enumerate() {
                             let dblk = DIR_LEAF_DBLK + 1 + i as u64;
-                            let blk = self.read_dir_block(rec.ino, &rec.extents, dblk, "leafn")?;
+                            let blk = self.read_dir_block(
+                                rec.ino,
+                                &rec.extents,
+                                dblk,
+                                "leafn",
+                                budget,
+                                path,
+                            )?;
                             let leaf_ents = self.leaf_block_entries(&blk, false)?;
                             if leaf_ents.is_empty() {
                                 return Err(XfsError::BadDir {
@@ -2362,8 +2405,14 @@ impl<'a> Walker<'a> {
                     }
                     let mut seen_bests: u64 = 0;
                     for k in 0..nfree {
-                        let blk =
-                            self.read_dir_block(rec.ino, &rec.extents, DIR_FREE_DBLK + k, "free")?;
+                        let blk = self.read_dir_block(
+                            rec.ino,
+                            &rec.extents,
+                            DIR_FREE_DBLK + k,
+                            "free",
+                            budget,
+                            path,
+                        )?;
                         let (firstdb, bests) = self.free_block_bests(&blk)?;
                         let want = (k * max_bests) as u32;
                         if firstdb != want {
@@ -2422,12 +2471,7 @@ impl<'a> Walker<'a> {
             .ok_or_else(|| XfsError::InvalidGeometry {
                 detail: "image size overflows".to_string(),
             })?;
-        let mut budget = WalkBudget {
-            entries_limit,
-            entries_used: 0,
-            bytes_limit: image_bytes,
-            bytes_used: 0,
-        };
+        let mut budget = WalkBudget::new(entries_limit, image_bytes);
         let mut queue: Vec<WalkItem> = Vec::new();
         budget.charge(1, "/")?;
         budget.charge_bytes(1, "/")?;
@@ -2545,9 +2589,10 @@ impl<'a> Walker<'a> {
             let link_target = if rec.is_symlink {
                 let data = if rec.format == FMT_EXTENTS {
                     let data = self.read_symlink_target(&full_path, &rec)?;
-                    // Extent reads do device work the entries leg never
-                    // counts; the bytes leg bounds it by the image size.
-                    budget.charge_bytes(data.len() as u64, &full_path)?;
+                    // Extent reads do device work the entries leg
+                    // never counts; the reads leg bounds it by the
+                    // image size.
+                    budget.charge_reads(data.len() as u64, &full_path)?;
                     data
                 } else if rec.format == FMT_LOCAL {
                     rec.local_data.clone()
@@ -2591,7 +2636,7 @@ impl<'a> Walker<'a> {
             self.path_to_ino.insert(full_path.clone(), it.ino);
 
             if rec.is_dir {
-                let entries = self.read_dir_all(rec.ino, &rec)?;
+                let entries = self.read_dir_all(&rec, &mut budget, &full_path)?;
                 // Handle . and .. for shortform
                 let mut dot: Option<DirEntry> = None;
                 let mut dotdot: Option<DirEntry> = None;
@@ -3329,17 +3374,20 @@ mod tests {
 
     #[test]
     fn walk_budget_bytes_leg() {
-        let mut b = WalkBudget {
-            entries_limit: 10,
-            entries_used: 0,
-            bytes_limit: 100,
-            bytes_used: 0,
-        };
+        let mut b = WalkBudget::new(10, 100);
+        assert_eq!(b.bytes_limit, 100);
+        assert_eq!(b.reads_limit, 200, "the reads leg is 2x the image bytes");
         b.charge(10, "/x").expect("entries at the limit");
         b.charge_bytes(100, "/x").expect("bytes at the limit");
+        b.charge_reads(200, "/x").expect("reads at the limit");
         let err = b.charge_bytes(1, "/y").expect_err("bytes over the limit");
         assert!(
             matches!(err, XfsError::BudgetExceeded { budget: 100, .. }),
+            "got {err:?}"
+        );
+        let err = b.charge_reads(1, "/y").expect_err("reads over the limit");
+        assert!(
+            matches!(err, XfsError::BudgetExceeded { budget: 200, .. }),
             "got {err:?}"
         );
         let err = b.charge(1, "/y").expect_err("entries over the limit");
@@ -3373,6 +3421,172 @@ mod tests {
         assert!(
             matches!(err, XfsError::BudgetExceeded { .. }),
             "expected BudgetExceeded, got {err:?}"
+        );
+    }
+
+    // ---- Walk budget: reads leg ----------------------------------------------
+
+    /// Sets the block count of bmbt record 0: the low 21 bits of l1.
+    fn set_extent0_count(bytes: &mut [u8], count: u64) {
+        let mut l1 = u64::from_be_bytes(bytes[184..192].try_into().unwrap());
+        l1 = (l1 & !((1u64 << 21) - 1)) | count;
+        bytes[184..192].copy_from_slice(&l1.to_be_bytes());
+    }
+
+    /// Encodes a dir3 data block whose only entries are `.` and `..`
+    /// at offset 64; the zero tail ends the entry scan.
+    fn crafted_data_block(dot_ino: u64, dotdot_ino: u64) -> Vec<u8> {
+        let mut blk = vec![0u8; crate::format::BLOCK_SIZE];
+        blk[0..4].copy_from_slice(&crate::format::DIR3_DATA_MAGIC.to_be_bytes());
+        let mut off = 64;
+        for (name, ino) in [(".", dot_ino), ("..", dotdot_ino)] {
+            let size = crate::dir::dir_data_entsize(name.len());
+            blk[off..off + 8].copy_from_slice(&ino.to_be_bytes());
+            blk[off + 8] = name.len() as u8;
+            blk[off + 9..off + 9 + name.len()].copy_from_slice(name.as_bytes());
+            blk[off + 9 + name.len()] = crate::format::FT_DIR;
+            blk[off + size - 2..off + size].copy_from_slice(&(off as u16).to_be_bytes());
+            off += size;
+        }
+        blk[4..8].copy_from_slice(&[0, 0, 0, 0]);
+        let crc = crate::format::crc32c(&blk);
+        blk[4..8].copy_from_slice(&crc.to_le_bytes());
+        blk
+    }
+
+    #[test]
+    fn hostile_dir_reads_budget() {
+        // Twelve root entries alias one directory whose data fork is
+        // redirected at a 513-block file of crafted data blocks, so
+        // every alias walk re-reads the same shared range. The reads
+        // leg must trip during the walk; without it the walk would
+        // finish and only the post-walk disjointness check could
+        // reject the shared range.
+        const PAD_BLOCKS: u64 = 513;
+        const ALIASES: usize = 12;
+
+        let mut entries = vec![
+            EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
+            EntrySpec::Dir(DirSpec::new("/x", 0o755, 0, 0)),
+        ];
+        for i in 0..40 {
+            entries.push(EntrySpec::File(FileSpec::new(
+                format!("/x/f{i:02}"),
+                0o644,
+                0,
+                0,
+                b"content".to_vec(),
+            )));
+        }
+        for i in 0..ALIASES {
+            entries.push(EntrySpec::Dir(DirSpec::new(
+                format!("/a{i:02}"),
+                0o755,
+                0,
+                0,
+            )));
+        }
+        entries.push(EntrySpec::File(FileSpec::new(
+            "/pad",
+            0o644,
+            0,
+            0,
+            vec![0u8; PAD_BLOCKS as usize * crate::format::BLOCK_SIZE],
+        )));
+
+        // Plan once for the inode numbers: file content never
+        // affects allocation, so the plan holds for the crafted pad
+        // content built below.
+        let size = 8 * 1024 * 1024;
+        let spec = XfsSpec::new(size, uuid(), entries.clone());
+        let mut plan = crate::plan::plan(&spec).expect("plan");
+        let lay = crate::plan::layout(&spec, &mut plan).expect("layout");
+        let root_ino = *plan.by_path.get("/").expect("/ planned");
+        let x_ino = *plan.by_path.get("/x").expect("/x planned");
+        let pad_ino = *plan.by_path.get("/pad").expect("/pad planned");
+        let x_ent = lay.by_ino.get(&x_ino).expect("/x layout");
+        assert_eq!(
+            x_ent.format,
+            crate::format::FMT_EXTENTS,
+            "/x must be block format"
+        );
+        let pad_ent = lay.by_ino.get(&pad_ino).expect("/pad layout");
+        assert_eq!(pad_ent.extents.len(), 1, "/pad must be one extent");
+        assert_eq!(pad_ent.extents[0].block_count, PAD_BLOCKS);
+        let pad_start = pad_ent.extents[0].start_block;
+
+        // The pad's first block is a data block whose `.` and `..`
+        // entries name /x and the root, so every alias walk of /x
+        // validates; the remaining blocks decode as empty data
+        // blocks and add no entries.
+        let mut pad = vec![0u8; PAD_BLOCKS as usize * crate::format::BLOCK_SIZE];
+        pad[..crate::format::BLOCK_SIZE].copy_from_slice(&crafted_data_block(x_ino, root_ino));
+        for b in 1..PAD_BLOCKS {
+            let off = b as usize * crate::format::BLOCK_SIZE;
+            pad[off..off + 4].copy_from_slice(&crate::format::DIR3_DATA_MAGIC.to_be_bytes());
+            pad[off + 4..off + 8].copy_from_slice(&[0, 0, 0, 0]);
+            let crc = crate::format::crc32c(&pad[off..off + crate::format::BLOCK_SIZE]);
+            pad[off + 4..off + 8].copy_from_slice(&crc.to_le_bytes());
+        }
+        let rep = entries.iter().position(|e| e.path() == "/pad").unwrap();
+        if let EntrySpec::File(f) = &mut entries[rep] {
+            f.content = crate::spec::FileContent::Bytes(pad);
+        }
+
+        let dev = build_image(entries, size);
+        verify_image(&dev).expect("the crafted pad content must verify");
+        let mut bytes = dev_to_bytes(&dev);
+
+        // Point /x's single data-fork extent at the pad range.
+        let x_off = inode_slot_offset(x_ino);
+        assert_eq!(
+            fork_extent0_start(&bytes[x_off..x_off + 512]),
+            lay.by_ino.get(&x_ino).expect("/x layout").extents[0].start_block,
+            "/x's data block must match the plan"
+        );
+        set_extent0_start(&mut bytes[x_off..x_off + 512], pad_start);
+        set_extent0_count(&mut bytes[x_off..x_off + 512], PAD_BLOCKS);
+        fix_inode_crc(&mut bytes[x_off..x_off + 512]);
+
+        // Root stays shortform: patch each alias entry's inode number
+        // (4 bytes, i8 off) to /x.
+        let root_off = inode_slot_offset(root_ino);
+        let root_size =
+            u64::from_be_bytes(bytes[root_off + 0x38..root_off + 0x40].try_into().unwrap())
+                as usize;
+        let root = &mut bytes[root_off..root_off + crate::format::INODE_SIZE];
+        assert_eq!(
+            root[0x05],
+            crate::format::FMT_LOCAL,
+            "root must be shortform"
+        );
+        let payload = &mut root[176..176 + root_size];
+        for i in 0..ALIASES {
+            let name = format!("a{i:02}");
+            let pos = payload
+                .windows(name.len())
+                .position(|w| w == name.as_bytes())
+                .unwrap_or_else(|| panic!("alias {name} missing from root"));
+            let ino_off = pos + name.len() + 1;
+            payload[ino_off..ino_off + 4].copy_from_slice(&(x_ino as u32).to_be_bytes());
+        }
+        fix_inode_crc(&mut bytes[root_off..root_off + crate::format::INODE_SIZE]);
+
+        let bad = bytes_to_dev(bytes);
+        let err =
+            verify_image(&bad).expect_err("re-read amplification must exceed the reads budget");
+        assert!(
+            matches!(err, XfsError::BudgetExceeded { .. }),
+            "expected BudgetExceeded, got {err:?}"
+        );
+        // 2 * dblocks * blocksize: the reads leg, not the path-bytes leg.
+        assert!(
+            format!("{err}").contains((2 * size).to_string().as_str()),
+            "the reads leg must be the leg that trips: {err}"
+        );
+        assert!(
+            format!("{err}").contains("/a") || format!("{err}").contains("/x"),
+            "the error must carry the walk path: {err}"
         );
     }
 
