@@ -9,10 +9,6 @@ fn random_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/random")
 }
 
-fn is_deferred_type_str(s: &str) -> bool {
-    s.contains('v') || s.contains('{') || s.contains('}') || s.contains('m')
-}
-
 #[test]
 fn round_trip_corpus_filtered() {
     let mut passed = 0;
@@ -25,11 +21,6 @@ fn round_trip_corpus_filtered() {
         }
         let type_text = std::fs::read_to_string(&type_path).unwrap();
         let type_line = type_text.strip_suffix('\n').unwrap_or(&type_text);
-        if is_deferred_type_str(type_line) {
-            deferred += 1;
-            i += 1;
-            continue;
-        }
         let ty = Type::parse(type_line).unwrap();
         let bytes = std::fs::read(random_dir().join(format!("random-{i}.gv"))).unwrap();
         let value = decode(&ty, &bytes).unwrap();
@@ -51,8 +42,8 @@ fn round_trip_corpus_filtered() {
         }
         i += 1;
     }
-    assert_eq!(passed, 40, "expected 40 passed vectors");
-    assert_eq!(deferred, 24, "expected 24 deferred vectors");
+    assert_eq!(passed, 64, "expected 64 passed vectors");
+    assert_eq!(deferred, 0, "expected 0 deferred vectors");
     assert_eq!(i, 64, "expected 64 total vectors");
     println!("round-trip corpus: passed={passed} deferred={deferred}");
 }
@@ -177,47 +168,38 @@ fn type_mismatch_errors() {
         _ => panic!("expected TypeMismatch, got {err:?}"),
     }
 
-    // Variant deferred in Task1 should be TypeMismatch
+    // Variant now encodes (Task 2).
     let ty = Type::parse("v").unwrap();
     let value = Value::Variant(Box::new(Value::Str("x")));
-    let err = encode(&ty, &value).unwrap_err();
-    match err {
-        naedoko_gvariant::EncodeError::TypeMismatch { .. } => {}
-        _ => panic!("expected TypeMismatch for variant, got {err:?}"),
-    }
+    let bytes = encode(&ty, &value).unwrap();
+    assert_eq!(bytes, b"x\0\0s");
+    assert_eq!(decode(&ty, &bytes).unwrap(), value);
 
-    // Dict entry deferred
+    // Dict entry now encodes.
     let ty = Type::parse("{sv}").unwrap();
     let value = Value::DictEntry(
         Box::new(Value::Str("k")),
         Box::new(Value::Variant(Box::new(Value::Str("v")))),
     );
-    let err = encode(&ty, &value).unwrap_err();
-    match err {
-        naedoko_gvariant::EncodeError::TypeMismatch { .. } => {}
-        _ => panic!("expected TypeMismatch for dict, got {err:?}"),
-    }
+    let bytes = encode(&ty, &value).unwrap();
+    assert_eq!(decode(&ty, &bytes).unwrap(), value);
 
-    // Maybe deferred
+    // Maybe now encodes.
     let ty = Type::parse("ms").unwrap();
     let value = Value::Maybe(Some(Box::new(Value::Str("hi"))));
-    let err = encode(&ty, &value).unwrap_err();
-    match err {
-        naedoko_gvariant::EncodeError::TypeMismatch { .. } => {}
-        _ => panic!("expected TypeMismatch for maybe, got {err:?}"),
-    }
+    let bytes = encode(&ty, &value).unwrap();
+    assert_eq!(bytes, b"hi\0\0");
+    assert_eq!(decode(&ty, &bytes).unwrap(), value);
 
-    // Variable-element array deferred (non-empty)
+    // Variable-element array now encodes.
     let ty = Type::parse("as").unwrap();
     let value = Value::Array {
         element: Type::parse("s").unwrap(),
         items: vec![Value::Str("a")],
     };
-    let err = encode(&ty, &value).unwrap_err();
-    match err {
-        naedoko_gvariant::EncodeError::TypeMismatch { .. } => {}
-        _ => panic!("expected TypeMismatch for variable array, got {err:?}"),
-    }
+    let bytes = encode(&ty, &value).unwrap();
+    assert_eq!(bytes, b"a\0\x02");
+    assert_eq!(decode(&ty, &bytes).unwrap(), value);
 }
 
 #[test]
