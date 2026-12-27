@@ -449,13 +449,26 @@ fn layout_dir_entry(
     };
     let sf_entries = child_entries(plan, &entry.rel, idx_by_rel);
     let full_entries = dir_full_entries(&sf_entries, self_ino, parent_ino);
-    let fork = data_fork_bytes(&entry.xattrs).map_err(|e| match e {
-        // The directory path is the context the fork check lacks;
-        // the variant itself is propagated untouched.
-        XfsError::NoSpace { detail } => XfsError::NoSpace {
-            detail: format!("directory {:?}: {detail}", entry.path),
-        },
-        other => other,
+    let fork = data_fork_bytes(&entry.xattrs).map_err(|e| {
+        // The directory path is the context the fork check lacks; the
+        // variant itself is propagated untouched. NameTooLong carries
+        // the offending name, so it needs no prefix.
+        let prefixed = |detail: String| format!("directory {:?}: {detail}", entry.path);
+        match e {
+            XfsError::NoSpace { detail } => XfsError::NoSpace {
+                detail: prefixed(detail),
+            },
+            XfsError::InvalidGeometry { detail } => XfsError::InvalidGeometry {
+                detail: prefixed(detail),
+            },
+            XfsError::BadName { detail } => XfsError::BadName {
+                detail: prefixed(detail),
+            },
+            XfsError::UnsupportedFeature { detail } => XfsError::UnsupportedFeature {
+                detail: prefixed(detail),
+            },
+            other => other,
+        }
     })?;
 
     // Shortform: the payload fits the data fork (`layoutDir:300-312`).

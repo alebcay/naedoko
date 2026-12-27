@@ -2578,7 +2578,7 @@ fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
         }
         _ => {
             return Err(XfsError::UnsupportedFeature {
-                detail: format!("data fork format {format}"),
+                detail: format!("data fork format {format} in inode {ino}"),
             });
         }
     }
@@ -4788,6 +4788,29 @@ mod tests {
         );
         let err2 = walk_image(&bad).expect_err("walk must also fail");
         assert!(matches!(err2, XfsError::InvalidGeometry { .. }));
+    }
+
+    #[test]
+    fn rejects_hostile_data_fork_btree_format() {
+        // The data fork decodes only local and extents formats; a
+        // btree-format inode must fail with the inode named.
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let off = inode_slot_offset(planned_ino("/bigfile"));
+        bytes[off + 0x05] = FMT_BTREE;
+        fix_inode_crc(&mut bytes[off..off + crate::format::INODE_SIZE]);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("btree data fork must fail");
+        assert!(
+            matches!(err, XfsError::UnsupportedFeature { .. }),
+            "want UnsupportedFeature, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("data fork format 3 in inode"),
+            "error must name the data fork format and the inode: {err}"
+        );
+        let err2 = walk_image(&bad).expect_err("walk must also fail");
+        assert_eq!(format!("{err2}"), format!("{err}"));
     }
 
     #[test]
