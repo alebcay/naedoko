@@ -10,5 +10,7 @@
 #![deny(clippy::expect_used)]
 
 mod manifest;
+mod policy;
 
 pub use manifest::{FileStanza, Machine, Manifest, SeedError};
+pub use policy::Policy;
