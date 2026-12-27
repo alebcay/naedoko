@@ -803,6 +803,20 @@ pub(crate) fn build_xattr_list(
     for (full, val) in xattrs {
         let flags = xattr_flags_for(full)?;
         let short = xattr_short_name(full)?;
+        // The reader enforces the kernel xfs_attr_shortform_verify and
+        // xfs_attr_namecheck rules on decode; reject the same inputs at
+        // plan time so the writer never emits an image its own reader
+        // refuses.
+        if short.is_empty() {
+            return Err(XfsError::InvalidGeometry {
+                detail: format!("xattr {full:?}: the name is empty after the namespace prefix"),
+            });
+        }
+        if short.contains('\0') {
+            return Err(XfsError::BadName {
+                detail: format!("xattr {full:?}: NUL in name, rejected by xfs_attr_namecheck"),
+            });
+        }
         if short.len() > 255 {
             return Err(XfsError::InvalidGeometry {
                 detail: format!(
@@ -999,6 +1013,13 @@ pub fn plan(spec: &XfsSpec) -> Result<Plan, XfsError> {
         }
         // Symlink target length vs data fork (as Go does in layout).
         if let EntrySpec::Symlink(s) = e {
+            // The reader rejects NUL in targets; reject at plan time so
+            // the writer never emits an image its own reader refuses.
+            if s.target.contains('\0') {
+                return Err(XfsError::InvalidGeometry {
+                    detail: format!("symlink {p:?} target contains a NUL byte"),
+                });
+            }
             let fork = data_fork_bytes(e.xattrs())?;
             if s.target.len() > fork {
                 return Err(XfsError::InvalidGeometry {
@@ -1726,6 +1747,74 @@ mod tests {
             err.to_string().contains("system."),
             "system xattr error must mention system., got: {}",
             err
+        );
+    }
+
+    // A bare namespace prefix serializes namelen 0, which the reader
+    // rejects per kernel xfs_attr_shortform_verify.
+    #[test]
+    fn rejects_bare_xattr_namespace_prefix() {
+        for prefix in ["user.", "security.", "trusted."] {
+            let mut f = FileSpec::new("/f", 0o644, 0, 0, b"x".to_vec());
+            f.xattrs.insert(prefix.to_string(), vec![1, 2, 3]);
+            let spec = XfsSpec::new(
+                64 * 1024 * 1024,
+                uuid(),
+                vec![
+                    EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
+                    EntrySpec::File(f),
+                ],
+            );
+            let err = plan(&spec).expect_err("a bare namespace prefix must fail");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(prefix) && msg.contains("empty"),
+                "{prefix}: error must name the xattr and the empty name, got {msg}"
+            );
+        }
+    }
+
+    // The reader rejects NUL in xattr names per kernel
+    // xfs_attr_namecheck, through BadName; the writer twin agrees.
+    #[test]
+    fn rejects_nul_in_xattr_name() {
+        let mut f = FileSpec::new("/f", 0o644, 0, 0, b"x".to_vec());
+        f.xattrs.insert("user.a\0b".to_string(), vec![1, 2, 3]);
+        let spec = XfsSpec::new(
+            64 * 1024 * 1024,
+            uuid(),
+            vec![
+                EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
+                EntrySpec::File(f),
+            ],
+        );
+        let err = plan(&spec).expect_err("NUL in an xattr name must fail");
+        assert!(
+            matches!(err, XfsError::BadName { .. }),
+            "expected BadName like the reader, got {err}"
+        );
+        assert!(
+            err.to_string().contains("xfs_attr_namecheck"),
+            "error must cite the kernel rule, got {err}"
+        );
+    }
+
+    // The reader rejects a symlink target containing NUL; the writer
+    // twin fires at plan time with the same wording.
+    #[test]
+    fn rejects_nul_in_symlink_target() {
+        let spec = XfsSpec::new(
+            64 * 1024 * 1024,
+            uuid(),
+            vec![
+                EntrySpec::Dir(DirSpec::new("/", 0o755, 0, 0)),
+                EntrySpec::Symlink(SymlinkSpec::new("/link", 0o777, 0, 0, "a\0b")),
+            ],
+        );
+        let err = plan(&spec).expect_err("NUL in a symlink target must fail");
+        assert!(
+            err.to_string().contains("NUL"),
+            "error must name the NUL byte, got {err}"
         );
     }
 
