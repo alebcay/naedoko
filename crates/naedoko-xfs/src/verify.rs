@@ -634,14 +634,10 @@ fn decode_superblock(dev: &dyn BlockDevice) -> Result<(Superblock, Geom, Vec<u8>
         });
     }
     if geom.agcount > 1 {
-        let min_blocks = (agcount_u64 - 1).checked_mul(agblocks_u64).ok_or_else(|| {
-            XfsError::InvalidGeometry {
-                detail: format!(
-                    "superblock agcount {} * agblocks {} overflows",
-                    geom.agcount, geom.agblocks
-                ),
-            }
-        })?;
+        // max_blocks = agcount * agblocks already carried the checked
+        // multiply, and agcount > 1 in this branch, so the subtraction
+        // cannot underflow.
+        let min_blocks = max_blocks - agblocks_u64;
         if geom.dblocks <= min_blocks {
             return Err(XfsError::InvalidGeometry {
                 detail: format!(
@@ -781,15 +777,8 @@ impl<'a> Walker<'a> {
                     detail: format!("secondary superblock at AG {ag} differs from the primary"),
                 });
             }
-            // Decode to verify CRC/magic
-            let magic = be32(&raw, 0);
-            if magic != SUPER_MAGIC {
-                return Err(XfsError::BadMagic {
-                    found: magic,
-                    what: "superblock",
-                });
-            }
-            verify_crc(&raw, SUPERBLOCK_CRC_OFFSET, "superblock")?;
+            // Byte equality with the primary covers magic and CRC:
+            // decode_superblock verified them on the exact same bytes.
         }
         // AG headers
         for ag in 0..self.geom.agcount {
@@ -2109,14 +2098,11 @@ impl<'a> Walker<'a> {
 
     fn walk(&mut self, entries_limit: u64) -> Result<(), XfsError> {
         let root_ino = self.geom.rootino;
-        let root =
-            self.inodes
-                .get(&root_ino)
-                .cloned()
-                .ok_or_else(|| XfsError::InvalidGeometry {
-                    detail: format!("root inode {root_ino} not found"),
-                })?;
-        let _ = root;
+        if !self.inodes.contains_key(&root_ino) {
+            return Err(XfsError::InvalidGeometry {
+                detail: format!("root inode {root_ino} not found"),
+            });
+        }
         let image_bytes = self
             .geom
             .dblocks
@@ -2492,10 +2478,10 @@ struct WalkItem {
 /// bounds come from the image geometry, not the writer's 512-byte
 /// inode, so foreign 256-byte inodes decode.
 fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
-    // 512 is the writer's inode size used only as a sanity bound on raw
-    // slot length; the decode itself uses geom_inodesize, so foreign
-    // 256-byte inodes decode correctly.
-    if raw.len() < crate::format::INODE_SIZE && raw.len() < 256 {
+    // 256 is the kernel's minimum inode size, the floor for the slot;
+    // the decode itself uses geom_inodesize, so every legal inode
+    // size decodes.
+    if raw.len() < 256 {
         return Err(XfsError::Truncated {
             needed: 256,
             have: raw.len() as u64,
