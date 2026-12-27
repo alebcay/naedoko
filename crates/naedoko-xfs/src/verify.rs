@@ -1588,11 +1588,22 @@ impl<'a> Walker<'a> {
         } else {
             fsb & ((1u64 << shift) - 1)
         };
-        if agno >= u64::from(self.geom.agcount) || agbno >= u64::from(self.geom.agblocks) {
+        if agno >= u64::from(self.geom.agcount) {
             return Err(XfsError::InvalidGeometry {
                 detail: format!(
-                    "{path}: filesystem block {fsb} decodes as (agno {agno}, agbno {agbno}); the superblock allows agno < {} and agbno < {}",
-                    self.geom.agcount, self.geom.agblocks
+                    "{path}: filesystem block {fsb} decodes as agno {agno}; the superblock allows agno < {}",
+                    self.geom.agcount
+                ),
+            });
+        }
+        // The last AG can be shorter than agblocks, so the agbno bound
+        // is the AG's true length (kernel xfs_verify_agbno via
+        // xfs_ag_block_count).
+        let (_, ag_len) = ag_base_len(&self.geom, agno as u32)?;
+        if agbno >= ag_len {
+            return Err(XfsError::InvalidGeometry {
+                detail: format!(
+                    "{path}: filesystem block {fsb} decodes as (agno {agno}, agbno {agbno}); AG {agno} holds {ag_len} blocks"
                 ),
             });
         }
