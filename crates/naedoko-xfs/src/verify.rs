@@ -1252,266 +1252,7 @@ impl<'a> Walker<'a> {
         _slot: u64,
         _agino_log: u32,
     ) -> Result<InodeRec, XfsError> {
-        // 512 is the writer's inode size used only as a sanity bound on raw
-        // slot length; the decode itself uses geom.inodesize, so foreign
-        // 256-byte inodes decode correctly.
-        if raw.len() < crate::format::INODE_SIZE && raw.len() < 256 {
-            return Err(XfsError::InvalidGeometry {
-                detail: "inode truncated".to_string(),
-            });
-        }
-        let magic = u16::from_be_bytes([raw[0], raw[1]]);
-        if magic != DINODE_MAGIC {
-            return Err(XfsError::BadMagic {
-                found: u32::from(magic),
-                what: "inode",
-            });
-        }
-        verify_crc(raw, INODE_CRC_OFFSET, "inode")?;
-        let mode = u16::from_be_bytes([raw[0x02], raw[0x03]]);
-        let format = raw[0x05];
-        let uid = u32::from_be_bytes([raw[0x08], raw[0x09], raw[0x0a], raw[0x0b]]);
-        let gid = u32::from_be_bytes([raw[0x0c], raw[0x0d], raw[0x0e], raw[0x0f]]);
-        let nlink = u32::from_be_bytes([raw[0x10], raw[0x11], raw[0x12], raw[0x13]]);
-        let size = u64::from_be_bytes([
-            raw[0x38], raw[0x39], raw[0x3a], raw[0x3b], raw[0x3c], raw[0x3d], raw[0x3e], raw[0x3f],
-        ]);
-        let nblocks = u64::from_be_bytes([
-            raw[0x40], raw[0x41], raw[0x42], raw[0x43], raw[0x44], raw[0x45], raw[0x46], raw[0x47],
-        ]);
-        let nextents = u32::from_be_bytes([raw[0x4c], raw[0x4d], raw[0x4e], raw[0x4f]]);
-        let forkoff = raw[0x52];
-        let aformat = raw[0x53];
-        let ino = u64::from_be_bytes([
-            raw[0x98], raw[0x99], raw[0x9a], raw[0x9b], raw[0x9c], raw[0x9d], raw[0x9e], raw[0x9f],
-        ]);
-        // The fork offset applies to every data-fork format, not only
-        // FMT_LOCAL. The kernel rejects forkoff >= literal area >> 3:
-        // a fork offset that fills the literal area leaves zero bytes
-        // for the attr fork (kernel xfs_dinode_verify_forkoff).
-        let slot_fork = (raw.len() - 176) as u64;
-        let geom_fork = u64::from(self.geom.inodesize).saturating_sub(176);
-        if forkoff > 0 && u64::from(forkoff) >= geom_fork >> 3 {
-            return Err(XfsError::InvalidGeometry {
-                detail: format!(
-                    "inode {ino}: fork offset {forkoff} fills the literal area {geom_fork} bytes",
-                ),
-            });
-        }
-        // Data fork
-        let mut extents = Vec::new();
-        let mut local_data = Vec::new();
-        let is_dir = mode & 0xF000 == 0o040000;
-        let is_symlink = mode & 0xF000 == 0o120000;
-        // xfs_readlink reads exactly di_size bytes as the target and
-        // rejects a size of 0 or above XFS_SYMLINK_MAXLEN; the cap also
-        // bounds the extent-format read's total allocation.
-        if is_symlink && (size == 0 || size > SYMLINK_MAXLEN) {
-            return Err(XfsError::InvalidGeometry {
-                detail: format!(
-                    "inode {ino}: symlink size {size} outside 1..={SYMLINK_MAXLEN} bytes"
-                ),
-            });
-        }
-        match format {
-            1 => {
-                // FMT_LOCAL — data fork size from superblock geometry, not writer constants
-                let data_fork_size = if forkoff > 0 {
-                    u64::from(forkoff) * 8
-                } else {
-                    geom_fork
-                };
-                if size > data_fork_size || size > slot_fork {
-                    return Err(XfsError::InvalidGeometry {
-                        detail: format!(
-                            "inode {ino}: local data size {size} exceeds data fork {data_fork_size} (slot literal area {slot_fork})"
-                        ),
-                    });
-                }
-                // For shortform dirs and symlinks, size is payload len
-                local_data = raw[176..176 + size as usize].to_vec();
-            }
-            2 => {
-                for i in 0..nextents as usize {
-                    let off = 176 + i * 16;
-                    if off + 16 > raw.len() {
-                        return Err(XfsError::InvalidGeometry {
-                            detail: format!("inode {ino}: extent {i} out of literal area"),
-                        });
-                    }
-                    let l0 = u64::from_be_bytes([
-                        raw[off],
-                        raw[off + 1],
-                        raw[off + 2],
-                        raw[off + 3],
-                        raw[off + 4],
-                        raw[off + 5],
-                        raw[off + 6],
-                        raw[off + 7],
-                    ]);
-                    let l1 = u64::from_be_bytes([
-                        raw[off + 8],
-                        raw[off + 8 + 1],
-                        raw[off + 8 + 2],
-                        raw[off + 8 + 3],
-                        raw[off + 8 + 4],
-                        raw[off + 8 + 5],
-                        raw[off + 8 + 6],
-                        raw[off + 8 + 7],
-                    ]);
-                    let unwritten = (l0 >> 63) == 1;
-                    let start_off = (l0 >> 9) & ((1u64 << 54) - 1);
-                    let start_block = ((l0 & 0x1ff) << 43) | (l1 >> 21);
-                    let block_count = l1 & ((1u64 << 21) - 1);
-                    extents.push(Extent {
-                        start_off,
-                        start_block,
-                        block_count,
-                        unwritten,
-                    });
-                }
-            }
-            0 => {
-                // free inode already filtered, but allow
-            }
-            _ => {
-                return Err(XfsError::InvalidGeometry {
-                    detail: format!("inode {ino}: unsupported format {format}"),
-                });
-            }
-        }
-        // xattrs
-        let mut xattrs = BTreeMap::new();
-        if forkoff > 0 {
-            let attr_start = 176 + u64::from(forkoff) * 8;
-            let attr_slice =
-                raw.get(attr_start as usize..)
-                    .ok_or_else(|| XfsError::InvalidGeometry {
-                        detail: format!("inode {ino}: fork offset {forkoff} past the inode"),
-                    })?;
-            match aformat {
-                FMT_LOCAL => {
-                    if attr_slice.len() < 4 {
-                        return Err(XfsError::InvalidGeometry {
-                            detail: format!(
-                                "inode {ino}: attr fork holds {} bytes, shortform header needs 4",
-                                attr_slice.len()
-                            ),
-                        });
-                    }
-                    // totsize must fit the attr fork, and the entries
-                    // must consume it exactly (kernel
-                    // xfs_attr_shortform_verify).
-                    let totsize = u16::from_be_bytes([attr_slice[0], attr_slice[1]]) as usize;
-                    if totsize > attr_slice.len() {
-                        return Err(XfsError::InvalidGeometry {
-                            detail: format!(
-                                "inode {ino}: xattr totsize {totsize} exceeds the attr fork {} bytes",
-                                attr_slice.len()
-                            ),
-                        });
-                    }
-                    let count = attr_slice[2] as usize;
-                    let mut off = 4;
-                    for idx in 0..count {
-                        if off + 3 > totsize {
-                            return Err(XfsError::InvalidGeometry {
-                                detail: format!("inode {ino}: truncated xattr entry {idx} header"),
-                            });
-                        }
-                        let name_len = attr_slice[off] as usize;
-                        let val_len = attr_slice[off + 1] as usize;
-                        let flags = attr_slice[off + 2];
-                        off += 3;
-                        if name_len == 0 {
-                            return Err(XfsError::InvalidGeometry {
-                                detail: format!("inode {ino}: xattr entry {idx}: empty name"),
-                            });
-                        }
-                        if off + name_len + val_len > totsize {
-                            return Err(XfsError::InvalidGeometry {
-                                detail: format!(
-                                    "inode {ino}: truncated xattr entry {idx} name_len {name_len} val_len {val_len}"
-                                ),
-                            });
-                        }
-                        // The kernel's XFS_ATTR_NSP_ONDISK_MASK defines
-                        // ROOT, SECURE, and PARENT. ROOT and SECURE pick
-                        // different namespaces, so they exclude each
-                        // other. The reader decodes no parent pointers;
-                        // mapping a PARENT entry to user. would misparse
-                        // it, so the bit fails as an unsupported feature.
-                        if flags & ATTR_PARENT != 0 {
-                            return Err(XfsError::UnsupportedFeature {
-                                detail: format!(
-                                    "inode {ino}: xattr entry {idx}: parent-pointer namespace (XFS_ATTR_PARENT, flags {flags:#04x}) is not supported"
-                                ),
-                            });
-                        }
-                        let ns = flags & (ATTR_ROOT | ATTR_SECURE);
-                        if flags & !(ATTR_ROOT | ATTR_SECURE) != 0
-                            || ns == (ATTR_ROOT | ATTR_SECURE)
-                        {
-                            return Err(XfsError::InvalidGeometry {
-                                detail: format!(
-                                    "inode {ino}: xattr entry {idx}: invalid namespace flags {flags:#04x}"
-                                ),
-                            });
-                        }
-                        let name = decode_attr_name(&attr_slice[off..off + name_len], || {
-                            format!("inode {ino}: xattr entry {idx}")
-                        })?;
-                        off += name_len;
-                        let value = attr_slice[off..off + val_len].to_vec();
-                        off += val_len;
-                        let full = if ns == ATTR_SECURE {
-                            format!("security.{name}")
-                        } else if ns == ATTR_ROOT {
-                            format!("trusted.{name}")
-                        } else {
-                            format!("user.{name}")
-                        };
-                        xattrs.insert(full, value);
-                    }
-                    if off != totsize {
-                        return Err(XfsError::InvalidGeometry {
-                            detail: format!(
-                                "inode {ino}: xattr entries end at {off}, totsize {totsize}"
-                            ),
-                        });
-                    }
-                }
-                FMT_EXTENTS | FMT_BTREE => {
-                    return Err(XfsError::UnsupportedFeature {
-                        detail: format!(
-                            "inode {ino}: attribute fork format {aformat} is not supported; only shortform (FMT_LOCAL) attributes decode"
-                        ),
-                    });
-                }
-                _ => {
-                    return Err(XfsError::InvalidGeometry {
-                        detail: format!("inode {ino}: invalid attribute fork format {aformat}"),
-                    });
-                }
-            }
-        }
-        Ok(InodeRec {
-            ino,
-            mode,
-            nlink,
-            uid,
-            gid,
-            size,
-            nblocks,
-            format,
-            forkoff,
-            aformat,
-            extents,
-            local_data,
-            xattrs,
-            is_dir,
-            is_symlink,
-        })
+        decode_inode(raw, self.geom.inodesize)
     }
 
     /// Walks the inobt and returns its records as
@@ -2982,6 +2723,270 @@ fn decode_shortform_dir(ino: u64, b: &[u8]) -> Result<(u64, Vec<DirEntry>), XfsE
     Ok((parent, out))
 }
 
+/// Decodes one raw inode slot.
+///
+/// `geom_inodesize` is the superblock's inode size; the literal-area
+/// bounds come from the image geometry, not the writer's 512-byte
+/// inode, so foreign 256-byte inodes decode.
+fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
+    // 512 is the writer's inode size used only as a sanity bound on raw
+    // slot length; the decode itself uses geom_inodesize, so foreign
+    // 256-byte inodes decode correctly.
+    if raw.len() < crate::format::INODE_SIZE && raw.len() < 256 {
+        return Err(XfsError::InvalidGeometry {
+            detail: "inode truncated".to_string(),
+        });
+    }
+    let magic = u16::from_be_bytes([raw[0], raw[1]]);
+    if magic != DINODE_MAGIC {
+        return Err(XfsError::BadMagic {
+            found: u32::from(magic),
+            what: "inode",
+        });
+    }
+    verify_crc(raw, INODE_CRC_OFFSET, "inode")?;
+    let mode = u16::from_be_bytes([raw[0x02], raw[0x03]]);
+    let format = raw[0x05];
+    let uid = u32::from_be_bytes([raw[0x08], raw[0x09], raw[0x0a], raw[0x0b]]);
+    let gid = u32::from_be_bytes([raw[0x0c], raw[0x0d], raw[0x0e], raw[0x0f]]);
+    let nlink = u32::from_be_bytes([raw[0x10], raw[0x11], raw[0x12], raw[0x13]]);
+    let size = u64::from_be_bytes([
+        raw[0x38], raw[0x39], raw[0x3a], raw[0x3b], raw[0x3c], raw[0x3d], raw[0x3e], raw[0x3f],
+    ]);
+    let nblocks = u64::from_be_bytes([
+        raw[0x40], raw[0x41], raw[0x42], raw[0x43], raw[0x44], raw[0x45], raw[0x46], raw[0x47],
+    ]);
+    let nextents = u32::from_be_bytes([raw[0x4c], raw[0x4d], raw[0x4e], raw[0x4f]]);
+    let forkoff = raw[0x52];
+    let aformat = raw[0x53];
+    let ino = u64::from_be_bytes([
+        raw[0x98], raw[0x99], raw[0x9a], raw[0x9b], raw[0x9c], raw[0x9d], raw[0x9e], raw[0x9f],
+    ]);
+    // The fork offset applies to every data-fork format, not only
+    // FMT_LOCAL. The kernel rejects forkoff >= literal area >> 3:
+    // a fork offset that fills the literal area leaves zero bytes
+    // for the attr fork (kernel xfs_dinode_verify_forkoff).
+    let slot_fork = (raw.len() - 176) as u64;
+    let geom_fork = u64::from(geom_inodesize).saturating_sub(176);
+    if forkoff > 0 && u64::from(forkoff) >= geom_fork >> 3 {
+        return Err(XfsError::InvalidGeometry {
+            detail: format!(
+                "inode {ino}: fork offset {forkoff} fills the literal area {geom_fork} bytes",
+            ),
+        });
+    }
+    // Data fork
+    let mut extents = Vec::new();
+    let mut local_data = Vec::new();
+    let is_dir = mode & 0xF000 == 0o040000;
+    let is_symlink = mode & 0xF000 == 0o120000;
+    // xfs_readlink reads exactly di_size bytes as the target and
+    // rejects a size of 0 or above XFS_SYMLINK_MAXLEN; the cap also
+    // bounds the extent-format read's total allocation.
+    if is_symlink && (size == 0 || size > SYMLINK_MAXLEN) {
+        return Err(XfsError::InvalidGeometry {
+            detail: format!("inode {ino}: symlink size {size} outside 1..={SYMLINK_MAXLEN} bytes"),
+        });
+    }
+    match format {
+        1 => {
+            // FMT_LOCAL — data fork size from superblock geometry, not writer constants
+            let data_fork_size = if forkoff > 0 {
+                u64::from(forkoff) * 8
+            } else {
+                geom_fork
+            };
+            if size > data_fork_size || size > slot_fork {
+                return Err(XfsError::InvalidGeometry {
+                    detail: format!(
+                        "inode {ino}: local data size {size} exceeds data fork {data_fork_size} (slot literal area {slot_fork})"
+                    ),
+                });
+            }
+            // For shortform dirs and symlinks, size is payload len
+            local_data = raw[176..176 + size as usize].to_vec();
+        }
+        2 => {
+            for i in 0..nextents as usize {
+                let off = 176 + i * 16;
+                if off + 16 > raw.len() {
+                    return Err(XfsError::InvalidGeometry {
+                        detail: format!("inode {ino}: extent {i} out of literal area"),
+                    });
+                }
+                let l0 = u64::from_be_bytes([
+                    raw[off],
+                    raw[off + 1],
+                    raw[off + 2],
+                    raw[off + 3],
+                    raw[off + 4],
+                    raw[off + 5],
+                    raw[off + 6],
+                    raw[off + 7],
+                ]);
+                let l1 = u64::from_be_bytes([
+                    raw[off + 8],
+                    raw[off + 8 + 1],
+                    raw[off + 8 + 2],
+                    raw[off + 8 + 3],
+                    raw[off + 8 + 4],
+                    raw[off + 8 + 5],
+                    raw[off + 8 + 6],
+                    raw[off + 8 + 7],
+                ]);
+                let unwritten = (l0 >> 63) == 1;
+                let start_off = (l0 >> 9) & ((1u64 << 54) - 1);
+                let start_block = ((l0 & 0x1ff) << 43) | (l1 >> 21);
+                let block_count = l1 & ((1u64 << 21) - 1);
+                extents.push(Extent {
+                    start_off,
+                    start_block,
+                    block_count,
+                    unwritten,
+                });
+            }
+        }
+        0 => {
+            // free inode already filtered, but allow
+        }
+        _ => {
+            return Err(XfsError::InvalidGeometry {
+                detail: format!("inode {ino}: unsupported format {format}"),
+            });
+        }
+    }
+    // xattrs
+    let mut xattrs = BTreeMap::new();
+    if forkoff > 0 {
+        let attr_start = 176 + u64::from(forkoff) * 8;
+        let attr_slice =
+            raw.get(attr_start as usize..)
+                .ok_or_else(|| XfsError::InvalidGeometry {
+                    detail: format!("inode {ino}: fork offset {forkoff} past the inode"),
+                })?;
+        match aformat {
+            FMT_LOCAL => {
+                if attr_slice.len() < 4 {
+                    return Err(XfsError::InvalidGeometry {
+                        detail: format!(
+                            "inode {ino}: attr fork holds {} bytes, shortform header needs 4",
+                            attr_slice.len()
+                        ),
+                    });
+                }
+                // totsize must fit the attr fork, and the entries
+                // must consume it exactly (kernel
+                // xfs_attr_shortform_verify).
+                let totsize = u16::from_be_bytes([attr_slice[0], attr_slice[1]]) as usize;
+                if totsize > attr_slice.len() {
+                    return Err(XfsError::InvalidGeometry {
+                        detail: format!(
+                            "inode {ino}: xattr totsize {totsize} exceeds the attr fork {} bytes",
+                            attr_slice.len()
+                        ),
+                    });
+                }
+                let count = attr_slice[2] as usize;
+                let mut off = 4;
+                for idx in 0..count {
+                    if off + 3 > totsize {
+                        return Err(XfsError::InvalidGeometry {
+                            detail: format!("inode {ino}: truncated xattr entry {idx} header"),
+                        });
+                    }
+                    let name_len = attr_slice[off] as usize;
+                    let val_len = attr_slice[off + 1] as usize;
+                    let flags = attr_slice[off + 2];
+                    off += 3;
+                    if name_len == 0 {
+                        return Err(XfsError::InvalidGeometry {
+                            detail: format!("inode {ino}: xattr entry {idx}: empty name"),
+                        });
+                    }
+                    if off + name_len + val_len > totsize {
+                        return Err(XfsError::InvalidGeometry {
+                            detail: format!(
+                                "inode {ino}: truncated xattr entry {idx} name_len {name_len} val_len {val_len}"
+                            ),
+                        });
+                    }
+                    // The kernel's XFS_ATTR_NSP_ONDISK_MASK defines
+                    // ROOT, SECURE, and PARENT. ROOT and SECURE pick
+                    // different namespaces, so they exclude each
+                    // other. The reader decodes no parent pointers;
+                    // mapping a PARENT entry to user. would misparse
+                    // it, so the bit fails as an unsupported feature.
+                    if flags & ATTR_PARENT != 0 {
+                        return Err(XfsError::UnsupportedFeature {
+                            detail: format!(
+                                "inode {ino}: xattr entry {idx}: parent-pointer namespace (XFS_ATTR_PARENT, flags {flags:#04x}) is not supported"
+                            ),
+                        });
+                    }
+                    let ns = flags & (ATTR_ROOT | ATTR_SECURE);
+                    if flags & !(ATTR_ROOT | ATTR_SECURE) != 0 || ns == (ATTR_ROOT | ATTR_SECURE) {
+                        return Err(XfsError::InvalidGeometry {
+                            detail: format!(
+                                "inode {ino}: xattr entry {idx}: invalid namespace flags {flags:#04x}"
+                            ),
+                        });
+                    }
+                    let name = decode_attr_name(&attr_slice[off..off + name_len], || {
+                        format!("inode {ino}: xattr entry {idx}")
+                    })?;
+                    off += name_len;
+                    let value = attr_slice[off..off + val_len].to_vec();
+                    off += val_len;
+                    let full = if ns == ATTR_SECURE {
+                        format!("security.{name}")
+                    } else if ns == ATTR_ROOT {
+                        format!("trusted.{name}")
+                    } else {
+                        format!("user.{name}")
+                    };
+                    xattrs.insert(full, value);
+                }
+                if off != totsize {
+                    return Err(XfsError::InvalidGeometry {
+                        detail: format!(
+                            "inode {ino}: xattr entries end at {off}, totsize {totsize}"
+                        ),
+                    });
+                }
+            }
+            FMT_EXTENTS | FMT_BTREE => {
+                return Err(XfsError::UnsupportedFeature {
+                    detail: format!(
+                        "inode {ino}: attribute fork format {aformat} is not supported; only shortform (FMT_LOCAL) attributes decode"
+                    ),
+                });
+            }
+            _ => {
+                return Err(XfsError::InvalidGeometry {
+                    detail: format!("inode {ino}: invalid attribute fork format {aformat}"),
+                });
+            }
+        }
+    }
+    Ok(InodeRec {
+        ino,
+        mode,
+        nlink,
+        uid,
+        gid,
+        size,
+        nblocks,
+        format,
+        forkoff,
+        aformat,
+        extents,
+        local_data,
+        xattrs,
+        is_dir,
+        is_symlink,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -4362,16 +4367,12 @@ mod tests {
         assert_eq!(blocksize, 1024);
     }
 
+    /// A 256-byte foreign inode decodes through the real decoder: the
+    /// literal-area bounds come from the superblock inode size, so the
+    /// shortform payload comes back with its mode, size and bytes intact,
+    /// and a fork offset that fills the 256-byte literal area is rejected.
     #[test]
     fn foreign_geom_inodesize_256_walk() {
-        // Inodesize 256 is exercised at inode-decode level: the
-        // verifier reads the inode size from the superblock and uses
-        // it for the data-fork size and slot stride. A 256-byte inode
-        // with a shortform dir must decode with inodesize 256.
-        // Full-image walk for 256 would require rebuilding the
-        // planner with different inopb; the decoder parametrization
-        // is proven by the raw-decode check below and by the AG2/AG4
-        // walks that already use varying inopb via blocksize.
         let inodesize: usize = 256;
         let mut raw = vec![0u8; inodesize];
         raw[0..2].copy_from_slice(&crate::format::DINODE_MAGIC.to_be_bytes());
@@ -4394,18 +4395,37 @@ mod tests {
         let crc = crate::format::crc32c(&raw);
         raw[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET + 4]
             .copy_from_slice(&crc.to_le_bytes());
-        // Simulate decode with inodesize 256: should succeed
-        assert_eq!(raw.len(), inodesize);
-        // Verify CRC passes
-        let stored = u32::from_le_bytes(
-            raw[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET + 4]
-                .try_into()
-                .unwrap(),
-        );
-        let mut zeroed = raw.clone();
-        zeroed[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET + 4]
+
+        let rec = decode_inode(&raw, 256).expect("decode 256-byte inode");
+        assert_eq!(rec.ino, 128);
+        assert_eq!(rec.mode, 0o040755);
+        assert_eq!(rec.nlink, 2);
+        assert_eq!(rec.format, crate::format::FMT_LOCAL);
+        assert_eq!(rec.size, payload.len() as u64);
+        assert_eq!(rec.local_data, payload);
+        assert!(rec.is_dir);
+        assert!(rec.xattrs.is_empty());
+
+        // A flipped CRC byte must fail the decode.
+        let mut flipped = raw.clone();
+        flipped[crate::format::INODE_CRC_OFFSET] ^= 1;
+        assert!(decode_inode(&flipped, 256).is_err());
+
+        // forkoff 10 fills the 256-byte literal area (80 >> 3), so the
+        // 256 geometry rejects it; the CRC is recomputed so the
+        // rejection comes from the fork check.
+        let mut fork = raw.clone();
+        fork[0x52] = 10;
+        fork[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET + 4]
             .copy_from_slice(&[0, 0, 0, 0]);
-        assert_eq!(crate::format::crc32c(&zeroed), stored);
+        let fork_crc = crate::format::crc32c(&fork);
+        fork[crate::format::INODE_CRC_OFFSET..crate::format::INODE_CRC_OFFSET + 4]
+            .copy_from_slice(&fork_crc.to_le_bytes());
+        let err = decode_inode(&fork, 256).expect_err("forkoff filling the literal area must fail");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
     }
 
     #[test]

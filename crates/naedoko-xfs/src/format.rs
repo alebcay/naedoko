@@ -1030,23 +1030,25 @@ mod tests {
         assert_eq!(crate::format::crc32c(b"123456789"), 0xe306_9283);
     }
 
-    /// CRC covers the block with the four CRC bytes zeroed, per
-    /// `xfs_format.go:31-37` (`verifyCRC`).
+    /// The verifier recomputes `crc32c` over a block with the stored
+    /// CRC field zeroed (`verifyCRC` at `xfs_format.go:31-37`) and
+    /// compares it with the little-endian stored field. A block with
+    /// the correct field passes that check, and one flipped payload
+    /// byte fails it.
     #[test]
     fn crc32c_zeroed_field() {
         let mut block = [0xabu8; 512];
-        // Place a little-endian CRC at 0xe0 then zero it for hashing.
-        block[0xe0..0xe4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        block[0xe0..0xe4].copy_from_slice(&[0, 0, 0, 0]);
+        // Pinned known answer for this exact zeroed block.
+        assert_eq!(crate::format::crc32c(&block), 0x7fc4_369f);
+        // Positive: the stored field round-trips the verifier's check.
+        block[0xe0..0xe4].copy_from_slice(&0x7fc4_369fu32.to_le_bytes());
+        let stored = u32::from_le_bytes(block[0xe0..0xe4].try_into().unwrap());
         let mut zeroed = block;
         zeroed[0xe0..0xe4].copy_from_slice(&[0, 0, 0, 0]);
-        let computed = crate::format::crc32c(&zeroed);
-        // The stored little-endian field must equal the computed value
-        // for a valid block; here we just verify the zeroed computation
-        // is deterministic and not equal to the stored stale value unless
-        // we recompute it.
-        let mut with_crc = zeroed;
-        with_crc[0xe0..0xe4].copy_from_slice(&computed.to_le_bytes());
-        let check = u32::from_le_bytes(with_crc[0xe0..0xe4].try_into().unwrap());
-        assert_eq!(check, computed);
+        assert_eq!(crate::format::crc32c(&zeroed), stored);
+        // Negative: one flipped payload byte changes the checksum.
+        zeroed[0] ^= 0x01;
+        assert_ne!(crate::format::crc32c(&zeroed), stored);
     }
 }
