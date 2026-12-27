@@ -1216,8 +1216,9 @@ impl<'a> Walker<'a> {
                             ),
                         });
                     }
-                    // totsize bounds every entry inside the attr fork
-                    // payload (kernel xfs_attr_shortform_verify).
+                    // totsize must fit the attr fork, and the entries
+                    // must consume it exactly (kernel
+                    // xfs_attr_shortform_verify).
                     let totsize = u16::from_be_bytes([attr_slice[0], attr_slice[1]]) as usize;
                     if totsize > attr_slice.len() {
                         return Err(XfsError::InvalidGeometry {
@@ -1239,6 +1240,11 @@ impl<'a> Walker<'a> {
                         let val_len = attr_slice[off + 1] as usize;
                         let flags = attr_slice[off + 2];
                         off += 3;
+                        if name_len == 0 {
+                            return Err(XfsError::InvalidGeometry {
+                                detail: format!("inode {ino}: xattr entry {idx}: empty name"),
+                            });
+                        }
                         if off + name_len + val_len > totsize {
                             return Err(XfsError::InvalidGeometry {
                                 detail: format!(
@@ -1273,6 +1279,13 @@ impl<'a> Walker<'a> {
                             format!("user.{name}")
                         };
                         xattrs.insert(full, value);
+                    }
+                    if off != totsize {
+                        return Err(XfsError::InvalidGeometry {
+                            detail: format!(
+                                "inode {ino}: xattr entries end at {off}, totsize {totsize}"
+                            ),
+                        });
                     }
                 }
                 FMT_EXTENTS | FMT_BTREE => {
@@ -4539,6 +4552,59 @@ mod tests {
         assert!(
             format!("{err}").contains("totsize"),
             "error must name totsize: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_xattr_totsize_slack() {
+        // totsize must match the entries exactly; padding inside the
+        // fork is invalid (kernel xfs_attr_shortform_verify).
+        let dev = build_image(xattr_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let off = find_xattr_inode_offset(&bytes).expect("xattr inode");
+        let forkoff = bytes[off + 0x52] as usize;
+        let attr_start = 176 + forkoff * 8;
+        let fork_len = crate::format::INODE_SIZE - attr_start;
+        let stored = u16::from_be_bytes(bytes[off + attr_start..off + attr_start + 2].try_into().unwrap());
+        assert_ne!(fork_len, stored as usize, "mutation must change totsize");
+        let mut raw = bytes[off..off + crate::format::INODE_SIZE].to_vec();
+        raw[attr_start..attr_start + 2].copy_from_slice(&(fork_len as u16).to_be_bytes());
+        fix_inode_crc(&mut raw);
+        bytes[off..off + crate::format::INODE_SIZE].copy_from_slice(&raw);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("totsize slack must fail");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("totsize") || msg.contains("entries end"),
+            "error must name the totsize mismatch: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_empty_xattr_name() {
+        // The kernel rejects zero-length attribute names.
+        let dev = build_image(xattr_files(), 64 * 1024 * 1024);
+        let mut bytes = dev_to_bytes(&dev);
+        let off = find_xattr_inode_offset(&bytes).expect("xattr inode");
+        let forkoff = bytes[off + 0x52] as usize;
+        let attr_start = 176 + forkoff * 8;
+        let mut raw = bytes[off..off + crate::format::INODE_SIZE].to_vec();
+        raw[attr_start + 4] = 0; // entry 0 namelen
+        fix_inode_crc(&mut raw);
+        bytes[off..off + crate::format::INODE_SIZE].copy_from_slice(&raw);
+        let bad = bytes_to_dev(bytes);
+        let err = verify_image(&bad).expect_err("empty xattr name must fail");
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "want InvalidGeometry, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("empty name"),
+            "error must name the empty name: {err}"
         );
     }
 
