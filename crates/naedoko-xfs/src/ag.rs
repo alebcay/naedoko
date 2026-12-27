@@ -133,57 +133,22 @@ pub struct AgImage {
 // Public builders
 // ---------------------------------------------------------------------------
 
-/// Builds the superblock for `spec`/`plan`.
+/// Builds the superblock.
 ///
-/// Mirrors `xfs_write.go:22-67` `buildSuperBlock`.
-pub fn build_superblock(spec: &XfsSpec, plan: &Plan) -> Result<Vec<u8>, XfsError> {
-    let dblocks = spec.size / BLOCK_SIZE as u64;
-    if dblocks == 0 {
-        return Err(XfsError::InvalidGeometry {
-            detail: "size must be positive".to_string(),
-        });
-    }
-    if dblocks > u64::from(u32::MAX) {
-        return Err(XfsError::InvalidGeometry {
-            detail: format!("dblocks {dblocks} exceeds u32"),
-        });
-    }
-    let agblocks = dblocks as u32;
+/// Mirrors `xfs_write.go:22-67` `buildSuperBlock`. Geometry and
+/// counter guards live in [`ag_counters`]; this encoder is infallible.
+pub fn build_superblock(uuid: uuid::Uuid, c: &AgCounters) -> Vec<u8> {
+    let agblocks = c.dblocks;
     let agblklog_val = agblklog(agblocks);
 
-    // log start: signed arithmetic check already done in plan, but recompute for superblock
-    let log_rel = xfs_log_start_rel(dblocks);
-    if log_rel < 16 {
-        return Err(XfsError::InvalidGeometry {
-            detail: format!(
-                "xfs image too small: {dblocks} blocks; log at {log_rel} inside reserved 16 blocks"
-            ),
-        });
-    }
-    let log_start = log_rel as u64;
-
-    // icount / ifree / fdblocks from plan
-    let (icount, ifree) = icount_ifree(plan)?;
-
-    let free_extents = plan.alloc.free_extents();
-    let mut fdblocks: u64 = 0;
-    for r in &free_extents {
-        fdblocks = fdblocks
-            .checked_add(r[1] - r[0])
-            .ok_or(XfsError::InvalidGeometry {
-                detail: "fdblocks overflow".to_string(),
-            })?;
-    }
-
-    // Build struct
     let sb = Superblock {
         magic: zerocopy::byteorder::big_endian::U32::new(SUPER_MAGIC),
         blocksize: zerocopy::byteorder::big_endian::U32::new(BLOCK_SIZE as u32),
-        dblocks: zerocopy::byteorder::big_endian::U64::new(dblocks),
+        dblocks: zerocopy::byteorder::big_endian::U64::new(u64::from(c.dblocks)),
         rblocks: zerocopy::byteorder::big_endian::U64::new(0),
         rextents: zerocopy::byteorder::big_endian::U64::new(0),
-        uuid: *spec.uuid.as_bytes(),
-        logstart: zerocopy::byteorder::big_endian::U64::new(log_start),
+        uuid: *uuid.as_bytes(),
+        logstart: zerocopy::byteorder::big_endian::U64::new(c.log_start),
         rootino: zerocopy::byteorder::big_endian::U64::new(128),
         rbmino: zerocopy::byteorder::big_endian::U64::new(129),
         rsumino: zerocopy::byteorder::big_endian::U64::new(130),
@@ -209,9 +174,9 @@ pub fn build_superblock(spec: &XfsSpec, plan: &Plan) -> Result<Vec<u8>, XfsError
         rextslog: 0,
         inprogress: 0,
         imaxpct: 25,
-        icount: zerocopy::byteorder::big_endian::U64::new(icount),
-        ifree: zerocopy::byteorder::big_endian::U64::new(ifree),
-        fdblocks: zerocopy::byteorder::big_endian::U64::new(fdblocks),
+        icount: zerocopy::byteorder::big_endian::U64::new(c.icount),
+        ifree: zerocopy::byteorder::big_endian::U64::new(c.ifree),
+        fdblocks: zerocopy::byteorder::big_endian::U64::new(u64::from(c.fdblocks)),
         frextents: zerocopy::byteorder::big_endian::U64::new(0),
         uquotino: zerocopy::byteorder::big_endian::U64::new(!0u64),
         gquotino: zerocopy::byteorder::big_endian::U64::new(!0u64),
@@ -249,42 +214,19 @@ pub fn build_superblock(spec: &XfsSpec, plan: &Plan) -> Result<Vec<u8>, XfsError
     let mut raw = [0u8; 512];
     raw.copy_from_slice(sb.as_bytes());
     seal(&mut raw, SUPERBLOCK_CRC_OFFSET);
-    Ok(raw.to_vec())
+    raw.to_vec()
 }
 
 /// Builds AGF for the single AG.
 ///
-/// Mirrors `xfs_write.go:335-348`.
-pub fn build_agf(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
-    let dblocks = plan.alloc.dblocks;
-    if dblocks > u64::from(u32::MAX) {
-        return Err(XfsError::InvalidGeometry {
-            detail: format!("dblocks {dblocks} exceeds u32"),
-        });
-    }
-    let free_extents = plan.alloc.free_extents();
-    let mut fdblocks: u64 = 0;
-    let mut longest: u64 = 0;
-    for r in &free_extents {
-        let len = r[1] - r[0];
-        fdblocks = fdblocks.checked_add(len).ok_or(XfsError::InvalidGeometry {
-            detail: "fdblocks overflow".to_string(),
-        })?;
-        if len > longest {
-            longest = len;
-        }
-    }
-    if fdblocks > u64::from(u32::MAX) || longest > u64::from(u32::MAX) {
-        return Err(XfsError::InvalidGeometry {
-            detail: "freeblks/longest overflow u32".to_string(),
-        });
-    }
-
+/// Mirrors `xfs_write.go:335-348`. Counter guards live in
+/// [`ag_counters`]; this encoder is infallible.
+pub fn build_agf(c: &AgCounters, uuid: uuid::Uuid) -> Vec<u8> {
     let agf = Agf {
         magic: zerocopy::byteorder::big_endian::U32::new(AGF_MAGIC),
         versionnum: zerocopy::byteorder::big_endian::U32::new(1),
         seqno: zerocopy::byteorder::big_endian::U32::new(0),
-        length: zerocopy::byteorder::big_endian::U32::new(dblocks as u32),
+        length: zerocopy::byteorder::big_endian::U32::new(c.dblocks),
         bno_root: zerocopy::byteorder::big_endian::U32::new(1),
         cnt_root: zerocopy::byteorder::big_endian::U32::new(2),
         rmap_root: zerocopy::byteorder::big_endian::U32::new(NULL_AGBLOCK),
@@ -294,8 +236,8 @@ pub fn build_agf(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
         flfirst: zerocopy::byteorder::big_endian::U32::new(1),
         fllast: zerocopy::byteorder::big_endian::U32::new(0),
         flcount: zerocopy::byteorder::big_endian::U32::new(0),
-        freeblks: zerocopy::byteorder::big_endian::U32::new(fdblocks as u32),
-        longest: zerocopy::byteorder::big_endian::U32::new(longest as u32),
+        freeblks: zerocopy::byteorder::big_endian::U32::new(c.fdblocks),
+        longest: zerocopy::byteorder::big_endian::U32::new(c.longest),
         btreeblks: zerocopy::byteorder::big_endian::U32::new(0),
         uuid: *uuid.as_bytes(),
         rmap_blocks: zerocopy::byteorder::big_endian::U32::new(0),
@@ -311,34 +253,26 @@ pub fn build_agf(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
     let mut raw = [0u8; 512];
     raw.copy_from_slice(agf.as_bytes());
     seal(&mut raw, AGF_CRC_OFFSET);
-    Ok(raw.to_vec())
+    raw.to_vec()
 }
 
 /// Builds AGI for the single AG.
 ///
-/// Mirrors `xfs_write.go:349-357` plus inobt level/root math.
-pub fn build_agi(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
-    let dblocks = plan.alloc.dblocks;
-    if dblocks > u64::from(u32::MAX) {
-        return Err(XfsError::InvalidGeometry {
-            detail: format!("dblocks {dblocks} exceeds u32"),
-        });
-    }
-    let chunks_needed = plan.chunks_needed;
-    let (icount, ifree) = icount_ifree(plan)?;
-    let inobt = inobt_geometry(chunks_needed)?;
-
+/// Mirrors `xfs_write.go:349-357` plus inobt level/root math. Counter
+/// and geometry guards live in [`ag_counters`]; this encoder is
+/// infallible.
+pub fn build_agi(c: &AgCounters, uuid: uuid::Uuid) -> Vec<u8> {
     let unlinked = [zerocopy::byteorder::big_endian::U32::new(NULL_AGBLOCK); 64];
 
     let agi = Agi {
         magic: zerocopy::byteorder::big_endian::U32::new(AGI_MAGIC),
         versionnum: zerocopy::byteorder::big_endian::U32::new(1),
         seqno: zerocopy::byteorder::big_endian::U32::new(0),
-        length: zerocopy::byteorder::big_endian::U32::new(dblocks as u32),
-        count: zerocopy::byteorder::big_endian::U32::new(icount as u32),
-        root: zerocopy::byteorder::big_endian::U32::new(inobt.root),
-        level: zerocopy::byteorder::big_endian::U32::new(inobt.level),
-        freecount: zerocopy::byteorder::big_endian::U32::new(ifree as u32),
+        length: zerocopy::byteorder::big_endian::U32::new(c.dblocks),
+        count: zerocopy::byteorder::big_endian::U32::new(c.icount as u32),
+        root: zerocopy::byteorder::big_endian::U32::new(c.inobt.root),
+        level: zerocopy::byteorder::big_endian::U32::new(c.inobt.level),
+        freecount: zerocopy::byteorder::big_endian::U32::new(c.ifree as u32),
         newino: zerocopy::byteorder::big_endian::U32::new(128),
         dirino: zerocopy::byteorder::big_endian::U32::new(NULL_AGBLOCK),
         unlinked,
@@ -348,7 +282,7 @@ pub fn build_agi(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
         lsn: zerocopy::byteorder::big_endian::U64::new(0),
         free_root: zerocopy::byteorder::big_endian::U32::new(NULL_AGBLOCK),
         free_level: zerocopy::byteorder::big_endian::U32::new(0),
-        iblocks: zerocopy::byteorder::big_endian::U32::new(inobt.iblocks),
+        iblocks: zerocopy::byteorder::big_endian::U32::new(c.inobt.iblocks),
         fblocks: zerocopy::byteorder::big_endian::U32::new(0),
         _pad_tail: [0u8; 168],
     };
@@ -356,7 +290,7 @@ pub fn build_agi(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
     let mut raw = [0u8; 512];
     raw.copy_from_slice(agi.as_bytes());
     seal(&mut raw, AGI_CRC_OFFSET);
-    Ok(raw.to_vec())
+    raw.to_vec()
 }
 
 /// Builds AGFL for the single AG.
@@ -381,38 +315,118 @@ pub fn build_agfl(uuid: uuid::Uuid) -> Vec<u8> {
 // Btree helpers
 // ---------------------------------------------------------------------------
 
-/// Computes `(icount, ifree)` for the plan, guarding the arithmetic
-/// both AG-header builders share (`xfs_write.go:100-105`).
+/// AG-wide counters and derived geometry, computed once per emission.
 ///
-/// distinct = the plan's entry inodes plus the synthetic inode 129/130
-/// when the plan does not assign them. The plan guarantees 129/130 are
-/// never assigned and distinct stays inside `chunks_needed * 64`, but
-/// the guard keeps emission robust if the invariant changes: an
-/// unchecked `icount - distinct` would wrap in release builds.
-fn icount_ifree(plan: &Plan) -> Result<(u64, u64), XfsError> {
+/// The superblock, AGF and AGI builders and the alloc/inode btree
+/// encoders all read this struct, so every header agrees on dblocks,
+/// the inode counts and the free-space extents. dblocks derives from
+/// `spec.size` alone; the plan's allocator was built from the same
+/// value.
+#[derive(Debug)]
+pub struct AgCounters {
+    /// Data blocks in the filesystem; the single AG spans the disk, so
+    /// this is also `agblocks`.
+    dblocks: u32,
+    /// Absolute start block of the internal log.
+    log_start: u64,
+    /// Allocated inode slots: `chunks_needed * INODES_PER_CHUNK`.
+    icount: u64,
+    /// Free inode slots: `icount - distinct`.
+    ifree: u64,
+    /// Distinct inode numbers: the plan's inodes plus the synthetic
+    /// 129/130, which the plan never assigns.
+    distinct: std::collections::BTreeSet<u64>,
+    /// Chunk count; the inobt emits one record per chunk.
+    chunks_needed: u64,
+    /// Sorted free extents `[start, end)`.
+    free_extents: Vec<[u64; 2]>,
+    /// Total free blocks across the extents.
+    fdblocks: u32,
+    /// Longest free extent.
+    longest: u32,
+    /// Inode-btree geometry.
+    inobt: InobtGeometry,
+}
+
+/// Computes the AG counters for `spec`/`plan` (`xfs_write.go:100-105`).
+///
+/// The guards run in the order `emit_ag`'s builders used to run them
+/// (superblock, then AGF, then AGI), so a plan that fails several at
+/// once reports the same first failure as before. The plan keeps
+/// distinct inside `chunks_needed * 64`, but the `icount - distinct`
+/// guard stays: an unchecked subtraction would wrap in release builds.
+fn ag_counters(spec: &XfsSpec, plan: &Plan) -> Result<AgCounters, XfsError> {
+    let dblocks = spec.size / BLOCK_SIZE as u64;
+    if dblocks == 0 {
+        return Err(XfsError::InvalidGeometry {
+            detail: "size must be positive".to_string(),
+        });
+    }
+    if dblocks > u64::from(u32::MAX) {
+        return Err(XfsError::InvalidGeometry {
+            detail: format!("dblocks {dblocks} exceeds u32"),
+        });
+    }
+
+    // log start: signed arithmetic check already done in plan, but recompute for superblock
+    let log_rel = xfs_log_start_rel(dblocks);
+    if log_rel < 16 {
+        return Err(XfsError::InvalidGeometry {
+            detail: format!(
+                "xfs image too small: {dblocks} blocks; log at {log_rel} inside reserved 16 blocks"
+            ),
+        });
+    }
+
     let icount = plan
         .chunks_needed
         .checked_mul(INODES_PER_CHUNK as u64)
         .ok_or(XfsError::InvalidGeometry {
             detail: "icount overflow".to_string(),
         })?;
-    let mut distinct = plan.by_ino.len() as u64;
-    if !plan.by_ino.contains(&129) {
-        distinct = distinct.checked_add(1).ok_or(XfsError::InvalidGeometry {
-            detail: "distinct overflow".to_string(),
-        })?;
+    let mut distinct = std::collections::BTreeSet::new();
+    distinct.insert(129);
+    distinct.insert(130);
+    for &ino in &plan.by_ino {
+        distinct.insert(ino);
     }
-    if !plan.by_ino.contains(&130) {
-        distinct = distinct.checked_add(1).ok_or(XfsError::InvalidGeometry {
-            detail: "distinct overflow".to_string(),
-        })?;
-    }
-    if distinct > icount {
+    let distinct_len = distinct.len() as u64;
+    if distinct_len > icount {
         return Err(XfsError::InvalidGeometry {
-            detail: format!("distinct inodes {distinct} exceeds icount {icount}"),
+            detail: format!("distinct inodes {distinct_len} exceeds icount {icount}"),
         });
     }
-    Ok((icount, icount - distinct))
+
+    let free_extents = plan.alloc.free_extents();
+    let mut fdblocks: u64 = 0;
+    let mut longest: u64 = 0;
+    for r in &free_extents {
+        let len = r[1] - r[0];
+        fdblocks = fdblocks.checked_add(len).ok_or(XfsError::InvalidGeometry {
+            detail: "fdblocks overflow".to_string(),
+        })?;
+        if len > longest {
+            longest = len;
+        }
+    }
+    if fdblocks > u64::from(u32::MAX) || longest > u64::from(u32::MAX) {
+        return Err(XfsError::InvalidGeometry {
+            detail: "freeblks/longest overflow u32".to_string(),
+        });
+    }
+
+    Ok(AgCounters {
+        dblocks: dblocks as u32,
+        log_start: log_rel as u64,
+        icount,
+        ifree: icount - distinct_len,
+        distinct,
+        chunks_needed: plan.chunks_needed,
+        free_extents,
+        fdblocks: fdblocks as u32,
+        longest: longest as u32,
+        inobt: inobt_geometry(plan.chunks_needed)?,
+    })
 }
 
 /// Encodes a 4 KiB v5 btree block with the given header and record writer.
@@ -449,8 +463,7 @@ fn encode_btree_block_v5(
 /// Builds BNOBT leaf at agbno 1.
 ///
 /// Mirrors `xfs_write.go:255-259`.
-pub fn build_bnobt(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
-    let free_extents = plan.alloc.free_extents();
+pub fn build_bnobt(free_extents: &[[u64; 2]], uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
     let n = free_extents.len();
     if n > MAX_ALLOCBT_REC {
         return Err(XfsError::NoSpace {
@@ -484,8 +497,8 @@ pub fn build_bnobt(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
 /// Builds CNTBT leaf at agbno 2.
 ///
 /// Mirrors `xfs_write.go:260-272`.
-pub fn build_cntbt(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
-    let mut cnt_recs = plan.alloc.free_extents();
+pub fn build_cntbt(free_extents: &[[u64; 2]], uuid: uuid::Uuid) -> Result<Vec<u8>, XfsError> {
+    let mut cnt_recs = free_extents.to_vec();
     // sort by (length, startblock)
     cnt_recs.sort_by(|a, b| {
         let la = a[1] - a[0];
@@ -530,19 +543,10 @@ struct InobtRec {
     mask: u64,
 }
 
-/// Computes inobt records for `plan`.
+/// Computes inobt records from the counters' distinct-inode set.
 ///
 /// Mirrors `xfs_write.go:196-209`.
-fn inobt_recs(plan: &Plan) -> Vec<InobtRec> {
-    // distinct set includes 129,130 plus the plan's inodes
-    use std::collections::BTreeSet;
-    let mut distinct: BTreeSet<u64> = BTreeSet::new();
-    distinct.insert(129);
-    distinct.insert(130);
-    for &ino in &plan.by_ino {
-        distinct.insert(ino);
-    }
-    let chunks_needed = plan.chunks_needed;
+fn inobt_recs(distinct: &std::collections::BTreeSet<u64>, chunks_needed: u64) -> Vec<InobtRec> {
     let mut recs = Vec::with_capacity(chunks_needed as usize);
     for c in 0..chunks_needed {
         let chunk_agbno = 16 + c * 8;
@@ -567,11 +571,11 @@ fn inobt_recs(plan: &Plan) -> Vec<InobtRec> {
 
 /// Builds inode btree blocks (leaves and optional root).
 ///
-/// Mirrors `xfs_write.go:280-328`.
-pub fn build_inobt(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<(u32, Vec<u8>)>, XfsError> {
-    let recs = inobt_recs(plan);
-    let inobt = inobt_geometry(plan.chunks_needed)?;
-    let n_leaf = inobt.n_leaf;
+/// Mirrors `xfs_write.go:280-328`. Geometry guards live in
+/// [`ag_counters`]; this encoder is infallible.
+pub fn build_inobt(c: &AgCounters, uuid: uuid::Uuid) -> Vec<(u32, Vec<u8>)> {
+    let recs = inobt_recs(&c.distinct, c.chunks_needed);
+    let n_leaf = c.inobt.n_leaf;
     let max_rec = MAX_INOBT_REC;
 
     let mut out = Vec::new();
@@ -650,30 +654,24 @@ pub fn build_inobt(plan: &Plan, uuid: uuid::Uuid) -> Result<Vec<(u32, Vec<u8>)>,
         out.push((root_agbno, blk));
     }
 
-    Ok(out)
+    out
 }
 
 /// Emits the full single-AG metadata.
 ///
-/// Convenience wrapper that builds all headers and btrees.
+/// Computes the shared counters once, then builds every header and
+/// btree from them.
 pub fn emit_ag(spec: &XfsSpec, plan: &Plan) -> Result<AgImage, XfsError> {
-    let superblock = build_superblock(spec, plan)?;
+    let c = ag_counters(spec, plan)?;
     let uuid = spec.uuid;
-    let agf = build_agf(plan, uuid)?;
-    let agi = build_agi(plan, uuid)?;
-    let agfl = build_agfl(uuid);
-    let bnobt = build_bnobt(plan, uuid)?;
-    let cntbt = build_cntbt(plan, uuid)?;
-    let inobt = build_inobt(plan, uuid)?;
-
     Ok(AgImage {
-        superblock,
-        agf,
-        agi,
-        agfl,
-        bnobt,
-        cntbt,
-        inobt,
+        superblock: build_superblock(uuid, &c),
+        agf: build_agf(&c, uuid),
+        agi: build_agi(&c, uuid),
+        agfl: build_agfl(uuid),
+        bnobt: build_bnobt(&c.free_extents, uuid)?,
+        cntbt: build_cntbt(&c.free_extents, uuid)?,
+        inobt: build_inobt(&c, uuid),
     })
 }
 
@@ -935,7 +933,8 @@ mod tests {
     fn superblock_feature_bits() {
         let spec = basic_spec();
         let p = plan(&spec).expect("plan");
-        let sb_bytes = build_superblock(&spec, &p).expect("sb");
+        let c = ag_counters(&spec, &p).expect("counters");
+        let sb_bytes = build_superblock(uuid(), &c);
         let sb = decode_sb(&sb_bytes);
 
         assert_eq!(sb.magic.get(), SUPER_MAGIC, "sb magic XFSB");
@@ -1332,13 +1331,14 @@ mod tests {
 
         // Full AG via emit_ag exercises superblock/agf/agi plus inobt.
         let spec = XfsSpec::new(dblocks * BLOCK_SIZE as u64, u, vec![]);
-        // emit_ag uses spec.size for dblocks but plan.alloc.dblocks already matches;
-        // we call builders directly to avoid spec/planner mismatch for synthetic plan.
-        let inobt = build_inobt(&plan, u).expect("inobt 300");
-        let agi_bytes = build_agi(&plan, u).expect("agi 300");
+        // The synthetic plan's allocator matches the spec's dblocks, so
+        // the builders run through the same counters emit_ag would.
+        let c = ag_counters(&spec, &plan).expect("counters 300");
+        let inobt = build_inobt(&c, u);
+        let agi_bytes = build_agi(&c, u);
         let agi = decode_agi(&agi_bytes);
-        let agf_bytes = build_agf(&plan, u).expect("agf 300");
-        let sb_bytes = build_superblock(&spec, &plan).expect("sb 300");
+        let agf_bytes = build_agf(&c, u);
+        let sb_bytes = build_superblock(u, &c);
         let agfl_bytes = build_agfl(u);
 
         // AGI asserts two-level tree: level 2, root 5, iblocks 3.
@@ -1412,13 +1412,13 @@ mod tests {
 
     // ---- Checked ifree ------------------------------------------------------
 
-    // build_agi must guard icount - distinct like its build_superblock
-    // twin. The planner keeps distinct inside chunks_needed * 64, so
-    // the case is reached through the same synthetic Plan seam as
-    // inobt_multi_leaf_split: 70 entry inodes plus the synthetic
-    // 129/130 cannot fit one chunk of 64.
+    // The shared counters computation must guard icount - distinct for
+    // every header that consumes it. The planner keeps distinct inside
+    // chunks_needed * 64, so the case is reached through the same
+    // synthetic Plan seam as inobt_multi_leaf_split: 70 entry inodes
+    // plus the synthetic 129/130 cannot fit one chunk of 64.
     #[test]
-    fn build_agi_rejects_distinct_over_icount() {
+    fn counters_reject_distinct_over_icount() {
         use crate::plan::XfsAllocator;
         use std::collections::{BTreeMap, BTreeSet};
 
@@ -1436,19 +1436,12 @@ mod tests {
             hl_groups: Vec::new(),
             children_map: BTreeMap::new(),
         };
-        let err = build_agi(&plan, uuid()).expect_err("distinct > icount must fail");
-        assert!(
-            err.to_string()
-                .contains("distinct inodes 72 exceeds icount 64"),
-            "error must match the superblock twin, got {err}"
-        );
-        // The twin reports the same failure for the same plan.
         let spec = XfsSpec::new(dblocks * BLOCK_SIZE as u64, uuid(), vec![]);
-        let err = build_superblock(&spec, &plan).expect_err("twin must fail too");
+        let err = ag_counters(&spec, &plan).expect_err("distinct > icount must fail");
         assert!(
             err.to_string()
                 .contains("distinct inodes 72 exceeds icount 64"),
-            "superblock twin must agree, got {err}"
+            "error must carry the distinct/icount counts, got {err}"
         );
     }
 
@@ -1491,8 +1484,10 @@ mod tests {
     #[test]
     fn allocbt_record_capacity() {
         let p505 = fragmented_free_plan(505);
-        let bno = build_bnobt(&p505, uuid()).expect("505 records fit one leaf");
-        let cnt = build_cntbt(&p505, uuid()).expect("505 records fit one leaf");
+        let bno =
+            build_bnobt(&p505.alloc.free_extents(), uuid()).expect("505 records fit one leaf");
+        let cnt =
+            build_cntbt(&p505.alloc.free_extents(), uuid()).expect("505 records fit one leaf");
         for (name, b) in [("bnobt", &bno), ("cntbt", &cnt)] {
             assert_eq!(
                 u16::from_be_bytes([b[6], b[7]]),
@@ -1502,12 +1497,14 @@ mod tests {
         }
 
         let p506 = fragmented_free_plan(506);
-        let err = build_bnobt(&p506, uuid()).expect_err("506 bnobt records must fail");
+        let err = build_bnobt(&p506.alloc.free_extents(), uuid())
+            .expect_err("506 bnobt records must fail");
         assert!(
             err.to_string().contains("bnobt") && err.to_string().contains("506"),
             "error must name the tree and the count, got {err}"
         );
-        let err = build_cntbt(&p506, uuid()).expect_err("506 cntbt records must fail");
+        let err = build_cntbt(&p506.alloc.free_extents(), uuid())
+            .expect_err("506 cntbt records must fail");
         assert!(
             err.to_string().contains("cntbt") && err.to_string().contains("506"),
             "error must name the tree and the count, got {err}"
