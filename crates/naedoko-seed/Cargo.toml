@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+naedoko-stage = { path = "../naedoko-stage" }
 regex.workspace = true
 serde.workspace = true
 thiserror.workspace = true
