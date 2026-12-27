@@ -52,7 +52,11 @@ jobs:
 
       - name: Fuzz xfs reader
         working-directory: crates/naedoko-xfs
-        run: cargo fuzz run reader -- -max_total_time=300
+        # The largest corpus seed is the 8 MiB writer output. Pin
+        # max_len to the seed size: without the cap libFuzzer trends
+        # above it, and the 300 s budget goes to allocation instead of
+        # decoding.
+        run: cargo fuzz run reader -- -max_total_time=300 -max_len=8388608
 
       - name: Upload the crash artifacts
         # Always upload, so a crash that fails the job above still
