@@ -266,90 +266,57 @@ pub fn build_inode_chunks(
     for c in 0..plan.chunks_needed {
         for slot in 0..crate::format::INODES_PER_CHUNK as u64 {
             let ino = 128 + c * crate::format::INODES_PER_CHUNK as u64 + slot;
-            let (mode, nlink, uid, gid, format, size, nblocks, extents, local_data, xattrs, path) =
-                if ino == 129 || ino == 130 {
-                    // Synthetic rbmino/rsumino: empty files, no xattrs.
-                    (
-                        0o100644u16,
-                        1u32,
-                        0u32,
-                        0u32,
-                        FMT_EXTENTS,
-                        0u64,
-                        0u64,
-                        Vec::new(),
-                        Vec::new(),
-                        BTreeMap::new(),
-                        if ino == 129 {
-                            "rbmino".to_string()
-                        } else {
-                            "rsumino".to_string()
-                        },
-                    )
-                } else if let Some(entry) = by_ino_entry.get(&ino) {
-                    let le = layout
-                        .by_ino
-                        .get(&ino)
-                        .ok_or_else(|| XfsError::InvalidGeometry {
-                            detail: format!(
-                                "inode {ino} ({}) has no layout data; run the layout pass first",
-                                entry.path
-                            ),
-                        })?;
-                    (
-                        st_mode_for_entry(entry.is_dir, entry.is_symlink, entry.mode),
-                        nlink_by_ino.get(&ino).copied().unwrap_or(1),
-                        clamp_id(entry.uid),
-                        clamp_id(entry.gid),
-                        le.format,
-                        le.size,
-                        le.nblocks,
-                        le.extents.clone(),
-                        le.local_data.clone(),
-                        entry.xattrs.clone(),
-                        entry.path.clone(),
-                    )
-                } else {
-                    // Free slot in an allocated chunk: XFS requires every
-                    // slot to be a valid inode (magic, version, next_unlinked).
-                    let params = InodeParams {
-                        path: format!("free-{ino}"),
-                        ino,
-                        mode: 0,
-                        nlink: 0,
-                        uid: 0,
-                        gid: 0,
-                        format: 0,
-                        size: 0,
-                        nblocks: 0,
-                        extents: Vec::new(),
-                        local_data: Vec::new(),
-                        xattrs: BTreeMap::new(),
-                    };
-                    let bytes = encode_free_inode(&params, spec.uuid)?;
-                    let block_off =
-                        (slot / crate::format::INODES_PER_BLOCK as u64) * BLOCK_SIZE as u64;
-                    let inode_off =
-                        (slot % crate::format::INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
-                    let abs_off = c * 8 * BLOCK_SIZE as u64 + block_off + inode_off;
-                    out[abs_off as usize..abs_off as usize + 512].copy_from_slice(&bytes);
-                    continue;
+            let bytes = if ino == 129 || ino == 130 {
+                // Synthetic rbmino/rsumino: empty files, no xattrs.
+                let params = InodeParams {
+                    path: if ino == 129 {
+                        "rbmino".to_string()
+                    } else {
+                        "rsumino".to_string()
+                    },
+                    ino,
+                    mode: 0o100644,
+                    nlink: 1,
+                    uid: 0,
+                    gid: 0,
+                    format: FMT_EXTENTS,
+                    size: 0,
+                    nblocks: 0,
+                    extents: Vec::new(),
+                    local_data: Vec::new(),
+                    xattrs: BTreeMap::new(),
                 };
-            let params = InodeParams {
-                path,
-                ino,
-                mode,
-                nlink,
-                uid,
-                gid,
-                format,
-                size,
-                nblocks,
-                extents,
-                local_data,
-                xattrs,
+                encode_inode(&params, spec.uuid)?
+            } else if let Some(entry) = by_ino_entry.get(&ino) {
+                let le = layout
+                    .by_ino
+                    .get(&ino)
+                    .ok_or_else(|| XfsError::InvalidGeometry {
+                        detail: format!(
+                            "inode {ino} ({}) has no layout data; run the layout pass first",
+                            entry.path
+                        ),
+                    })?;
+                let params = InodeParams {
+                    path: entry.path.clone(),
+                    ino,
+                    mode: st_mode_for_entry(entry.is_dir, entry.is_symlink, entry.mode),
+                    nlink: nlink_by_ino.get(&ino).copied().unwrap_or(1),
+                    uid: clamp_id(entry.uid),
+                    gid: clamp_id(entry.gid),
+                    format: le.format,
+                    size: le.size,
+                    nblocks: le.nblocks,
+                    extents: le.extents.clone(),
+                    local_data: le.local_data.clone(),
+                    xattrs: entry.xattrs.clone(),
+                };
+                encode_inode(&params, spec.uuid)?
+            } else {
+                // Free slot in an allocated chunk: XFS requires every
+                // slot to be a valid inode (magic, version, next_unlinked).
+                encode_free_inode(ino, spec.uuid)
             };
-            let bytes = encode_inode(&params, spec.uuid)?;
             let block_off = (slot / crate::format::INODES_PER_BLOCK as u64) * BLOCK_SIZE as u64;
             let inode_off = (slot % crate::format::INODES_PER_BLOCK as u64) * INODE_SIZE as u64;
             let abs_off = c * 8 * BLOCK_SIZE as u64 + block_off + inode_off;
@@ -359,7 +326,11 @@ pub fn build_inode_chunks(
     Ok(out)
 }
 
-fn encode_free_inode(params: &InodeParams, uuid: uuid::Uuid) -> Result<[u8; 512], XfsError> {
+/// Encodes a free slot in an allocated chunk.
+///
+/// XFS requires every slot to be a valid inode (magic, version,
+/// next_unlinked), so free slots carry mode 0 and a null next_unlinked.
+fn encode_free_inode(ino: u64, uuid: uuid::Uuid) -> [u8; 512] {
     let mut buf = [0u8; 512];
     put_be16(&mut buf, 0x00, DINODE_MAGIC);
     // mode 0, version 3, format 0 for free
@@ -368,10 +339,10 @@ fn encode_free_inode(params: &InodeParams, uuid: uuid::Uuid) -> Result<[u8; 512]
     buf[0x52] = 0;
     buf[0x53] = FMT_EXTENTS;
     put_be32(&mut buf, 0x60, 0xffff_ffff);
-    put_be64(&mut buf, 0x98, params.ino);
+    put_be64(&mut buf, 0x98, ino);
     buf[0xa0..0xb0].copy_from_slice(uuid.as_bytes());
     seal(&mut buf, INODE_CRC_OFFSET);
-    Ok(buf)
+    buf
 }
 
 // ---------------------------------------------------------------------------
