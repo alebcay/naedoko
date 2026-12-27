@@ -321,6 +321,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "naedoko-stage"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "naedoko-xfs"
 version = "0.1.0"
 dependencies = [
