@@ -1898,6 +1898,15 @@ mod tests {
                 if size == limit + 1 && max == limit),
             "expected FileTooLarge at the boundary, got {err}"
         );
+        // The Display renders the maximum from the format constants,
+        // not a restated pair of literals.
+        assert!(
+            err.to_string().contains(&format!(
+                "({} blocks of {} bytes)",
+                MAX_BMBT_EXTLEN, BLOCK_SIZE as u64
+            )),
+            "FileTooLarge must render the block count and size from the constants, got {err}"
+        );
         check_file_extent_limit("/f", limit + BLOCK_SIZE as u64)
             .expect_err("one block over the limit must fail");
     }

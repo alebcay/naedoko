@@ -128,7 +128,9 @@ pub enum XfsError {
     /// count. EROFS reports the same condition with a variant of this
     /// shape.
     #[error(
-        "file too large for {path:?}: {size} bytes exceeds the {max}-byte maximum for one bmbt extent ((2^21 - 1) blocks of 4096 bytes)"
+        "file too large for {path:?}: {size} bytes exceeds the {max}-byte maximum for one bmbt extent ({} blocks of {} bytes)",
+        crate::format::MAX_BMBT_EXTLEN,
+        crate::format::BLOCK_SIZE
     )]
     FileTooLarge {
         /// The path of the file.
