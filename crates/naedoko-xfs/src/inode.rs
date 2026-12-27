@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use crate::XfsError;
 use crate::format::{
     DATA_FORK_OFFSET, DINODE_MAGIC, FMT_EXTENTS, FMT_LOCAL, INODE_CRC_OFFSET, INODE_LITERAL_SIZE,
-    INODE_SIZE, MAX_BMBT_EXTLEN, put_be16, put_be32, put_be64, put_le32,
+    INODE_SIZE, MAX_BMBT_EXTLEN, put_be16, put_be32, put_be64, seal,
 };
 use crate::plan::Plan;
 use crate::spec::XfsSpec;
@@ -199,10 +199,7 @@ pub fn encode_inode(params: &InodeParams, uuid: uuid::Uuid) -> Result<[u8; 512],
             });
         }
     }
-    let mut zeroed = buf;
-    zeroed[INODE_CRC_OFFSET..INODE_CRC_OFFSET + 4].copy_from_slice(&[0, 0, 0, 0]);
-    let crc = crate::format::crc32c(&zeroed);
-    put_le32(&mut buf, INODE_CRC_OFFSET, crc);
+    seal(&mut buf, INODE_CRC_OFFSET);
     Ok(buf)
 }
 
@@ -373,10 +370,7 @@ fn encode_free_inode(params: &InodeParams, uuid: uuid::Uuid) -> Result<[u8; 512]
     put_be32(&mut buf, 0x60, 0xffff_ffff);
     put_be64(&mut buf, 0x98, params.ino);
     buf[0xa0..0xb0].copy_from_slice(uuid.as_bytes());
-    let mut zeroed = buf;
-    zeroed[INODE_CRC_OFFSET..INODE_CRC_OFFSET + 4].copy_from_slice(&[0, 0, 0, 0]);
-    let crc = crate::format::crc32c(&zeroed);
-    put_le32(&mut buf, INODE_CRC_OFFSET, crc);
+    seal(&mut buf, INODE_CRC_OFFSET);
     Ok(buf)
 }
 

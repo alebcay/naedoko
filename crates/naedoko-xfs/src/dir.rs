@@ -12,7 +12,7 @@
 use crate::XfsError;
 use crate::format::{
     BLOCK_SIZE, DIR_ADDR_SHIFT, DIR3_BLOCK_MAGIC, DIR3_DATA_MAGIC, DIR3_FREE_MAGIC,
-    DIR3_LEAF1_MAGIC, DIR3_LEAFN_MAGIC, DIR3_NODE_MAGIC, put_be16, put_be32, put_be64, put_le32,
+    DIR3_LEAF1_MAGIC, DIR3_LEAFN_MAGIC, DIR3_NODE_MAGIC, put_be16, put_be32, put_be64, seal,
 };
 
 // ---------------------------------------------------------------------------
@@ -268,11 +268,11 @@ pub fn encode_dir3_blk_hdr(magic: u32, blkno_bytes: u64, owner: u64, uuid: [u8; 
 }
 
 /// Finalizes a DIR3 block: CRC at offset 4 LE.
+///
+/// The caller passes a freshly built block whose CRC window is zero;
+/// every current caller builds one from a zeroed buffer.
 pub fn finalize_dir3_block(block: &mut [u8]) {
-    let mut zeroed = block.to_vec();
-    zeroed[4..8].copy_from_slice(&[0, 0, 0, 0]);
-    let crc = crate::format::crc32c(&zeroed);
-    put_le32(block, 4, crc);
+    seal(block, 4);
 }
 
 /// Renders the XDD3/XDB3 header: 48-byte block header + bestfree[3] + pad, 64 bytes.
@@ -296,11 +296,11 @@ pub fn encode_dir3_data_hdr(
 }
 
 /// Finalizes a DA3 block: CRC at offset 12 LE.
+///
+/// The caller passes a freshly built block whose CRC window is zero;
+/// every current caller builds one from a zeroed buffer.
 pub fn finalize_da3_block(block: &mut [u8]) {
-    let mut zeroed = block.to_vec();
-    zeroed[12..16].copy_from_slice(&[0, 0, 0, 0]);
-    let crc = crate::format::crc32c(&zeroed);
-    put_le32(block, 12, crc);
+    seal(block, 12);
 }
 
 // ---------------------------------------------------------------------------

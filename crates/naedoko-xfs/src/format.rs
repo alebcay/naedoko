@@ -215,6 +215,17 @@ pub(crate) fn put_le32(buf: &mut [u8], off: usize, v: u32) {
     buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
+/// Stores the v5 CRC-32C of `buf` at `crc_offset`, little-endian.
+///
+/// The caller guarantees the four bytes at `crc_offset` are zero when
+/// this runs: every writer builds its block from a zeroed buffer and
+/// leaves the CRC window untouched until this call, so the hash covers
+/// the zeroed window without re-zeroing or copying.
+pub(crate) fn seal(buf: &mut [u8], crc_offset: usize) {
+    let crc = crc32c(buf);
+    put_le32(buf, crc_offset, crc);
+}
+
 // ---------------------------------------------------------------------------
 // On-disk structs
 // ---------------------------------------------------------------------------
