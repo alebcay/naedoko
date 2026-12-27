@@ -4564,7 +4564,11 @@ mod tests {
         let forkoff = bytes[off + 0x52] as usize;
         let attr_start = 176 + forkoff * 8;
         let fork_len = crate::format::INODE_SIZE - attr_start;
-        let stored = u16::from_be_bytes(bytes[off + attr_start..off + attr_start + 2].try_into().unwrap());
+        let stored = u16::from_be_bytes(
+            bytes[off + attr_start..off + attr_start + 2]
+                .try_into()
+                .unwrap(),
+        );
         assert_ne!(fork_len, stored as usize, "mutation must change totsize");
         let mut raw = bytes[off..off + crate::format::INODE_SIZE].to_vec();
         raw[attr_start..attr_start + 2].copy_from_slice(&(fork_len as u16).to_be_bytes());
