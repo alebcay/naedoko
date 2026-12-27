@@ -165,6 +165,9 @@ pub enum SelinuxError {
         /// Underlying regex error.
         cause: String,
     },
+    /// Empty path lookup.
+    #[error("empty path")]
+    EmptyPath,
 }
 
 impl Labeler {
@@ -243,6 +246,151 @@ impl Labeler {
     /// Returns the dist subs rules.
     pub fn dist_subs(&self) -> &[Substitution] {
         &self.dist_subs
+    }
+
+    /// Looks up the SELinux context for a path.
+    ///
+    /// Mirrors `Lookup` in `selinux.go:240-280`: normalizes the key
+    /// (collapsing `//` and dropping a trailing `/`), applies the
+    /// substitution chain (`.subs` then `.subs_dist`), checks literal
+    /// entries first (first kind-compatible entry wins) then regex
+    /// entries in `(input, line)` descending order. A `<<none>>`
+    /// context suppresses the match.
+    ///
+    /// Returns `Ok(Some(context))` on a match, `Ok(None)` on no match
+    /// (including `<<none>>`), and `Err` on genuine failures such as
+    /// an empty path.
+    pub fn lookup(&self, path: &str, kind: Kind) -> Result<Option<String>, SelinuxError> {
+        if path.is_empty() {
+            return Err(SelinuxError::EmptyPath);
+        }
+        let mut key = normalize_key(path);
+        key = self.substitute(&key);
+
+        // Exact literals first: the first kind-compatible entry wins
+        // (entries are pre-sorted by (input, line) descending).
+        if let Some(indices) = self.literals.get(&key) {
+            for &idx in indices {
+                let e = &self.entries[idx];
+                if kind == Kind::Any || e.kind == Kind::Any || e.kind == kind {
+                    if e.context == "<<none>>" {
+                        return Ok(None);
+                    }
+                    return Ok(Some(e.context.clone()));
+                }
+            }
+        }
+        // Regex entries in (input, line) descending order: the first
+        // full, anchored, kind-compatible match wins.
+        for e in &self.entries {
+            if matches!(e.pattern, Pattern::Literal(_)) {
+                continue;
+            }
+            if kind != Kind::Any && e.kind != Kind::Any && e.kind != kind {
+                continue;
+            }
+            // SAFETY: regex entries have Pattern::Regex.
+            let re = match &e.pattern {
+                Pattern::Regex(r) => r,
+                Pattern::Literal(_) => continue,
+            };
+            if !re.is_match(&key) {
+                continue;
+            }
+            if e.context == "<<none>>" {
+                return Ok(None);
+            }
+            return Ok(Some(e.context.clone()));
+        }
+        Ok(None)
+    }
+
+    /// Applies the substitution chain.
+    ///
+    /// Mirrors `substitute` in `selinux.go:294-309`: the user subs
+    /// (`.subs`) first; if one matched, the dist subs (`.subs_dist`)
+    /// are applied to the substituted result, otherwise to the
+    /// original key. Each pass applies at most the first matching rule.
+    fn substitute(&self, key: &str) -> String {
+        if let Some(s) = apply_subs(&self.subs, key) {
+            if let Some(s2) = apply_subs(&self.dist_subs, &s) {
+                return s2;
+            }
+            return s;
+        }
+        if let Some(s) = apply_subs(&self.dist_subs, key) {
+            return s;
+        }
+        key.to_string()
+    }
+}
+
+/// Normalizes a lookup key.
+///
+/// Mirrors `normalizeKey` in `selinux.go:282-292`: collapses duplicate
+/// slashes and drops a trailing slash, reproducing `lookup_all`.
+fn normalize_key(path: &str) -> String {
+    let mut key = path.to_string();
+    while key.contains("//") {
+        key = key.replace("//", "/");
+    }
+    if key.len() > 1 && key.ends_with('/') {
+        key.pop();
+    }
+    key
+}
+
+/// Applies the first matching substitution rule.
+///
+/// Mirrors `applySubs` in `selinux.go:311-342`, including the
+/// wildcard-component form and the slash-consumption rule for a `/`
+/// destination.
+fn apply_subs(subs: &[Substitution], key: &str) -> Option<String> {
+    for s in subs {
+        let consumed = if !s.has_wild {
+            if !key.starts_with(s.src.as_str()) {
+                continue;
+            }
+            let rest = &key[s.src.len()..];
+            if !rest.is_empty() && !rest.starts_with('/') {
+                continue;
+            }
+            s.src.len()
+        } else {
+            let Some(n) = match_wild(s, key) else {
+                continue;
+            };
+            n
+        };
+        let rest = &key[consumed..];
+        let rest = if !rest.is_empty() && rest.starts_with('/') && s.dst == "/" {
+            &rest[1..]
+        } else {
+            rest
+        };
+        return Some(s.dst.clone() + rest);
+    }
+    None
+}
+
+/// Matches a wildcard substitution source.
+///
+/// Mirrors `matchWild` in `selinux.go:344-361`: a literal prefix plus
+/// a `*` that consumes exactly one non-empty path component. Returns
+/// the number of bytes of the key consumed by the source (the wildcard
+/// stops before the following slash).
+fn match_wild(s: &Substitution, key: &str) -> Option<usize> {
+    if !key.starts_with(s.prefix.as_str()) {
+        return None;
+    }
+    let after = &key[s.prefix.len()..];
+    if after.is_empty() || after.starts_with('/') {
+        return None;
+    }
+    if let Some(idx) = after.find('/') {
+        Some(s.prefix.len() + idx)
+    } else {
+        Some(key.len())
     }
 }
 
@@ -704,5 +852,330 @@ mod tests {
         // regex entry should not be in literals
         let l2 = must_labeler("/var/log(/.*)?\tsystem_u:object_r:var_log_t:s0\n");
         assert!(l2.literals().is_empty());
+    }
+
+    // ---- Lookup tests ported from internal/selinux/selinux_test.go ----
+
+    fn lookup(l: &Labeler, path: &str, kind: Kind) -> (Option<String>, bool) {
+        let res = l.lookup(path, kind).expect("lookup should not error");
+        let found = res.is_some();
+        (res, found)
+    }
+
+    #[test]
+    fn literal_beats_regex() {
+        let l = must_labeler(
+            "
+/etc(/.*)?\t\tsystem_u:object_r:etc_content_t:s0
+/etc\t\t\tsystem_u:object_r:etc_exact_t:s0
+",
+        );
+        let (got, ok) = lookup(&l, "/etc", Kind::Any);
+        assert!(ok, "expected match");
+        assert_eq!(
+            got.as_deref(),
+            Some("system_u:object_r:etc_exact_t:s0"),
+            "literal must beat regex"
+        );
+    }
+
+    #[test]
+    fn regex_last_line_wins() {
+        let l = must_labeler(
+            "
+/var/log(/.*)?\tsystem_u:object_r:var_log_t:s0
+/var/log(/.*)?\tsystem_u:object_r:logfile_t:s0
+",
+        );
+        let (got, ok) = lookup(&l, "/var/log/messages", Kind::Any);
+        assert!(ok);
+        assert_eq!(
+            got.as_deref(),
+            Some("system_u:object_r:logfile_t:s0"),
+            "last matching line must win"
+        );
+    }
+
+    #[test]
+    fn kind_filter() {
+        let l = must_labeler(
+            "/srv/data\t-d\tsystem_u:object_r:srv_dir_t:s0\n/srv/data\t--\tsystem_u:object_r:srv_file_t:s0\n",
+        );
+        let (got, _) = lookup(&l, "/srv/data", Kind::Dir);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:srv_dir_t:s0"));
+        let (got, _) = lookup(&l, "/srv/data", Kind::Reg);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:srv_file_t:s0"));
+        let (got, ok) = lookup(&l, "/srv/data", Kind::Any);
+        assert!(ok, "any-kind lookup should find something");
+        assert!(got.is_some());
+    }
+
+    #[test]
+    fn kind_any_entry_matches_all_kinds() {
+        let l = must_labeler("/opt/app(/.*)?\tsystem_u:object_r:opt_t:s0");
+        for k in [Kind::Dir, Kind::Reg, Kind::Lnk, Kind::Any] {
+            let (got, ok) = lookup(&l, "/opt/app/x", k);
+            assert!(ok, "kind {k:?} should match");
+            assert_eq!(got.as_deref(), Some("system_u:object_r:opt_t:s0"));
+        }
+    }
+
+    #[test]
+    fn kind_qualified_entry_ignored_when_caller_kind_differs() {
+        let l = must_labeler(
+            "/usr/bin/tool\t-d\tsystem_u:object_r:bin_dir_t:s0\n/usr/bin/tool(/.*)?\tsystem_u:object_r:bin_t:s0\n",
+        );
+        let (got, _) = lookup(&l, "/usr/bin/tool", Kind::Reg);
+        assert_eq!(
+            got.as_deref(),
+            Some("system_u:object_r:bin_t:s0"),
+            "the -d entry must be skipped for a regular file"
+        );
+    }
+
+    #[test]
+    fn none_means_no_match() {
+        let l = must_labeler(
+            "/var/tmp(/.*)?\tsystem_u:object_r:tmp_t:s0\n/var/tmp/secret\t--\t<<none>>\n",
+        );
+        let (_, ok) = lookup(&l, "/var/tmp/secret", Kind::Reg);
+        assert!(!ok, "<<none>> entry must report no match");
+        let (got, ok) = lookup(&l, "/var/tmp/other", Kind::Reg);
+        assert!(ok);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:tmp_t:s0"));
+    }
+
+    #[test]
+    fn literal_none_blocks_regex() {
+        let l = must_labeler("/x/y\t<<none>>\n/x(/.*)?\tsystem_u:object_r:x_t:s0\n");
+        let (_, ok) = lookup(&l, "/x/y", Kind::Any);
+        assert!(!ok, "literal <<none>> must beat the regex fallback");
+    }
+
+    #[test]
+    fn anchored_full_match() {
+        let l = must_labeler("/etc\t\tsystem_u:object_r:etc_t:s0");
+        let (_, ok) = lookup(&l, "/var/lib/etcfoo", Kind::Any);
+        assert!(!ok, "unanchored match leaked");
+    }
+
+    #[test]
+    fn normalization() {
+        let l = must_labeler("/var/log\t-d\tsystem_u:object_r:var_log_t:s0");
+        let (got, ok) = lookup(&l, "//var///log/", Kind::Dir);
+        assert!(ok);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:var_log_t:s0"));
+    }
+
+    #[test]
+    fn substitutions_applied() {
+        let l = Labeler::new(
+            b"/var/etc(/.*)?\tsystem_u:object_r:etc_t:s0\n/etc(/.*)?\tsystem_u:object_r:main_etc_t:s0\n",
+            &[],
+            &[],
+            b"/etc /var/etc\n",
+            &[],
+        )
+        .unwrap();
+        let (got, ok) = lookup(&l, "/etc/passwd", Kind::Any);
+        assert!(ok);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:etc_t:s0"));
+    }
+
+    #[test]
+    fn subs_chained_through_dist_subs() {
+        let l = Labeler::new(
+            b"/usr/lib(/.*)?\tsystem_u:object_r:lib_t:s0\n",
+            &[],
+            &[],
+            b"/lib64 /usr/lib64\n",
+            b"/usr/lib64 /usr/lib\n",
+        )
+        .unwrap();
+        let (got, ok) = lookup(&l, "/lib64/libfoo.so", Kind::Any);
+        assert!(ok);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:lib_t:s0"));
+    }
+
+    #[test]
+    fn subs_wildcard_component() {
+        let l = Labeler::new(
+            b"/\t-d\tsystem_u:object_r:root_t:s0\n",
+            &[],
+            &[],
+            &[],
+            b"/etc/extensions/* /\n",
+        )
+        .unwrap();
+        let (got, ok) = lookup(&l, "/etc/extensions/foo", Kind::Dir);
+        assert!(ok);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:root_t:s0"));
+        let (_, ok) = lookup(&l, "/etc/extensions/foo/bar", Kind::Dir);
+        assert!(!ok, "wildcard consumed more than one component");
+    }
+
+    #[test]
+    fn subs_boundary() {
+        let l = Labeler::new(
+            b"/var/home(/.*)?\tsystem_u:object_r:user_home_t:s0\n",
+            &[],
+            &[],
+            b"/home /var/home\n",
+            &[],
+        )
+        .unwrap();
+        let (got, ok) = lookup(&l, "/home/core", Kind::Any);
+        assert!(ok);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:user_home_t:s0"));
+        let (_, ok) = lookup(&l, "/homework", Kind::Any);
+        assert!(!ok, "substitution matched a path prefix without a boundary");
+    }
+
+    #[test]
+    fn inputs_override_in_order() {
+        let l = Labeler::new(
+            b"/opt(/.*)?\tsystem_u:object_r:opt_base_t:s0\n",
+            b"/opt/x\t\tsystem_u:object_r:opt_home_t:s0\n",
+            b"/opt/x\t\tsystem_u:object_r:opt_local_t:s0\n",
+            &[],
+            &[],
+        )
+        .unwrap();
+        let (got, _) = lookup(&l, "/opt/x", Kind::Any);
+        assert_eq!(
+            got.as_deref(),
+            Some("system_u:object_r:opt_local_t:s0"),
+            "local input must win"
+        );
+        let (got, _) = lookup(&l, "/opt/y", Kind::Any);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:opt_base_t:s0"));
+    }
+
+    #[test]
+    fn escaped_characters_are_literal() {
+        let l = must_labeler("/etc/my\\.conf\tsystem_u:object_r:etc_t:s0");
+        let (got, ok) = lookup(&l, "/etc/my.conf", Kind::Any);
+        assert!(ok);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:etc_t:s0"));
+        let (_, ok) = lookup(&l, "/etc/myxconf", Kind::Any);
+        assert!(!ok, "escaped dot matched as wildcard");
+    }
+
+    #[test]
+    fn optional_character_regex() {
+        let l = must_labeler("/usr/s?bin/k3s\t--\tsystem_u:object_r:container_runtime_exec_t:s0");
+        for p in ["/usr/bin/k3s", "/usr/sbin/k3s"] {
+            let (got, ok) = lookup(&l, p, Kind::Reg);
+            assert!(ok, "{p} should match");
+            assert_eq!(
+                got.as_deref(),
+                Some("system_u:object_r:container_runtime_exec_t:s0")
+            );
+        }
+        let (_, ok) = lookup(&l, "/usr/local/bin/k3s", Kind::Reg);
+        assert!(!ok, "pattern must not match /usr/local/bin/k3s");
+    }
+
+    #[test]
+    fn duplicate_kind_qualified_entries_allowed() {
+        let l = must_labeler(
+            "/srv/s\t-d\tsystem_u:object_r:dir_t:s0\n/srv/s\t--\tsystem_u:object_r:file_t:s0\n",
+        );
+        let (got, _) = lookup(&l, "/srv/s", Kind::Dir);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:dir_t:s0"));
+        let (got, _) = lookup(&l, "/srv/s", Kind::Reg);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:file_t:s0"));
+    }
+
+    #[test]
+    fn lookup_empty_path_is_error() {
+        let l = must_labeler("/.*\tsystem_u:object_r:default_t:s0\n");
+        assert!(l.lookup("", Kind::Any).is_err(), "Lookup(\"\") must fail");
+    }
+
+    #[test]
+    fn subs_first_matching_rule_wins() {
+        let l = Labeler::new(
+            b"/alpha(/.*)?\tsystem_u:object_r:alpha_t:s0\n/beta(/.*)?\tsystem_u:object_r:beta_t:s0\n",
+            &[],
+            &[],
+            b"/data /alpha\n/data /beta\n",
+            &[],
+        )
+        .unwrap();
+        let (got, ok) = lookup(&l, "/data/x", Kind::Any);
+        assert!(ok);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:alpha_t:s0"));
+    }
+
+    #[test]
+    fn literal_kind_mismatch_falls_through() {
+        let l = must_labeler(
+            "/srv/s\t-d\tsystem_u:object_r:dir_t:s0\n/srv/s\t-l\tsystem_u:object_r:lnk_t:s0\n",
+        );
+        let (got, _) = lookup(&l, "/srv/s", Kind::Lnk);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:lnk_t:s0"));
+        let (got, _) = lookup(&l, "/srv/s", Kind::Dir);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:dir_t:s0"));
+        let (_, ok) = lookup(&l, "/srv/s", Kind::Reg);
+        assert!(!ok, "regular-file lookup matched a symlink/dir literal");
+        let (got, _) = lookup(&l, "/srv/s", Kind::Any);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:lnk_t:s0"));
+    }
+
+    #[test]
+    fn homedirs_override_file_contexts() {
+        let l = Labeler::new(
+            b"/home(/.*)?\tsystem_u:object_r:base_t:s0\n",
+            b"/home(/.*)?\tsystem_u:object_r:home_t:s0\n",
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let (got, _) = lookup(&l, "/home/x", Kind::Any);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:home_t:s0"));
+    }
+
+    #[test]
+    fn local_overrides_homedirs() {
+        let l = Labeler::new(
+            b"/home(/.*)?\tsystem_u:object_r:base_t:s0\n",
+            b"/home(/.*)?\tsystem_u:object_r:home_t:s0\n",
+            b"/home(/.*)?\tsystem_u:object_r:local_t:s0\n",
+            &[],
+            &[],
+        )
+        .unwrap();
+        let (got, _) = lookup(&l, "/home/x", Kind::Any);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:local_t:s0"));
+    }
+
+    #[test]
+    fn perl_digit_class_in_regex() {
+        let l = must_labeler("/dev/pts/\\d+\t-c\tsystem_u:object_r:devpts_t:s0\n");
+        let (got, ok) = lookup(&l, "/dev/pts/7", Kind::Chr);
+        assert!(ok);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:devpts_t:s0"));
+        let (_, ok) = lookup(&l, "/dev/pts/abc", Kind::Chr);
+        assert!(!ok, "digit class matched a non-digit");
+    }
+
+    #[test]
+    fn curated_escapes_are_literal() {
+        let l = must_labeler("/etc/my\\-file\tsystem_u:object_r:etc_t:s0");
+        let (got, ok) = lookup(&l, "/etc/my-file", Kind::Any);
+        assert!(ok);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:etc_t:s0"));
+        let (_, ok) = lookup(&l, "/etc/myxfile", Kind::Any);
+        assert!(!ok, "curated escape matched as a wildcard");
+    }
+
+    #[test]
+    fn root_path_lookup() {
+        let l = must_labeler("/\t-d\tsystem_u:object_r:root_t:s0\n");
+        let (got, ok) = lookup(&l, "/", Kind::Dir);
+        assert!(ok);
+        assert_eq!(got.as_deref(), Some("system_u:object_r:root_t:s0"));
     }
 }
