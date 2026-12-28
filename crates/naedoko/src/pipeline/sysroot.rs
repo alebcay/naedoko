@@ -314,13 +314,19 @@ fn stage_repo_from_layer(
     let entries = tar.entries().map_err(PipelineError::Io)?;
     for entry in entries {
         let mut entry = entry.map_err(PipelineError::Io)?;
+        // The entry's path, not the header's raw name field: layer
+        // tars store repo object names (110 bytes) as GNU longname
+        // entries, and the header field alone holds the first 100
+        // bytes. Reading the raw field truncates `.file-xattrs-link`
+        // to `.file-x` and `.dirtree` to `.dirtre`, which then evades
+        // both the xattrs-link filter and the closure pruning.
+        let name_bytes = entry.path_bytes();
+        let name_str = String::from_utf8_lossy(&name_bytes).into_owned();
         let header = entry.header().clone();
         let entry_type = header.entry_type();
         let mode = header.mode().unwrap_or(0o644) & 0o7777;
         let uid = header.uid().unwrap_or(0) as u32;
         let gid = header.gid().unwrap_or(0) as u32;
-        let name_bytes = header.path_bytes();
-        let name_str = String::from_utf8_lossy(&name_bytes).into_owned();
         let clean = clean_entry_name(&name_str);
         let Some(dst) = repo_dst_from_archive(&clean, &name_str)? else {
             continue;
@@ -757,12 +763,13 @@ fn find_composefs_artifact(layer_paths: &[PathBuf]) -> Result<Vec<u8>, PipelineE
         let entries = archive.entries().map_err(PipelineError::Io)?;
         for entry in entries {
             let entry = entry.map_err(PipelineError::Io)?;
-            let header = entry.header().clone();
-            if !header.entry_type().is_file() {
+            // Entry path, not the raw header field: long names live in
+            // GNU longname entries the header field truncates.
+            let raw = entry.path_bytes();
+            let decoded = String::from_utf8_lossy(&raw).into_owned();
+            if !entry.header().entry_type().is_file() {
                 continue;
             }
-            let raw = header.path_bytes();
-            let decoded = String::from_utf8_lossy(&raw);
             let base = decoded.rsplit('/').next().unwrap_or(&decoded);
             let base = base.rsplit('\\').next().unwrap_or(base);
             if !base.ends_with(".cfs") && !base.ends_with(".composefs") {
@@ -1042,6 +1049,110 @@ pub fn assemble_sysroot_tree(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn stage_repo_from_layer_reads_gnu_longnames() {
+        // bootc layer tars store the repository object names as GNU
+        // longname entries: `.file-xattrs-link` paths run 110 bytes
+        // and `.dirtree`/`.dirmeta` run 101, past the raw 100-byte
+        // header field. Reading the raw field once truncated the
+        // names to `.file-x`, `.dirtre` and `.dirmet`, which evaded
+        // both the xattrs-link filter and the closure pruning and
+        // duplicated the repository in the tree.
+        let file_hash = "1a".repeat(32);
+        let xattrs_link_hash = "2b".repeat(32);
+        let dirtree_hash = "3c".repeat(32);
+        let dirmeta_hash = "5e".repeat(32);
+        let pruned_hash = "4d".repeat(32);
+
+        let dir = tempfile::tempdir().unwrap();
+        let layer = dir.path().join("layer.tar");
+        let out = std::fs::File::create(&layer).unwrap();
+        let mut builder = tar::Builder::new(out);
+        fn add_entry(
+            builder: &mut tar::Builder<std::fs::File>,
+            hash: &str,
+            ext: &str,
+            data: &[u8],
+        ) {
+            let name = format!(
+                "sysroot/ostree/repo/objects/{}/{}{ext}",
+                &hash[..2],
+                &hash[2..]
+            );
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_mode(0o644);
+            hdr.set_uid(0);
+            hdr.set_gid(0);
+            hdr.set_size(data.len() as u64);
+            hdr.set_entry_type(tar::EntryType::Regular);
+            builder.append_data(&mut hdr, &name, data).unwrap();
+        }
+        fn add_shard_dir(builder: &mut tar::Builder<std::fs::File>, hash: &str) {
+            let name = format!("sysroot/ostree/repo/objects/{}", &hash[..2]);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_mode(0o755);
+            hdr.set_uid(0);
+            hdr.set_gid(0);
+            hdr.set_size(0);
+            hdr.set_entry_type(tar::EntryType::Directory);
+            builder
+                .append_data(&mut hdr, &name, std::io::empty())
+                .unwrap();
+        }
+        for h in [
+            &file_hash,
+            &xattrs_link_hash,
+            &dirtree_hash,
+            &dirmeta_hash,
+            &pruned_hash,
+        ] {
+            add_shard_dir(&mut builder, h);
+        }
+        add_entry(&mut builder, &file_hash, ".file", b"payload");
+        add_entry(
+            &mut builder,
+            &xattrs_link_hash,
+            ".file-xattrs-link",
+            b"(xattrs)",
+        );
+        add_entry(&mut builder, &dirtree_hash, ".dirtree", b"(dirtree)");
+        add_entry(&mut builder, &dirmeta_hash, ".dirmeta", b"(dirmeta)");
+        add_entry(&mut builder, &pruned_hash, ".file", b"unreachable");
+        builder.into_inner().unwrap().flush().unwrap();
+
+        let keep: BTreeSet<String> = [
+            file_hash.clone(),
+            dirtree_hash.clone(),
+            dirmeta_hash.clone(),
+        ]
+        .into_iter()
+        .collect();
+        let mut tree = Tree::new();
+        let mut shard_dirs = BTreeSet::new();
+        let (objects, _has_commit) =
+            stage_repo_from_layer(&mut tree, &layer, &keep, &mut shard_dirs).unwrap();
+
+        assert_eq!(objects, vec![file_hash.clone()]);
+        let object_path =
+            |h: &str, ext: &str| format!("/ostree/repo/objects/{}/{}{ext}", &h[..2], &h[2..]);
+        assert!(tree.has(&object_path(&file_hash, ".file")));
+        assert!(
+            tree.has(&object_path(&dirtree_hash, ".dirtree")),
+            "dirtree must be staged under its full name"
+        );
+        assert!(
+            tree.has(&object_path(&dirmeta_hash, ".dirmeta")),
+            "dirmeta must be staged under its full name"
+        );
+        assert!(!tree.has(&object_path(&pruned_hash, ".file")));
+        for p in tree.paths() {
+            assert!(!p.ends_with(".file-xattrs-link"), "staged: {p}");
+            assert!(!p.ends_with(".file-x"), "truncated name staged: {p}");
+            assert!(!p.ends_with(".dirtre"), "truncated name staged: {p}");
+            assert!(!p.ends_with(".dirmet"), "truncated name staged: {p}");
+        }
+    }
 
     #[test]
     fn object_hash_from_path_ok() {

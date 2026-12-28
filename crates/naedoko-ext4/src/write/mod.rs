@@ -244,13 +244,34 @@ fn write_one_block_extent(
     Ok((tree.i_block, start))
 }
 
+/// The largest run one `alloc_extent` call can grant.
+///
+/// No group composes a run across its boundary, so the bound is the
+/// largest usable block count of any group, capped by the extent
+/// length limit. Callers split an allocation larger than one group's
+/// free run into one extent per chunk with it.
+fn max_alloc_run(geometry: &layout::Geometry) -> Result<u32, Ext4Error> {
+    let mut max_run: u32 = 0;
+    for g in 0..geometry.groups {
+        let usable = u32::try_from(layout::usable_blocks(geometry, g)?)
+            .map_err(|_| Ext4Error::BadGeometry)?;
+        max_run = max_run.max(usable);
+    }
+    Ok(extent::extent_max_len(true).min(max_run))
+}
+
 impl<'a> Writer<'a> {
     /// Formats the filesystem on `device` with the parameters and the
     /// root directory spec.
     ///
     /// The geometry is derived from the parameters and the device must
-    /// hold it, otherwise the format fails with [`Ext4Error::BadGeometry`].
-    /// A volume name longer than 16 bytes fails with [`Ext4Error::BadPath`].
+    /// hold it, otherwise the format fails with
+    /// [`Ext4Error::BadGeometry`]. A volume name longer than 16 bytes
+    /// fails with [`Ext4Error::BadPath`]. The journal, when enabled,
+    /// is allocated in chunks bounded by the largest run one group
+    /// can grant: from a few GiB of filesystem up, the size-capped
+    /// journal is larger than any group's free run, so it spans
+    /// several extents like a file's data runs would.
     pub fn format(
         device: &'a mut dyn naedoko_block::BlockDevice,
         params: &FormatParams,
@@ -300,12 +321,31 @@ impl<'a> Writer<'a> {
         // Journal: allocate, zero, write superblock, write inode 8.
         if params.has_journal {
             let j_blocks = journal::journal_blocks(geometry.blocks, geometry.block_size)?;
-            let (j_start, j_len) = alloc.alloc_extent(j_blocks)?;
+            // The journal spans several groups on a filesystem of a
+            // few GiB and up: no group holds a contiguous run as
+            // large as the capped journal (128 MiB is 32768 blocks
+            // while every group reserves metadata), so the blocks
+            // are allocated in chunks bounded by the largest run
+            // one group can grant, exactly like file data runs.
+            // Go's `allocateExtents` slow path splits the same way
+            // (internal/ext4/ext4.go:2283+).
+            let max_run = max_alloc_run(&geometry)?;
+            let mut runs: Vec<(u32, u32, Block, bool)> = Vec::new();
+            let mut logical: u32 = 0;
+            let mut remaining = j_blocks;
+            while remaining > 0 {
+                let chunk = remaining.min(u64::from(max_run));
+                if chunk == 0 {
+                    return Err(Ext4Error::NoSpace);
+                }
+                let (start, len) = alloc.alloc_extent(chunk)?;
+                runs.push((logical, len, start, true));
+                logical = logical.checked_add(len).ok_or(Ext4Error::BadGeometry)?;
+                remaining = remaining
+                    .checked_sub(u64::from(len))
+                    .ok_or(Ext4Error::BadGeometry)?;
+            }
             let j_bytes = j_blocks
-                .checked_mul(u64::from(geometry.block_size))
-                .ok_or(Ext4Error::BadGeometry)?;
-            let j_off = j_start
-                .0
                 .checked_mul(u64::from(geometry.block_size))
                 .ok_or(Ext4Error::BadGeometry)?;
             // Zero the journal blocks: the device holds whatever it
@@ -315,18 +355,25 @@ impl<'a> Writer<'a> {
                 usize::try_from(geometry.block_size)
                     .map_err(|_| Ext4Error::BadGeometry)?
             ];
-            let blocks_usize = usize::try_from(j_blocks).map_err(|_| Ext4Error::BadGeometry)?;
-            let mut off = j_off;
-            for _ in 0..blocks_usize {
-                device.write_at(off, &chunk)?;
-                off = off
-                    .checked_add(u64::from(geometry.block_size))
-                    .ok_or(Ext4Error::BadGeometry)?;
+            for (_, len, start, _) in &runs {
+                for b in 0..u64::from(*len) {
+                    let off = start
+                        .0
+                        .checked_add(b)
+                        .and_then(|v| v.checked_mul(u64::from(geometry.block_size)))
+                        .ok_or(Ext4Error::BadGeometry)?;
+                    device.write_at(off, &chunk)?;
+                }
             }
+            let j_off = runs[0]
+                .2
+                .0
+                .checked_mul(u64::from(geometry.block_size))
+                .ok_or(Ext4Error::BadGeometry)?;
             let jsb = journal::build_journal_superblock(params, j_blocks)?;
             device.write_at(j_off, &jsb)?;
             let tree = extent::build_extent_tree(
-                &[(0, j_len, j_start, true)],
+                &runs,
                 geometry.block_size,
                 node_checksum(checksum, 8),
                 &mut alloc,
@@ -580,13 +627,7 @@ impl<'a> Writer<'a> {
         // stays one extent, so every allocation the unsplit path
         // granted is emitted unchanged; the tree builder merges what
         // lands physically adjacent.
-        let mut max_run: u32 = 0;
-        for g in 0..self.geometry.groups {
-            let usable = u32::try_from(layout::usable_blocks(&self.geometry, g)?)
-                .map_err(|_| Ext4Error::BadGeometry)?;
-            max_run = max_run.max(usable);
-        }
-        let max_run = extent::extent_max_len(true).min(max_run);
+        let max_run = max_alloc_run(&self.geometry)?;
         for (log_start, log_len) in extents_to_alloc {
             let mut chunk_start = log_start;
             let mut remaining = log_len;
