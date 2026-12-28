@@ -178,6 +178,30 @@ pub fn resolve_archive(archive_path: &Path) -> Result<Extraction, ImageError> {
     })
 }
 
+/// Validates that `digest` is a `sha256` digest with no path separators.
+///
+/// The check mirrors `blob_path_for` and the Go `blobPath` sanitization,
+/// rejecting any digest that does not start with `sha256:` or whose hex
+/// part contains `/`, `\` or `..`.
+fn validate_digest(digest: &str) -> Result<(), ImageError> {
+    if !digest.starts_with("sha256:") {
+        return Err(ImageError::BadDigest {
+            digest: digest.to_string(),
+        });
+    }
+    let hex_part = digest.strip_prefix("sha256:").unwrap_or_default();
+    if hex_part.is_empty()
+        || hex_part.contains('/')
+        || hex_part.contains('\\')
+        || hex_part.contains("..")
+    {
+        return Err(ImageError::BadDigest {
+            digest: digest.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Resolves an OCI layout directory into an [`Extraction`].
 ///
 /// The layout must contain `oci-layout`, `index.json` and `blobs/sha256/<digest>`
@@ -211,11 +235,12 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
     // failures are mapped to BadDigest to preserve the frozen invariant
     // that only sha256 is accepted and digests are sanitized against
     // path separators, even when the strict oci-spec parser rejects them
-    // first.
+    // first. The heuristic is narrowed to digest-specific substrings so
+    // unrelated JSON errors (e.g. "invalid type") surface as BadManifest.
     let index: oci_spec::image::ImageIndex = serde_json::from_str(&index_text).map_err(|err| {
         let msg = err.to_string();
         let lower = msg.to_lowercase();
-        if lower.contains("digest") || lower.contains("invalid") {
+        if lower.contains("digest") || lower.contains("encoded") || lower.contains("algorithm") {
             ImageError::BadDigest {
                 digest: msg.clone(),
             }
@@ -247,44 +272,16 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
         });
     }
 
-    // Helper to validate a digest string and return the hex part and blob path.
+    // Helper to validate a digest string and return the blob path.
     let blob_path_for = |digest_str: &str| -> Result<PathBuf, ImageError> {
-        // Only sha256 is supported; the brief freezes this invariant.
-        if !digest_str.starts_with("sha256:") {
-            return Err(ImageError::BadDigest {
-                digest: digest_str.to_string(),
-            });
-        }
+        validate_digest(digest_str)?;
         let hex_part = digest_str.strip_prefix("sha256:").unwrap_or_default();
-        if hex_part.is_empty()
-            || hex_part.contains('/')
-            || hex_part.contains('\\')
-            || hex_part.contains("..")
-        {
-            return Err(ImageError::BadDigest {
-                digest: digest_str.to_string(),
-            });
-        }
         Ok(layout_dir.join("blobs").join("sha256").join(hex_part))
     };
 
     // Validate the manifest descriptor digest from the index.
     let manifest_digest_str = first.digest().to_string();
-    // Also enforce the Go sanitization on the raw digest string.
-    if manifest_digest_str.contains('/')
-        || manifest_digest_str.contains('\\')
-        || manifest_digest_str.contains("..")
-    {
-        return Err(ImageError::BadDigest {
-            digest: manifest_digest_str.clone(),
-        });
-    }
-    // Check algorithm is sha256 via the parsed descriptor.
-    if first.digest().algorithm() != &oci_spec::image::DigestAlgorithm::Sha256 {
-        return Err(ImageError::BadDigest {
-            digest: manifest_digest_str.clone(),
-        });
-    }
+    validate_digest(&manifest_digest_str)?;
     let manifest_blob_path = blob_path_for(&manifest_digest_str)?;
     let manifest_data = std::fs::read(&manifest_blob_path).map_err(ImageError::Io)?;
 
@@ -298,7 +295,8 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
         serde_json::from_str(&manifest_text).map_err(|err| {
             let msg = err.to_string();
             let lower = msg.to_lowercase();
-            if lower.contains("digest") || lower.contains("invalid") {
+            if lower.contains("digest") || lower.contains("encoded") || lower.contains("algorithm")
+            {
                 ImageError::BadDigest {
                     digest: msg.clone(),
                 }
@@ -317,16 +315,7 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
     // Validate each layer descriptor for sha256 and zstd.
     for desc in manifest.layers() {
         let digest_str = desc.digest().to_string();
-        if digest_str.contains('/') || digest_str.contains('\\') || digest_str.contains("..") {
-            return Err(ImageError::BadDigest {
-                digest: digest_str.clone(),
-            });
-        }
-        if desc.digest().algorithm() != &oci_spec::image::DigestAlgorithm::Sha256 {
-            return Err(ImageError::BadDigest {
-                digest: digest_str.clone(),
-            });
-        }
+        validate_digest(&digest_str)?;
         // Zstd check: fails loudly, not skipped.
         let mt_str = desc.media_type().to_string();
         if mt_str.contains("zstd") {
@@ -339,17 +328,6 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
                 | oci_spec::image::MediaType::ImageLayerNonDistributableZstd
         ) {
             return Err(ImageError::UnsupportedCompression);
-        }
-        // Digest sanitization for the layer hex part.
-        let hex_part = digest_str.strip_prefix("sha256:").unwrap_or_default();
-        if hex_part.is_empty()
-            || hex_part.contains('/')
-            || hex_part.contains('\\')
-            || hex_part.contains("..")
-        {
-            return Err(ImageError::BadDigest {
-                digest: digest_str.clone(),
-            });
         }
     }
 
@@ -384,7 +362,7 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
     }
 
     let manifest_sha256 = hex::encode(Sha256::digest(&manifest_data));
-    let manifest_digest = format!("sha256:{}", hex::encode(Sha256::digest(&manifest_data)));
+    let manifest_digest = format!("sha256:{manifest_sha256}");
 
     // Config blob is best-effort, like the Go anchor: only set if readable.
     let mut config_json = Vec::new();
@@ -392,11 +370,7 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
     // Validate config digest is sha256 before attempting read; non-sha256 is
     // treated as missing rather than hard error, matching the Go anchor's
     // `if cfgBlob, err := blobPath(...); err == nil` guard.
-    if config_digest_str.starts_with("sha256:")
-        && !config_digest_str.contains('/')
-        && !config_digest_str.contains('\\')
-        && !config_digest_str.contains("..")
-        && manifest.config().digest().algorithm() == &oci_spec::image::DigestAlgorithm::Sha256
+    if validate_digest(&config_digest_str).is_ok()
         && let Ok(cfg_path) = blob_path_for(&config_digest_str)
         && let Ok(data) = std::fs::read(&cfg_path)
     {
