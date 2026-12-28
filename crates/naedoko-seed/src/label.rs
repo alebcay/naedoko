@@ -6,23 +6,14 @@
 //! Only when the image holds nothing does the build fall back to a
 //! default.
 
-use std::sync::LazyLock;
-
 use naedoko_stage::Tree;
-use regex::Regex;
 
+use crate::SELINUX_TYPE_RE;
 use crate::STATEROOT_VAR;
 use crate::policy::Policy;
 
 /// Machine-id primitive label for `/var/lib/dbus` and everything below it.
 const MACHINE_ID_LABEL: &str = "system_dbusd_var_lib_t";
-
-static LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    #[allow(clippy::unwrap_used)]
-    {
-        Regex::new(r"^[A-Za-z0-9_]+$").unwrap()
-    }
-});
 
 /// Extracts the SELinux type from a `security.selinux` xattr value.
 ///
@@ -37,7 +28,7 @@ pub fn selinux_type_from_xattr(value: &[u8]) -> Option<String> {
     let rest = value.strip_suffix(b"\0")?.strip_prefix(PREFIX)?;
     let idx = rest.iter().position(|&b| b == b':')?;
     let typ = std::str::from_utf8(&rest[..idx]).ok()?;
-    if !LABEL_RE.is_match(typ) {
+    if !SELINUX_TYPE_RE.is_match(typ) {
         return None;
     }
     Some(typ.to_string())

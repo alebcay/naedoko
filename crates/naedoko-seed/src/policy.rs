@@ -19,20 +19,54 @@ struct FcEntry {
     re: Regex,
     /// Literal prefix before the first metacharacter.
     stem: String,
-    /// SELinux type; empty marks a `<<none>>` rule.
-    typ: String,
-    /// `-d`: directories only.
-    dir_only: bool,
-    /// `--`: regular files only.
-    file_only: bool,
-    /// `-b`, `-c`, `-p`, `-l`, `-s` or unknown: never matches.
-    never: bool,
+    /// SELinux type; `None` marks a `<<none>>` rule.
+    typ: Option<String>,
+    /// Filetype constraint from the optional flag column.
+    constraint: Constraint,
     /// Whether the stem alone names a seeded subtree root.
     catch_all: bool,
     /// Pattern carries no metacharacter at all.
     literal: bool,
     /// Line order; the last entry wins ties.
     order: usize,
+}
+
+/// Filetype constraint of a rule, from the optional flag column.
+///
+/// This tool looks up files and directories only, so every other kind
+/// never matches. One enum replaces the mutually exclusive booleans of
+/// the anchor's `dirOnly`/`fileOnly`/`never` triple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Constraint {
+    /// `-d`: directories only.
+    DirOnly,
+    /// `--`: regular files only.
+    FileOnly,
+    /// `-b`, `-c`, `-p`, `-l`, `-s` or unknown: never matches.
+    Never,
+    /// No flag: any kind.
+    Any,
+}
+
+impl Constraint {
+    /// Reports whether a rule with this constraint applies to the kind.
+    fn matches(self, is_dir: bool) -> bool {
+        match self {
+            Self::Never => false,
+            Self::DirOnly => is_dir,
+            Self::FileOnly => !is_dir,
+            Self::Any => true,
+        }
+    }
+
+    /// Rank at equal stem length: a constraint that matches the known
+    /// mode outranks an unconstrained rule.
+    fn rank(self) -> i32 {
+        match self {
+            Self::DirOnly | Self::FileOnly => 2,
+            Self::Never | Self::Any => 1,
+        }
+    }
 }
 
 /// One substitution: aliased prefix to actual prefix.
@@ -58,7 +92,7 @@ pub struct Policy {
 
 /// Reports whether a rule can only blanket a subtree.
 fn rule_is_catch_all(pattern: &str, stem: &str) -> bool {
-    pattern == stem || pattern == format!("{stem}.*")
+    pattern == stem || pattern.strip_prefix(stem) == Some(".*")
 }
 
 /// Reports whether a rule stem names the root of a seeded subtree.
@@ -79,12 +113,25 @@ fn stem_end(pattern: &str) -> usize {
 }
 
 /// Parses the optional filetype constraint.
-fn parse_fc_flags(flag: &str) -> (bool, bool, bool) {
+fn parse_fc_flags(flag: &str) -> Constraint {
     match flag {
-        "-d" => (true, false, false),
-        "--" => (false, true, false),
-        _ => (false, false, true),
+        "-d" => Constraint::DirOnly,
+        "--" => Constraint::FileOnly,
+        // -b -c -p -l -s and anything unknown
+        _ => Constraint::Never,
     }
+}
+
+/// Yields the trimmed non-blank, non-comment lines of `data`.
+///
+/// Lines that are not valid UTF-8 are dropped whole; see the module
+/// rustdoc for the divergence from the anchor. The comment check stays
+/// a `starts_with` on the trimmed line, matching the anchor.
+fn tolerant_lines(data: &[u8]) -> impl Iterator<Item = &str> {
+    data.split(|b| *b == b'\n')
+        .filter_map(|b| std::str::from_utf8(b).ok())
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
 }
 
 /// Parses file_contexts lines into `entries` starting at `start_order`.
@@ -93,15 +140,7 @@ fn parse_fc_flags(flag: &str) -> (bool, bool, bool) {
 /// error. Returns the next order value.
 fn parse_file_contexts_lines(data: &[u8], entries: &mut Vec<FcEntry>, start_order: usize) -> usize {
     let mut order = start_order;
-    for raw_bytes in data.split(|b| *b == b'\n') {
-        // Anchor-faithful per-line tolerance: Go skips unparsable lines.
-        let Ok(raw_line) = std::str::from_utf8(raw_bytes) else {
-            continue;
-        };
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
+    for line in tolerant_lines(data) {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() < 2 {
             continue;
@@ -112,17 +151,15 @@ fn parse_file_contexts_lines(data: &[u8], entries: &mut Vec<FcEntry>, start_orde
             Some(idx) => line[idx + pattern.len()..].trim().to_string(),
             None => continue,
         };
-        let mut dir_only = false;
-        let mut file_only = false;
-        let mut never = false;
         let mut rest_owned = rest;
+        let mut constraint = Constraint::Any;
         if rest_owned.starts_with('-') {
             let flag = rest_owned
                 .split_whitespace()
                 .next()
                 .unwrap_or("")
                 .to_string();
-            (dir_only, file_only, never) = parse_fc_flags(&flag);
+            constraint = parse_fc_flags(&flag);
             // Trim the flag prefix.
             if let Some(stripped) = rest_owned.strip_prefix(&flag) {
                 rest_owned = stripped.trim().to_string();
@@ -136,13 +173,13 @@ fn parse_file_contexts_lines(data: &[u8], entries: &mut Vec<FcEntry>, start_orde
         }
         let last = context_fields[context_fields.len() - 1];
         let typ = if last == "<<none>>" {
-            String::new()
+            None
         } else {
             let ctx_fields: Vec<&str> = last.split(':').collect();
             if ctx_fields.len() < 3 || ctx_fields[2].is_empty() {
                 continue;
             }
-            ctx_fields[2].to_string()
+            Some(ctx_fields[2].to_string())
         };
         let anchored = format!("^(?:{pattern})$");
         // Go compiles RE2 octal escapes; without the flag the regex
@@ -159,9 +196,7 @@ fn parse_file_contexts_lines(data: &[u8], entries: &mut Vec<FcEntry>, start_orde
             re,
             stem,
             typ,
-            dir_only,
-            file_only,
-            never,
+            constraint,
             catch_all,
             literal,
             order,
@@ -173,15 +208,7 @@ fn parse_file_contexts_lines(data: &[u8], entries: &mut Vec<FcEntry>, start_orde
 
 /// Parses a substitution file: one `alias actual` pair per line.
 fn parse_subs(data: &[u8], subs: &mut Vec<SubRule>) {
-    for raw_bytes in data.split(|b| *b == b'\n') {
-        // Anchor-faithful per-line tolerance: Go skips unparsable lines.
-        let Ok(raw_line) = std::str::from_utf8(raw_bytes) else {
-            continue;
-        };
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
+    for line in tolerant_lines(data) {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() != 2 {
             continue;
@@ -223,7 +250,9 @@ impl Policy {
         if !subs_bytes.is_empty() {
             parse_subs(subs_bytes, &mut subs);
         }
-        subs.sort_by_key(|b| std::cmp::Reverse(b.alias.len()));
+        // Longest alias first, like libselinux. Reverse is a zero-cost
+        // wrapper; clippy's unnecessary_sort_by enforces the key form.
+        subs.sort_by_key(|s| std::cmp::Reverse(s.alias.len()));
         Self { entries, subs }
     }
 
@@ -257,51 +286,28 @@ impl Policy {
             return (None, false);
         }
         let key = self.substitute(path);
-        let mut matches: Vec<usize> = Vec::new();
-        for (idx, e) in self.entries.iter().enumerate() {
-            if e.never {
-                continue;
-            }
-            if e.dir_only && !is_dir {
-                continue;
-            }
-            if e.file_only && is_dir {
-                continue;
-            }
-            if e.re.is_match(&key) {
-                matches.push(idx);
-            }
-        }
-        if matches.is_empty() {
+        let matches: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.constraint.matches(is_dir) && e.re.is_match(&key))
+            .map(|(idx, _)| idx)
+            .collect();
+        // Best match: longest stem, then rank, then literal, then last
+        // order; orders are unique, so the comparator is a total order.
+        let Some(best) = matches.into_iter().max_by(|&a, &b| {
+            let (ea, eb) = (&self.entries[a], &self.entries[b]);
+            ea.stem
+                .len()
+                .cmp(&eb.stem.len())
+                .then_with(|| ea.constraint.rank().cmp(&eb.constraint.rank()))
+                .then_with(|| ea.literal.cmp(&eb.literal))
+                .then_with(|| ea.order.cmp(&eb.order))
+        }) else {
             return (None, false);
-        }
-        let rank = |e: &FcEntry| -> i32 { if e.dir_only || e.file_only { 2 } else { 1 } };
-        // Stable sort: longest stem, then rank, then literal, then last order.
-        matches.sort_by(|&a_idx, &b_idx| {
-            let a = &self.entries[a_idx];
-            let b = &self.entries[b_idx];
-            if a.stem.len() != b.stem.len() {
-                return b.stem.len().cmp(&a.stem.len());
-            }
-            let ra = rank(a);
-            let rb = rank(b);
-            if ra != rb {
-                return rb.cmp(&ra);
-            }
-            if a.literal != b.literal {
-                // Literal true should sort before false.
-                return b.literal.cmp(&a.literal);
-            }
-            b.order.cmp(&a.order)
-        });
-        let best = &self.entries[matches[0]];
-        let typ_opt = if best.typ.is_empty() {
-            None
-        } else {
-            Some(best.typ.clone())
         };
-        let specific = !best.catch_all;
-        (typ_opt, specific)
+        let best = &self.entries[best];
+        (best.typ.clone(), !best.catch_all)
     }
 
     /// Returns the number of parsed entries.
@@ -349,32 +355,27 @@ pub fn load_policy(tree: &naedoko_stage::Tree, deploy_usr_etc: &str) -> Option<P
 
     if policy_dir.is_empty() {
         // No config: fall back to a policy directory in the tree.
-        // Prefer targeted, the Fedora-family default.
+        // Prefer targeted, the Fedora-family default. Tree paths are
+        // sorted, so the first candidate is the fallback unless a
+        // targeted policy appears.
         let marker = "/contexts/files/file_contexts";
-        let mut fallback = String::new();
-        // Tree paths are sorted; iterate in order so first-seen wins
-        // unless targeted overrides.
-        for p in tree.paths() {
-            let Some(idx) = p.rfind(marker) else {
-                continue;
-            };
-            if idx == 0 {
-                continue;
-            }
-            let prefix = &p[..idx];
-            if !prefix.contains("/selinux/") {
-                continue;
-            }
-            let dir = prefix.to_string();
-            if dir.ends_with("/targeted") {
-                fallback = dir;
-                break;
-            }
-            if fallback.is_empty() {
-                fallback = dir;
-            }
-        }
-        policy_dir = fallback;
+        let candidates: Vec<String> = tree
+            .paths()
+            .iter()
+            .filter_map(|p| {
+                let idx = p.rfind(marker)?;
+                if idx == 0 || !p[..idx].contains("/selinux/") {
+                    return None;
+                }
+                Some(p[..idx].to_string())
+            })
+            .collect();
+        policy_dir = candidates
+            .iter()
+            .find(|d| d.ends_with("/targeted"))
+            .or_else(|| candidates.first())
+            .cloned()
+            .unwrap_or_default();
     }
 
     if policy_dir.is_empty() {
@@ -696,11 +697,33 @@ mod tests {
 
     #[test]
     fn parse_flags() {
-        assert_eq!(parse_fc_flags("-d"), (true, false, false));
-        assert_eq!(parse_fc_flags("--"), (false, true, false));
-        assert_eq!(parse_fc_flags("-p"), (false, false, true));
-        assert_eq!(parse_fc_flags("-b"), (false, false, true));
-        assert_eq!(parse_fc_flags("unknown"), (false, false, true));
+        assert_eq!(parse_fc_flags("-d"), Constraint::DirOnly);
+        assert_eq!(parse_fc_flags("--"), Constraint::FileOnly);
+        assert_eq!(parse_fc_flags("-p"), Constraint::Never);
+        assert_eq!(parse_fc_flags("-b"), Constraint::Never);
+        assert_eq!(parse_fc_flags("unknown"), Constraint::Never);
+    }
+
+    #[test]
+    fn constraint_truth_table() {
+        // Pin the enum against the boolean blob it replaces: never
+        // matches either kind; dir-only matches directories;
+        // file-only matches files; unconstrained matches both.
+        assert!(!Constraint::Never.matches(true));
+        assert!(!Constraint::Never.matches(false));
+        assert!(Constraint::DirOnly.matches(true));
+        assert!(!Constraint::DirOnly.matches(false));
+        assert!(!Constraint::FileOnly.matches(true));
+        assert!(Constraint::FileOnly.matches(false));
+        assert!(Constraint::Any.matches(true));
+        assert!(Constraint::Any.matches(false));
+        // A constraint that matches the known mode outranks an
+        // unconstrained rule; never-ranked rules never reach the
+        // contest, so they carry the unconstrained rank.
+        assert_eq!(Constraint::DirOnly.rank(), 2);
+        assert_eq!(Constraint::FileOnly.rank(), 2);
+        assert_eq!(Constraint::Never.rank(), 1);
+        assert_eq!(Constraint::Any.rank(), 1);
     }
 
     #[test]
