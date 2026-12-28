@@ -1,0 +1,394 @@
+//! Docker-save `manifest.json` handling.
+//!
+//! A docker-save archive contains `manifest.json` at its top level; it
+//! lists the config blob and the layer tarballs in order. The manifest
+//! contents are attacker-controlled (a crafted archive), so `Config` and
+//! `Layers` entries are validated through [`resolve_in_dir`] against
+//! absolute or escaping paths, as in the Go `resolveInDir` guard.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::ImageError;
+
+/// Parsed docker-save manifest, with resolved absolute paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockerSaveManifest {
+    /// Absolute path to the config blob.
+    pub config: PathBuf,
+    /// Repository tags, in the order the archiver wrote them.
+    pub repo_tags: Vec<String>,
+    /// Absolute paths to layer tarballs, in order.
+    pub layers: Vec<PathBuf>,
+}
+
+/// Validates that `p` stays inside `dir`.
+///
+/// Absolute paths and those that escape `dir` after joining are
+/// rejected, as the manifest is attacker-controlled. The check mirrors
+/// the Go `resolveInDir` guard: an absolute path is rejected outright,
+/// and the joined path must stay under the cleaned `dir` prefix.
+pub fn resolve_in_dir(dir: &Path, p: &str, what: &str) -> Result<PathBuf, ImageError> {
+    // Absolute check: Go tests both filepath.IsAbs and HasPrefix("/"),
+    // the latter to catch slash-rooted paths on Windows where IsAbs
+    // would not fire. Do the same here.
+    if p.starts_with('/') || Path::new(p).is_absolute() {
+        return Err(ImageError::Traversal {
+            path: format!("unsafe {what} path in manifest: {p:?} is absolute"),
+        });
+    }
+    let dir_str = dir.to_string_lossy().replace('\\', "/");
+    let dir_clean = crate::safe_entry::clean(&dir_str);
+    let joined_path = dir.join(p);
+    let joined_str = joined_path.to_string_lossy().replace('\\', "/");
+    // Normalize backslashes first (Windows traversal that the tar
+    // decoder may have already converted), then clean.
+    let joined_normalized = joined_str.replace('\\', "/");
+    let joined_clean = crate::safe_entry::clean(&joined_normalized);
+    if !joined_clean.starts_with(&format!("{dir_clean}/")) {
+        return Err(ImageError::Traversal {
+            path: format!(
+                "unsafe {what} path in manifest: {p:?} escapes {}",
+                dir.display()
+            ),
+        });
+    }
+    Ok(PathBuf::from(joined_clean))
+}
+
+#[derive(Debug, Deserialize)]
+struct RawEntry {
+    #[serde(rename = "Config")]
+    config: String,
+    #[serde(rename = "RepoTags")]
+    repo_tags: Option<Vec<String>>,
+    #[serde(rename = "Layers")]
+    layers: Vec<String>,
+}
+
+/// Parses a docker-save `manifest.json` at `manifest_path`.
+///
+/// Reads the file as UTF-8, parses the JSON array, validates the first
+/// entry has layers, and resolves `Config` and `Layers` through
+/// [`resolve_in_dir`]. Non-UTF-8 contents fail with
+/// [`ImageError::BadManifest`].
+pub fn parse_manifest(manifest_path: &Path) -> Result<DockerSaveManifest, ImageError> {
+    let data = fs::read(manifest_path)?;
+    let text = String::from_utf8(data).map_err(|err| ImageError::BadManifest {
+        detail: format!(
+            "manifest {} is not valid UTF-8: {err}",
+            manifest_path.display()
+        ),
+    })?;
+    let raw: Vec<RawEntry> =
+        serde_json::from_str(&text).map_err(|err| ImageError::BadManifest {
+            detail: format!("parse manifest: {err}"),
+        })?;
+    if raw.is_empty() {
+        return Err(ImageError::BadManifest {
+            detail: "manifest is empty".to_string(),
+        });
+    }
+    let first = &raw[0];
+    if first.layers.is_empty() {
+        return Err(ImageError::BadManifest {
+            detail: "manifest has no layers".to_string(),
+        });
+    }
+    let dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut layers = Vec::with_capacity(first.layers.len());
+    for (i, l) in first.layers.iter().enumerate() {
+        let what = format!("layer {i}");
+        let resolved = resolve_in_dir(dir, l, &what)?;
+        layers.push(resolved);
+    }
+    let config = resolve_in_dir(dir, &first.config, "config")?;
+    let repo_tags = first.repo_tags.clone().unwrap_or_default();
+    Ok(DockerSaveManifest {
+        config,
+        repo_tags,
+        layers,
+    })
+}
+
+/// Returns the hex SHA-256 and size of the file at `path`.
+pub fn hash_file(path: &Path) -> Result<(String, u64), ImageError> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut size: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
+    let hex = hex::encode(hasher.finalize());
+    Ok((hex, size))
+}
+
+/// Returns the first repository tag, or [`ImageError::MissingRefTag`] when
+/// none is present.
+pub fn canonical_ref_from_repo_tags(tags: &[String], _source: &str) -> Result<String, ImageError> {
+    if tags.is_empty() || tags[0].is_empty() || tags[0] == "<none>:<none>" {
+        return Err(ImageError::MissingRefTag);
+    }
+    Ok(tags[0].clone())
+}
+
+#[derive(Debug, Serialize)]
+struct Descriptor {
+    #[serde(rename = "mediaType")]
+    media_type: String,
+    digest: String,
+    size: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct OciManifest {
+    #[serde(rename = "schemaVersion")]
+    schema_version: u32,
+    #[serde(rename = "mediaType")]
+    media_type: String,
+    config: Descriptor,
+    layers: Vec<Descriptor>,
+}
+
+/// Reconstructs the deterministic OCI manifest for a docker-save image.
+///
+/// Reads `config_path` and each entry in `layers`, hashes them, and
+/// serializes the OCI manifest with stable field order, as in
+/// `dockerSaveManifestJSON`.
+pub fn docker_save_manifest_json(
+    config_path: &Path,
+    layers: &[PathBuf],
+) -> Result<Vec<u8>, ImageError> {
+    let config_data = fs::read(config_path)?;
+    let config_hex = hex::encode(Sha256::digest(&config_data));
+    let mut manifest = OciManifest {
+        schema_version: 2,
+        media_type: "application/vnd.docker.distribution.manifest.v2+json".to_string(),
+        config: Descriptor {
+            media_type: "application/vnd.docker.container.image.v1+json".to_string(),
+            digest: format!("sha256:{config_hex}"),
+            size: config_data.len() as u64,
+        },
+        layers: Vec::with_capacity(layers.len()),
+    };
+    for l in layers {
+        let (hex, size) = hash_file(l)?;
+        manifest.layers.push(Descriptor {
+            media_type: "application/vnd.docker.image.rootfs.diff.tar".to_string(),
+            digest: format!("sha256:{hex}"),
+            size,
+        });
+    }
+    let bytes = serde_json::to_vec(&manifest).map_err(|err| ImageError::BadManifest {
+        detail: format!("serialize manifest: {err}"),
+    })?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    fn write_manifest(dir: &Path, json: &str) {
+        fs::write(dir.join("manifest.json"), json).unwrap();
+    }
+
+    #[test]
+    fn parse_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest =
+            r#"[{"Config":"config.json","RepoTags":["test:latest"],"Layers":["a.tar","b.tar"]}]"#;
+        write_manifest(dir.path(), manifest);
+        let m = parse_manifest(&dir.path().join("manifest.json")).unwrap();
+        assert_eq!(m.layers.len(), 2);
+        for l in &m.layers {
+            assert!(l.is_absolute(), "layer path {l:?} is not absolute");
+        }
+        assert_eq!(m.repo_tags[0], "test:latest");
+        assert!(m.config.is_absolute());
+    }
+
+    #[test]
+    fn parse_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        write_manifest(dir.path(), "[]");
+        let err = parse_manifest(&dir.path().join("manifest.json")).unwrap_err();
+        assert!(matches!(err, ImageError::BadManifest { .. }));
+    }
+
+    #[test]
+    fn parse_rejects_unsafe_paths() {
+        let cases = [
+            (
+                "escaping layer",
+                "config.json",
+                vec!["../../outside.tar"],
+                "../../outside.tar",
+            ),
+            (
+                "deep escaping layer",
+                "config.json",
+                vec!["a/b/../../../outside.tar"],
+                "a/b/../../../outside.tar",
+            ),
+            (
+                "absolute layer",
+                "config.json",
+                vec!["/etc/passwd"],
+                "/etc/passwd",
+            ),
+            (
+                "escaping config",
+                "../../etc/passwd",
+                vec!["a.tar"],
+                "../../etc/passwd",
+            ),
+            (
+                "absolute config",
+                "/etc/passwd",
+                vec!["a.tar"],
+                "/etc/passwd",
+            ),
+        ];
+        for (name, config, layers, bad) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let raw = serde_json::json!([{
+                "Config": config,
+                "RepoTags": ["test:latest"],
+                "Layers": layers,
+            }]);
+            write_manifest(dir.path(), &raw.to_string());
+            let err = parse_manifest(&dir.path().join("manifest.json")).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(bad),
+                "case {name:?}: error {msg:?} does not name bad path {bad:?}"
+            );
+            assert!(
+                matches!(
+                    err,
+                    ImageError::Traversal { .. }
+                        | ImageError::UnsafePath { .. }
+                        | ImageError::BadManifest { .. }
+                ),
+                "case {name:?}: error {err:?} has wrong variant"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rejects_non_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("manifest.json"), [0xff, 0xfe, 0x00]).unwrap();
+        let err = parse_manifest(&dir.path().join("manifest.json")).unwrap_err();
+        assert!(matches!(err, ImageError::BadManifest { .. }));
+    }
+
+    #[test]
+    fn canonical_ref_missing_tag() {
+        let err = canonical_ref_from_repo_tags(&[], "test-source").unwrap_err();
+        assert!(matches!(err, ImageError::MissingRefTag));
+        let err = canonical_ref_from_repo_tags(&["".to_string()], "test-source").unwrap_err();
+        assert!(matches!(err, ImageError::MissingRefTag));
+        let err = canonical_ref_from_repo_tags(&["<none>:<none>".to_string()], "src").unwrap_err();
+        assert!(matches!(err, ImageError::MissingRefTag));
+    }
+
+    #[test]
+    fn canonical_ref_ok() {
+        let r = canonical_ref_from_repo_tags(&["myreg/image:tag".to_string()], "src").unwrap();
+        assert_eq!(r, "myreg/image:tag");
+        let r = canonical_ref_from_repo_tags(
+            &["first:tag".to_string(), "second:tag".to_string()],
+            "src",
+        )
+        .unwrap();
+        assert_eq!(r, "first:tag");
+    }
+
+    #[test]
+    fn hash_file_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        fs::write(&path, b"hello").unwrap();
+        let (hex, size) = hash_file(&path).unwrap();
+        assert_eq!(size, 5);
+        assert_eq!(
+            hex,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+    }
+
+    #[test]
+    fn docker_save_manifest_json_deterministic() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        let layer1_path = dir.path().join("layer1.tar");
+        let layer2_path = dir.path().join("layer2.tar");
+        fs::write(&config_path, b"{\"config\":1}").unwrap();
+        fs::write(&layer1_path, b"layer one").unwrap();
+        fs::write(&layer2_path, b"layer two").unwrap();
+        let out = docker_save_manifest_json(&config_path, &[layer1_path, layer2_path]).unwrap();
+        // Compute expected digests and sizes for the fixture.
+        let config_data = b"{\"config\":1}";
+        let layer1_data = b"layer one";
+        let layer2_data = b"layer two";
+        use sha2::{Digest, Sha256};
+        let config_hex = hex::encode(Sha256::digest(config_data));
+        let l1_hex = hex::encode(Sha256::digest(layer1_data));
+        let l2_hex = hex::encode(Sha256::digest(layer2_data));
+        let expected_str = format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{{"mediaType":"application/vnd.docker.container.image.v1+json","digest":"sha256:{config_hex}","size":{}}},"layers":[{{"mediaType":"application/vnd.docker.image.rootfs.diff.tar","digest":"sha256:{l1_hex}","size":{}}},{{"mediaType":"application/vnd.docker.image.rootfs.diff.tar","digest":"sha256:{l2_hex}","size":{}}}]}}"#,
+            config_data.len(),
+            layer1_data.len(),
+            layer2_data.len()
+        );
+        let expected_bytes = expected_str.into_bytes();
+        assert_eq!(out, expected_bytes);
+        // Pin stable serialization: field order and no whitespace.
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(
+            out_str.starts_with(r#"{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"#),
+            "manifest JSON has unstable field order: {out_str}"
+        );
+    }
+
+    #[test]
+    fn resolve_in_dir_rejects_absolute() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = resolve_in_dir(dir.path(), "/etc/passwd", "config").unwrap_err();
+        assert!(err.to_string().contains("/etc/passwd"));
+        assert!(matches!(err, ImageError::Traversal { .. }));
+    }
+
+    #[test]
+    fn resolve_in_dir_rejects_escaping() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = resolve_in_dir(dir.path(), "../../outside.tar", "layer 0").unwrap_err();
+        assert!(err.to_string().contains("../../outside.tar"));
+        assert!(matches!(err, ImageError::Traversal { .. }));
+    }
+
+    #[test]
+    fn resolve_in_dir_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = resolve_in_dir(dir.path(), "a/b.tar", "layer 0").unwrap();
+        assert!(p.is_absolute());
+        assert!(p.ends_with("a/b.tar"));
+    }
+}
