@@ -171,6 +171,8 @@ deleted with this change; `buildimg-nodocker.sh` is the generator.
 
 The two writers share the same oracle. Every scenario and variant round-trips through the Rust writer and the Rust reader. Where the tools exist, `e2fsck -fn` and `debugfs` validate the same images. Determinism is pinned by SHA-256: the smoke scenario's digest is recorded in `crates/naedoko-ext4/tests/write_determinism.rs` and two builds of any input are byte-identical.
 
+The journal is one divergence in allocation order. Go's `allocateExtents` slow path fills largest-free-run-first per group; the Rust writer chunks the journal and file data first-fit, each chunk bounded by the largest run one group can grant (`max_alloc_run` in `crates/naedoko-ext4/src/write/mod.rs`). Both produce multiple extents when no group holds the whole journal, which is always the case from a few GiB up: the size-capped journal spans whole block groups. The block placement differs; the on-disk contract (jbd2 superblock at the first extent, inode 8 covering every journal block) is the same.
+
 ## License notice for `internal/ext4`
 
 The following is the `LICENSE` file of `github.com/diskfs/go-diskfs`
