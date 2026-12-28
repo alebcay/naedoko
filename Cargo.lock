@@ -504,6 +504,7 @@ dependencies = [
  "lzma-rust2",
  "naedoko-gvariant",
  "naedoko-oci-image",
+ "naedoko-selinux",
  "naedoko-stage",
  "sha2",
  "tar",

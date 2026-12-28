@@ -140,11 +140,49 @@ fn replace_if_type_differs(
     }
 }
 
+fn apply_whiteout(
+    tree: &mut naedoko_stage::Tree,
+    name: &str,
+    base: &str,
+    parent_rel: &str,
+    stats: &mut FlattenStats,
+) -> Result<(), OstreeError> {
+    if base == ".wh..wh..opq" {
+        let abs_dir = if parent_rel.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{parent_rel}")
+        };
+        tree.remove_children(&abs_dir);
+        stats.opaque_dirs += 1;
+        return Ok(());
+    }
+    if let Some(target) = base.strip_prefix(".wh.") {
+        if target.is_empty() {
+            return Err(OstreeError::InvalidTree {
+                reason: format!("whiteout {name:?} has no target name"),
+            });
+        }
+        let abs = if parent_rel.is_empty() {
+            format!("/{target}")
+        } else {
+            format!("/{parent_rel}/{target}")
+        };
+        tree.remove(&abs);
+        stats.whiteouts += 1;
+        return Ok(());
+    }
+    let abs = format!("/{name}");
+    tree.remove(&abs);
+    stats.whiteouts += 1;
+    Ok(())
+}
+
 fn apply_entry(
     tree: &mut naedoko_stage::Tree,
     header: &tar::Header,
     entry: &mut tar::Entry<'_, Box<dyn Read>>,
-    _stats: &mut FlattenStats,
+    stats: &mut FlattenStats,
     raw_name: &str,
 ) -> Result<(), OstreeError> {
     let name = normalize_entry_name(raw_name);
@@ -156,29 +194,92 @@ fn apply_entry(
     }
 
     let entry_type = header.entry_type();
-    // Whiteout and hardlink arms are stubbed to error in part one; part two fills them.
-    // Detect whiteout markers early like Go's applyEntry.
-    let base = name.rsplit('/').next().unwrap_or(&name);
+    let base = name.rsplit('/').next().unwrap_or(&name).to_string();
+    let parent_rel = if let Some(idx) = name.rfind('/') {
+        name[..idx].to_string()
+    } else {
+        String::new()
+    };
+
     if entry_type == tar::EntryType::Char {
         let major = header.device_major().map_err(OstreeError::Io)?.unwrap_or(0) as i64;
         let minor = header.device_minor().map_err(OstreeError::Io)?.unwrap_or(0) as i64;
         if major == 0 && minor == 0 {
-            return Err(OstreeError::UnsupportedEntryType {
-                kind: "whiteout (stub)".to_string(),
-            });
+            return apply_whiteout(tree, &name, &base, &parent_rel, stats);
         }
     }
     if (entry_type == tar::EntryType::Regular || entry_type == tar::EntryType::Continuous)
         && base.starts_with(".wh.")
     {
-        return Err(OstreeError::UnsupportedEntryType {
-            kind: "whiteout (stub)".to_string(),
-        });
+        return apply_whiteout(tree, &name, &base, &parent_rel, stats);
     }
     if entry_type == tar::EntryType::Link {
-        return Err(OstreeError::UnsupportedEntryType {
-            kind: "hardlink (stub)".to_string(),
-        });
+        let link_bytes = header
+            .link_name_bytes()
+            .map(|c| c.to_vec())
+            .unwrap_or_default();
+        let link_str = String::from_utf8_lossy(&link_bytes).into_owned();
+        let target = normalize_entry_name(&link_str);
+        if !valid_rel_path(&target) {
+            return Err(OstreeError::InvalidTree {
+                reason: format!("hardlink target {link_str:?} is not a clean relative path"),
+            });
+        }
+        let target_abs = format!("/{target}");
+        let target_node = match tree.node(&target_abs) {
+            Some(n) => n.clone(),
+            None => {
+                return Err(OstreeError::InvalidTree {
+                    reason: format!(
+                        "hardlink targets {:?}, which does not exist (tar order requires the data entry first)",
+                        link_str
+                    ),
+                });
+            }
+        };
+        let mode = header.mode().map_err(OstreeError::Io)?;
+        let uid_raw = header.uid().map_err(OstreeError::Io)?;
+        let gid_raw = header.gid().map_err(OstreeError::Io)?;
+        let uid =
+            u32::try_from(uid_raw).map_err(|_| OstreeError::UidOverflow { value: uid_raw })?;
+        let gid =
+            u32::try_from(gid_raw).map_err(|_| OstreeError::GidOverflow { value: gid_raw })?;
+        let xattrs = pax_xattrs(entry)?;
+        let abs = format!("/{name}");
+        match target_node.kind {
+            naedoko_stage::NodeKind::File => {
+                replace_if_type_differs(tree, &abs, naedoko_stage::NodeKind::File);
+                tree.upsert_file(
+                    &abs,
+                    target_node.content.clone(),
+                    mode,
+                    uid,
+                    gid,
+                    xattrs,
+                    None,
+                )
+                .map_err(|e| OstreeError::InvalidTree {
+                    reason: e.to_string(),
+                })?;
+            }
+            naedoko_stage::NodeKind::Symlink => {
+                replace_if_type_differs(tree, &abs, naedoko_stage::NodeKind::Symlink);
+                tree.upsert_symlink(&abs, &target_node.target, uid, gid, xattrs, None)
+                    .map_err(|e| OstreeError::InvalidTree {
+                        reason: e.to_string(),
+                    })?;
+            }
+            _ => {
+                return Err(OstreeError::InvalidTree {
+                    reason: format!(
+                        "hardlink targets {:?}, which is neither a regular file nor a symlink",
+                        link_str
+                    ),
+                });
+            }
+        }
+        stats.hardlinks += 1;
+        return Ok(());
     }
 
     let mode = header.mode().map_err(OstreeError::Io)?;
@@ -528,6 +629,36 @@ mod tests {
             link_name: None,
             dev_major: Some(maj),
             dev_minor: Some(min),
+            pax: Vec::new(),
+        }
+    }
+
+    fn hard(name: &str, target: &str) -> TestEntry {
+        TestEntry {
+            name: name.to_string(),
+            data: Vec::new(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            entry_type: tar::EntryType::Link,
+            link_name: Some(target.to_string()),
+            dev_major: None,
+            dev_minor: None,
+            pax: Vec::new(),
+        }
+    }
+
+    fn wht(name: &str) -> TestEntry {
+        TestEntry {
+            name: name.to_string(),
+            data: Vec::new(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            entry_type: tar::EntryType::Regular,
+            link_name: None,
+            dev_major: None,
+            dev_minor: None,
             pax: Vec::new(),
         }
     }
@@ -1004,5 +1135,350 @@ mod tests {
             msg2.contains("mid.tar"),
             "flatten_paths error should name failing layer, got: {msg2}"
         );
+    }
+
+    // --- Task 8: whiteouts and hardlinks ---
+
+    #[test]
+    fn flatten_whiteout_deletes() {
+        let base = build_tar(&[
+            dir("var/lib/", 0o755),
+            reg("var/lib/keep", b"k"),
+            reg("var/lib/gone", b"g"),
+            dir("var/lib/sub/", 0o755),
+            reg("var/lib/sub/deep", b"d"),
+        ]);
+        let top = build_tar(&[
+            wht("var/lib/.wh.gone"),
+            wht("var/lib/.wh.sub"),
+            wht("var/lib/.wh.never-existed"),
+        ]);
+        let (tree, _) = flatten(vec![
+            layer_source("base.tar", base),
+            layer_source("top.tar", top),
+        ])
+        .unwrap();
+        assert!(
+            tree.has("/var/lib/keep"),
+            "/var/lib/keep deleted by whiteout"
+        );
+        for p in ["/var/lib/gone", "/var/lib/sub", "/var/lib/sub/deep"] {
+            assert!(!tree.has(p), "{p} survived its whiteout");
+        }
+        assert!(
+            !tree.has("/var/lib/.wh.never-existed") && !tree.has("/var/lib/.wh.gone"),
+            "whiteout marker files leaked into the tree"
+        );
+    }
+
+    #[test]
+    fn flatten_whiteout_deletes_symlink() {
+        let base = build_tar(&[sym("usr/bin/python", "python3")]);
+        let top = build_tar(&[wht("usr/bin/.wh.python")]);
+        let (tree, _) = flatten(vec![
+            layer_source("base.tar", base),
+            layer_source("top.tar", top),
+        ])
+        .unwrap();
+        assert!(
+            !tree.has("/usr/bin/python"),
+            "symlink survived its whiteout"
+        );
+        assert!(
+            tree.has("/usr/bin"),
+            "parent directory removed by the whiteout"
+        );
+    }
+
+    #[test]
+    fn flatten_opaque_dir() {
+        let base = build_tar(&[
+            dir("opt/app/", 0o755),
+            reg("opt/app/lower1", b"1"),
+            reg("opt/app/lower2", b"2"),
+        ]);
+        let top = build_tar(&[
+            dir("opt/app/", 0o755),
+            wht("opt/app/.wh..wh..opq"),
+            reg("opt/app/upper", b"3"),
+        ]);
+        let (tree, _) = flatten(vec![
+            layer_source("base.tar", base),
+            layer_source("top.tar", top),
+        ])
+        .unwrap();
+        for p in ["/opt/app/lower1", "/opt/app/lower2"] {
+            assert!(!tree.has(p), "{p} survived the opaque marker");
+        }
+        assert!(
+            tree.has("/opt/app/upper"),
+            "/opt/app/upper missing (same-layer entry after opaque marker)"
+        );
+        assert!(tree.has("/opt/app"), "opaque directory itself missing");
+    }
+
+    #[test]
+    fn flatten_opaque_marker_on_missing_dir() {
+        let top = build_tar(&[
+            wht("opt/new/.wh..wh..opq"),
+            dir("opt/new/", 0o755),
+            reg("opt/new/file", b"x"),
+        ]);
+        let (tree, _) = flatten(vec![layer_source("top.tar", top)]).unwrap();
+        assert!(
+            tree.has("/opt/new") && tree.has("/opt/new/file"),
+            "directory or file lost to an opaque marker on a missing directory"
+        );
+    }
+
+    #[test]
+    fn flatten_legacy_char_device_whiteout() {
+        let base = build_tar(&[reg("etc/old", b"x")]);
+        let top = build_tar(&[chr("etc/old", 0, 0)]);
+        let (tree, _) = flatten(vec![
+            layer_source("base.tar", base),
+            layer_source("top.tar", top),
+        ])
+        .unwrap();
+        assert!(
+            !tree.has("/etc/old"),
+            "legacy char-device whiteout did not delete /etc/old"
+        );
+    }
+
+    #[test]
+    fn flatten_directory_named_wh_is_not_whiteout() {
+        let tar_bytes = build_tar(&[dir(".wh.foo/", 0o755), dir("a/.wh.bar/", 0o755)]);
+        let (tree, _) = flatten(vec![layer_source("l.tar", tar_bytes)]).unwrap();
+        assert!(
+            tree.has("/.wh.foo"),
+            "directory .wh.foo should be stored literally"
+        );
+        assert!(
+            tree.has("/a/.wh.bar"),
+            "directory a/.wh.bar should be stored literally"
+        );
+        let n = tree.node("/.wh.foo").unwrap();
+        assert_eq!(n.kind, naedoko_stage::NodeKind::Directory);
+    }
+
+    #[test]
+    fn flatten_whiteout_empty_target_is_error() {
+        let tar_bytes = build_tar(&[wht("a/.wh.")]);
+        let res = flatten(vec![layer_source("l.tar", tar_bytes)]);
+        assert!(res.is_err(), "whiteout with empty target accepted");
+    }
+
+    #[test]
+    fn flatten_whiteout_removes_absent_is_silent() {
+        let base = build_tar(&[reg("a/file", b"x")]);
+        let top = build_tar(&[wht("a/.wh.nonexistent")]);
+        let (tree, _) = flatten(vec![
+            layer_source("base.tar", base),
+            layer_source("top.tar", top),
+        ])
+        .unwrap();
+        assert!(
+            tree.has("/a/file"),
+            "existing file removed by unrelated whiteout"
+        );
+        assert!(!tree.has("/a/.wh.nonexistent"), "whiteout marker leaked");
+    }
+
+    #[test]
+    fn flatten_hardlink() {
+        let layer = build_tar(&[
+            dir("usr/share/doc/", 0o755),
+            reg("usr/share/doc/copying", b"license-text"),
+            hard("usr/share/doc/pkg/COPYING", "usr/share/doc/copying"),
+        ]);
+        let (tree, stats) = flatten(vec![layer_source("l.tar", layer)]).unwrap();
+        let a = tree
+            .node("/usr/share/doc/copying")
+            .expect("copying missing");
+        let b = tree
+            .node("/usr/share/doc/pkg/COPYING")
+            .expect("hardlink endpoint missing");
+        assert_eq!(
+            a.content.as_ref(),
+            b.content.as_ref(),
+            "hardlink content differs"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&a.content, &b.content),
+            "hardlink content is not shared"
+        );
+        assert_eq!(
+            stats.hardlinks, 1,
+            "stats.Hardlinks = {}, want 1",
+            stats.hardlinks
+        );
+    }
+
+    #[test]
+    fn flatten_hardlink_chain() {
+        let layer = build_tar(&[
+            dir("usr/share/", 0o755),
+            reg("usr/share/a", b"shared"),
+            hard("usr/share/b", "usr/share/a"),
+            hard("usr/share/c", "usr/share/b"),
+        ]);
+        let (tree, stats) = flatten(vec![layer_source("l.tar", layer)]).unwrap();
+        let a = tree.node("/usr/share/a").unwrap();
+        let b = tree.node("/usr/share/b").unwrap();
+        let c = tree.node("/usr/share/c").unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a.content, &b.content));
+        assert!(std::sync::Arc::ptr_eq(&b.content, &c.content));
+        assert_eq!(
+            stats.hardlinks, 2,
+            "stats.Hardlinks = {}, want 2",
+            stats.hardlinks
+        );
+    }
+
+    #[test]
+    fn flatten_hardlink_dot_slash_linkname() {
+        let layer = build_tar(&[reg("usr/x", b"v"), hard("usr/y", "./usr/x")]);
+        let (tree, _) = flatten(vec![layer_source("l.tar", layer)]).unwrap();
+        let y = tree.node("/usr/y").expect("/usr/y missing");
+        assert_eq!(y.kind, naedoko_stage::NodeKind::File);
+        assert_eq!(y.content.as_ref(), b"v");
+    }
+
+    #[test]
+    fn flatten_hardlink_to_symlink() {
+        let layer = build_tar(&[
+            dir("usr/bin/", 0o755),
+            sym(
+                "sysroot/ostree/repo/objects/e4/obj.file",
+                "xtables-nft-multi",
+            ),
+            hard(
+                "usr/bin/ip6tables-nft-save",
+                "sysroot/ostree/repo/objects/e4/obj.file",
+            ),
+        ]);
+        let (tree, stats) = flatten(vec![layer_source("l.tar", layer)]).unwrap();
+        let s = tree
+            .node("/usr/bin/ip6tables-nft-save")
+            .expect("/usr/bin/ip6tables-nft-save missing");
+        assert_eq!(s.kind, naedoko_stage::NodeKind::Symlink);
+        assert_eq!(s.target, "xtables-nft-multi");
+        assert_eq!(
+            stats.hardlinks, 1,
+            "stats.Hardlinks = {}, want 1",
+            stats.hardlinks
+        );
+    }
+
+    #[test]
+    fn flatten_hardlink_ownership_and_xattrs() {
+        let cap =
+            b"\x01\x00\x00\x02\x00\x14\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        let layer = build_tar(&[reg("usr/share/doc/copying", b"license-text"), {
+            let mut e = hard("usr/share/doc/pkg/COPYING", "usr/share/doc/copying");
+            e.mode = 0o600;
+            e.uid = 1000;
+            e.gid = 1001;
+            e.pax = vec![("SCHILY.xattr.security.capability".to_string(), cap.to_vec())];
+            e
+        }]);
+        let (tree, _) = flatten(vec![layer_source("l.tar", layer)]).unwrap();
+        let b = tree.node("/usr/share/doc/pkg/COPYING").unwrap();
+        assert_eq!(b.mode, 0o600);
+        assert_eq!(b.uid, 1000);
+        assert_eq!(b.gid, 1001);
+        assert_eq!(b.xattrs.get("security.capability").unwrap(), cap);
+        // Symlink variant
+        let layer2 = build_tar(&[sym("orig", "target1"), {
+            let mut e = hard("alias", "orig");
+            e.uid = 7;
+            e.gid = 8;
+            e.pax = vec![("SCHILY.xattr.user.marker".to_string(), b"sym".to_vec())];
+            e
+        }]);
+        let (tree2, _) = flatten(vec![layer_source("l2.tar", layer2)]).unwrap();
+        let alias = tree2.node("/alias").unwrap();
+        assert_eq!(alias.kind, naedoko_stage::NodeKind::Symlink);
+        assert_eq!(alias.target, "target1");
+        assert_eq!(alias.uid, 7);
+        assert_eq!(alias.gid, 8);
+        assert_eq!(alias.xattrs.get("user.marker").unwrap(), b"sym");
+    }
+
+    #[test]
+    fn flatten_dangling_hardlink_is_error() {
+        let layer = build_tar(&[hard("a", "missing-target")]);
+        let res = flatten(vec![layer_source("l.tar", layer)]);
+        assert!(res.is_err(), "dangling hardlink accepted");
+        let msg = match res {
+            Ok(_) => panic!("expected error"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            msg.contains("does not exist") || msg.contains("data entry must come first"),
+            "dangling hardlink error should mention missing target, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn flatten_hardlink_to_directory_is_error() {
+        let layer = build_tar(&[dir("usr/share/", 0o755), hard("usr/alias", "usr/share")]);
+        let res = flatten(vec![layer_source("l.tar", layer)]);
+        assert!(res.is_err(), "hardlink to a directory accepted");
+    }
+
+    #[test]
+    fn flatten_hardlink_invalid_target_is_error() {
+        for bad in ["/absolute", "../escape", "a//b", "a/./b", ""] {
+            let layer = build_tar(&[reg("src", b"x"), hard("dst", bad)]);
+            let res = flatten(vec![layer_source("l.tar", layer)]);
+            assert!(res.is_err(), "hardlink with target {bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn flatten_stats_counters() {
+        let base = build_tar(&[
+            dir("a/", 0o755),
+            reg("a/one", b"1"),
+            reg("a/two", b"22"),
+            reg("gone", b"333"),
+        ]);
+        let mid = build_tar(&[
+            wht("a/.wh.one"),
+            wht(".wh.gone"),
+            wht("a/.wh..wh..opq"),
+            reg("a/three", b"4444"),
+        ]);
+        let top = build_tar(&[reg("b", b"55555"), hard("b-link", "b")]);
+        let (_, stats) = flatten(vec![
+            layer_source("base.tar", base),
+            layer_source("mid.tar", mid),
+            layer_source("top.tar", top),
+        ])
+        .unwrap();
+        assert_eq!(stats.layers, 3, "stats.Layers = {}, want 3", stats.layers);
+        assert_eq!(
+            stats.whiteouts, 2,
+            "stats.Whiteouts = {}, want 2",
+            stats.whiteouts
+        );
+        assert_eq!(
+            stats.opaque_dirs, 1,
+            "stats.OpaqueDirs = {}, want 1",
+            stats.opaque_dirs
+        );
+        assert_eq!(
+            stats.hardlinks, 1,
+            "stats.Hardlinks = {}, want 1",
+            stats.hardlinks
+        );
+        assert_eq!(
+            stats.content_bytes, 14,
+            "stats.ContentBytes = {}, want 14",
+            stats.content_bytes
+        );
+        assert_eq!(stats.files, 3, "stats.Files = {}, want 3", stats.files);
     }
 }
