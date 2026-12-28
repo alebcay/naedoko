@@ -11,7 +11,7 @@ use std::sync::Arc;
 use naedoko_gvariant::{Type, Value, encode};
 use sha2::{Digest, Sha256};
 
-use crate::decompress::OstreeError;
+use crate::OstreeError;
 use crate::store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};
 
 mod checksum;

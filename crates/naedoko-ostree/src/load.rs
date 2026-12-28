@@ -13,7 +13,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::decompress::OstreeError;
+use crate::OstreeError;
 use crate::store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};
 
 /// A layer source: a name for diagnostics and a reader for the tar.

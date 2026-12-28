@@ -1,8 +1,8 @@
 //! Commit selection: picks the newest commit by timestamp.
 
-use crate::decompress::{OstreeError, decompress_object};
 use crate::parse::parse_commit;
 use crate::store::{ObjectKind, ObjectStore};
+use crate::{OstreeError, decompress_object};
 
 /// Picks the newest commit in the store by timestamp.
 ///

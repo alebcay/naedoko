@@ -10,7 +10,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::decompress::OstreeError;
+use crate::OstreeError;
 use crate::load::{LayerSource, maybe_wrap_gzip};
 
 /// Statistics for a flatten run.

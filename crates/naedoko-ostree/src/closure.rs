@@ -13,7 +13,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-use crate::decompress::OstreeError;
+use crate::OstreeError;
 use crate::store::{ObjectId, ObjectKind, ObjectStore};
 use crate::walk::{FileContents, ObjectSource, StoreSource, Visitor, walk_commit};
 
