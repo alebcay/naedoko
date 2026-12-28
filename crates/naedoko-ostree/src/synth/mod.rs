@@ -433,175 +433,13 @@ pub fn synthesize_repo(
         kids.sort();
     }
 
-    let mut objects: Vec<SynthObject> = Vec::new();
-    let mut seen: BTreeSet<(String, ObjectKind)> = BTreeSet::new();
-
-    // Helper to add with dedup.
-    let add_object = |obj: SynthObject,
-                      seen: &mut BTreeSet<(String, ObjectKind)>,
-                      objects: &mut Vec<SynthObject>| {
-        let key = (obj.hash.clone(), obj.kind.clone());
-        if seen.contains(&key) {
-            return;
-        }
-        seen.insert(key);
-        objects.push(obj);
+    let mut synth = Synthesizer {
+        tree,
+        children: &children,
+        objects: Vec::new(),
+        seen: BTreeSet::new(),
     };
-
-    fn synth_dir(
-        path: &str,
-        tree: &naedoko_stage::Tree,
-        children: &BTreeMap<String, Vec<String>>,
-        objects: &mut Vec<SynthObject>,
-        seen: &mut BTreeSet<(String, ObjectKind)>,
-    ) -> Result<(String, String), OstreeError> {
-        let node = tree.node(path).ok_or_else(|| OstreeError::InvalidTree {
-            reason: format!("missing node {path}"),
-        })?;
-        let dir_mode = 0o40000 | (node.mode & 0o7777);
-        let meta_bytes = synth_dir_meta(node.uid, node.gid, dir_mode, &node.xattrs);
-        let meta_hash = sha256_hex(&meta_bytes);
-        let meta_obj = SynthObject {
-            hash: meta_hash.clone(),
-            kind: ObjectKind::DirMeta,
-            uid: node.uid,
-            gid: node.gid,
-            body: SynthBody::Metadata(Arc::from(meta_bytes)),
-        };
-        let key = (meta_obj.hash.clone(), meta_obj.kind.clone());
-        if !seen.contains(&key) {
-            seen.insert(key);
-            objects.push(meta_obj);
-        }
-
-        let mut files = Vec::new();
-        let mut dirs = Vec::new();
-
-        if let Some(kids) = children.get(path) {
-            for child in kids {
-                let cn = tree.node(child).ok_or_else(|| OstreeError::InvalidTree {
-                    reason: format!("missing child {child}"),
-                })?;
-                let name = if path == "/" {
-                    child[1..].to_string()
-                } else {
-                    child[path.len() + 1..].to_string()
-                };
-                match cn.kind {
-                    naedoko_stage::NodeKind::Directory => {
-                        let (ct, cm) = synth_dir(child, tree, children, objects, seen)?;
-                        dirs.push(SynthDirEntry {
-                            name,
-                            tree_checksum: ct,
-                            meta_checksum: cm,
-                        });
-                    }
-                    naedoko_stage::NodeKind::File => {
-                        let file_mode = 0o100000 | (cn.mode & 0o7777);
-                        let csum = synth_file_checksum(
-                            cn.uid,
-                            cn.gid,
-                            file_mode,
-                            None,
-                            &cn.xattrs,
-                            &cn.content,
-                        );
-                        let file_obj = SynthObject {
-                            hash: csum.clone(),
-                            kind: ObjectKind::File,
-                            uid: cn.uid,
-                            gid: cn.gid,
-                            body: SynthBody::File {
-                                data: Arc::clone(&cn.content),
-                                mode: cn.mode & 0o7777,
-                            },
-                        };
-                        let key = (file_obj.hash.clone(), file_obj.kind.clone());
-                        if !seen.contains(&key) {
-                            seen.insert(key);
-                            objects.push(file_obj);
-                        }
-                        let link_bytes = synth_xattrs_link(&cn.xattrs);
-                        let link_obj = SynthObject {
-                            hash: csum.clone(),
-                            kind: ObjectKind::FileXattrsLink,
-                            uid: 0,
-                            gid: 0,
-                            body: SynthBody::Metadata(Arc::from(link_bytes)),
-                        };
-                        let key2 = (link_obj.hash.clone(), link_obj.kind.clone());
-                        if !seen.contains(&key2) {
-                            seen.insert(key2);
-                            objects.push(link_obj);
-                        }
-                        files.push(SynthFileEntry {
-                            name,
-                            checksum: csum,
-                        });
-                    }
-                    naedoko_stage::NodeKind::Symlink => {
-                        let csum = synth_file_checksum(
-                            cn.uid,
-                            cn.gid,
-                            0o120000 | 0o777,
-                            Some(&cn.target),
-                            &cn.xattrs,
-                            &[],
-                        );
-                        let sym_obj = SynthObject {
-                            hash: csum.clone(),
-                            kind: ObjectKind::File,
-                            uid: cn.uid,
-                            gid: cn.gid,
-                            body: SynthBody::Symlink {
-                                target: cn.target.clone(),
-                            },
-                        };
-                        let key = (sym_obj.hash.clone(), sym_obj.kind.clone());
-                        if !seen.contains(&key) {
-                            seen.insert(key);
-                            objects.push(sym_obj);
-                        }
-                        let link_bytes = synth_xattrs_link(&cn.xattrs);
-                        let link_obj = SynthObject {
-                            hash: csum.clone(),
-                            kind: ObjectKind::FileXattrsLink,
-                            uid: 0,
-                            gid: 0,
-                            body: SynthBody::Metadata(Arc::from(link_bytes)),
-                        };
-                        let key2 = (link_obj.hash.clone(), link_obj.kind.clone());
-                        if !seen.contains(&key2) {
-                            seen.insert(key2);
-                            objects.push(link_obj);
-                        }
-                        files.push(SynthFileEntry {
-                            name,
-                            checksum: csum,
-                        });
-                    }
-                }
-            }
-        }
-
-        let dt_bytes = synth_dir_tree(&files, &dirs)?;
-        let tree_hash = sha256_hex(&dt_bytes);
-        let tree_obj = SynthObject {
-            hash: tree_hash.clone(),
-            kind: ObjectKind::DirTree,
-            uid: 0,
-            gid: 0,
-            body: SynthBody::Metadata(Arc::from(dt_bytes)),
-        };
-        let key = (tree_obj.hash.clone(), tree_obj.kind.clone());
-        if !seen.contains(&key) {
-            seen.insert(key);
-            objects.push(tree_obj);
-        }
-        Ok((tree_hash, meta_hash))
-    }
-
-    let (tree_hash, meta_hash) = synth_dir("/", tree, &children, &mut objects, &mut seen)?;
+    let (tree_hash, meta_hash) = synth.synth_dir("/")?;
 
     let commit_input = SynthCommitInput {
         metadata: opts.metadata.clone(),
@@ -615,28 +453,240 @@ pub fn synthesize_repo(
     };
     let commit_bytes = synth_commit(&commit_input)?;
     let commit_hash = sha256_hex(&commit_bytes);
-    let commit_obj = SynthObject {
+    synth.add(SynthObject {
         hash: commit_hash.clone(),
         kind: ObjectKind::Commit,
         uid: 0,
         gid: 0,
         body: SynthBody::Metadata(Arc::from(commit_bytes)),
-    };
-    add_object(commit_obj, &mut seen, &mut objects);
+    });
 
+    let mut objects = synth.objects;
     // Sort by (hash, kind) for determinism.
     objects.sort_by(|a, b| {
-        if a.hash != b.hash {
-            return a.hash.cmp(&b.hash);
-        }
-        // Compare kind via its extension string for stable order.
-        a.kind.extension().cmp(b.kind.extension())
+        a.hash
+            .cmp(&b.hash)
+            .then_with(|| a.kind.extension().cmp(b.kind.extension()))
     });
 
     Ok(SynthRepo {
         objects,
         commit: commit_hash,
     })
+}
+
+/// One directory open on the synthesis stack.
+struct Frame<'a> {
+    /// Name of the directory relative to its parent; used for the
+    /// parent's dirtree entry when the frame finishes.
+    name: String,
+    /// Dirmeta checksum computed when the frame was entered.
+    meta_hash: String,
+    /// Remaining children, in sorted order.
+    kids: std::slice::Iter<'a, String>,
+    /// File entries accumulated so far, in child order.
+    files: Vec<SynthFileEntry>,
+    /// Directory entries accumulated so far, in child order.
+    dirs: Vec<SynthDirEntry>,
+}
+
+/// Synthesis state for one [`synthesize_repo`] run.
+///
+/// The post-order walk (children hashed before the parent dirtree,
+/// matching Go's `synthDir` closure) runs on an explicit stack, so a
+/// hostile depth grows the heap instead of the thread stack. `add`
+/// holds the content-addressed dedup in one place.
+struct Synthesizer<'a> {
+    tree: &'a naedoko_stage::Tree,
+    children: &'a BTreeMap<String, Vec<String>>,
+    objects: Vec<SynthObject>,
+    seen: BTreeSet<(String, ObjectKind)>,
+}
+
+impl<'a> Synthesizer<'a> {
+    /// Adds an object unless an identical `(hash, kind)` was added.
+    fn add(&mut self, obj: SynthObject) {
+        let key = (obj.hash.clone(), obj.kind);
+        if self.seen.insert(key) {
+            self.objects.push(obj);
+        }
+    }
+
+    /// Enters a directory: emits its dirmeta and opens the frame that
+    /// accumulates the entry lists for its dirtree. The node comes from
+    /// the parent's classification lookup.
+    fn enter_dir(
+        &mut self,
+        path: &str,
+        node: &'a naedoko_stage::Node,
+    ) -> Result<Frame<'a>, OstreeError> {
+        let dir_mode = 0o40000 | (node.mode & 0o7777);
+        let meta_bytes = synth_dir_meta(node.uid, node.gid, dir_mode, &node.xattrs);
+        let meta_hash = sha256_hex(&meta_bytes);
+        self.add(SynthObject {
+            hash: meta_hash.clone(),
+            kind: ObjectKind::DirMeta,
+            uid: node.uid,
+            gid: node.gid,
+            body: SynthBody::Metadata(Arc::from(meta_bytes)),
+        });
+        let kids = self
+            .children
+            .get(path)
+            .map_or_else(|| [].iter(), |v| v.iter());
+        Ok(Frame {
+            name: basename(path).to_string(),
+            meta_hash,
+            kids,
+            files: Vec::new(),
+            dirs: Vec::new(),
+        })
+    }
+
+    /// Finishes a directory: encodes and adds its dirtree and returns
+    /// the (dirtree, dirmeta) checksums for the parent entry.
+    fn finish_dir(&mut self, frame: Frame<'a>) -> Result<(String, String), OstreeError> {
+        let dt_bytes = synth_dir_tree(&frame.files, &frame.dirs)?;
+        let tree_hash = sha256_hex(&dt_bytes);
+        self.add(SynthObject {
+            hash: tree_hash.clone(),
+            kind: ObjectKind::DirTree,
+            uid: 0,
+            gid: 0,
+            body: SynthBody::Metadata(Arc::from(dt_bytes)),
+        });
+        Ok((tree_hash, frame.meta_hash))
+    }
+
+    /// Emits the `.file` and `.file-xattrs-link` objects for a file or
+    /// symlink child and returns its dirtree entry.
+    fn file_entry(
+        &mut self,
+        child: &str,
+        name: &str,
+        symlink: bool,
+    ) -> Result<SynthFileEntry, OstreeError> {
+        let node = self.node(child)?;
+        let csum = if symlink {
+            synth_file_checksum(
+                node.uid,
+                node.gid,
+                0o120000 | 0o777,
+                Some(&node.target),
+                &node.xattrs,
+                &[],
+            )
+        } else {
+            synth_file_checksum(
+                node.uid,
+                node.gid,
+                0o100000 | (node.mode & 0o7777),
+                None,
+                &node.xattrs,
+                &node.content,
+            )
+        };
+        let body = if symlink {
+            SynthBody::Symlink {
+                target: node.target.clone(),
+            }
+        } else {
+            SynthBody::File {
+                data: Arc::clone(&node.content),
+                mode: node.mode & 0o7777,
+            }
+        };
+        self.add(SynthObject {
+            hash: csum.clone(),
+            kind: ObjectKind::File,
+            uid: node.uid,
+            gid: node.gid,
+            body,
+        });
+        self.add(SynthObject {
+            hash: csum.clone(),
+            kind: ObjectKind::FileXattrsLink,
+            uid: 0,
+            gid: 0,
+            body: SynthBody::Metadata(Arc::from(synth_xattrs_link(&node.xattrs))),
+        });
+        Ok(SynthFileEntry {
+            name: name.to_string(),
+            checksum: csum,
+        })
+    }
+
+    fn node(&self, path: &str) -> Result<&'a naedoko_stage::Node, OstreeError> {
+        self.tree
+            .node(path)
+            .ok_or_else(|| OstreeError::InvalidTree {
+                reason: format!("missing node {path}"),
+            })
+    }
+
+    /// Synthesizes the subtree rooted at `root`, children first, and
+    /// returns the (dirtree, dirmeta) checksums of the root.
+    ///
+    /// The stack mirrors the recursive shape: a frame is entered
+    /// (dirmeta emitted), its children are visited in sorted order
+    /// (subdirectories push their own frames, files and symlinks emit
+    /// inline), and the finished frame encodes its dirtree and hands
+    /// the checksum pair to its parent.
+    fn synth_dir(&mut self, root: &str) -> Result<(String, String), OstreeError> {
+        let root_node = self.node(root)?;
+        let mut stack = vec![self.enter_dir(root, root_node)?];
+        let mut completed = None;
+
+        while let Some(mut frame) = stack.pop() {
+            let Some(child) = frame.kids.next() else {
+                // Frame exhausted: encode its dirtree and hand the
+                // checksum pair to the parent.
+                let name = std::mem::take(&mut frame.name);
+                let done = self.finish_dir(frame)?;
+                if let Some(parent) = stack.last_mut() {
+                    parent.dirs.push(SynthDirEntry {
+                        name,
+                        tree_checksum: done.0,
+                        meta_checksum: done.1,
+                    });
+                } else {
+                    completed = Some(done);
+                }
+                continue;
+            };
+
+            let node = self.node(child)?;
+            let name = basename(child).to_string();
+            match node.kind {
+                naedoko_stage::NodeKind::Directory => {
+                    stack.push(frame);
+                    stack.push(self.enter_dir(child, node)?);
+                }
+                naedoko_stage::NodeKind::File => {
+                    let entry = self.file_entry(child, &name, false)?;
+                    frame.files.push(entry);
+                    stack.push(frame);
+                }
+                naedoko_stage::NodeKind::Symlink => {
+                    let entry = self.file_entry(child, &name, true)?;
+                    frame.files.push(entry);
+                    stack.push(frame);
+                }
+            }
+        }
+
+        completed.ok_or_else(|| OstreeError::InvalidTree {
+            reason: format!("missing node {root}"),
+        })
+    }
+}
+
+/// Returns the last path segment.
+fn basename(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(idx) => &path[idx + 1..],
+        None => path,
+    }
 }
 
 impl ObjectStore {
@@ -663,7 +713,7 @@ impl ObjectStore {
                 ),
                 SynthBody::Metadata(d) => (Arc::clone(d), 0, 0, 0, None, false),
             };
-            let id = ObjectId::new(obj.kind.clone(), obj.hash.clone());
+            let id = ObjectId::new(obj.kind, obj.hash.clone());
             let object = Object {
                 data,
                 mode,

@@ -341,3 +341,38 @@ fn synth_commit_rejects_malformed_related_checksum() {
         "got {err:?}"
     );
 }
+
+#[test]
+fn synthesize_repo_deep_stage_tree_completes() {
+    // Go's growable goroutine stacks synthesize a stage tree of this
+    // depth; a fixed Rust thread stack cannot (the recursive form
+    // aborted the libtest harness below 1,000 levels). The synthesizer
+    // must complete the same input instead of aborting the process.
+    // The long-path stage-tree work makes this pin take tens of
+    // seconds in debug builds.
+    let depth = 14_000;
+    let mut tree = Tree::new();
+    let mut path = String::new();
+    for _ in 0..depth {
+        path.push_str("/d");
+        tree.add_directory(&path, 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+    }
+    let opts = SynthOptions {
+        subject: "deep".to_string(),
+        body: String::new(),
+        timestamp: 0,
+        metadata: Vec::new(),
+    };
+    let repo = synthesize_repo(&tree, &opts).unwrap();
+
+    // Every level's dirtree is distinct (each references the next), so
+    // the repo carries one dirtree per level plus the root's.
+    let dirtrees = repo
+        .objects
+        .iter()
+        .filter(|o| o.kind == naedoko_ostree::ObjectKind::DirTree)
+        .count();
+    assert_eq!(dirtrees, depth + 1);
+    assert!(!repo.commit.is_empty());
+}
