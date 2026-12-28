@@ -246,8 +246,8 @@ mod tests {
     #[test]
     fn selinux_type_from_xattr_non_utf8_bytes() {
         // The anchor works byte-wise and only the type segment is
-        // validated, so a non-UTF-8 MLS level must not unlabeled the
-        // node.
+        // validated, so a non-UTF-8 MLS level must not leave the node
+        // unlabeled.
         let mut level = b"system_u:object_r:etc_t:s0:c".to_vec();
         level.push(0xff);
         level.push(b'\0');
@@ -256,7 +256,7 @@ mod tests {
             Some("etc_t"),
             "a non-UTF-8 level byte must not fail the whole value"
         );
-        // A non-UTF-8 type segment fails the LABEL_RE check, as in Go.
+        // A non-UTF-8 type segment fails the type charset, as in Go.
         let mut typ = b"system_u:object_r:etc".to_vec();
         typ.push(0xff);
         typ.extend_from_slice(b":s0\0");
