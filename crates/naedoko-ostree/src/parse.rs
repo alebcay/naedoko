@@ -94,6 +94,15 @@ fn parse_error(kind: &'static str, message: impl Into<String>) -> OstreeError {
     OstreeError::Parse {
         kind,
         message: message.into(),
+        source: None,
+    }
+}
+
+fn decode_error(kind: &'static str, e: naedoko_gvariant::DecodeError) -> OstreeError {
+    OstreeError::Parse {
+        kind,
+        message: e.to_string(),
+        source: Some(e),
     }
 }
 
@@ -128,7 +137,7 @@ fn value_kind(value: &Value<'_>) -> &'static str {
 pub fn parse_commit(data: &[u8]) -> Result<CommitInfo<'_>, OstreeError> {
     let ty =
         Type::parse("(a{sv}aya(say)sstayay)").map_err(|e| parse_error("commit", e.to_string()))?;
-    let value = decode(&ty, data).map_err(|e| parse_error("commit", e.to_string()))?;
+    let value = decode(&ty, data).map_err(|e| decode_error("commit", e))?;
     let members = match value {
         Value::Tuple(m) => m,
         _ => return Err(parse_error("commit", "expected tuple")),
@@ -229,7 +238,7 @@ pub fn parse_commit(data: &[u8]) -> Result<CommitInfo<'_>, OstreeError> {
 /// Returns an error if the data cannot be decoded or has wrong structure.
 pub fn parse_dir_meta(data: &[u8]) -> Result<DirMeta, OstreeError> {
     let ty = Type::parse("(uuua{say})").map_err(|e| parse_error("dirmeta", e.to_string()))?;
-    let value = decode(&ty, data).map_err(|e| parse_error("dirmeta", e.to_string()))?;
+    let value = decode(&ty, data).map_err(|e| decode_error("dirmeta", e))?;
     let members = match value {
         Value::Tuple(m) => m,
         _ => return Err(parse_error("dirmeta", "expected tuple")),
@@ -295,7 +304,7 @@ pub fn parse_dir_meta(data: &[u8]) -> Result<DirMeta, OstreeError> {
 /// Returns an error if the data cannot be decoded or has wrong structure.
 pub fn parse_dir_tree(data: &[u8]) -> Result<Vec<TreeEntry>, OstreeError> {
     let ty = Type::parse("(a(say)a(sayay))").map_err(|e| parse_error("dirtree", e.to_string()))?;
-    let value = decode(&ty, data).map_err(|e| parse_error("dirtree", e.to_string()))?;
+    let value = decode(&ty, data).map_err(|e| decode_error("dirtree", e))?;
     let members = match value {
         Value::Tuple(m) => m,
         _ => return Err(parse_error("dirtree", "expected tuple")),
@@ -385,7 +394,7 @@ pub fn parse_dir_tree(data: &[u8]) -> Result<Vec<TreeEntry>, OstreeError> {
 /// Returns an error if the data cannot be decoded.
 pub fn parse_xattrs_link(data: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, OstreeError> {
     let ty = Type::parse("a{say}").map_err(|e| parse_error("xattrs-link", e.to_string()))?;
-    let value = decode(&ty, data).map_err(|e| parse_error("xattrs-link", e.to_string()))?;
+    let value = decode(&ty, data).map_err(|e| decode_error("xattrs-link", e))?;
 
     let items = match value {
         Value::Array { items, .. } => items,
@@ -404,72 +413,30 @@ pub fn parse_xattrs_link(data: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, Ostre
     Ok(xattrs)
 }
 
-/// Decodes one `a{say}` / `a(ayay)` xattr entry.
+/// Decodes one `a{say}` xattr entry.
 ///
-/// For `a{say}` dict entries the key is `Str` (NUL already stripped).
-/// For `a(ayay)` tuple entries both parts are `Bytes` with trailing NUL.
-/// In both cases one trailing NUL is trimmed from the name, an empty name
-/// after trim is skipped, and values are verbatim bytes.
+/// The key is `Str` with its terminating NUL already stripped by the
+/// decoder; the value is verbatim bytes. An empty name is skipped.
+/// The `a{say}` dict spelling and the `a(ayay)` tuple spelling the
+/// synthesizer emits are wire-identical: both parse callers decode with
+/// `a{say}`, so the entry is always a dict entry.
 fn xattr_entry(value: &Value<'_>) -> Option<(String, Vec<u8>)> {
     match value {
         Value::DictEntry(k, v) => {
             let name = match k.as_ref() {
-                Value::Str(s) => {
-                    if s.is_empty() {
-                        return None;
-                    }
-                    s.to_string()
-                }
-                Value::Bytes(b) => {
-                    let trimmed = trim_one_nul(b);
-                    if trimmed.is_empty() {
-                        return None;
-                    }
-                    match std::str::from_utf8(trimmed) {
-                        Ok(s) => s.to_string(),
-                        Err(_) => return None,
-                    }
-                }
+                Value::Str(s) => s.to_string(),
                 _ => return None,
             };
+            if name.is_empty() {
+                return None;
+            }
             let val = match v.as_ref() {
                 Value::Bytes(b) => b.to_vec(),
                 _ => return None,
             };
             Some((name, val))
         }
-        Value::Tuple(members) => {
-            if members.len() < 2 {
-                return None;
-            }
-            let name_bytes: &[u8] = match &members[0] {
-                Value::Bytes(b) => b,
-                Value::Str(s) => s.as_bytes(),
-                _ => return None,
-            };
-            let trimmed = trim_one_nul(name_bytes);
-            if trimmed.is_empty() {
-                return None;
-            }
-            let name = match std::str::from_utf8(trimmed) {
-                Ok(s) => s.to_string(),
-                Err(_) => return None,
-            };
-            let val = match &members[1] {
-                Value::Bytes(b) => b.to_vec(),
-                _ => return None,
-            };
-            Some((name, val))
-        }
         _ => None,
-    }
-}
-
-fn trim_one_nul(bytes: &[u8]) -> &[u8] {
-    if !bytes.is_empty() && bytes[bytes.len() - 1] == 0 {
-        &bytes[..bytes.len() - 1]
-    } else {
-        bytes
     }
 }
 

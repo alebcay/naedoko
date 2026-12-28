@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;
 
+use naedoko_ostree::{normalize_entry_name, valid_rel_path};
 use sha2::{Digest, Sha256};
 
 /// Comparison unit for the podman-export oracle.
@@ -38,46 +39,6 @@ impl std::fmt::Display for Desc {
             ),
         }
     }
-}
-
-fn normalize_entry_name(name: &str) -> String {
-    let mut n = name.to_string();
-    while n.starts_with("./") {
-        n = n[2..].to_string();
-    }
-    if n.ends_with('/') && !n.is_empty() {
-        n.pop();
-    }
-    if n == "." {
-        return String::new();
-    }
-    if !n.contains("/.") && !n.contains("//") {
-        return n;
-    }
-    let parts: Vec<&str> = n.split('/').collect();
-    let mut out: Vec<&str> = Vec::new();
-    for seg in parts {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        out.push(seg);
-    }
-    if out.is_empty() {
-        return String::new();
-    }
-    out.join("/")
-}
-
-fn valid_rel_path(p: &str) -> bool {
-    if p.is_empty() || p.starts_with('/') {
-        return false;
-    }
-    for seg in p.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return false;
-        }
-    }
-    true
 }
 
 fn describe_tree(tree: &naedoko_stage::Tree) -> HashMap<String, Desc> {

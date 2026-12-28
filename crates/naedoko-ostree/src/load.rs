@@ -150,11 +150,14 @@ fn load_layer_into(store: &mut ObjectStore, source: LayerSource) -> Result<(), O
     for entry_res in entries {
         let mut entry = entry_res.map_err(OstreeError::Io)?;
         let raw_path = entry.path_bytes();
-        // Non-UTF-8 names are skipped here. The loader skips junk names
-        // including non-UTF-8 (Go parity): Go's loader skips non-UTF-8 junk
-        // names because they fail hex validation, and a non-UTF-8 name can
-        // never form a valid object hash. The loud-failure rule for non-UTF-8
-        // applies to the object parsers (gvariant, task 3), not to the loader.
+        // Non-UTF-8 entry names are skipped wherever the bytes appear in
+        // the path, prefix included. For the hash segment this is Go
+        // parity: a non-UTF-8 name can never form a valid object hash,
+        // so Go's loader skips it when hex validation fails. The skip is
+        // broader for prefix bytes, which the up-front UTF-8 check
+        // rejects before hex validation runs. The loud-failure rule for
+        // non-UTF-8 applies to the object parsers (gvariant, task 3),
+        // not to the loader.
         let path_str = match std::str::from_utf8(&raw_path) {
             Ok(s) => s.to_string(),
             Err(_) => continue,

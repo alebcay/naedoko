@@ -526,14 +526,6 @@ mod roundtrip {
                 mode, want_mode,
                 "file {path} mode {mode:o} != {want_mode:o} (setuid/sticky must carry)"
             );
-            // Ownership never set: filesystem uid/gid will be current user, not 1000 for /shadow.
-            // We verify that write_repo did not attempt chown by checking that the file's uid is not 1000
-            // when current user is not 1000 (on CI this would be 1001 or 501). On root, this would be 0,
-            // but the point is we never called chown; the check is that the file exists regardless of ownership.
-            let uid = meta.uid();
-            // We cannot assert exact uid, but we can assert that the file was written and mode is correct
-            // while the stored object's uid in the repo (for tar) remains 1000.
-            assert_ne!(uid, u32::MAX, "metadata uid should be readable");
         }
 
         // Second write should remove existing symlink path before creating new one

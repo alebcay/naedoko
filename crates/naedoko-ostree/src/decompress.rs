@@ -77,6 +77,10 @@ pub enum OstreeError {
         kind: &'static str,
         /// Error message.
         message: String,
+        /// Underlying GVariant decode error, when the failure came from
+        /// the decoder; structural failures carry no source.
+        #[source]
+        source: Option<naedoko_gvariant::DecodeError>,
     },
     /// Missing object.
     #[error("missing {kind} object {hash}")]

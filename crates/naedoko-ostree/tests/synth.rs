@@ -22,9 +22,7 @@ const FILE_HEADER_SYMLINK_CHECKSUM: &str =
     "6360016f3a20ca5457979a73868a63a1c93b718af9f5883dde70ada44d4a94cd";
 const XATTRS_LINK_ATXT: &str =
     "73656375726974792e73656c696e75780073797374656d5f753a6f626a6563745f723a7573725f743a733000112d";
-const FILE_HASH_ATXT: &str = "021d63530a7236054137532f05de2880b612e354a4c976565b89bcbda33a4495";
 const FILE_HASH_EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-const FILE_HASH_PASSWD: &str = "e787b373a74594b33b77892a903647d7a6cf519d427a0b0790e11be4482696e0";
 
 #[test]
 fn synth_xattrs_link_empty() {
@@ -272,8 +270,4 @@ fn synthesize_repo_objects() {
         Some(&3),
         ".file-xattrs-link count"
     );
-
-    // Suppress unused constants
-    let _ = FILE_HASH_ATXT;
-    let _ = FILE_HASH_PASSWD;
 }

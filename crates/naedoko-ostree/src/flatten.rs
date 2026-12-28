@@ -36,11 +36,12 @@ pub struct FlattenStats {
     pub content_bytes: u64,
 }
 
-/// Normalises a tar entry name into a relative path.
+/// Normalizes a tar entry name into a relative path.
 ///
 /// Repeated `./` prefixes and one trailing `/` are stripped; `.` alone becomes
 /// empty; `/.`-segments and `//` collapse only when present.
-pub(crate) fn normalize_entry_name(name: &str) -> String {
+#[must_use]
+pub fn normalize_entry_name(name: &str) -> String {
     let mut n = name.to_string();
     while n.starts_with("./") {
         n = n[2..].to_string();
@@ -69,7 +70,11 @@ pub(crate) fn normalize_entry_name(name: &str) -> String {
 }
 
 /// Reports whether `p` is a clean relative path.
-pub(crate) fn valid_rel_path(p: &str) -> bool {
+///
+/// Absolute paths, the empty path, and `.`, `..` or empty segments are
+/// rejected.
+#[must_use]
+pub fn valid_rel_path(p: &str) -> bool {
     if p.is_empty() || p.starts_with('/') {
         return false;
     }
@@ -363,9 +368,6 @@ fn apply_layer(
             let pb = entry.path_bytes();
             String::from_utf8_lossy(&pb).into_owned()
         };
-        // Need to handle PAX xattrs extraction after we have raw_name but before consuming entry.
-        // pax_xattrs needs mutable entry; we will do it inside apply_entry.
-        // However we already cloned header; apply_entry will re-extract pax.
         if let Err(e) = apply_entry(tree, &header, &mut entry, stats, &raw_name) {
             return Err(OstreeError::Entry {
                 entry: raw_name.clone(),
