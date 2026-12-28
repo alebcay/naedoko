@@ -196,6 +196,18 @@ pub enum OstreeError {
         /// Underlying error.
         source: Box<OstreeError>,
     },
+    /// Commit tree or meta checksum invalid.
+    #[error("commit tree/meta checksums must be 64 hex chars")]
+    InvalidCommitChecksums,
+    /// Commit parent checksum invalid.
+    #[error("commit parent must be 64 hex chars or empty")]
+    InvalidCommitParent,
+    /// Tree validation failed.
+    #[error("tree: {reason}")]
+    InvalidTree {
+        /// Reason.
+        reason: String,
+    },
 }
 
 /// Magic-sniffed OSTree object decompression. Empty input passes

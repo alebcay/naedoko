@@ -9,12 +9,15 @@ workspace = true
 
 [dependencies]
 flate2.workspace = true
-lzma-rust2.workspace = true
 hex.workspace = true
+lzma-rust2.workspace = true
 naedoko-gvariant = { workspace = true }
+naedoko-stage = { path = "../naedoko-stage" }
+sha2.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 hex.workspace = true
+naedoko-oci-image = { path = "../naedoko-oci-image" }
 sha2.workspace = true
