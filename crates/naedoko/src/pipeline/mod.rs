@@ -4,6 +4,8 @@
 
 /// Disk assembly.
 pub mod disk;
+/// Store assembly.
+pub mod store;
 
 use std::path::{Path, PathBuf};
 
@@ -25,6 +27,14 @@ pub struct OfflineImageMeta {
     pub rootfs_uuid: String,
     /// Manifest SHA256.
     pub manifest_sha256: String,
+    /// Manifest digest (sha256:hex).
+    pub manifest_digest: String,
+    /// Canonical registry reference.
+    pub canonical_ref: String,
+    /// CPU architecture from image config.
+    pub architecture: String,
+    /// Image labels.
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 /// Errors from the pipeline.
@@ -85,6 +95,22 @@ pub enum PipelineError {
     /// I/O error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+
+    /// OSTree error.
+    #[error(transparent)]
+    Ostree(#[from] naedoko_ostree::OstreeError),
+
+    /// Stage error.
+    #[error(transparent)]
+    Stage(#[from] naedoko_stage::StageError),
+
+    /// SELinux error.
+    #[error(transparent)]
+    Selinux(#[from] naedoko_selinux::SelinuxError),
+
+    /// Backend detection error.
+    #[error("detect backend: {0}")]
+    Backend(String),
 }
 
 /// Work directory guard that removes the directory on drop unless kept.
@@ -120,15 +146,11 @@ fn root_partition_sectors(disk_gib: i64) -> u64 {
         - naedoko_gpt::BACKUP_SECTORS
 }
 
-/// Builds the offline tree from layers.
-///
-/// Stubbed until task 4 replaces it.
-fn build_offline_tree_stub(
-    _image_ref: &str,
-    _verbose: bool,
-    _w: &mut dyn std::io::Write,
-) -> Result<(naedoko_stage::Tree, OfflineImageMeta), PipelineError> {
-    Err(PipelineError::NotImplemented)
+/// Inputs needed alongside the extraction to build the offline tree.
+#[derive(Debug, Clone)]
+pub struct MetaInputs {
+    /// Root filesystem UUID.
+    pub rootfs_uuid: String,
 }
 
 /// The pipeline entry: image ref → qcow2 at the output path.
@@ -241,8 +263,12 @@ fn run_inner(
         let _ = writeln!(w, "root filesystem UUID {rootfs_uuid}");
     }
 
-    // 3. Build the sysroot tree entirely in memory (stubbed).
-    let (tree, meta) = build_offline_tree_stub(_image_ref, verbose, w)?;
+    // 3. Build the sysroot tree entirely in memory.
+    let meta_inputs = MetaInputs {
+        rootfs_uuid: rootfs_uuid.clone(),
+    };
+    let (tree, meta) =
+        store::build_offline_tree_from_layers(extraction, &meta_inputs, verbose, w)?;
     if verbose {
         let _ = writeln!(
             w,
