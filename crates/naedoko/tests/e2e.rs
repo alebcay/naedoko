@@ -175,7 +175,7 @@ fn gpt_partitions_from_reader(dev: &dyn BlockDevice) -> Result<(u64, u64, u64, u
                 esp_start = first;
                 esp_size = last - first + 1;
             }
-            0x0fc63daf | 0xb921b045 => {
+            0x0fc63daf | 0x4f68bce3 | 0xb921b045 => {
                 root_start = first;
                 root_size = last - first + 1;
             }
@@ -306,8 +306,14 @@ fn e2e_phase5_source_tar_and_image_closure() {
             let data = match fsys.read_file(ino) {
                 Ok(d) => d,
                 Err(_) => {
-                    corrupt += 1;
-                    continue;
+                    // In bare-split-xattrs the repo may store symlink file
+                    // objects as actual symlinks; try that path.
+                    if let Ok(target) = fsys.read_symlink(ino) {
+                        target
+                    } else {
+                        corrupt += 1;
+                        continue;
+                    }
                 }
             };
             if !is_bare && naedoko_ostree::decompress_object(&data).is_err() {
@@ -985,13 +991,20 @@ fn tar_repo_for_container(objs: &[naedoko_ostree::synth::SynthObject], commit: &
             let name = format!("objects/{}/{}{}", &o.hash[..2], &o.hash[2..], ext);
             match &o.body {
                 SynthBody::Symlink { target } => {
+                    if target.len() > 100 {
+                        builder
+                            .append_pax_extensions([("linkpath", target.as_bytes())])
+                            .unwrap();
+                    }
                     let mut hdr = tar::Header::new_gnu();
                     hdr.set_entry_type(tar::EntryType::Symlink);
                     hdr.set_mode(0o777);
                     hdr.set_uid(u64::from(o.uid));
                     hdr.set_gid(u64::from(o.gid));
                     hdr.set_size(0);
-                    hdr.set_link_name(target).unwrap();
+                    if target.len() <= 100 {
+                        hdr.set_link_name(target).unwrap();
+                    }
                     hdr.set_path(&name).unwrap();
                     hdr.set_cksum();
                     builder.append(&hdr, &[][..]).unwrap();
@@ -1336,4 +1349,134 @@ fn resolve_ino(fs: &naedoko_ext4::FileSystem, path: &str) -> Option<naedoko_ext4
         cur = fs.lookup(cur, comp.as_bytes()).ok()?;
     }
     Some(cur)
+}
+
+// ---------------------------------------------------------------------------
+// REGRESSION: GPT and PAX fixes (memory-backed)
+// ---------------------------------------------------------------------------
+
+fn synthetic_gpt_device(root_type_low: u32, root_start: u64, root_size: u64) -> InMemory {
+    // Minimal synthetic disk: 2 MiB so the `size < 1 MiB` check passes and
+    // the LBA offsets fit. Layout: header at LBA1, entry array at LBA2,
+    // two entries (ESP and root).
+    let total_bytes: u64 = 2 * 1024 * 1024;
+    let mut data = vec![0u8; total_bytes as usize];
+    // GPT header at offset 512.
+    let hdr_off = 512;
+    data[hdr_off..hdr_off + 8].copy_from_slice(b"EFI PART");
+    // Header fields relevant to the parser (little-endian).
+    let entry_lba: u64 = 2;
+    let num_entries: u32 = 2;
+    let entry_size: u32 = 128;
+    data[hdr_off + 72..hdr_off + 80].copy_from_slice(&entry_lba.to_le_bytes());
+    data[hdr_off + 80..hdr_off + 84].copy_from_slice(&num_entries.to_le_bytes());
+    data[hdr_off + 84..hdr_off + 88].copy_from_slice(&entry_size.to_le_bytes());
+    // Partition entries at LBA2.
+    let entries_off = (entry_lba * 512) as usize;
+    // ESP entry 0.
+    let esp_start: u64 = 2048;
+    let esp_size_sectors: u64 = 1_048_576;
+    let esp_last = esp_start + esp_size_sectors - 1;
+    let e0_off = entries_off;
+    data[e0_off..e0_off + 4].copy_from_slice(&0xc12a7328u32.to_le_bytes());
+    data[e0_off + 32..e0_off + 40].copy_from_slice(&esp_start.to_le_bytes());
+    data[e0_off + 40..e0_off + 48].copy_from_slice(&esp_last.to_le_bytes());
+    // Root entry 1.
+    let e1_off = entries_off + entry_size as usize;
+    data[e1_off..e1_off + 4].copy_from_slice(&root_type_low.to_le_bytes());
+    data[e1_off + 32..e1_off + 40].copy_from_slice(&root_start.to_le_bytes());
+    let root_last = root_start + root_size - 1;
+    data[e1_off + 40..e1_off + 48].copy_from_slice(&root_last.to_le_bytes());
+    InMemory::with_data(data)
+}
+
+/// Regression for bug 1: the GPT parser must recognize LinuxRootX86_64
+/// (`4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709`, low word `0x4f68bce3`), which the
+/// Go pipeline emits for every `amd64` image.
+#[test]
+fn regression_gpt_parses_x86_64_root_guid() {
+    // Controller's real disk: type e3bc684f-cde8-b14d-96e7-fbcaf984b709, LBA 1050624.
+    let root_start = 1_050_624u64;
+    let root_size = 2_097_152u64;
+    let dev = synthetic_gpt_device(0x4f68bce3, root_start, root_size);
+    let (esp_start, esp_size, got_start, got_size) =
+        gpt_partitions_from_reader(&dev).expect("parse synthetic GPT");
+    assert_eq!(esp_start, 2048, "ESP start should be 2048");
+    assert_eq!(esp_size, 1_048_576, "ESP size should be 512 MiB in sectors");
+    assert_eq!(got_start, root_start, "root_start mismatch for x86-64 GUID");
+    assert_eq!(got_size, root_size, "root_size mismatch for x86-64 GUID");
+    // Also verify the other two root types the Go switch can return.
+    for (label, typ) in [
+        ("LinuxFilesystem", 0x0fc63dafu32),
+        ("LinuxRootArm64", 0xb921b045u32),
+    ] {
+        let dev = synthetic_gpt_device(typ, root_start, root_size);
+        let (_, _, s, sz) =
+            gpt_partitions_from_reader(&dev).unwrap_or_else(|e| panic!("parse {label}: {e}"));
+        assert_eq!(s, root_start, "{label} start");
+        assert_eq!(sz, root_size, "{label} size");
+    }
+}
+
+/// Regression for bug 2: `tar_repo_for_container` must handle symlink
+/// targets longer than 100 bytes via a PAX `linkpath` record instead of
+/// panicking on `set_link_name`.
+#[test]
+fn regression_tar_long_symlink_pax_roundtrip() {
+    use naedoko_ostree::ObjectKind;
+    use naedoko_ostree::synth::{SynthBody, SynthObject};
+    let long_target = "a".repeat(150);
+    assert!(long_target.len() > 100, "target must exceed 100 bytes");
+    let hash = "a".repeat(64);
+    let obj = SynthObject {
+        hash: hash.clone(),
+        kind: ObjectKind::File,
+        uid: 0,
+        gid: 0,
+        body: SynthBody::Symlink {
+            target: long_target.clone(),
+        },
+    };
+    let commit = "b".repeat(64);
+    let tar_bytes = tar_repo_for_container(std::slice::from_ref(&obj), &commit);
+    // Read back with the Rust tar crate, which supports PAX linkpath.
+    let mut archive = tar::Archive::new(tar_bytes.as_slice());
+    let mut found: Option<String> = None;
+    for entry in archive.entries().expect("entries") {
+        let entry = entry.expect("entry");
+        let path = entry.path().expect("path").to_string_lossy().into_owned();
+        if path.contains(&hash[..2]) {
+            let link = entry.link_name().expect("link_name").unwrap_or_default();
+            found = Some(link.to_string_lossy().into_owned());
+        }
+    }
+    let got = found.expect("symlink entry missing from tar");
+    assert_eq!(got, long_target, "PAX linkpath round-trip mismatch");
+    // Short target still uses the plain ustar path.
+    let short_target = "short/link".to_string();
+    let obj2 = SynthObject {
+        hash: "c".repeat(64),
+        kind: ObjectKind::File,
+        uid: 0,
+        gid: 0,
+        body: SynthBody::Symlink {
+            target: short_target.clone(),
+        },
+    };
+    let tar_bytes2 = tar_repo_for_container(std::slice::from_ref(&obj2), &commit);
+    let mut archive2 = tar::Archive::new(tar_bytes2.as_slice());
+    let mut found2: Option<String> = None;
+    for entry in archive2.entries().expect("entries") {
+        let entry = entry.expect("entry");
+        let path = entry.path().expect("path").to_string_lossy().into_owned();
+        if path.contains(&obj2.hash[..2]) {
+            let link = entry.link_name().expect("link_name").unwrap_or_default();
+            found2 = Some(link.to_string_lossy().into_owned());
+        }
+    }
+    assert_eq!(
+        found2.expect("short symlink missing"),
+        short_target,
+        "short target round-trip"
+    );
 }
