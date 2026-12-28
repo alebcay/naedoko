@@ -179,9 +179,7 @@ pub fn parse_commit(data: &[u8]) -> Result<CommitInfo<'_>, OstreeError> {
                 Value::Bytes(b) => *b,
                 _ => continue,
             };
-            let Some(hash) = bytes_to_sha256_hex(hash_bytes) else {
-                continue;
-            };
+            let hash = bytes_to_sha256_hex(hash_bytes).unwrap_or_default();
             related.push(RelatedRef { key, hash });
         }
     }
@@ -480,6 +478,21 @@ fn trim_one_nul(bytes: &[u8]) -> &[u8] {
 /// For a variant wrapping a basic string, returns the string. For a
 /// variant wrapping an array of basics, joins with spaces. Otherwise
 /// returns the `<kind>` rendering. Missing key yields `""`.
+///
+/// # Divergence from Go
+///
+/// Go's `MetadataString` renders non-string values from raw wire bytes:
+/// the variant's `Inner.Str` holds `string(rawBytes)`, so a `b` true
+/// renders as `"\x01"`, integers render as their little-endian raw bytes
+/// as a string, and an `ay` renders as a per-byte `Str` join of its
+/// `y` elements. Rust instead renders `b` as `"true"`/`"false"`,
+/// integers via `from_le_bytes` decoded to their decimal form, and `ay`
+/// via lossy UTF-8. For variant-wrapped composites Go prints
+/// `"<tuple>"` (its `Kind` for dict-entry tuples) while Rust prints
+/// `"<dict_entry>"` (its `Value::DictEntry` variant). This divergence
+/// is intentional: Go's production consumers read strings (which match)
+/// and read booleans through `Inner.Bool`, not through `MetadataString`,
+/// so the byte renderings serve no consumer.
 #[must_use]
 pub fn metadata_string<'a>(metadata: &BTreeMap<&'a str, Value<'a>>, key: &str) -> String {
     let Some(entry) = metadata.get(key) else {
@@ -697,6 +710,9 @@ mod tests {
         let version = metadata_string(&c.metadata, "version");
         assert_eq!(version, "45.20261216.1");
         let bootable = metadata_string(&c.metadata, "ostree.bootable");
+        // Rust renders b true as "true"; Go would render "\x01" here. The
+        // divergence is recorded in metadata_string's rustdoc; production
+        // consumers read booleans through Inner.Bool, not MetadataString.
         assert_eq!(bootable, "true");
     }
 
@@ -798,11 +814,82 @@ mod tests {
 
     #[test]
     fn parse_non_utf8_name_fails_loudly() {
-        // A dirtree file name with invalid UTF-8 should fail via decoder
-        // Note: the decoder enforces UTF-8 for s values
-        // Test that parse with garbage fails
+        // Build a valid dirtree, flip one name byte to 0xff so the name is
+        // non-UTF-8, and assert the decoder rejects it as OstreeError::Parse
+        // with kind "dirtree".
+        let ty = Type::parse("(a(say)a(sayay))").unwrap();
+        let fake_hash = vec![0x11; 32];
+        let files = Value::Array {
+            element: Type::parse("(say)").unwrap(),
+            items: vec![Value::Tuple(vec![
+                Value::Str("hello"),
+                Value::Bytes(&fake_hash),
+            ])],
+        };
+        let dirs = Value::Array {
+            element: Type::parse("(sayay)").unwrap(),
+            items: Vec::new(),
+        };
+        let value = Value::Tuple(vec![files, dirs]);
+        let mut encoded = encode(&ty, &value).unwrap();
+        // The encoded bytes contain "hello\0" for the s field; flip one byte
+        // to 0xff to make the name non-UTF-8.
+        if let Some(pos) = encoded.windows(b"hello".len()).position(|w| w == b"hello") {
+            encoded[pos] = 0xff;
+        } else {
+            panic!("name bytes not found in encoded dirtree");
+        }
+        let err = parse_dir_tree(&encoded).unwrap_err();
+        assert!(
+            matches!(&err, OstreeError::Parse { kind, .. } if *kind == "dirtree"),
+            "want OstreeError::Parse with kind \"dirtree\", got {err:?}",
+        );
+    }
+
+    #[test]
+    fn parse_garbage_bytes_fails() {
         let err = parse_dir_tree(&[0xff, 0xff, 0xff]).unwrap_err();
-        let msg = err.to_string();
-        assert!(!msg.is_empty());
+        assert!(
+            matches!(&err, OstreeError::Parse { kind, .. } if *kind == "dirtree"),
+            "want OstreeError::Parse with kind \"dirtree\" for garbage bytes, got {err:?}",
+        );
+    }
+
+    #[test]
+    fn parse_commit_related_non32_byte_hash_empty() {
+        let ty = Type::parse("(a{sv}aya(say)sstayay)").unwrap();
+        let related = Value::Array {
+            element: Type::parse("(say)").unwrap(),
+            items: vec![Value::Tuple(vec![
+                Value::Str("example.related"),
+                Value::Bytes(&[0x01, 0x02, 0x03]),
+            ])],
+        };
+        let value = Value::Tuple(vec![
+            Value::Array {
+                element: Type::parse("{sv}").unwrap(),
+                items: Vec::new(),
+            },
+            Value::Bytes(&[]),
+            related,
+            Value::Str("subject"),
+            Value::Str("body"),
+            Value::Uint64(0u64.to_be_bytes()),
+            Value::Bytes(&[]),
+            Value::Bytes(&[]),
+        ]);
+        let encoded = encode(&ty, &value).unwrap();
+        let info = parse_commit(&encoded).unwrap();
+        assert_eq!(
+            info.related.len(),
+            1,
+            "want 1 related entry, got {:?}",
+            info.related
+        );
+        assert_eq!(info.related[0].key, "example.related");
+        assert_eq!(
+            info.related[0].hash, "",
+            "non-32-byte ay must yield empty hash (Go parity: bytesToSHA256Hex returns \"\" and entry is still appended)"
+        );
     }
 }
