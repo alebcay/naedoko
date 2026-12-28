@@ -150,48 +150,84 @@ pub fn repoless_commit_info(
 
 /// Parses an RFC3339 timestamp to Unix seconds.
 ///
-/// Supports `Z` and `±HH:MM` offsets. Returns `None` on failure.
+/// Mirrors `time.Parse(time.RFC3339, created)` in Go for the OCI `created`
+/// field. The hand-rolled parser keeps the crate free of a time dependency
+/// and covers the grammar Go accepts for this field: `Z` and `z`,
+/// `±HH:MM` with a mandatory colon, and optional fractional seconds up to
+/// 9 digits. Component range checks (month 1-12, day validated against
+/// month length with Go's leap handling, hour 0-23, minute 0-59, second
+/// 0-59, offset hour 0-23, offset minute 0-59) reject malformed input,
+/// which falls back to `REPOPLESS_FALLBACK_TIMESTAMP` exactly as Go's
+/// error path does. A resulting Unix time `<= 0` also falls back, keeping
+/// the timestamp nonzero per `repoless.go:65-72` and avoiding the `u64`
+/// wrap of negative `base-offset`.
+///
+/// Residual divergence from Go: Go's `time.RFC3339` rejects fractional
+/// seconds and lowercase `z`; this parser accepts both as they appear in
+/// real OCI configs. Any other divergence is a bug.
 fn rfc3339_to_unix(s: &str) -> Option<u64> {
-    // Handle Zulu.
-    if s.ends_with('Z') {
+    if s.is_empty() {
+        return None;
+    }
+    if s.ends_with('Z') || s.ends_with('z') {
         let inner = &s[..s.len() - 1];
-        return parse_datetime_utc(inner);
-    }
-    // Try offset: find last + or - after T
-    if let Some(t_pos) = s.find('T') {
-        let rest = &s[t_pos..];
-        if let Some(plus) = rest.rfind('+') {
-            let dt_part = &s[..t_pos + plus];
-            let off_part = &s[t_pos + plus + 1..];
-            let base = parse_datetime_utc(dt_part)?;
-            let off = parse_offset(off_part, 1)?;
-            return Some((base as i64 - off) as u64);
+        let base = parse_datetime_utc(inner)?;
+        if base == 0 {
+            return None;
         }
-        if let Some(minus) = rest.rfind('-') {
-            // Avoid picking the date's dashes before T
-            let dt_part = &s[..t_pos + minus];
-            let off_part = &s[t_pos + minus + 1..];
-            let base = parse_datetime_utc(dt_part)?;
-            let off = parse_offset(off_part, -1)?;
-            return Some((base as i64 - off) as u64);
-        }
+        return Some(base);
     }
-    None
+    let t_pos = s.find('T')?;
+    let after_t = &s[t_pos + 1..];
+    let plus_pos = after_t.rfind('+');
+    let minus_pos = after_t.rfind('-');
+    let (sign, rel_pos) = match (plus_pos, minus_pos) {
+        (Some(p), Some(m)) => {
+            if p > m {
+                (1_i64, p)
+            } else {
+                (-1_i64, m)
+            }
+        }
+        (Some(p), None) => (1_i64, p),
+        (None, Some(m)) => (-1_i64, m),
+        (None, None) => return None,
+    };
+    let off_start = t_pos + 1 + rel_pos;
+    let dt_part = &s[..off_start];
+    let off_part = &s[off_start + 1..];
+    if off_part.is_empty() {
+        return None;
+    }
+    let base = parse_datetime_utc(dt_part)?;
+    let off = parse_offset(off_part, sign)?;
+    let result = base as i64 - off;
+    if result <= 0 {
+        return None;
+    }
+    Some(result as u64)
 }
 
 fn parse_offset(s: &str, sign: i64) -> Option<i64> {
-    // Expect HH:MM
     let parts: Vec<&str> = s.split(':').collect();
     if parts.len() != 2 {
         return None;
     }
+    if parts[0].is_empty() || parts[1].is_empty() {
+        return None;
+    }
+    if !parts[0].chars().all(|c| c.is_ascii_digit()) || !parts[1].chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
     let h: i64 = parts[0].parse().ok()?;
     let m: i64 = parts[1].parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
     Some(sign * (h * 3600 + m * 60))
 }
 
 fn parse_datetime_utc(s: &str) -> Option<u64> {
-    // s is "YYYY-MM-DDTHH:MM:SS[.frac]"
     let (date_part, time_part) = s.split_once('T')?;
     let dparts: Vec<&str> = date_part.split('-').collect();
     if dparts.len() != 3 {
@@ -200,17 +236,47 @@ fn parse_datetime_utc(s: &str) -> Option<u64> {
     let year: i32 = dparts[0].parse().ok()?;
     let month: u32 = dparts[1].parse().ok()?;
     let day: u32 = dparts[2].parse().ok()?;
-    // Strip fractional seconds if present
-    let time_clean = time_part.split('.').next().unwrap_or(time_part);
+    if month == 0 || month > 12 || day == 0 || day > 31 {
+        return None;
+    }
+    let (time_clean, frac_opt) = match time_part.split_once('.') {
+        Some((t, frac)) => {
+            if frac.is_empty() || frac.len() > 9 {
+                return None;
+            }
+            if !frac.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            (t, Some(frac))
+        }
+        None => (time_part, None),
+    };
+    let _ = frac_opt;
     let tparts: Vec<&str> = time_clean.split(':').collect();
     if tparts.len() != 3 {
+        return None;
+    }
+    if tparts[0].is_empty() || tparts[1].is_empty() || tparts[2].is_empty() {
+        return None;
+    }
+    if !tparts[0].chars().all(|c| c.is_ascii_digit())
+        || !tparts[1].chars().all(|c| c.is_ascii_digit())
+        || !tparts[2].chars().all(|c| c.is_ascii_digit())
+    {
         return None;
     }
     let hour: u32 = tparts[0].parse().ok()?;
     let minute: u32 = tparts[1].parse().ok()?;
     let second: u32 = tparts[2].parse().ok()?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
     let days = days_since_epoch(year, month, day)?;
-    let secs = days * 86400 + u64::from(hour) * 3600 + u64::from(minute) * 60 + u64::from(second);
+    let secs = days
+        .checked_mul(86400)?
+        .checked_add(u64::from(hour) * 3600)?
+        .checked_add(u64::from(minute) * 60)?
+        .checked_add(u64::from(second))?;
     Some(secs)
 }
 
@@ -219,7 +285,25 @@ fn is_leap(y: i32) -> bool {
 }
 
 fn days_since_epoch(year: i32, month: u32, day: u32) -> Option<u64> {
+    if year < 1970 {
+        return None;
+    }
     if month == 0 || month > 12 || day == 0 || day > 31 {
+        return None;
+    }
+    let month_len = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => unreachable!(),
+    };
+    if day > month_len {
         return None;
     }
     let mut days: i64 = 0;
@@ -486,10 +570,12 @@ pub fn inject_repoless_fstab(tree: &mut Tree, verbose: bool, w: &mut dyn Write) 
         return Ok(());
     }
     if tree.has("/etc/fstab") {
-        let _ = writeln!(
-            w,
-            "warning: image carries its own /etc/fstab; the coreos-boot-mount-generator opt-out is not injected"
-        );
+        if verbose {
+            let _ = writeln!(
+                w,
+                "warning: image carries its own /etc/fstab; the coreos-boot-mount-generator opt-out is not injected"
+            );
+        }
         return Ok(());
     }
     let entry = "/sysroot/boot /boot none ro,bind 0 0\n";
@@ -785,6 +871,27 @@ pub fn build_repoless_store(
     Ok((repo.objects, repo.commit, store))
 }
 
+/// Stub for task 5: sysroot assembly.
+///
+/// The store, closure, and merge-commit data are retained from the store
+/// assembly steps and passed through this seam so task 5 does not
+/// re-derive them. The placeholder `Tree` flows through unchanged until
+/// task 5 populates the deployment.
+fn assemble_sysroot_tree(
+    store: &ObjectStore,
+    closure: &std::collections::BTreeSet<String>,
+    merge_commit: Option<(String, Vec<u8>)>,
+    meta: &OfflineImageMeta,
+    _verbose: bool,
+    _w: &mut dyn Write,
+) -> Result<Tree, PipelineError> {
+    let _ = store;
+    let _ = closure;
+    let _ = merge_commit;
+    let _ = meta;
+    Ok(Tree::new())
+}
+
 /// Builds the offline tree from layers.
 ///
 /// This implements the store assembly portion of the 15-step build:
@@ -867,29 +974,14 @@ pub fn build_offline_tree_from_layers(
         }
         (commit, None)
     } else {
-        let selected = if let Some(labeled) = labels.get("ostree.commit") {
-            if !labeled.is_empty() {
-                let oid = naedoko_ostree::ObjectId::new(
-                    naedoko_ostree::ObjectKind::Commit,
-                    labeled.clone(),
-                );
-                if !store.contains(&oid) {
-                    return Err(PipelineError::Other(format!(
-                        "image label ostree.commit={labeled} not found in repository objects"
-                    )));
-                }
-                if verbose {
-                    let _ = writeln!(w, "using commit {labeled} (from image label)");
-                }
-                labeled.clone()
-            } else {
-                let sel = select_commit(&store).map_err(PipelineError::Ostree)?;
-                if verbose {
-                    let _ = writeln!(w, "no ostree.commit label; using newest commit {sel}");
-                }
-                sel
-            }
-        } else {
+        // Mirrors Go's `commit = labels["ostree.commit"]` in offline_build.go:500-511:
+        // an absent or empty label selects the newest commit; a present label
+        // must exist in the store.
+        let commit_label = labels
+            .get("ostree.commit")
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        let selected = if commit_label.is_empty() {
             let sel = select_commit(&store).map_err(|e| {
                 PipelineError::Other(format!(
                     "no ostree.commit label and no commit in image: {e}"
@@ -899,6 +991,20 @@ pub fn build_offline_tree_from_layers(
                 let _ = writeln!(w, "no ostree.commit label; using newest commit {sel}");
             }
             sel
+        } else {
+            let oid = naedoko_ostree::ObjectId::new(
+                naedoko_ostree::ObjectKind::Commit,
+                commit_label.to_string(),
+            );
+            if !store.contains(&oid) {
+                return Err(PipelineError::Other(format!(
+                    "image label ostree.commit={commit_label} not found in repository objects"
+                )));
+            }
+            if verbose {
+                let _ = writeln!(w, "using commit {commit_label} (from image label)");
+            }
+            commit_label.to_string()
         };
 
         // Merge commit synthesis.
@@ -934,11 +1040,8 @@ pub fn build_offline_tree_from_layers(
         .cloned()
         .unwrap_or_default();
 
-    // Minimal tree placeholder for seam; task 5 populates deployment.
-    let tree = Tree::new();
-
     let meta = OfflineImageMeta {
-        commit: final_commit,
+        commit: final_commit.clone(),
         kernel,
         rootfs_uuid: meta_inputs.rootfs_uuid.clone(),
         manifest_sha256: extraction.manifest_sha256.clone(),
@@ -948,14 +1051,11 @@ pub fn build_offline_tree_from_layers(
         labels,
     };
 
-    // Keep merge_data for later staging; currently stubbed via tree seam.
-    let _ = merge_data;
-    let _ = store;
-    let _ = closure;
+    // Task 5 seam: retain store, closure, and merge-commit data for the
+    // immediate staging/checkout steps. Task 5 fills the body; no
+    // re-derivation.
+    let merge_commit = merge_data.map(|data| (meta.commit.clone(), data));
+    let tree = assemble_sysroot_tree(&store, &closure, merge_commit, &meta, verbose, w)?;
 
-    // Sysroot assembly is stubbed until task 5.
-    // Keep seam clean: return NotImplemented if caller expects full tree?
-    // For task 4 we return the placeholder tree; the pipeline entry will
-    // continue with ESP/disk assembly which does not yet need deployment.
     Ok((tree, meta))
 }

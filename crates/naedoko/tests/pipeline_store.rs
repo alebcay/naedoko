@@ -234,7 +234,7 @@ fn repoless_fstab_existing_not_overwritten() {
     let mut tree = tree_with_generator();
     tree.add_file("/etc/fstab", Arc::from(b"existing\n".as_slice()), 0o644, 0, 0, BTreeMap::new(), None).unwrap();
     let mut out = Vec::new();
-    inject_repoless_fstab(&mut tree, false, &mut out).unwrap();
+    inject_repoless_fstab(&mut tree, true, &mut out).unwrap();
     let node = tree.node("/etc/fstab").unwrap();
     assert_eq!(node.content.as_ref(), b"existing\n");
     let log = String::from_utf8_lossy(&out);
@@ -594,4 +594,99 @@ fn repoless_dispatch_via_extraction() {
     assert!(log_str.contains("image backend: repoless"));
     assert!(log_str.contains("flattened container filesystem"));
     assert!(log_str.contains("synthesized commit"));
+}
+
+fn cm_timestamp(created: &str) -> u64 {
+    let cfg = format!(r#"{{"created":"{created}"}}"#);
+    let labels = BTreeMap::new();
+    let cm = repoless_commit_info(cfg.as_bytes(), b"", &labels);
+    cm.timestamp
+}
+
+#[test]
+fn repoless_timestamp_valid_z() {
+    assert_eq!(cm_timestamp("2026-12-19T00:00:00Z"), 1797638400);
+}
+
+#[test]
+fn repoless_timestamp_valid_z_lowercase() {
+    assert_eq!(cm_timestamp("2026-12-19T00:00:00z"), 1797638400);
+}
+
+#[test]
+fn repoless_timestamp_valid_offset_positive() {
+    // 05:00 at +05:00 is 00:00 UTC
+    assert_eq!(cm_timestamp("2026-12-19T05:00:00+05:00"), 1797638400);
+    // 02:00 at +02:00 is 00:00 UTC
+    assert_eq!(cm_timestamp("2026-12-19T02:00:00+02:00"), 1797638400);
+}
+
+#[test]
+fn repoless_timestamp_valid_offset_negative() {
+    // 00:00 at -05:00 is 05:00 UTC
+    assert_eq!(cm_timestamp("2026-12-19T00:00:00-05:00"), 1797656400);
+    // 19:00 at -05:00 on previous day is 00:00 UTC same day
+    assert_eq!(cm_timestamp("2026-12-18T19:00:00-05:00"), 1797638400);
+}
+
+#[test]
+fn repoless_timestamp_fractional_1_digit() {
+    assert_eq!(cm_timestamp("2026-12-19T00:00:00.1Z"), 1797638400);
+}
+
+#[test]
+fn repoless_timestamp_fractional_3_digits() {
+    assert_eq!(cm_timestamp("2026-12-19T00:00:00.123Z"), 1797638400);
+}
+
+#[test]
+fn repoless_timestamp_fractional_9_digits() {
+    assert_eq!(cm_timestamp("2026-12-19T00:00:00.123456789Z"), 1797638400);
+}
+
+#[test]
+fn repoless_timestamp_fractional_with_offset() {
+    assert_eq!(cm_timestamp("2026-12-19T05:00:00.123+05:00"), 1797638400);
+    assert_eq!(cm_timestamp("2026-12-19T00:00:00.123456789-05:00"), 1797656400);
+}
+
+#[test]
+fn repoless_timestamp_reject_missing_colon_offset() {
+    assert_eq!(cm_timestamp("2026-12-19T00:00:00+0500"), 946_684_800);
+    assert_eq!(cm_timestamp("2026-12-19T00:00:00-0500"), 946_684_800);
+    assert_eq!(cm_timestamp("2026-12-19T05:00:00+0500"), 946_684_800);
+}
+
+#[test]
+fn repoless_timestamp_reject_truncated() {
+    assert_eq!(cm_timestamp("2026-12-19T00:00:00"), 946_684_800);
+    assert_eq!(cm_timestamp("2026-12-19"), 946_684_800);
+    assert_eq!(cm_timestamp("2026-12-19T00:00"), 946_684_800);
+    assert_eq!(cm_timestamp("2026-12-19T00:00:00."), 946_684_800);
+    assert_eq!(cm_timestamp(""), 946_684_800);
+    assert_eq!(cm_timestamp("2026-12-19T00:00:00+05"), 946_684_800);
+}
+
+#[test]
+fn repoless_timestamp_fallback_on_invalid() {
+    assert_eq!(cm_timestamp("not-a-date"), 946_684_800);
+    assert_eq!(cm_timestamp("2026-13-01T00:00:00Z"), 946_684_800);
+    assert_eq!(cm_timestamp("2026-12-32T00:00:00Z"), 946_684_800);
+}
+
+#[test]
+fn repoless_timestamp_fallback_zero() {
+    assert_eq!(cm_timestamp("1970-01-01T00:00:00Z"), 946_684_800);
+}
+
+#[test]
+fn repoless_timestamp_reject_invalid_components() {
+    assert_eq!(cm_timestamp("2026-12-19T24:00:00Z"), 946_684_800);
+    assert_eq!(cm_timestamp("2026-12-19T00:60:00Z"), 946_684_800);
+    assert_eq!(cm_timestamp("2026-12-19T00:00:60Z"), 946_684_800);
+    assert_eq!(cm_timestamp("2026-02-30T00:00:00Z"), 946_684_800);
+    assert_eq!(cm_timestamp("2026-04-31T00:00:00Z"), 946_684_800);
+    assert_eq!(cm_timestamp("2026-12-19T00:00:00+24:00"), 946_684_800);
+    assert_eq!(cm_timestamp("2026-12-19T00:00:00+05:60"), 946_684_800);
+    assert_eq!(cm_timestamp("2026-12-19T00:00:00.1234567890Z"), 946_684_800);
 }
