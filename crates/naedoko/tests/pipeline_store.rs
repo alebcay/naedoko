@@ -18,6 +18,52 @@ use naedoko_ostree::{
 use naedoko_stage::Tree;
 use tempfile::tempdir;
 
+fn add_minimal_boot_files(tree: &mut Tree, kver: &str) {
+    if !tree.has("/usr/lib/os-release") {
+        tree.add_file(
+            "/usr/lib/os-release",
+            Arc::from(b"PRETTY_NAME=\"Test\"\n".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    }
+    let mod_dir = format!("/usr/lib/modules/{kver}");
+    if !tree.has(&mod_dir) {
+        tree.add_directory(&mod_dir, 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+    }
+    let vmlinuz = format!("/usr/lib/modules/{kver}/vmlinuz");
+    if !tree.has(&vmlinuz) {
+        tree.add_file(
+            &vmlinuz,
+            Arc::from(b"kernel".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    }
+    let initramfs = format!("/usr/lib/modules/{kver}/initramfs.img");
+    if !tree.has(&initramfs) {
+        tree.add_file(
+            &initramfs,
+            Arc::from(b"initramfs".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // config helpers
 // ---------------------------------------------------------------------------
@@ -724,6 +770,7 @@ fn build_offline_tree_selects_commit_and_logs() {
             None,
         )
         .unwrap();
+    add_minimal_boot_files(&mut tree1, kver);
     let opts1 = SynthOptions {
         subject: "v1".to_string(),
         body: "".to_string(),
@@ -803,6 +850,7 @@ fn build_offline_tree_selects_commit_and_logs() {
             None,
         )
         .unwrap();
+    add_minimal_boot_files(&mut tree2, kver);
     let opts2 = SynthOptions {
         subject: "v2".to_string(),
         body: "".to_string(),
@@ -937,6 +985,7 @@ fn repoless_dispatch_via_extraction() {
         "var/lib",
         "run",
         "tmp",
+        "usr/lib",
         "usr/lib/modules/6.12.0-1.fc45.x86_64",
     ] {
         let mut hdr = tar::Header::new_gnu();
@@ -953,6 +1002,14 @@ fn repoless_dispatch_via_extraction() {
         &mut builder,
         "etc/hostname",
         b"repoless\n",
+        0o644,
+        tar::EntryType::Regular,
+        None,
+    );
+    push_tar(
+        &mut builder,
+        "usr/lib/os-release",
+        b"PRETTY_NAME=\"Test\"\n",
         0o644,
         tar::EntryType::Regular,
         None,

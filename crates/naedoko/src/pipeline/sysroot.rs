@@ -165,16 +165,28 @@ fn map_archive_path_for_test(clean: &str) -> Option<String> {
 fn repo_dst_from_archive(clean: &str, original: &str) -> Result<Option<String>, PipelineError> {
     if let Some(rest) = clean.strip_prefix("sysroot/ostree/repo/") {
         let rest = rest.trim_start_matches('/');
-        if rest.is_empty() || rest.starts_with("..") || rest.contains("/../") || rest.starts_with('/') {
-            return Err(PipelineError::Other(format!("unsafe path in archive: {original:?}")));
+        if rest.is_empty()
+            || rest.starts_with("..")
+            || rest.contains("/../")
+            || rest.starts_with('/')
+        {
+            return Err(PipelineError::Other(format!(
+                "unsafe path in archive: {original:?}"
+            )));
         }
         return Ok(Some(format!("/ostree/repo/{rest}")));
     }
     #[cfg(any(test, debug_assertions))]
     if let Some(_rest) = clean.strip_prefix("objects/") {
         let rest = clean.trim_start_matches('/');
-        if rest.is_empty() || rest.starts_with("..") || rest.contains("/../") || rest.starts_with('/') {
-            return Err(PipelineError::Other(format!("unsafe path in archive: {original:?}")));
+        if rest.is_empty()
+            || rest.starts_with("..")
+            || rest.contains("/../")
+            || rest.starts_with('/')
+        {
+            return Err(PipelineError::Other(format!(
+                "unsafe path in archive: {original:?}"
+            )));
         }
         return Ok(Some(format!("/ostree/repo/{rest}")));
     }
@@ -331,17 +343,19 @@ fn stage_repo_from_layer(
             }
             let h = object_hash_from_path(&dst);
             if let Some(hash) = &h
-                && !keep.contains(hash) {
-                    continue;
-                }
+                && !keep.contains(hash)
+            {
+                continue;
+            }
             if dst.ends_with(".commit") {
                 has_commit = true;
             }
             if dst.ends_with(".file")
                 && let Some(hash) = &h
-                    && keep.contains(hash) {
-                        objects.push(hash.clone());
-                    }
+                && keep.contains(hash)
+            {
+                objects.push(hash.clone());
+            }
             let mut data = Vec::new();
             entry.read_to_end(&mut data).map_err(PipelineError::Io)?;
             // Preserve object hash for hardlink grouping
@@ -350,14 +364,16 @@ fn stage_repo_from_layer(
         } else if entry_type.is_symlink() {
             let h = object_hash_from_path(&dst);
             if let Some(hash) = &h
-                && !keep.contains(hash) {
-                    continue;
-                }
+                && !keep.contains(hash)
+            {
+                continue;
+            }
             if dst.ends_with(".file")
                 && let Some(hash) = &h
-                    && keep.contains(hash) {
-                        objects.push(hash.clone());
-                    }
+                && keep.contains(hash)
+            {
+                objects.push(hash.clone());
+            }
             let link = header
                 .link_name()
                 .map_err(PipelineError::Io)?
@@ -848,6 +864,54 @@ fn build_composefs_tree(
 ///
 /// Returns an error if any staging or checkout step fails.
 #[allow(clippy::too_many_arguments)]
+/// Boot tail helper: completes the sysroot after kernel sync.
+fn finish_boot_tail(
+    tree: &mut Tree,
+    commit: &str,
+    commit_prefix: &str,
+    meta: &OfflineImageMeta,
+    manifest_json: &[u8],
+    container_commit: Option<&str>,
+    verbose: bool,
+    w: &mut dyn Write,
+) -> Result<(), PipelineError> {
+    crate::pipeline::boot::write_loader_entries_tree(
+        tree,
+        commit_prefix,
+        commit,
+        &meta.kernel,
+        &meta.rootfs_uuid,
+        &meta.architecture,
+    )?;
+    crate::pipeline::boot::write_boot_symlinks_tree(tree, commit)?;
+    crate::pipeline::boot::write_repo_refs(
+        tree,
+        commit,
+        manifest_json,
+        container_commit,
+        &meta.canonical_ref,
+    )?;
+    crate::pipeline::boot::write_origin(tree, commit_prefix, &meta.canonical_ref)?;
+    crate::pipeline::boot::write_aleph_json_tree(
+        tree,
+        &meta.manifest_sha256,
+        &meta.canonical_ref,
+        &meta.kernel,
+        &meta.labels,
+    )?;
+    crate::pipeline::boot::write_bootc_storage_skeleton_tree(tree)?;
+    crate::pipeline::label::apply_sysroot_labels(tree, commit, w)?;
+    crate::pipeline::boot::emit_composefs_image(tree, commit_prefix, verbose, w)?;
+    crate::pipeline::boot::log_tree_summary(tree, verbose, w);
+    Ok(())
+}
+
+/// Assembles the sysroot tree: repository, deployment, /etc, var, kernel and boot tail.
+///
+/// Ports the offline build steps from Go, including the boot configuration
+/// and composefs emission. `container_commit` is the original commit before
+/// the merge synthesis, when present.
+#[allow(clippy::too_many_arguments)]
 pub fn assemble_sysroot_tree(
     store: &ObjectStore,
     closure: &BTreeSet<String>,
@@ -858,6 +922,7 @@ pub fn assemble_sysroot_tree(
     layer_paths: &[PathBuf],
     manifest_json: &[u8],
     backend: Backend,
+    container_commit: Option<&str>,
 ) -> Result<Tree, PipelineError> {
     let commit = meta.commit.clone();
     let commit_prefix = format!("/ostree/deploy/default/deploy/{commit}.0");
@@ -957,6 +1022,17 @@ pub fn assemble_sysroot_tree(
         let _ = writeln!(w, "syncing kernel into /boot");
     }
     sync_kernel_to_tree(&mut tree, &commit_prefix, &kver, &commit)?;
+
+    finish_boot_tail(
+        &mut tree,
+        &commit,
+        &commit_prefix,
+        meta,
+        manifest_json,
+        container_commit,
+        verbose,
+        w,
+    )?;
 
     Ok(tree)
 }

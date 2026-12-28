@@ -132,9 +132,7 @@ impl naedoko_ostree::Visitor for Visitor<'_> {
                 self.error = Some(PipelineError::Stage(e));
                 Err(naedoko_ostree::OstreeError::VisitDir {
                     path: p.clone(),
-                    source: Box::new(naedoko_ostree::OstreeError::Io(std::io::Error::other(
-                        msg,
-                    ))),
+                    source: Box::new(naedoko_ostree::OstreeError::Io(std::io::Error::other(msg))),
                 })
             }
         }
