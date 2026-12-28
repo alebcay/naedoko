@@ -221,6 +221,26 @@ mod tests {
         buf.extend_from_slice(&header);
     }
 
+    /// Builds one PAX extended-header record `key=value` with the length
+    /// prefix the spec requires (`<len> <key>=<value>\n`).
+    fn pax_record(key: &[u8], value: &[u8]) -> Vec<u8> {
+        let rest_len = 3 + key.len() + value.len();
+        let mut len_len = 1;
+        let mut max = 10;
+        while rest_len + len_len >= max {
+            len_len += 1;
+            max *= 10;
+        }
+        let len = rest_len + len_len;
+        let mut out = Vec::with_capacity(len);
+        out.extend_from_slice(format!("{len} ").as_bytes());
+        out.extend_from_slice(key);
+        out.push(b'=');
+        out.extend_from_slice(value);
+        out.push(b'\n');
+        out
+    }
+
     #[test]
     fn extract_tar_rejects_unsafe_paths() {
         // The frozen table from the Go extractor tests.
@@ -264,6 +284,44 @@ mod tests {
                 assert_eq!(name, format!("../{}", "a".repeat(110)))
             }
             other => panic!("extract_tar(long escaping name) = {other:?}, want UnsafePath"),
+        }
+    }
+
+    #[test]
+    fn extract_tar_rejects_pax_traversal() {
+        // A PAX extended header that decodes to an escaping path: the
+        // validator must see the PAX `path=` value, not the placeholder
+        // header name. This is the PAX code path in tar-rs (archive.rs
+        // pax extensions) versus the GNU `@LongLink` path above.
+        let pax_path = b"../evil";
+        let pax_data = pax_record(b"path", pax_path);
+        let mut buf = Vec::new();
+        push_raw_header(&mut buf, b"pax-header", b'x', pax_data.len() as u64);
+        buf.extend_from_slice(&pax_data);
+        buf.extend(std::iter::repeat_n(0u8, (512 - pax_data.len() % 512) % 512));
+        let content = b"x";
+        push_raw_header(&mut buf, b"placeholder", b'0', content.len() as u64);
+        buf.extend_from_slice(content);
+        buf.extend(std::iter::repeat_n(0u8, (512 - content.len() % 512) % 512));
+        buf.extend(std::iter::repeat_n(0u8, 1024));
+        let dst = tempfile::tempdir().unwrap();
+        match extract_tar(dst.path(), &buf[..]) {
+            Err(ImageError::UnsafePath { name }) => assert_eq!(name, "../evil"),
+            other => panic!("extract_tar(PAX ../evil) = {other:?}, want UnsafePath"),
+        }
+    }
+
+    #[test]
+    fn extract_tar_rejects_backslash_traversal() {
+        // A raw entry whose name uses Windows separators: on Windows the
+        // tar decoder converts `\` to `/` and the validator must still
+        // reject the resulting `../evil`. The fixture goes through the
+        // real decoder so a future change in that normalization is pinned.
+        let bytes = raw_tar(&[(b"a\\..\\..\\evil", b'0', b"x")]);
+        let dst = tempfile::tempdir().unwrap();
+        match extract_tar(dst.path(), &bytes[..]) {
+            Err(ImageError::UnsafePath { name }) => assert_eq!(name, "a\\..\\..\\evil"),
+            other => panic!("extract_tar(backslash traversal) = {other:?}, want UnsafePath"),
         }
     }
 
