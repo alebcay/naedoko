@@ -33,6 +33,12 @@ pub enum EncodeError {
 /// type for [`Value::Variant`] from the wrapped value, and writes raw
 /// integer bytes as given. Big-endian payloads pass through unchanged.
 ///
+/// Decoded values re-encode, with one gap: a variant wrapping a
+/// `Nothing` decodes but re-encodes with
+/// [`EncodeError::TypeMismatch`], because a `Nothing` keeps no element
+/// type to infer the child type from. GLib round-trips such a value;
+/// `tests/encode_core.rs` pins the divergence.
+///
 /// Variable-sized members in tuples use the libostree normal-form offset
 /// rule: each offset records its member's end before alignment padding,
 /// tables are in reverse member order, fixed-size members take no slot,
