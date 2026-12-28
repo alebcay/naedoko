@@ -4,8 +4,12 @@
 
 /// Disk assembly.
 pub mod disk;
+/// Materialize helpers ported from `offline_materialize.go`.
+pub mod materialize;
 /// Store assembly.
 pub mod store;
+/// Sysroot assembly.
+pub mod sysroot;
 
 use std::path::{Path, PathBuf};
 

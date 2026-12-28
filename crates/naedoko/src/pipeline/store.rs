@@ -871,25 +871,34 @@ pub fn build_repoless_store(
     Ok((repo.objects, repo.commit, store))
 }
 
-/// Stub for task 5: sysroot assembly.
+/// Assembles the sysroot tree via the sysroot seam.
 ///
-/// The store, closure, and merge-commit data are retained from the store
-/// assembly steps and passed through this seam so task 5 does not
-/// re-derive them. The placeholder `Tree` flows through unchanged until
-/// task 5 populates the deployment.
+/// Delegates to `crate::pipeline::sysroot::assemble_sysroot_tree` so the
+/// helper logic lives in `sysroot.rs` and `materialize.rs` per the task
+/// file structure. The store, closure and merge-commit data are retained
+/// from the store assembly steps and passed through without re-derivation.
 fn assemble_sysroot_tree(
     store: &ObjectStore,
     closure: &std::collections::BTreeSet<String>,
     merge_commit: Option<(String, Vec<u8>)>,
-    meta: &OfflineImageMeta,
-    _verbose: bool,
-    _w: &mut dyn Write,
+    meta: &mut OfflineImageMeta,
+    verbose: bool,
+    w: &mut dyn Write,
+    layer_paths: &[std::path::PathBuf],
+    manifest_json: &[u8],
+    backend: Backend,
 ) -> Result<Tree, PipelineError> {
-    let _ = store;
-    let _ = closure;
-    let _ = merge_commit;
-    let _ = meta;
-    Ok(Tree::new())
+    crate::pipeline::sysroot::assemble_sysroot_tree(
+        store,
+        closure,
+        merge_commit,
+        meta,
+        verbose,
+        w,
+        layer_paths,
+        manifest_json,
+        backend,
+    )
 }
 
 /// Builds the offline tree from layers.
@@ -1040,7 +1049,7 @@ pub fn build_offline_tree_from_layers(
         .cloned()
         .unwrap_or_default();
 
-    let meta = OfflineImageMeta {
+    let mut meta = OfflineImageMeta {
         commit: final_commit.clone(),
         kernel,
         rootfs_uuid: meta_inputs.rootfs_uuid.clone(),
@@ -1055,7 +1064,17 @@ pub fn build_offline_tree_from_layers(
     // immediate staging/checkout steps. Task 5 fills the body; no
     // re-derivation.
     let merge_commit = merge_data.map(|data| (meta.commit.clone(), data));
-    let tree = assemble_sysroot_tree(&store, &closure, merge_commit, &meta, verbose, w)?;
+    let tree = assemble_sysroot_tree(
+        &store,
+        &closure,
+        merge_commit,
+        &mut meta,
+        verbose,
+        w,
+        layer_paths,
+        &extraction.manifest_json,
+        backend,
+    )?;
 
     Ok((tree, meta))
 }
