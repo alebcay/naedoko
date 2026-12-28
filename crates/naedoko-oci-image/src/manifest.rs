@@ -27,15 +27,20 @@ pub struct DockerSaveManifest {
     pub layers: Vec<PathBuf>,
 }
 
-/// Validates that `p` stays inside `dir`.
+/// Validates that `p` stays inside `dir`, returning `dir` joined
+/// with `p` verbatim.
 ///
 /// Absolute paths and paths that escape `dir` after the join are
 /// rejected, as the manifest is attacker-controlled. The absolute
 /// check and the containment under the cleaned `dir` prefix mirror
-/// the Go `resolveInDir` guard. One deliberate divergence: the joined
-/// path is normalized from backslashes to slashes before the
-/// containment check, so a backslash-traversal shape that the Go
-/// Linux build would accept as a literal file name is rejected here.
+/// the Go `resolveInDir` guard. The containment check normalizes
+/// backslashes to slashes first, so a backslash-traversal shape that
+/// the Go Linux build would accept as a literal file name is
+/// rejected here (a recorded divergence). The returned path is the
+/// verbatim join, as Go's `filepath.Join` produces: a backslash stays
+/// a filename character on Unix, so an entry named `foo\bar` resolves
+/// to one literal path and fails NotFound at read time, and a
+/// directory whose own name contains a backslash is never rewritten.
 pub fn resolve_in_dir(dir: &Path, p: &str, what: &str) -> Result<PathBuf, ImageError> {
     // Absolute check: Go tests both filepath.IsAbs and HasPrefix("/"),
     // the latter to catch slash-rooted paths on Windows where IsAbs
@@ -50,7 +55,8 @@ pub fn resolve_in_dir(dir: &Path, p: &str, what: &str) -> Result<PathBuf, ImageE
     let dir_clean = crate::safe_entry::clean(&dir_str);
     let joined_path = dir.join(p);
     // Normalize backslashes to slashes (Windows traversal that the
-    // tar decoder may have already converted), then clean.
+    // tar decoder may have already converted), then clean. The check
+    // runs on this normalized form only.
     let joined_str = joined_path.to_string_lossy().replace('\\', "/");
     let joined_clean = crate::safe_entry::clean(&joined_str);
     if !joined_clean.starts_with(&format!("{dir_clean}/")) {
@@ -59,7 +65,7 @@ pub fn resolve_in_dir(dir: &Path, p: &str, what: &str) -> Result<PathBuf, ImageE
             what: what.to_string(),
         });
     }
-    Ok(PathBuf::from(joined_clean))
+    Ok(joined_path)
 }
 
 #[derive(Debug, Deserialize)]
@@ -445,5 +451,33 @@ mod tests {
         let p = resolve_in_dir(dir.path(), "a/b.tar", "layer 0").unwrap();
         assert!(p.is_absolute());
         assert!(p.ends_with("a/b.tar"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolve_in_dir_joins_backslash_entries_verbatim_on_unix() {
+        // Go's filepath.Join leaves a backslash as a filename
+        // character on Unix: the resolved path names the literal file
+        // and reads fail NotFound when it does not exist, never a
+        // rewritten separator-joined path.
+        let dir = tempfile::tempdir().unwrap();
+        let p = resolve_in_dir(dir.path(), "foo\\bar.tar", "layer 0").unwrap();
+        assert_eq!(p, dir.path().join("foo\\bar.tar"));
+        assert_eq!(
+            fs::read(&p).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        // Planting the literal name makes the same entry resolve to it.
+        fs::write(dir.path().join("foo\\bar.tar"), b"literal").unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"literal");
+
+        // A directory whose own name contains a backslash resolves
+        // entries inside it; the directory prefix is never rewritten.
+        let outer = tempfile::tempdir().unwrap();
+        let weird = outer.path().join("foo\\bar");
+        fs::create_dir(&weird).unwrap();
+        fs::write(weird.join("layer.tar"), b"inside").unwrap();
+        let q = resolve_in_dir(&weird, "layer.tar", "layer 0").unwrap();
+        assert_eq!(fs::read(&q).unwrap(), b"inside");
     }
 }
