@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use naedoko_gvariant::{Type, Value, decode};
 
-use crate::decompress::OstreeError;
+use crate::OstreeError;
 
 /// A related object reference in a commit.
 #[derive(Debug, Clone, PartialEq, Eq)]

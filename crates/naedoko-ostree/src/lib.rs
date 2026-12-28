@@ -31,6 +31,233 @@
 //! The pinned vectors were produced by the Go `ulikunitz/xz` writer, the
 //! same library the Go tree uses, generated 2026-12-28.
 
+use std::io;
+use thiserror::Error;
+
+/// Errors from OSTree operations.
+#[derive(Debug, Error)]
+pub enum OstreeError {
+    /// Decompression failed.
+    #[error("failed to decompress {what}: {source}")]
+    Decompress {
+        /// Which compressor failed.
+        what: &'static str,
+        /// Underlying error.
+        source: io::Error,
+    },
+    /// Decompressed object is too large.
+    #[error("{what} object expands past {limit} byte limit")]
+    TooLarge {
+        /// Which compressor overflowed.
+        what: &'static str,
+        /// Byte limit.
+        limit: usize,
+    },
+    /// I/O error.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// UID value does not fit in `u32`.
+    #[error("uid {value} too large for u32")]
+    UidOverflow {
+        /// The out-of-range value.
+        value: u64,
+    },
+    /// GID value does not fit in `u32`.
+    #[error("gid {value} too large for u32")]
+    GidOverflow {
+        /// The out-of-range value.
+        value: u64,
+    },
+    /// Failed to open a layer file.
+    #[error("open layer {path}: {source}")]
+    OpenLayer {
+        /// Layer path.
+        path: String,
+        /// Underlying error.
+        source: io::Error,
+    },
+    /// Error while processing a layer.
+    #[error("layer {name}: {source}")]
+    Layer {
+        /// Layer name.
+        name: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Failed to parse an OSTree object.
+    #[error("parse {kind}: {message}")]
+    Parse {
+        /// Object kind that failed to parse.
+        kind: &'static str,
+        /// Error message.
+        message: String,
+        /// Underlying GVariant decode error, when the failure came from
+        /// the decoder; structural failures carry no source.
+        #[source]
+        source: Option<naedoko_gvariant::DecodeError>,
+    },
+    /// Missing object.
+    #[error("missing {kind} object {hash}")]
+    MissingObject {
+        /// Object kind extension, including the dot.
+        kind: String,
+        /// Object hash.
+        hash: String,
+    },
+    /// Commit has no root tree.
+    #[error("commit has no root tree")]
+    MissingRootTree,
+    /// Commit has no root dirmeta.
+    #[error("commit has no root dirmeta")]
+    MissingRootDirMeta,
+    /// Cycle detected.
+    #[error("dirtree {hash} forms a cycle at {path}")]
+    Cycle {
+        /// Dirtree hash that forms the cycle.
+        hash: String,
+        /// Path where the cycle was detected.
+        path: String,
+    },
+    /// No commits in the object store.
+    #[error("no commits in the object store")]
+    NoCommits,
+    /// No commit objects for selection.
+    #[error("no .commit objects found in image; is this a bootc/ostree image?")]
+    NoCommitObjects,
+    /// Load commit failed.
+    #[error("load commit {hash}: {source}")]
+    LoadCommit {
+        /// Commit hash.
+        hash: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Decompress commit failed.
+    #[error("decompress commit {hash}: {source}")]
+    DecompressCommit {
+        /// Commit hash.
+        hash: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Parse commit failed.
+    #[error("parse commit {hash}: {source}")]
+    ParseCommit {
+        /// Commit hash.
+        hash: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Load dirmeta failed.
+    #[error("load dirmeta {hash}: {source}")]
+    LoadDirMeta {
+        /// Dirmeta hash.
+        hash: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Load dirtree failed.
+    #[error("load dirtree {hash}: {source}")]
+    LoadDirTree {
+        /// Dirtree hash.
+        hash: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Parse dirtree failed.
+    #[error("parse dirtree {hash}: {source}")]
+    ParseDirTree {
+        /// Dirtree hash.
+        hash: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// File resolution failed.
+    #[error("file {path} (hash {hash}): {source}")]
+    File {
+        /// File path.
+        path: String,
+        /// File hash.
+        hash: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Walk dir failed.
+    #[error("walk dir {path}: {source}")]
+    WalkDir {
+        /// Directory path.
+        path: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Walk commit failed.
+    #[error("walk commit {hash}: {source}")]
+    WalkCommit {
+        /// Commit hash.
+        hash: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Directory creation failed.
+    #[error("mkdir {path}: {source}")]
+    Mkdir {
+        /// Directory path.
+        path: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Entry write failed.
+    #[error("write {path}: {source}")]
+    WriteEntry {
+        /// Entry path.
+        path: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Commit tree or meta checksum invalid.
+    #[error("commit tree/meta checksums must be 64 hex chars")]
+    InvalidCommitChecksums,
+    /// Commit parent checksum invalid.
+    #[error("commit parent must be 64 hex chars or empty")]
+    InvalidCommitParent,
+    /// Tree validation failed.
+    #[error("tree: {reason}")]
+    InvalidTree {
+        /// Reason.
+        reason: String,
+    },
+    /// Unsafe tar entry path.
+    #[error("unsafe entry path {path:?}")]
+    UnsafeEntryPath {
+        /// The offending path.
+        path: String,
+    },
+    /// Device or FIFO entry.
+    #[error("device or fifo entry (major {major} minor {minor}); bootc images carry none")]
+    DeviceEntry {
+        /// Entry kind.
+        kind: String,
+        /// Major number.
+        major: i64,
+        /// Minor number.
+        minor: i64,
+    },
+    /// Unsupported tar entry type.
+    #[error("unsupported tar entry type {kind:?}")]
+    UnsupportedEntryType {
+        /// Entry kind.
+        kind: String,
+    },
+    /// Error while processing a tar entry.
+    #[error("entry {entry}: {source}")]
+    Entry {
+        /// Entry name.
+        entry: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+}
+
 mod closure;
 mod decompress;
 mod flatten;
@@ -43,7 +270,7 @@ mod walk;
 mod write;
 
 pub use closure::collect_closure;
-pub use decompress::{MAX_METADATA_BYTES, OstreeError, decompress_object};
+pub use decompress::{MAX_METADATA_BYTES, decompress_object};
 pub use flatten::{FlattenStats, flatten, flatten_paths, normalize_entry_name, valid_rel_path};
 pub use load::{LayerSource, load_object_store, load_object_store_paths, parse_object_path};
 pub use parse::{

@@ -10,9 +10,9 @@
 
 use std::sync::Arc;
 
-use crate::decompress::{OstreeError, decompress_object};
 use crate::parse::{DirMeta, TreeEntryChild, parse_commit, parse_dir_meta, parse_dir_tree};
 use crate::store::{ObjectId, ObjectKind, ObjectStore};
+use crate::{OstreeError, decompress_object};
 
 /// Raw object payload of a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -300,7 +300,6 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::decompress::OstreeError;
     use crate::load::{LayerSource, load_object_store};
     use crate::parse::DirMeta;
     use crate::store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};

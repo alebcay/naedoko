@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use crate::decompress::OstreeError;
+use crate::OstreeError;
 use crate::synth::{SynthBody, SynthRepo};
 
 /// Process-wide mutex protecting the `umask` global.
