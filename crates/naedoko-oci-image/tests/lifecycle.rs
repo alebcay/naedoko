@@ -419,7 +419,7 @@ fn archive_rejects_absolute_layer_path() {
     );
     let abs_str = abs_layer.to_string_lossy();
     assert!(
-        err.to_string().contains(abs_str.as_ref()),
+        err.to_string().contains(&format!("{abs_str:?}")),
         "error must name the absolute layer path: {err}"
     );
 }
