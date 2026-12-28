@@ -12,6 +12,19 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+/// Hook for the bin to kill the `podman save`/`docker save` child on signal.
+///
+/// The bin owns signal handling; the tool-save path calls `on_spawn` after
+/// `Command::spawn` and `on_complete` after the child exits. On signal the
+/// bin kills every registered child before exiting. No signal code lives in
+/// this crate.
+pub trait ChildHook: Send + Sync {
+    /// Called after the child is spawned, with its process id.
+    fn on_spawn(&self, pid: u32);
+    /// Called after the child completes, with its process id.
+    fn on_complete(&self, pid: u32);
+}
+
 use crate::manifest::sha256_hex;
 use crate::{
     DockerSaveManifest, ImageError, canonical_ref_from_repo_tags, docker_save_manifest_json,
@@ -422,7 +435,19 @@ fn io_context(context: String, err: ImageError) -> ImageError {
 /// is treated as a docker-save directory; a local file is treated as
 /// a docker-save archive.
 pub fn resolve_image(image_ref: &str) -> Result<Extraction, ImageError> {
-    resolve_image_inner(image_ref, find_container_tool)
+    resolve_image_inner(image_ref, find_container_tool, None)
+}
+
+/// Resolves an image reference with a cancellation hook for the tool-save path.
+///
+/// The hook is the D1 seam: after `Command::spawn` the child is
+/// registered; on signal it is killed before the process exit; on
+/// completion it is unregistered. No signal code lives in this crate.
+pub fn resolve_image_with_hook(
+    image_ref: &str,
+    hook: Option<&dyn ChildHook>,
+) -> Result<Extraction, ImageError> {
+    resolve_image_inner(image_ref, find_container_tool, hook)
 }
 
 /// Resolves an image reference with a custom container-tool lookup.
@@ -438,10 +463,14 @@ fn resolve_image_with_tool_lookup<F>(
 where
     F: Fn() -> Option<PathBuf>,
 {
-    resolve_image_inner(image_ref, find_tool)
+    resolve_image_inner(image_ref, find_tool, None)
 }
 
-fn resolve_image_inner<F>(image_ref: &str, find_tool: F) -> Result<Extraction, ImageError>
+fn resolve_image_inner<F>(
+    image_ref: &str,
+    find_tool: F,
+    hook: Option<&dyn ChildHook>,
+) -> Result<Extraction, ImageError>
 where
     F: Fn() -> Option<PathBuf>,
 {
@@ -449,7 +478,7 @@ where
         return resolve_oci_layout(Path::new(path));
     }
     if let Some(stripped) = image_ref.strip_prefix("docker://") {
-        return resolve_via_container_tool(stripped, find_tool);
+        return resolve_via_container_tool_inner(stripped, find_tool, hook);
     }
     if let Some(path) = image_ref.strip_prefix("docker-archive:") {
         return resolve_archive(Path::new(path));
@@ -464,7 +493,7 @@ where
         }
         return resolve_archive(p);
     }
-    resolve_via_container_tool(image_ref, find_tool)
+    resolve_via_container_tool_inner(image_ref, find_tool, hook)
 }
 
 /// Finds the container tool on `PATH`, preferring `podman` over `docker`.
@@ -592,7 +621,19 @@ fn is_executable(path: &Path) -> bool {
 /// This function owns the single permitted `std::process::Command` call
 /// site in the crate. The lookup is injectable so dispatch tests can
 /// assert routing without spawning a process.
+#[allow(dead_code)]
 fn resolve_via_container_tool<F>(image_ref: &str, find_tool: F) -> Result<Extraction, ImageError>
+where
+    F: Fn() -> Option<PathBuf>,
+{
+    resolve_via_container_tool_inner(image_ref, find_tool, None)
+}
+
+fn resolve_via_container_tool_inner<F>(
+    image_ref: &str,
+    find_tool: F,
+    hook: Option<&dyn ChildHook>,
+) -> Result<Extraction, ImageError>
 where
     F: Fn() -> Option<PathBuf>,
 {
@@ -613,14 +654,39 @@ where
             detail: format!("temp path is not valid UTF-8: {}", target.display()),
         });
     };
-    // The single permitted subprocess in the crate.
-    let output = std::process::Command::new(&tool_path)
+    // The single permitted subprocess in the crate. The seam wraps
+    // this site: spawn → register the child → kill on cancellation →
+    // unregister on completion.
+    let child = std::process::Command::new(&tool_path)
         .args(["save", "-o", target_str, image_ref])
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| ImageError::Tool {
             tool: tool_display.clone(),
             detail: format!("spawn {tool_display} save: {e}"),
         })?;
+    let pid = child.id();
+    if let Some(h) = hook {
+        h.on_spawn(pid);
+    }
+    let output = match child.wait_with_output() {
+        Ok(o) => {
+            if let Some(h) = hook {
+                h.on_complete(pid);
+            }
+            o
+        }
+        Err(e) => {
+            if let Some(h) = hook {
+                h.on_complete(pid);
+            }
+            return Err(ImageError::Tool {
+                tool: tool_display.clone(),
+                detail: format!("wait {tool_display} save: {e}"),
+            });
+        }
+    };
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);

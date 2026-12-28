@@ -9,7 +9,11 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+libc.workspace = true
+naedoko-oci-image = { path = "../naedoko-oci-image" }
 naedoko-seed = { path = "../naedoko-seed" }
+signal-hook.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+uuid.workspace = true

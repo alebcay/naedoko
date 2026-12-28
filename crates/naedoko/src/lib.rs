@@ -7,6 +7,7 @@
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::expect_used)]
 
+pub mod cleanup;
 pub mod cli;
 
 /// The semantic version of the tool.
