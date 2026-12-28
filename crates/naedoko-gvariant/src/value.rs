@@ -67,54 +67,61 @@ pub enum Value<'a> {
     Maybe(Option<Box<Value<'a>>>),
 }
 
+/// Builds one raw-byte accessor: the method matches a single integer
+/// variant and converts its raw bytes with the named converter. Each
+/// accessor carries its own doc, which states the byte-order
+/// divergence it serves.
+macro_rules! raw_accessor {
+    (
+        $(#[$doc:meta])*
+        $name:ident($variant:ident -> $prim:ty, $conv:ident)
+    ) => {
+        $(#[$doc])*
+        pub fn $name(&self) -> Option<$prim> {
+            match self {
+                Value::$variant(raw) => Some(<$prim>::$conv(*raw)),
+                _ => None,
+            }
+        }
+    };
+}
+
 impl Value<'_> {
-    /// Reads a `u` value's raw bytes as a little-endian `u32`.
-    ///
-    /// GVariant stores its own integers in little-endian byte order.
-    /// Returns `None` for every variant other than [`Value::Uint32`],
-    /// including the [`Value::Int32`] that an `i` or `h` value
-    /// decodes to.
-    pub fn u32_le(&self) -> Option<u32> {
-        match self {
-            Value::Uint32(raw) => Some(u32::from_le_bytes(*raw)),
-            _ => None,
-        }
+    raw_accessor! {
+        /// Reads a `u` value's raw bytes as a little-endian `u32`.
+        ///
+        /// GVariant stores its own integers in little-endian byte order.
+        /// Returns `None` for every variant other than [`Value::Uint32`],
+        /// including the [`Value::Int32`] that an `i` or `h` value
+        /// decodes to.
+        u32_le(Uint32 -> u32, from_le_bytes)
     }
 
-    /// Reads a `u` value's raw bytes as a big-endian `u32`.
-    ///
-    /// OSTree stores the uid, gid and mode fields of dirmeta objects
-    /// in big-endian byte order. Returns `None` for every variant
-    /// other than [`Value::Uint32`], including the [`Value::Int32`]
-    /// that an `i` or `h` value decodes to.
-    pub fn u32_be(&self) -> Option<u32> {
-        match self {
-            Value::Uint32(raw) => Some(u32::from_be_bytes(*raw)),
-            _ => None,
-        }
+    raw_accessor! {
+        /// Reads a `u` value's raw bytes as a big-endian `u32`.
+        ///
+        /// OSTree stores the uid, gid and mode fields of dirmeta objects
+        /// in big-endian byte order. Returns `None` for every variant
+        /// other than [`Value::Uint32`], including the [`Value::Int32`]
+        /// that an `i` or `h` value decodes to.
+        u32_be(Uint32 -> u32, from_be_bytes)
     }
 
-    /// Reads a `t` value's raw bytes as a little-endian `u64`.
-    ///
-    /// Returns `None` for every variant other than [`Value::Uint64`],
-    /// including the [`Value::Int64`] that an `x` value decodes to.
-    pub fn u64_le(&self) -> Option<u64> {
-        match self {
-            Value::Uint64(raw) => Some(u64::from_le_bytes(*raw)),
-            _ => None,
-        }
+    raw_accessor! {
+        /// Reads a `t` value's raw bytes as a little-endian `u64`.
+        ///
+        /// Returns `None` for every variant other than [`Value::Uint64`],
+        /// including the [`Value::Int64`] that an `x` value decodes to.
+        u64_le(Uint64 -> u64, from_le_bytes)
     }
 
-    /// Reads a `t` value's raw bytes as a big-endian `u64`.
-    ///
-    /// OSTree stores commit timestamps in big-endian byte order.
-    /// Returns `None` for every variant other than [`Value::Uint64`],
-    /// including the [`Value::Int64`] that an `x` value decodes to.
-    pub fn u64_be(&self) -> Option<u64> {
-        match self {
-            Value::Uint64(raw) => Some(u64::from_be_bytes(*raw)),
-            _ => None,
-        }
+    raw_accessor! {
+        /// Reads a `t` value's raw bytes as a big-endian `u64`.
+        ///
+        /// OSTree stores commit timestamps in big-endian byte order.
+        /// Returns `None` for every variant other than [`Value::Uint64`],
+        /// including the [`Value::Int64`] that an `x` value decodes to.
+        u64_be(Uint64 -> u64, from_be_bytes)
     }
 
     /// Formats the value like `g_variant_print` of GLib with default
