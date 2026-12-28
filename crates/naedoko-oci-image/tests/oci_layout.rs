@@ -182,6 +182,7 @@ fn write_oci_layout_with_manifest_digest(
 
 #[test]
 fn oci_layout_resolves_end_to_end() {
+    let _guard = leak_lock();
     let tmp = tempfile::tempdir().unwrap();
     let layout_dir = tmp.path().join("layout");
     fs::create_dir(&layout_dir).unwrap();
@@ -548,43 +549,73 @@ fn oci_layout_temp_dir_leak_on_error() {
     let layout_dir = tmp.path().join("layout");
     fs::create_dir(&layout_dir).unwrap();
 
-    // Create a layout that will fail after temp dir creation:
-    // valid index/manifest but layer digest is non-sha256 (fails during materialization,
-    // after temp dir is created).
-    let oci_layout = r#"{"imageLayoutVersion":"1.0.0"}"#;
-    fs::write(layout_dir.join("oci-layout"), oci_layout).unwrap();
-    fs::create_dir_all(layout_dir.join("blobs").join("sha256")).unwrap();
+    // Write a valid layout, then delete the layer blob to force an Io
+    // failure after the temp directory guard exists. The manifest and
+    // digests are valid, so early validation passes and the failure
+    // happens during materialization, exercising the post-guard path.
+    let layer = b"layer content for leak test";
+    let config = br#"{}"#;
+    write_oci_layout(
+        &layout_dir,
+        &[layer as &[u8]],
+        config,
+        None,
+        Some("test:latest"),
+    );
 
+    let index_data = fs::read(layout_dir.join("index.json")).unwrap();
+    let index: serde_json::Value = serde_json::from_slice(&index_data).unwrap();
+    let manifest_digest_str = index["manifests"][0]["digest"].as_str().unwrap();
+    let manifest_hex = manifest_digest_str.strip_prefix("sha256:").unwrap();
+    let manifest_bytes =
+        fs::read(layout_dir.join("blobs").join("sha256").join(manifest_hex)).unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+    let layer_digest_str = manifest["layers"][0]["digest"].as_str().unwrap();
+    let layer_hex = layer_digest_str.strip_prefix("sha256:").unwrap();
+    fs::remove_file(layout_dir.join("blobs").join("sha256").join(layer_hex)).unwrap();
+
+    let err = naedoko_oci_image::resolve_oci_layout(&layout_dir).unwrap_err();
+    assert!(
+        matches!(err, naedoko_oci_image::ImageError::Io(_)),
+        "want Io for missing blob after guard, got {err:?}: {}",
+        err
+    );
+    let after = work_dirs_in_temp_dir();
+    assert_eq!(
+        before, after,
+        "failed OCI resolve left temp dir: before {before:?} after {after:?}"
+    );
+}
+
+#[test]
+fn oci_layout_malformed_manifest_json_not_bad_digest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout_dir = tmp.path().join("layout");
+    fs::create_dir(&layout_dir).unwrap();
+
+    // Valid index and digests, but manifest blob is valid UTF-8 invalid JSON.
     let config = br#"{}"#;
     let config_digest = hex::encode(Sha256::digest(config));
+    fs::write(
+        layout_dir.join("oci-layout"),
+        r#"{"imageLayoutVersion":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(layout_dir.join("blobs").join("sha256")).unwrap();
     fs::write(
         layout_dir.join("blobs").join("sha256").join(&config_digest),
         config,
     )
     .unwrap();
 
-    let manifest = serde_json::json!({
-        "schemaVersion": 2,
-        "mediaType": "application/vnd.oci.image.manifest.v1+json",
-        "config": {
-            "mediaType": "application/vnd.oci.image.config.v1+json",
-            "digest": format!("sha256:{config_digest}"),
-            "size": config.len(),
-        },
-        "layers": [{
-            "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
-            "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "size": 10
-        }]
-    });
-    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
-    let manifest_digest = hex::encode(Sha256::digest(&manifest_bytes));
+    let bad_manifest = b"{ not valid json }";
+    let manifest_digest = hex::encode(Sha256::digest(bad_manifest));
     fs::write(
         layout_dir
             .join("blobs")
             .join("sha256")
             .join(&manifest_digest),
-        &manifest_bytes,
+        bad_manifest,
     )
     .unwrap();
 
@@ -593,7 +624,7 @@ fn oci_layout_temp_dir_leak_on_error() {
         "manifests": [{
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
             "digest": format!("sha256:{manifest_digest}"),
-            "size": manifest_bytes.len(),
+            "size": bad_manifest.len(),
             "annotations": {"org.opencontainers.image.ref.name": "test:latest"}
         }]
     });
@@ -602,60 +633,15 @@ fn oci_layout_temp_dir_leak_on_error() {
         serde_json::to_vec(&index).unwrap(),
     )
     .unwrap();
-
-    // Corrupt the layer blob to be a bad digest containing slash, so blobPath fails after temp dir.
-    // Actually the manifest already has a valid-looking layer digest but the blob file is not written
-    // under that digest, so materialization will fail with Io (missing file) after temp dir creation.
-    // We want a BadDigest failure after temp dir: use a layer digest that is non-sha256.
-    // Re-write manifest with sha512 digest for layer.
-    let manifest_bad = serde_json::json!({
-        "schemaVersion": 2,
-        "mediaType": "application/vnd.oci.image.manifest.v1+json",
-        "config": {
-            "mediaType": "application/vnd.oci.image.config.v1+json",
-            "digest": format!("sha256:{config_digest}"),
-            "size": config.len(),
-        },
-        "layers": [{
-            "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
-            "digest": "sha512:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-            "size": 10
-        }]
-    });
-    let manifest_bad_bytes = serde_json::to_vec(&manifest_bad).unwrap();
-    let manifest_bad_digest = hex::encode(Sha256::digest(&manifest_bad_bytes));
-    fs::write(
-        layout_dir
-            .join("blobs")
-            .join("sha256")
-            .join(&manifest_bad_digest),
-        &manifest_bad_bytes,
-    )
-    .unwrap();
-    let index_bad = serde_json::json!({
-        "schemaVersion": 2,
-        "manifests": [{
-            "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "digest": format!("sha256:{manifest_bad_digest}"),
-            "size": manifest_bad_bytes.len(),
-            "annotations": {"org.opencontainers.image.ref.name": "test:latest"}
-        }]
-    });
-    fs::write(
-        layout_dir.join("index.json"),
-        serde_json::to_vec(&index_bad).unwrap(),
-    )
-    .unwrap();
-
+    // Write oci-layout marker already done.
     let err = naedoko_oci_image::resolve_oci_layout(&layout_dir).unwrap_err();
     assert!(
-        matches!(err, naedoko_oci_image::ImageError::BadDigest { .. }),
-        "want BadDigest, got {err:?}: {}",
+        matches!(err, naedoko_oci_image::ImageError::BadManifest { .. }),
+        "malformed manifest JSON must not produce BadDigest, got {err:?}: {}",
         err
     );
-    let after = work_dirs_in_temp_dir();
-    assert_eq!(
-        before, after,
-        "failed OCI resolve left temp dir: before {before:?} after {after:?}"
+    assert!(
+        !matches!(err, naedoko_oci_image::ImageError::BadDigest { .. }),
+        "malformed JSON incorrectly mapped to BadDigest: {err:?}"
     );
 }
