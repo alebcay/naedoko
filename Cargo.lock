@@ -513,10 +513,19 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "libc",
+ "naedoko-block",
+ "naedoko-ext4",
+ "naedoko-fat",
+ "naedoko-gpt",
  "naedoko-oci-image",
+ "naedoko-qcow2",
  "naedoko-seed",
+ "naedoko-stage",
+ "naedoko-xfs",
  "signal-hook",
+ "tar",
  "tempfile",
+ "thiserror",
  "uuid",
 ]
 
