@@ -1,0 +1,961 @@
+//! Store assembly for the offline pipeline.
+//!
+//! Detects the image backend, loads or synthesizes the object store,
+//! computes the reachability closure, selects the deployment commit and
+//! synthesizes the merge commit for repo-backed images.
+//!
+//! The Go tree in `internal/pipeline/offline_build.go` and
+//! `internal/pipeline/repoless.go` anchors observable behaviour.
+
+#![deny(missing_docs)]
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::Arc;
+
+use naedoko_oci_image::{Backend, Extraction, detect};
+use naedoko_ostree::{
+    ObjectStore,
+    collect_closure, load_object_store_paths, select_commit,
+    synth::{
+        SynthCommitInput, SynthMetaEntry, SynthMetaValue, SynthObject, SynthOptions,
+        SynthRelatedEntry, synth_commit, synthesize_repo,
+    },
+};
+use naedoko_stage::{NodeKind, Tree};
+use sha2::{Digest, Sha256};
+
+use crate::pipeline::{MetaInputs, OfflineImageMeta, PipelineError};
+
+/// Fallback timestamp when the image config carries no `created` time.
+///
+/// 2000-01-01T00:00:00Z, deterministic and clearly not wall-clock.
+const REPOPLESS_FALLBACK_TIMESTAMP: u64 = 946_684_800;
+
+/// Commit subject for synthesized commits.
+const SYNTH_SUBJECT: &str = "naedoko synthesized deployment";
+
+/// Path to the CoreOS boot mount generator whose presence triggers the
+/// fstab opt-out.
+const COREOS_GENERATOR: &str =
+    "/usr/lib/systemd/system-generators/coreos-boot-mount-generator";
+
+/// Runtime toplevels whose children are dropped in the commit.
+const EXCLUDED_TOPLEVELS: &[&str] = &["run", "tmp", "proc", "sys", "dev"];
+
+/// Metadata describing the synthesized commit for repoless images and the
+/// management keys stamped on the merge commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepolessCommitMeta {
+    /// Commit timestamp seconds since epoch.
+    pub timestamp: u64,
+    /// `org.opencontainers.image.version` label.
+    pub version: String,
+    /// `sha256:<hex>` of the manifest JSON.
+    pub manifest_digest: String,
+    /// Raw manifest JSON.
+    pub manifest_json: String,
+    /// Raw image config JSON.
+    pub image_config: String,
+}
+
+/// Returns the label map from the image config.
+///
+/// Mirrors `offlineConfigLabels` in Go: `config.Labels` (capital `L`) under
+/// `config`.
+#[must_use]
+pub fn config_labels(config_json: &[u8]) -> BTreeMap<String, String> {
+    if config_json.is_empty() {
+        return BTreeMap::new();
+    }
+    let v: serde_json::Value = match serde_json::from_slice(config_json) {
+        Ok(v) => v,
+        Err(_) => return BTreeMap::new(),
+    };
+    let Some(cfg) = v.get("config").and_then(|c| c.as_object()) else {
+        return BTreeMap::new();
+    };
+    // Support both capital and lower case spellings for robustness.
+    let labels_val = cfg
+        .get("Labels")
+        .or_else(|| cfg.get("labels"))
+        .and_then(|m| m.as_object());
+    let Some(map) = labels_val else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (k, val) in map {
+        if let Some(s) = val.as_str() {
+            out.insert(k.clone(), s.to_string());
+        }
+    }
+    out
+}
+
+/// Returns the architecture string from the image config.
+///
+/// Mirrors `offlineConfigArchitecture` in Go: `config.architecture` under
+/// `config`. An empty string means the config does not say.
+#[must_use]
+pub fn config_architecture(config_json: &[u8]) -> String {
+    if config_json.is_empty() {
+        return String::new();
+    }
+    let v: serde_json::Value = match serde_json::from_slice(config_json) {
+        Ok(v) => v,
+        Err(_) => return String::new(),
+    };
+    let Some(cfg) = v.get("config").and_then(|c| c.as_object()) else {
+        return String::new();
+    };
+    cfg.get("architecture")
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Computes the commit metadata from config, manifest and labels.
+///
+/// Mirrors `repolessCommitInfo` in Go.
+#[must_use]
+pub fn repoless_commit_info(
+    config_json: &[u8],
+    manifest_json: &[u8],
+    labels: &BTreeMap<String, String>,
+) -> RepolessCommitMeta {
+    let mut meta = RepolessCommitMeta {
+        timestamp: REPOPLESS_FALLBACK_TIMESTAMP,
+        version: String::new(),
+        manifest_digest: String::new(),
+        manifest_json: String::from_utf8_lossy(manifest_json).into_owned(),
+        image_config: String::from_utf8_lossy(config_json).into_owned(),
+    };
+    if !config_json.is_empty() {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(config_json) {
+            if let Some(created) = v.get("created").and_then(|c| c.as_str()) {
+                if let Some(ts) = rfc3339_to_unix(created) {
+                    meta.timestamp = ts;
+                }
+            }
+        }
+    }
+    if let Some(ver) = labels.get("org.opencontainers.image.version") {
+        meta.version = ver.clone();
+    }
+    if !manifest_json.is_empty() {
+        meta.manifest_digest = format!("sha256:{}", sha256_hex(manifest_json));
+    }
+    meta
+}
+
+/// Parses an RFC3339 timestamp to Unix seconds.
+///
+/// Supports `Z` and `±HH:MM` offsets. Returns `None` on failure.
+fn rfc3339_to_unix(s: &str) -> Option<u64> {
+    // Handle Zulu.
+    if s.ends_with('Z') {
+        let inner = &s[..s.len() - 1];
+        return parse_datetime_utc(inner);
+    }
+    // Try offset: find last + or - after T
+    if let Some(t_pos) = s.find('T') {
+        let rest = &s[t_pos..];
+        if let Some(plus) = rest.rfind('+') {
+            let dt_part = &s[..t_pos + plus];
+            let off_part = &s[t_pos + plus + 1..];
+            let base = parse_datetime_utc(dt_part)?;
+            let off = parse_offset(off_part, 1)?;
+            return Some((base as i64 - off) as u64);
+        }
+        if let Some(minus) = rest.rfind('-') {
+            // Avoid picking the date's dashes before T
+            let dt_part = &s[..t_pos + minus];
+            let off_part = &s[t_pos + minus + 1..];
+            let base = parse_datetime_utc(dt_part)?;
+            let off = parse_offset(off_part, -1)?;
+            return Some((base as i64 - off) as u64);
+        }
+    }
+    None
+}
+
+fn parse_offset(s: &str, sign: i64) -> Option<i64> {
+    // Expect HH:MM
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 2 {
+        return None;
+    }
+    let h: i64 = parts[0].parse().ok()?;
+    let m: i64 = parts[1].parse().ok()?;
+    Some(sign * (h * 3600 + m * 60))
+}
+
+fn parse_datetime_utc(s: &str) -> Option<u64> {
+    // s is "YYYY-MM-DDTHH:MM:SS[.frac]"
+    let (date_part, time_part) = s.split_once('T')?;
+    let dparts: Vec<&str> = date_part.split('-').collect();
+    if dparts.len() != 3 {
+        return None;
+    }
+    let year: i32 = dparts[0].parse().ok()?;
+    let month: u32 = dparts[1].parse().ok()?;
+    let day: u32 = dparts[2].parse().ok()?;
+    // Strip fractional seconds if present
+    let time_clean = time_part.split('.').next().unwrap_or(time_part);
+    let tparts: Vec<&str> = time_clean.split(':').collect();
+    if tparts.len() != 3 {
+        return None;
+    }
+    let hour: u32 = tparts[0].parse().ok()?;
+    let minute: u32 = tparts[1].parse().ok()?;
+    let second: u32 = tparts[2].parse().ok()?;
+    let days = days_since_epoch(year, month, day)?;
+    let secs = days * 86400 + u64::from(hour) * 3600 + u64::from(minute) * 60 + u64::from(second);
+    Some(secs)
+}
+
+fn is_leap(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn days_since_epoch(year: i32, month: u32, day: u32) -> Option<u64> {
+    if month == 0 || month > 12 || day == 0 || day > 31 {
+        return None;
+    }
+    let mut days: i64 = 0;
+    for y in 1970..year {
+        days += if is_leap(y) { 366 } else { 365 };
+    }
+    let month_days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    for m in 1..month {
+        let mut md = month_days[(m - 1) as usize];
+        if m == 2 && is_leap(year) {
+            md = 29;
+        }
+        days += i64::from(md);
+    }
+    days += i64::from(day - 1);
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64)
+}
+
+/// Computes the SHA-256 hex digest of `data`.
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    hex::encode(h.finalize())
+}
+
+/// Warns when the image carries layers beyond the OSTree commit layer.
+///
+/// Mirrors `warnDerivedLayers` in Go. The warning is unconditional.
+pub fn warn_derived_layers(config_json: &[u8], w: &mut dyn Write) {
+    if config_json.is_empty() {
+        return;
+    }
+    let v: serde_json::Value = match serde_json::from_slice(config_json) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let Some(cfg) = v.get("config").and_then(|c| c.as_object()) else {
+        return;
+    };
+    let labels_val = cfg
+        .get("Labels")
+        .or_else(|| cfg.get("labels"))
+        .and_then(|m| m.as_object());
+    let final_diffid = labels_val
+        .and_then(|m| m.get("ostree.final-diffid"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    if final_diffid.is_empty() {
+        return;
+    }
+    let rootfs = cfg
+        .get("rootfs")
+        .or_else(|| cfg.get("Rootfs"))
+        .and_then(|r| r.as_object());
+    let Some(rootfs_obj) = rootfs else {
+        return;
+    };
+    let diff_ids = rootfs_obj
+        .get("diff_ids")
+        .or_else(|| rootfs_obj.get("DiffIDs"))
+        .and_then(|a| a.as_array());
+    let Some(ids) = diff_ids else {
+        return;
+    };
+    if ids.is_empty() {
+        return;
+    }
+    let mut idx: Option<usize> = None;
+    for (i, id) in ids.iter().enumerate() {
+        if id.as_str() == Some(final_diffid) {
+            idx = Some(i);
+            break;
+        }
+    }
+    let Some(pos) = idx else {
+        return;
+    };
+    if pos == ids.len() - 1 {
+        return;
+    }
+    let remaining = ids.len() - 1 - pos;
+    let _ = writeln!(
+        w,
+        "warning: the image carries {remaining} layer(s) after the ostree commit layer; this tool deploys the commit tree only, so that content will not reach the disk, and bootc will consider the image complete"
+    );
+}
+
+/// Synthesizes the deployment merge commit for a repo-backed image.
+///
+/// Mirrors `repoBackedMergeCommit` in Go.
+pub fn repo_backed_merge_commit(
+    store: &ObjectStore,
+    container_commit: &str,
+    cm: &RepolessCommitMeta,
+) -> Result<(String, Vec<u8>), PipelineError> {
+    use naedoko_gvariant::Value;
+    use naedoko_ostree::{ObjectId, ObjectKind, parse_commit};
+
+    let oid = ObjectId::new(ObjectKind::Commit, container_commit.to_string());
+    let obj = store.get(&oid).ok_or_else(|| {
+        PipelineError::Other(format!(
+            "container commit {container_commit} is not in the store"
+        ))
+    })?;
+    let data: Vec<u8> = obj.data.to_vec();
+    let ci = parse_commit(&data).map_err(|e| {
+        PipelineError::Other(format!("parse container commit {container_commit}: {e}"))
+    })?;
+
+    // Helper to extract string metadata.
+    let str_meta = |key: &str| -> Option<String> {
+        let v = ci.metadata.get(key)?;
+        if let Value::Variant(inner) = v {
+            if let Value::Str(s) = inner.as_ref() {
+                if !s.is_empty() {
+                    return Some((*s).to_string());
+                }
+            }
+        } else if let Value::Str(s) = v {
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+        None
+    };
+
+    let mut meta: Vec<SynthMetaEntry> = Vec::new();
+    if let Some(v) = str_meta("version") {
+        meta.push(SynthMetaEntry {
+            key: "version".to_string(),
+            value: SynthMetaValue::Str(v),
+        });
+    } else if !cm.version.is_empty() {
+        meta.push(SynthMetaEntry {
+            key: "version".to_string(),
+            value: SynthMetaValue::Str(cm.version.clone()),
+        });
+    }
+
+    // ostree.bootable: default true unless explicitly false.
+    let mut bootable = true;
+    if let Some(v) = ci.metadata.get("ostree.bootable") {
+        if let Value::Variant(inner) = v {
+            if let Value::Bool(b) = inner.as_ref() {
+                bootable = *b;
+            }
+        }
+    }
+    meta.push(SynthMetaEntry {
+        key: "ostree.bootable".to_string(),
+        value: SynthMetaValue::Bool(bootable),
+    });
+
+    // composefs digest if present.
+    if let Some(v) = ci.metadata.get("ostree.composefs.digest.v0") {
+        if let Value::Variant(inner) = v {
+            match inner.as_ref() {
+                Value::Bytes(b) => {
+                    if !b.is_empty() {
+                        meta.push(SynthMetaEntry {
+                            key: "ostree.composefs.digest.v0".to_string(),
+                            value: SynthMetaValue::Bytes(b.to_vec()),
+                        });
+                    }
+                }
+                Value::Array { items, .. } => {
+                    // Go joins array of bytes; collect as bytes.
+                    let mut digest = Vec::new();
+                    for it in items {
+                        if let Value::Byte(bb) = it {
+                            digest.push(*bb);
+                        } else if let Value::Bytes(bb) = it {
+                            digest.extend_from_slice(bb);
+                        }
+                    }
+                    if !digest.is_empty() {
+                        meta.push(SynthMetaEntry {
+                            key: "ostree.composefs.digest.v0".to_string(),
+                            value: SynthMetaValue::Bytes(digest),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(v) = str_meta("ostree.linux") {
+        meta.push(SynthMetaEntry {
+            key: "ostree.linux".to_string(),
+            value: SynthMetaValue::Str(v),
+        });
+    }
+
+    if !cm.manifest_digest.is_empty() {
+        meta.push(SynthMetaEntry {
+            key: "ostree.manifest-digest".to_string(),
+            value: SynthMetaValue::Str(cm.manifest_digest.clone()),
+        });
+    }
+    if !cm.manifest_json.is_empty() {
+        meta.push(SynthMetaEntry {
+            key: "ostree.manifest".to_string(),
+            value: SynthMetaValue::Str(cm.manifest_json.clone()),
+        });
+    }
+    if !cm.image_config.is_empty() {
+        meta.push(SynthMetaEntry {
+            key: "ostree.container.image-config".to_string(),
+            value: SynthMetaValue::Str(cm.image_config.clone()),
+        });
+    }
+
+    let mut related: Vec<SynthRelatedEntry> = Vec::new();
+    for r in &ci.related {
+        related.push(SynthRelatedEntry {
+            key: r.key.clone(),
+            checksum: r.hash.clone(),
+        });
+    }
+
+    let timestamp = if ci.timestamp != 0 {
+        ci.timestamp
+    } else {
+        cm.timestamp
+    };
+
+    let input = SynthCommitInput {
+        metadata: meta,
+        parent: Some(container_commit.to_string()),
+        related,
+        subject: ci.subject.clone(),
+        body: ci.body.clone(),
+        timestamp,
+        tree_checksum: ci.tree_hash.clone().unwrap_or_default(),
+        meta_checksum: ci.dir_meta_hash.clone().unwrap_or_default(),
+    };
+
+    let data = synth_commit(&input).map_err(PipelineError::Ostree)?;
+    let hash = sha256_hex(&data);
+    Ok((hash, data))
+}
+
+// ---------------------------------------------------------------------------
+// Repoless helpers
+// ---------------------------------------------------------------------------
+
+/// Flattens the container filesystem layers into a stage tree.
+///
+/// Returns the tree and stats.
+pub fn flatten_layers(
+    layer_paths: &[std::path::PathBuf],
+) -> Result<(Tree, naedoko_ostree::FlattenStats), PipelineError> {
+    let store = naedoko_ostree::flatten_paths(layer_paths).map_err(PipelineError::Ostree)?;
+    Ok(store)
+}
+
+/// Injects the fstab opt-out for CoreOS generator images.
+pub fn inject_repoless_fstab(tree: &mut Tree, verbose: bool, w: &mut dyn Write) -> Result<(), PipelineError> {
+    if !tree.has(COREOS_GENERATOR) {
+        return Ok(());
+    }
+    if tree.has("/etc/fstab") {
+        let _ = writeln!(
+            w,
+            "warning: image carries its own /etc/fstab; the coreos-boot-mount-generator opt-out is not injected"
+        );
+        return Ok(());
+    }
+    let entry = "/sysroot/boot /boot none ro,bind 0 0\n";
+    tree.add_file(
+        "/etc/fstab",
+        Arc::from(entry.as_bytes()),
+        0o644,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .map_err(PipelineError::Stage)?;
+
+    let unit = "##\n# Shipped by naedoko (mirrors ostree-system-generator's own\n# var.mount; see ostree-impl-system-generator.c). Images that carry\n# coreos-boot-mount-generator make the generator's boot.mount race\n# nondeterministic; this unit keeps /var mounted even when the\n# generator aborts.\n##\n\n[Unit]\nDocumentation=man:ostree(1)\nDefaultDependencies=no\nConditionKernelCommandLine=!systemd.volatile\nAfter=local-fs-pre.target sysroot.mount\nBefore=local-fs.target\n\n[Mount]\nWhere=/var\nWhat=/sysroot/ostree/deploy/default/var\nOptions=bind,slave,shared\n";
+    tree.add_file(
+        "/usr/lib/systemd/system/var.mount",
+        Arc::from(unit.as_bytes()),
+        0o644,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .map_err(PipelineError::Stage)?;
+
+    tree.add_directory(
+        "/usr/lib/systemd/system/local-fs.target.requires",
+        0o755,
+        0,
+        0,
+        BTreeMap::new(),
+    )
+    .map_err(PipelineError::Stage)?;
+
+    tree.add_symlink(
+        "/usr/lib/systemd/system/local-fs.target.requires/var.mount",
+        "../var.mount",
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .map_err(PipelineError::Stage)?;
+
+    if verbose {
+        let _ = writeln!(
+            w,
+            "image carries coreos-boot-mount-generator; wrote the /boot bind fstab opt-out and a var.mount unit"
+        );
+    }
+    Ok(())
+}
+
+/// Labels the flattened tree with the image's own SELinux policy.
+pub fn label_repoless_tree(tree: &mut Tree, verbose: bool, w: &mut dyn Write) -> Result<(), PipelineError> {
+    // Helper to read policy file content.
+    let policy = |name: &str| -> Vec<u8> {
+        let path = format!("/etc/selinux/targeted/contexts/files/{name}");
+        if let Some(node) = tree.node(&path) {
+            if node.kind == NodeKind::File {
+                return node.content.to_vec();
+            }
+        }
+        Vec::new()
+    };
+
+    let fcontexts = policy("file_contexts");
+    if fcontexts.is_empty() {
+        return Err(PipelineError::Other(
+            "repo-less bootc image carries no SELinux policy (etc/selinux/targeted/contexts/files/file_contexts not found); the deployment cannot be labeled for an enforcing system".to_string(),
+        ));
+    }
+    let homedirs = policy("file_contexts.homedirs");
+    let local = policy("file_contexts.local");
+    let subs = policy("file_contexts.subs");
+    let subs_dist = policy("file_contexts.subs_dist");
+
+    let labeler = naedoko_selinux::Labeler::new(&fcontexts, &homedirs, &local, &subs, &subs_dist)
+        .map_err(PipelineError::Selinux)?;
+
+    let paths = tree.paths();
+    let mut labeled: usize = 0;
+    let mut unlabeled: usize = 0;
+
+    // Collect mutations to avoid borrowing conflicts.
+    let mut pending: Vec<(String, BTreeMap<String, Vec<u8>>)> = Vec::new();
+
+    for p in &paths {
+        let Some(node) = tree.node(p) else {
+            continue;
+        };
+        let kind = match node.kind {
+            NodeKind::Directory => naedoko_selinux::Kind::Dir,
+            NodeKind::File => naedoko_selinux::Kind::Reg,
+            NodeKind::Symlink => naedoko_selinux::Kind::Lnk,
+        };
+        let ctx = labeler
+            .lookup(p, kind)
+            .map_err(PipelineError::Selinux)?;
+        if let Some(c) = ctx {
+            let mut new_xattrs = node.xattrs.clone();
+            let mut val = c.into_bytes();
+            val.push(0);
+            new_xattrs.insert("security.selinux".to_string(), val);
+            pending.push((p.clone(), new_xattrs));
+            labeled += 1;
+        } else {
+            unlabeled += 1;
+        }
+    }
+
+    for (path, xattrs) in pending {
+        let Some(node) = tree.node(&path).cloned() else {
+            continue;
+        };
+        if path == "/" {
+            tree.set_root_attributes(node.mode, node.uid, node.gid, xattrs);
+            continue;
+        }
+        match node.kind {
+            NodeKind::Directory => {
+                tree.upsert_directory(&path, node.mode, node.uid, node.gid, xattrs)
+                    .map_err(PipelineError::Stage)?;
+            }
+            NodeKind::File => {
+                tree.upsert_file(
+                    &path,
+                    Arc::clone(&node.content),
+                    node.mode,
+                    node.uid,
+                    node.gid,
+                    xattrs,
+                    node.object_hash.clone(),
+                )
+                .map_err(PipelineError::Stage)?;
+            }
+            NodeKind::Symlink => {
+                tree.upsert_symlink(
+                    &path,
+                    &node.target,
+                    node.uid,
+                    node.gid,
+                    xattrs,
+                    node.object_hash.clone(),
+                )
+                .map_err(PipelineError::Stage)?;
+            }
+        }
+    }
+
+    if verbose {
+        let _ = writeln!(
+            w,
+            "labeled {labeled} nodes with the image's own policy ({unlabeled} without a match)"
+        );
+    }
+    Ok(())
+}
+
+/// Applies the bootc commit-tree semantics to the flattened tree.
+pub fn repoless_commit_tree(tree: &mut Tree, verbose: bool, w: &mut dyn Write) -> Result<(), PipelineError> {
+    match (tree.has("/etc"), tree.has("/usr/etc")) {
+        (true, true) => {
+            return Err(PipelineError::Other(
+                "image carries both /etc and /usr/etc; cannot decide which is the deployment configuration".to_string(),
+            ));
+        }
+        (true, false) => {
+            let Some(n) = tree.node("/etc") else {
+                return Err(PipelineError::Other("/etc missing".to_string()));
+            };
+            if n.kind != NodeKind::Directory {
+                return Err(PipelineError::Other("/etc is not a directory".to_string()));
+            }
+            tree.move_subtree("/etc", "/usr/etc")
+                .map_err(PipelineError::Stage)?;
+            // MoveSubtree leaves source root behind.
+            tree.remove("/etc");
+            if verbose {
+                let _ = writeln!(
+                    w,
+                    "commit tree: container /etc remapped to usr/etc (bootc semantics)"
+                );
+            }
+        }
+        _ => {}
+    }
+
+    if !tree.has("/usr/etc") {
+        return Err(PipelineError::Other(
+            "image has neither /etc nor /usr/etc; there is no deployment configuration to seed /etc from".to_string(),
+        ));
+    }
+
+    for name in EXCLUDED_TOPLEVELS {
+        let p = format!("/{name}");
+        if !tree.has(&p) {
+            continue;
+        }
+        let Some(n) = tree.node(&p) else {
+            continue;
+        };
+        if n.kind != NodeKind::Directory {
+            return Err(PipelineError::Other(format!("/{name} is not a directory")));
+        }
+        let dropped = tree.remove_children(&p);
+        if dropped > 0 && verbose {
+            let _ = writeln!(
+                w,
+                "commit tree: dropped {dropped} children of /{name} (runtime toplevel)"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Builds the repoless store front end: flatten, label, commit-tree, synthesize.
+///
+/// Returns the synthesized repo and the store view.
+pub fn build_repoless_store(
+    layer_paths: &[std::path::PathBuf],
+    cm: RepolessCommitMeta,
+    verbose: bool,
+    w: &mut dyn Write,
+) -> Result<(Vec<SynthObject>, String, ObjectStore), PipelineError> {
+    let (mut flat, stats) = flatten_layers(layer_paths)?;
+
+    if verbose {
+        let _ = writeln!(
+            w,
+            "flattened container filesystem: {} layers, {} directories, {} files, {} symlinks, {} hardlinks",
+            stats.layers, stats.directories, stats.files, stats.symlinks, stats.hardlinks
+        );
+    }
+
+    inject_repoless_fstab(&mut flat, verbose, w)?;
+    label_repoless_tree(&mut flat, verbose, w)?;
+    repoless_commit_tree(&mut flat, verbose, w)?;
+
+    // Build metadata entries.
+    let mut metadata: Vec<SynthMetaEntry> = Vec::new();
+    if !cm.version.is_empty() {
+        metadata.push(SynthMetaEntry {
+            key: "version".to_string(),
+            value: SynthMetaValue::Str(cm.version.clone()),
+        });
+    }
+    metadata.push(SynthMetaEntry {
+        key: "ostree.bootable".to_string(),
+        value: SynthMetaValue::Bool(true),
+    });
+    if !cm.manifest_digest.is_empty() {
+        metadata.push(SynthMetaEntry {
+            key: "ostree.manifest-digest".to_string(),
+            value: SynthMetaValue::Str(cm.manifest_digest.clone()),
+        });
+    }
+    if !cm.manifest_json.is_empty() {
+        metadata.push(SynthMetaEntry {
+            key: "ostree.manifest".to_string(),
+            value: SynthMetaValue::Str(cm.manifest_json.clone()),
+        });
+    }
+    if !cm.image_config.is_empty() {
+        metadata.push(SynthMetaEntry {
+            key: "ostree.container.image-config".to_string(),
+            value: SynthMetaValue::Str(cm.image_config.clone()),
+        });
+    }
+
+    let opts = SynthOptions {
+        subject: SYNTH_SUBJECT.to_string(),
+        body: String::new(),
+        timestamp: cm.timestamp,
+        metadata,
+    };
+
+    let repo = synthesize_repo(&flat, &opts).map_err(PipelineError::Ostree)?;
+
+    if verbose {
+        let _ = writeln!(
+            w,
+            "synthesized commit {} ({} objects)",
+            repo.commit,
+            repo.objects.len()
+        );
+    }
+
+    let store = ObjectStore::from_synth_repo(&repo);
+    // Collect objects for return? We need repo objects for later staging but task 5 stub keeps seam.
+    // Return commit hash, objects via store already; repo objects accessible via repo.
+    Ok((repo.objects, repo.commit, store))
+}
+
+/// Builds the offline tree from layers.
+///
+/// This implements the store assembly portion of the 15-step build:
+/// backend detection, store load or synthesize, reachability closure,
+/// commit selection and merge-commit synthesis. The remaining sysroot
+/// assembly (deployment support dirs, checkout, etc.) is stubbed until
+/// task 5.
+///
+/// The `Tree` returned is a minimal placeholder (currently empty) that
+/// satisfies the pipeline seam; task 5 populates it.
+///
+/// # Errors
+///
+/// Returns an error if the backend cannot be detected, the store cannot
+/// be loaded, closure cannot be computed, or the commit cannot be
+/// selected.
+pub fn build_offline_tree_from_layers(
+    extraction: &Extraction,
+    meta_inputs: &MetaInputs,
+    verbose: bool,
+    w: &mut dyn Write,
+) -> Result<(Tree, OfflineImageMeta), PipelineError> {
+    let labels = config_labels(&extraction.config_json);
+    let architecture = config_architecture(&extraction.config_json);
+
+    let layer_paths = &extraction.layer_paths;
+
+    // 0. Detect backend.
+    let backend = detect(layer_paths).map_err(|e| PipelineError::Backend(e.to_string()))?;
+    if verbose {
+        let _ = writeln!(w, "image backend: {backend}");
+    }
+
+    if backend != Backend::Composefs {
+        warn_derived_layers(&extraction.config_json, w);
+    }
+
+    // 1. Load or synthesize the object store.
+    let cm = repoless_commit_info(&extraction.config_json, &extraction.manifest_json, &labels);
+
+    let (mut store, commit, is_synth) = if backend == Backend::Repoless {
+        let (_objs, commit_hash, st) = build_repoless_store(layer_paths, cm.clone(), verbose, w)?;
+        (st, commit_hash, true)
+    } else {
+        let st = load_object_store_paths(layer_paths).map_err(PipelineError::Ostree)?;
+        (st, String::new(), false)
+    };
+
+    // Reachability closure.
+    let roots: Vec<String> = if is_synth {
+        vec![commit.clone()]
+    } else {
+        store
+            .iter()
+            .filter(|(id, _)| id.kind == naedoko_ostree::ObjectKind::Commit)
+            .map(|(id, _)| id.hash.clone())
+            .collect()
+    };
+
+    let closure = collect_closure(&store, &roots).map_err(PipelineError::Ostree)?;
+
+    let total = store.len();
+    if verbose {
+        let _ = writeln!(w, "repository closure: {} of {total} objects kept", closure.len());
+        let files = store.count_kind(naedoko_ostree::ObjectKind::File);
+        let dirmetas = store.count_kind(naedoko_ostree::ObjectKind::DirMeta);
+        let dirtrees = store.count_kind(naedoko_ostree::ObjectKind::DirTree);
+        let commits = store.count_kind(naedoko_ostree::ObjectKind::Commit);
+        let links = store.count_kind(naedoko_ostree::ObjectKind::FileXattrsLink);
+        let _ = writeln!(
+            w,
+            "objects: {files} files, {dirmetas} dirmetas, {dirtrees} dirtrees, {commits} commits, {links} xattrs-links"
+        );
+    }
+
+    // 2. Select the commit.
+    let (final_commit, merge_data) = if is_synth {
+        if verbose {
+            let _ = writeln!(w, "using synthesized commit {commit}");
+        }
+        (commit, None)
+    } else {
+        let selected = if let Some(labeled) = labels.get("ostree.commit") {
+            if !labeled.is_empty() {
+                let oid = naedoko_ostree::ObjectId::new(
+                    naedoko_ostree::ObjectKind::Commit,
+                    labeled.clone(),
+                );
+                if !store.contains(&oid) {
+                    return Err(PipelineError::Other(format!(
+                        "image label ostree.commit={labeled} not found in repository objects"
+                    )));
+                }
+                if verbose {
+                    let _ = writeln!(w, "using commit {labeled} (from image label)");
+                }
+                labeled.clone()
+            } else {
+                let sel = select_commit(&store).map_err(PipelineError::Ostree)?;
+                if verbose {
+                    let _ = writeln!(w, "no ostree.commit label; using newest commit {sel}");
+                }
+                sel
+            }
+        } else {
+            let sel = select_commit(&store).map_err(|e| {
+                PipelineError::Other(format!(
+                    "no ostree.commit label and no commit in image: {e}"
+                ))
+            })?;
+            if verbose {
+                let _ = writeln!(w, "no ostree.commit label; using newest commit {sel}");
+            }
+            sel
+        };
+
+        // Merge commit synthesis.
+        let container_commit = selected.clone();
+        let (merge_hash, merge_bytes) =
+            repo_backed_merge_commit(&store, &container_commit, &cm)?;
+        // Insert merge commit into store.
+        let oid = naedoko_ostree::ObjectId::new(
+            naedoko_ostree::ObjectKind::Commit,
+            merge_hash.clone(),
+        );
+        let obj = naedoko_ostree::Object {
+            data: Arc::from(merge_bytes.clone()),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            symlink: None,
+            is_symlink: false,
+        };
+        store.insert(oid, obj);
+        if verbose {
+            let _ = writeln!(
+                w,
+                "synthesized merge commit {merge_hash} (container commit {container_commit})"
+            );
+        }
+        (merge_hash, Some(merge_bytes))
+    };
+
+    // Kernel version source: labels["ostree.linux"] if present else empty (later step fills from tree).
+    let kernel = labels
+        .get("ostree.linux")
+        .cloned()
+        .unwrap_or_default();
+
+    // Minimal tree placeholder for seam; task 5 populates deployment.
+    let tree = Tree::new();
+
+    let meta = OfflineImageMeta {
+        commit: final_commit,
+        kernel,
+        rootfs_uuid: meta_inputs.rootfs_uuid.clone(),
+        manifest_sha256: extraction.manifest_sha256.clone(),
+        manifest_digest: extraction.manifest_digest.clone(),
+        canonical_ref: extraction.canonical_ref.clone(),
+        architecture,
+        labels,
+    };
+
+    // Keep merge_data for later staging; currently stubbed via tree seam.
+    let _ = merge_data;
+    let _ = store;
+    let _ = closure;
+
+    // Sysroot assembly is stubbed until task 5.
+    // Keep seam clean: return NotImplemented if caller expects full tree?
+    // For task 4 we return the placeholder tree; the pipeline entry will
+    // continue with ESP/disk assembly which does not yet need deployment.
+    Ok((tree, meta))
+}

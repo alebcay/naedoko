@@ -9,13 +9,19 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+hex.workspace = true
 libc.workspace = true
 naedoko-block = { path = "../naedoko-block" }
 naedoko-gpt = { path = "../naedoko-gpt" }
+naedoko-gvariant = { path = "../naedoko-gvariant" }
 naedoko-oci-image = { path = "../naedoko-oci-image" }
+naedoko-ostree = { path = "../naedoko-ostree" }
 naedoko-qcow2 = { path = "../naedoko-qcow2" }
+naedoko-selinux = { path = "../naedoko-selinux" }
 naedoko-stage = { path = "../naedoko-stage" }
 naedoko-seed = { path = "../naedoko-seed" }
+serde_json.workspace = true
+sha2.workspace = true
 signal-hook.workspace = true
 tar.workspace = true
 thiserror.workspace = true
