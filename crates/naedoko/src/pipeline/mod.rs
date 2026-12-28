@@ -67,10 +67,6 @@ pub enum PipelineError {
     )]
     BtrfsNotImplemented,
 
-    /// Not implemented stub for tree build.
-    #[error("pipeline stub: not yet implemented")]
-    NotImplemented,
-
     /// Image resolution error.
     #[error(transparent)]
     Image(#[from] naedoko_oci_image::ImageError),

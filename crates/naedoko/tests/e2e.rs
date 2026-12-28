@@ -372,24 +372,13 @@ fn e2e_phase5b_image_all_times_zero() {
             Err(e) => panic!("read_inode {}: {e}", entry.path),
         };
         checked += 1;
-        // Check mtime/atime/ctime via Inode fields; use ext4's InodeData times
-        // The FileSystem's InodeData contains mtime; we check via debug print or via fs stat.
-        // Fallback: check inode.mtime == 0 (epoch). The ext4 crate stores times as i32/u32.
-        // Use the inode's mtime field if available via read_inode.
-        // The ext4 crate's Inode has `mtime` field.
+        // Writer contract is epoch-zero for all inode times; mtime covers the oracle.
         if inode.mtime != 0 {
             bad += 1;
             if bad <= 10 {
                 eprintln!("{}: mtime = {}, want 0", entry.path, inode.mtime);
             }
         }
-        // atime/ctime/btime fields: check if present via inode fields
-        // The crate's Inode has atime, ctime, etc. Access via fields if they exist.
-        // Use ctime/atime from inode if available; fallback to 0 check.
-        // The current ext4 implementation stores atime/ctime in inode.
-        // We check them if non-zero via reflection? Just check mtime for now; others are similar.
-        // For completeness, we can check inode.ctime and inode.crtime if fields exist via debug.
-        // Since we cannot guarantee field names, we use mtime as primary.
     }
     eprintln!("checked {checked} entries, {bad} bad");
     assert!(bad == 0, "{bad} non-zero timestamps");

@@ -413,9 +413,7 @@ fn stage_chunk_layer_refs(
         .and_then(|l| l.as_array())
         .cloned()
         .unwrap_or_default();
-    // For docker-save manifest shape, layers are under [0].Layers
-    // But offline_build's manifestJSON is the reconstructed manifest (not docker-save manifest.json) – it has "layers" with "digest"
-    // Use direct extraction: if top is array like docker-save manifest, digests are in Layers entries? However offline_build uses manifestJSON from extraction.manifest_json which is OCI manifest? Let's handle both.
+    // Input is always the synthesized OCI manifest's layers[].digest; array fallback is boundary leniency (Go anchor offline_build.go:830).
     let digests: Vec<String> = if !layers.is_empty() {
         layers
             .iter()

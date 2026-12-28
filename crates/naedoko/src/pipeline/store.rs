@@ -344,10 +344,7 @@ pub fn warn_derived_layers(config_json: &[u8], w: &mut dyn Write) {
     let Some(cfg) = v.get("config").and_then(|c| c.as_object()) else {
         return;
     };
-    let labels_val = cfg
-        .get("Labels")
-        .or_else(|| cfg.get("labels"))
-        .and_then(|m| m.as_object());
+    let labels_val = cfg.get("labels").and_then(|m| m.as_object());
     let final_diffid = labels_val
         .and_then(|m| m.get("ostree.final-diffid"))
         .and_then(|s| s.as_str())
@@ -355,17 +352,11 @@ pub fn warn_derived_layers(config_json: &[u8], w: &mut dyn Write) {
     if final_diffid.is_empty() {
         return;
     }
-    let rootfs = cfg
-        .get("rootfs")
-        .or_else(|| cfg.get("Rootfs"))
-        .and_then(|r| r.as_object());
+    let rootfs = cfg.get("rootfs").and_then(|r| r.as_object());
     let Some(rootfs_obj) = rootfs else {
         return;
     };
-    let diff_ids = rootfs_obj
-        .get("diff_ids")
-        .or_else(|| rootfs_obj.get("DiffIDs"))
-        .and_then(|a| a.as_array());
+    let diff_ids = rootfs_obj.get("diff_ids").and_then(|a| a.as_array());
     let Some(ids) = diff_ids else {
         return;
     };
@@ -913,14 +904,10 @@ fn assemble_sysroot_tree(
 
 /// Builds the offline tree from layers.
 ///
-/// This implements the store assembly portion of the 15-step build:
-/// backend detection, store load or synthesize, reachability closure,
-/// commit selection and merge-commit synthesis. The remaining sysroot
-/// assembly (deployment support dirs, checkout, etc.) is stubbed until
-/// task 5.
-///
-/// The `Tree` returned is a minimal placeholder (currently empty) that
-/// satisfies the pipeline seam; task 5 populates it.
+/// Assembles the full sysroot tree: backend detection, store load or
+/// synthesize, reachability closure, commit selection and merge-commit
+/// synthesis, sysroot staging, checkout, boot tail and labeling. The
+/// returned `Tree` is the bootable filesystem; no placeholder remains.
 ///
 /// # Errors
 ///
