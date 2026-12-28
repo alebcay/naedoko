@@ -7,7 +7,6 @@
 //! absolute or escaping paths, as in the Go `resolveInDir` guard.
 
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -96,12 +95,11 @@ pub fn parse_manifest(manifest_path: &Path) -> Result<DockerSaveManifest, ImageE
         serde_json::from_str(&text).map_err(|err| ImageError::BadManifest {
             detail: format!("parse manifest: {err}"),
         })?;
-    if raw.is_empty() {
+    let Some(first) = raw.into_iter().next() else {
         return Err(ImageError::BadManifest {
             detail: "manifest is empty".to_string(),
         });
-    }
-    let first = &raw[0];
+    };
     if first.layers.is_empty() {
         return Err(ImageError::BadManifest {
             detail: "manifest has no layers".to_string(),
@@ -115,30 +113,22 @@ pub fn parse_manifest(manifest_path: &Path) -> Result<DockerSaveManifest, ImageE
         layers.push(resolved);
     }
     let config = resolve_in_dir(dir, &first.config, "config")?;
-    let repo_tags = first.repo_tags.clone().unwrap_or_default();
     Ok(DockerSaveManifest {
         config,
-        repo_tags,
+        repo_tags: first.repo_tags.unwrap_or_default(),
         layers,
     })
 }
 
 /// Returns the hex SHA-256 and size of the file at `path`.
+///
+/// Streams the file through the hasher, as the Go anchor's
+/// `io.Copy(h, f)` does.
 pub fn hash_file(path: &Path) -> Result<(String, u64), ImageError> {
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 8192];
-    let mut size: u64 = 0;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        size += n as u64;
-    }
-    let hex = hex::encode(hasher.finalize());
-    Ok((hex, size))
+    let size = std::io::copy(&mut file, &mut hasher)?;
+    Ok((hex::encode(hasher.finalize()), size))
 }
 
 /// Returns the hex SHA-256 of `data`.

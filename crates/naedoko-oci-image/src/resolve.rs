@@ -283,7 +283,7 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
 
     // UTF-8 check for the manifest blob (named error per session ruling).
     let manifest_text =
-        String::from_utf8(manifest_data.clone()).map_err(|err| ImageError::BadManifest {
+        std::str::from_utf8(&manifest_data).map_err(|err| ImageError::BadManifest {
             detail: format!("manifest blob is not valid UTF-8: {err}"),
         })?;
 
