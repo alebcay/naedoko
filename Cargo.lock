@@ -494,6 +494,7 @@ dependencies = [
  "flate2",
  "hex",
  "lzma-rust2",
+ "tar",
  "thiserror",
 ]
 
