@@ -219,6 +219,45 @@ fn variant_wrapping_nothing_round_trip_gap() {
 }
 
 #[test]
+fn type_mismatch_payloads_stay_pinned() {
+    // The `expected` and `found` strings of a TypeMismatch are part of
+    // the error contract; pin them so cleanup of the encode arms
+    // cannot change a label.
+    let ty = Type::parse("u").unwrap();
+    assert_eq!(
+        encode(&ty, &Value::Str("x")),
+        Err(EncodeError::TypeMismatch {
+            expected: "u".to_string(),
+            found: "string".to_string(),
+        })
+    );
+    let ty = Type::parse("(ii)").unwrap();
+    assert_eq!(
+        encode(&ty, &Value::Tuple(vec![Value::Byte(1)])),
+        Err(EncodeError::TypeMismatch {
+            expected: "(ii)".to_string(),
+            found: "tuple with 1 members".to_string(),
+        })
+    );
+    let ty = Type::parse("v").unwrap();
+    assert_eq!(
+        encode(&ty, &Value::Byte(1)),
+        Err(EncodeError::TypeMismatch {
+            expected: "v".to_string(),
+            found: "byte".to_string(),
+        })
+    );
+    let ty = Type::parse("ay").unwrap();
+    assert_eq!(
+        encode(&ty, &Value::Str("x")),
+        Err(EncodeError::TypeMismatch {
+            expected: "ay".to_string(),
+            found: "string".to_string(),
+        })
+    );
+}
+
+#[test]
 fn empty_tuple_one_byte() {
     let ty = Type::parse("()").unwrap();
     let value = Value::Tuple(vec![]);

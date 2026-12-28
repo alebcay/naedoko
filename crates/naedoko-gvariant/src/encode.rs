@@ -62,156 +62,71 @@ fn encode_at(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, Enco
     }
 }
 
-fn value_kind(value: &Value<'_>) -> String {
+/// Returns the label of a value's kind, the `found` payload of a
+/// type mismatch.
+fn value_kind(value: &Value<'_>) -> &'static str {
     match value {
-        Value::Bool(_) => "bool".to_string(),
-        Value::Byte(_) => "byte".to_string(),
-        Value::Int16(_) => "int16".to_string(),
-        Value::Uint16(_) => "uint16".to_string(),
-        Value::Int32(_) => "int32".to_string(),
-        Value::Uint32(_) => "uint32".to_string(),
-        Value::Int64(_) => "int64".to_string(),
-        Value::Uint64(_) => "uint64".to_string(),
-        Value::Double(_) => "double".to_string(),
-        Value::Str(_) => "string".to_string(),
-        Value::ObjectPath(_) => "object_path".to_string(),
-        Value::Signature(_) => "signature".to_string(),
-        Value::Tuple(_) => "tuple".to_string(),
-        Value::Bytes(_) => "bytes".to_string(),
-        Value::Array { .. } => "array".to_string(),
-        Value::DictEntry(_, _) => "dict_entry".to_string(),
-        Value::Variant(_) => "variant".to_string(),
-        Value::Maybe(_) => "maybe".to_string(),
+        Value::Bool(_) => "bool",
+        Value::Byte(_) => "byte",
+        Value::Int16(_) => "int16",
+        Value::Uint16(_) => "uint16",
+        Value::Int32(_) => "int32",
+        Value::Uint32(_) => "uint32",
+        Value::Int64(_) => "int64",
+        Value::Uint64(_) => "uint64",
+        Value::Double(_) => "double",
+        Value::Str(_) => "string",
+        Value::ObjectPath(_) => "object_path",
+        Value::Signature(_) => "signature",
+        Value::Tuple(_) => "tuple",
+        Value::Bytes(_) => "bytes",
+        Value::Array { .. } => "array",
+        Value::DictEntry(_, _) => "dict_entry",
+        Value::Variant(_) => "variant",
+        Value::Maybe(_) => "maybe",
+    }
+}
+
+/// Builds the type-mismatch error for a value that does not fit a
+/// type.
+fn mismatch(expected: &str, found: &Value<'_>) -> EncodeError {
+    EncodeError::TypeMismatch {
+        expected: expected.to_owned(),
+        found: value_kind(found).to_owned(),
     }
 }
 
 fn encode_basic(ty: &Type, value: &Value<'_>) -> Result<Vec<u8>, EncodeError> {
-    let exp = ty.as_str().to_string();
-    match ty.as_str() {
-        "b" => match value {
-            Value::Bool(b) => Ok(vec![if *b { 1 } else { 0 }]),
-            _ => Err(EncodeError::TypeMismatch {
-                expected: exp,
-                found: value_kind(value),
-            }),
-        },
-        "y" => match value {
-            Value::Byte(b) => Ok(vec![*b]),
-            _ => Err(EncodeError::TypeMismatch {
-                expected: exp,
-                found: value_kind(value),
-            }),
-        },
-        "n" => match value {
-            Value::Int16(raw) => Ok(raw.to_vec()),
-            _ => Err(EncodeError::TypeMismatch {
-                expected: exp,
-                found: value_kind(value),
-            }),
-        },
-        "q" => match value {
-            Value::Uint16(raw) => Ok(raw.to_vec()),
-            _ => Err(EncodeError::TypeMismatch {
-                expected: exp,
-                found: value_kind(value),
-            }),
-        },
-        "i" | "h" => match value {
-            Value::Int32(raw) => Ok(raw.to_vec()),
-            _ => Err(EncodeError::TypeMismatch {
-                expected: exp,
-                found: value_kind(value),
-            }),
-        },
-        "u" => match value {
-            Value::Uint32(raw) => Ok(raw.to_vec()),
-            _ => Err(EncodeError::TypeMismatch {
-                expected: exp,
-                found: value_kind(value),
-            }),
-        },
-        "x" => match value {
-            Value::Int64(raw) => Ok(raw.to_vec()),
-            _ => Err(EncodeError::TypeMismatch {
-                expected: exp,
-                found: value_kind(value),
-            }),
-        },
-        "t" => match value {
-            Value::Uint64(raw) => Ok(raw.to_vec()),
-            _ => Err(EncodeError::TypeMismatch {
-                expected: exp,
-                found: value_kind(value),
-            }),
-        },
-        "d" => match value {
-            Value::Double(d) => Ok(d.to_bits().to_le_bytes().to_vec()),
-            _ => Err(EncodeError::TypeMismatch {
-                expected: exp,
-                found: value_kind(value),
-            }),
-        },
-        "s" => match value {
-            Value::Str(s) => {
-                let mut out = Vec::with_capacity(s.len() + 1);
-                out.extend_from_slice(s.as_bytes());
-                out.push(0);
-                Ok(out)
-            }
-            _ => Err(EncodeError::TypeMismatch {
-                expected: exp,
-                found: value_kind(value),
-            }),
-        },
-        "o" => match value {
-            Value::ObjectPath(s) => {
-                let mut out = Vec::with_capacity(s.len() + 1);
-                out.extend_from_slice(s.as_bytes());
-                out.push(0);
-                Ok(out)
-            }
-            _ => Err(EncodeError::TypeMismatch {
-                expected: exp,
-                found: value_kind(value),
-            }),
-        },
-        "g" => match value {
-            Value::Signature(s) => {
-                let mut out = Vec::with_capacity(s.len() + 1);
-                out.extend_from_slice(s.as_bytes());
-                out.push(0);
-                Ok(out)
-            }
-            _ => Err(EncodeError::TypeMismatch {
-                expected: exp,
-                found: value_kind(value),
-            }),
-        },
-        _ => Err(EncodeError::TypeMismatch {
-            expected: exp,
-            found: value_kind(value),
-        }),
+    match (ty.as_str(), value) {
+        ("b", Value::Bool(b)) => Ok(vec![u8::from(*b)]),
+        ("y", Value::Byte(b)) => Ok(vec![*b]),
+        ("n", Value::Int16(raw)) => Ok(raw.to_vec()),
+        ("q", Value::Uint16(raw)) => Ok(raw.to_vec()),
+        ("i" | "h", Value::Int32(raw)) => Ok(raw.to_vec()),
+        ("u", Value::Uint32(raw)) => Ok(raw.to_vec()),
+        ("x", Value::Int64(raw)) => Ok(raw.to_vec()),
+        ("t", Value::Uint64(raw)) => Ok(raw.to_vec()),
+        ("d", Value::Double(d)) => Ok(d.to_bits().to_le_bytes().to_vec()),
+        // s, o and g all serialize as the text bytes plus one NUL.
+        ("s", Value::Str(s)) | ("o", Value::ObjectPath(s)) | ("g", Value::Signature(s)) => {
+            let mut out = Vec::with_capacity(s.len() + 1);
+            out.extend_from_slice(s.as_bytes());
+            out.push(0);
+            Ok(out)
+        }
+        _ => Err(mismatch(ty.as_str(), value)),
     }
 }
 
 fn encode_variant(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, EncodeError> {
     if ty.as_str() != "v" {
-        return Err(EncodeError::TypeMismatch {
-            expected: ty.as_str().to_string(),
-            found: value_kind(value),
-        });
+        return Err(mismatch(ty.as_str(), value));
     }
     let Value::Variant(inner) = value else {
-        return Err(EncodeError::TypeMismatch {
-            expected: ty.as_str().to_string(),
-            found: value_kind(value),
-        });
+        return Err(mismatch(ty.as_str(), value));
     };
     let child_type_str = inner.type_string(depth + 1).map_err(|e| match e {
-        TypeStringError::Nothing => EncodeError::TypeMismatch {
-            expected: "variant child type".to_string(),
-            found: value_kind(inner),
-        },
+        TypeStringError::Nothing => mismatch("variant child type", inner),
         TypeStringError::TooDeep => EncodeError::DepthCapExceeded,
     })?;
     if child_type_str.len() > MAX_TYPE_LEN {
@@ -226,7 +141,7 @@ fn encode_variant(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>,
         },
         _ => EncodeError::TypeMismatch {
             expected: child_type_str.clone(),
-            found: value_kind(inner),
+            found: value_kind(inner).to_owned(),
         },
     })?;
     let mut child_bytes = encode_at(&child_ty, inner, depth + 1)?;
@@ -236,15 +151,9 @@ fn encode_variant(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>,
 }
 
 fn encode_maybe(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, EncodeError> {
-    let elem = ty.element().ok_or_else(|| EncodeError::TypeMismatch {
-        expected: ty.as_str().to_string(),
-        found: value_kind(value),
-    })?;
+    let elem = ty.element().ok_or_else(|| mismatch(ty.as_str(), value))?;
     let Value::Maybe(opt) = value else {
-        return Err(EncodeError::TypeMismatch {
-            expected: ty.as_str().to_string(),
-            found: value_kind(value),
-        });
+        return Err(mismatch(ty.as_str(), value));
     };
     match opt {
         None => Ok(Vec::new()),
@@ -261,16 +170,10 @@ fn encode_maybe(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, E
 fn encode_dict_entry(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, EncodeError> {
     let members = ty.members();
     if members.len() != 2 {
-        return Err(EncodeError::TypeMismatch {
-            expected: ty.as_str().to_string(),
-            found: value_kind(value),
-        });
+        return Err(mismatch(ty.as_str(), value));
     }
     let Value::DictEntry(key, val) = value else {
-        return Err(EncodeError::TypeMismatch {
-            expected: ty.as_str().to_string(),
-            found: value_kind(value),
-        });
+        return Err(mismatch(ty.as_str(), value));
     };
     // Build owned items for composite helper.
     let owned_items = vec![(**key).clone(), (**val).clone()];
@@ -283,10 +186,7 @@ fn encode_tuple(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, E
         return Err(EncodeError::LimitExceeded { what: "members" });
     }
     let Value::Tuple(items) = value else {
-        return Err(EncodeError::TypeMismatch {
-            expected: ty.as_str().to_string(),
-            found: value_kind(value),
-        });
+        return Err(mismatch(ty.as_str(), value));
     };
     if items.len() != members.len() {
         return Err(EncodeError::TypeMismatch {
@@ -357,24 +257,15 @@ fn encode_array(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, E
     // Special case 'ay' -> Bytes.
     if ty.as_str() == "ay" {
         let Value::Bytes(b) = value else {
-            return Err(EncodeError::TypeMismatch {
-                expected: ty.as_str().to_string(),
-                found: value_kind(value),
-            });
+            return Err(mismatch(ty.as_str(), value));
         };
         return Ok(b.to_vec());
     }
 
-    let elem = ty.element().ok_or_else(|| EncodeError::TypeMismatch {
-        expected: ty.as_str().to_string(),
-        found: value_kind(value),
-    })?;
+    let elem = ty.element().ok_or_else(|| mismatch(ty.as_str(), value))?;
 
     let Value::Array { element, items } = value else {
-        return Err(EncodeError::TypeMismatch {
-            expected: ty.as_str().to_string(),
-            found: value_kind(value),
-        });
+        return Err(mismatch(ty.as_str(), value));
     };
 
     if element.as_str() != elem.as_str() {
