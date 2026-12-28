@@ -10,11 +10,16 @@
 //! symlinks, hardlinks, devices and other special kinds are skipped.
 
 mod extract;
+mod manifest;
 mod safe_entry;
 
 use thiserror::Error;
 
 pub use extract::{extract_tar, maybe_gzip, validate_tar};
+pub use manifest::{
+    DockerSaveManifest, canonical_ref_from_repo_tags, docker_save_manifest_json, hash_file,
+    parse_manifest, resolve_in_dir,
+};
 pub use safe_entry::{SafeEntry, SafeEntryKind};
 
 /// Errors from image resolution and extraction.
