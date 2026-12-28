@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
 flate2.workspace = true
 hex.workspace = true
 lzma-rust2.workspace = true

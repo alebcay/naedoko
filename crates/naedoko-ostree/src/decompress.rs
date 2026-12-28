@@ -208,6 +208,28 @@ pub enum OstreeError {
         /// Reason.
         reason: String,
     },
+    /// Unsafe tar entry path.
+    #[error("unsafe entry path {path:?}")]
+    UnsafeEntryPath {
+        /// The offending path.
+        path: String,
+    },
+    /// Device or FIFO entry.
+    #[error("device or fifo entry (major {major} minor {minor}); bootc images carry none")]
+    DeviceEntry {
+        /// Entry kind.
+        kind: String,
+        /// Major number.
+        major: i64,
+        /// Minor number.
+        minor: i64,
+    },
+    /// Unsupported tar entry type.
+    #[error("unsupported tar entry type {kind:?}")]
+    UnsupportedEntryType {
+        /// Entry kind.
+        kind: String,
+    },
 }
 
 /// Magic-sniffed OSTree object decompression. Empty input passes
