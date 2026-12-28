@@ -3,9 +3,12 @@
 //! This matcher is deliberately separate from the `naedoko-selinux` crate's
 //! `selabel_file` port. It ranks matches by longest stem then rank then last
 //! order.
-//! Divergence from Go: Go carries raw bytes, Rust fails loudly on invalid
-//! UTF-8 at strict boundaries; the seed matcher is per-line tolerant as the
-//! anchor skips unparsable lines.
+//! Divergence from Go: a line that is not valid UTF-8 is dropped whole.
+//! Go parses fields from raw bytes, so it keeps a line whose context
+//! field holds invalid bytes and drops only a line whose pattern fails
+//! to compile. Rules here carry `String`s, so the whole line goes. This
+//! is a recorded divergence under the session UTF-8 ruling, not
+//! anchor-faithfulness.
 
 use regex::Regex;
 

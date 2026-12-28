@@ -171,8 +171,12 @@ pub fn booted_to_tree(target: &str, deploy_etc: &str) -> String {
     target.to_string()
 }
 
-/// Returns a fresh machine ID: 32 lowercase hex characters from 16
-/// random bytes.
+/// Returns a fresh machine ID: a UUID v4 rendered as 32 lowercase hex
+/// characters.
+///
+/// Divergence from Go: Go drew 16 raw random bytes; a UUID v4 fixes the
+/// version and variant fields, leaving 122 random bits. Machine IDs are
+/// not security tokens, so the entropy difference is acceptable.
 pub fn generate_machine_id() -> String {
     let id = uuid::Uuid::new_v4();
     let bytes = id.as_bytes();
