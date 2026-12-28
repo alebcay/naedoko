@@ -1,0 +1,67 @@
+//! Image input resolution for bootc container images: docker-save
+//! directories and archives, OCI layouts and registry refs through the
+//! container tool.
+//!
+//! Everything inside an image is attacker-controlled: tar entry names,
+//! the docker-save `manifest.json` and the OCI index all come from an
+//! untrusted archive. [`SafeEntry`] is the boundary: entry names are
+//! validated before any downstream type sees them, and only directories
+//! and regular files are extracted. Unsafe path shapes are rejected;
+//! symlinks, hardlinks, devices and other special kinds are skipped.
+
+mod extract;
+mod safe_entry;
+
+use thiserror::Error;
+
+pub use extract::{extract_tar, maybe_gzip, validate_tar};
+pub use safe_entry::{SafeEntry, SafeEntryKind};
+
+/// Errors from image resolution and extraction.
+#[derive(Debug, Error)]
+pub enum ImageError {
+    /// A tar entry name has an unsafe shape: `.`, an absolute path, a
+    /// `..` prefix or a raw leading slash. Names that are not valid
+    /// UTF-8 land here too, reported lossily.
+    #[error("unsafe path in archive: {name:?}")]
+    UnsafePath {
+        /// The offending entry name.
+        name: String,
+    },
+    /// A tar entry escaped the extraction destination after the join;
+    /// the containment check failed.
+    #[error("extracted path escapes the destination: {path}")]
+    Traversal {
+        /// The offending entry name.
+        path: String,
+    },
+    /// The archive or blob uses a compression this tool does not support.
+    #[error("unsupported compression")]
+    UnsupportedCompression,
+    /// A digest string is not a valid `sha256` digest.
+    #[error("bad digest: {digest}")]
+    BadDigest {
+        /// The offending digest string.
+        digest: String,
+    },
+    /// The image carries no repository tag.
+    #[error("image has no repository tag")]
+    MissingRefTag,
+    /// The docker-save manifest or the OCI manifest is malformed.
+    #[error("bad manifest: {detail}")]
+    BadManifest {
+        /// What is wrong with the manifest.
+        detail: String,
+    },
+    /// The container tool failed or is unusable.
+    #[error("{tool}: {detail}")]
+    Tool {
+        /// The container tool that failed.
+        tool: String,
+        /// What went wrong.
+        detail: String,
+    },
+    /// An I/O error.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}

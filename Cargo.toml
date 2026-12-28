@@ -17,11 +17,15 @@ expect_used = "deny"
 bitflags = "2"
 crc = "3"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+hex = "0.4"
 lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 gptman = { version = "3", default-features = false }
+oci-spec = { version = "0.10", default-features = false, features = ["image"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
+tar = "0.4"
 tempfile = "3"
 thiserror = "2"
 toml = "0.9"
