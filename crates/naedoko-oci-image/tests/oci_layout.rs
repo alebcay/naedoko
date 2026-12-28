@@ -249,7 +249,7 @@ fn oci_layout_missing_annotation_rejected() {
 
     let err = naedoko_oci_image::resolve_oci_layout(&layout_dir).unwrap_err();
     assert!(
-        matches!(err, naedoko_oci_image::ImageError::MissingRefTag)
+        matches!(err, naedoko_oci_image::ImageError::MissingRefTag { .. })
             || err
                 .to_string()
                 .contains("org.opencontainers.image.ref.name"),

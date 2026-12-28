@@ -136,9 +136,11 @@ pub fn hash_file(path: &Path) -> Result<(String, u64), ImageError> {
 
 /// Returns the first repository tag, or [`ImageError::MissingRefTag`] when
 /// none is present.
-pub fn canonical_ref_from_repo_tags(tags: &[String], _source: &str) -> Result<String, ImageError> {
+pub fn canonical_ref_from_repo_tags(tags: &[String], source: &str) -> Result<String, ImageError> {
     if tags.is_empty() || tags[0].is_empty() || tags[0] == "<none>:<none>" {
-        return Err(ImageError::MissingRefTag);
+        return Err(ImageError::MissingRefTag {
+            image: source.to_string(),
+        });
     }
     Ok(tags[0].clone())
 }
@@ -302,11 +304,33 @@ mod tests {
     #[test]
     fn canonical_ref_missing_tag() {
         let err = canonical_ref_from_repo_tags(&[], "test-source").unwrap_err();
-        assert!(matches!(err, ImageError::MissingRefTag));
+        assert!(
+            matches!(err, ImageError::MissingRefTag { .. }),
+            "want MissingRefTag, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("image test-source"),
+            "error must name the image: {err}"
+        );
         let err = canonical_ref_from_repo_tags(&["".to_string()], "test-source").unwrap_err();
-        assert!(matches!(err, ImageError::MissingRefTag));
+        assert!(
+            matches!(err, ImageError::MissingRefTag { .. }),
+            "want MissingRefTag, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("image test-source"),
+            "error must name the image: {err}"
+        );
         let err = canonical_ref_from_repo_tags(&["<none>:<none>".to_string()], "src").unwrap_err();
-        assert!(matches!(err, ImageError::MissingRefTag));
+        assert!(
+            matches!(err, ImageError::MissingRefTag { .. }),
+            "want MissingRefTag, got {err:?}"
+        );
+        // The remediation hint from the Go anchor travels with the error.
+        assert!(
+            err.to_string().contains("tag it before saving"),
+            "error must carry the remediation hint: {err}"
+        );
     }
 
     #[test]
