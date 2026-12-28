@@ -125,10 +125,9 @@ mod tests {
         let input = hex_to_bytes(LZMA_TRUNCATED_HEX);
         assert_eq!(input[0], 0x5d);
         let err = decompress_object(&input).unwrap_err();
-        let msg = err.to_string();
         assert!(
-            msg.contains("LZMA") || msg.contains("lzma") || msg.contains("decompress"),
-            "msg: {msg}"
+            matches!(&err, OstreeError::Decompress { what, .. } if *what == "LZMA"),
+            "got {err:?}"
         );
     }
 
@@ -178,8 +177,10 @@ mod tests {
             compressed.len()
         );
         let err = decompress_object(&compressed).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("limit"), "error {msg:?} must name size limit");
+        assert!(
+            matches!(&err, OstreeError::TooLarge { what, .. } if *what == "zlib"),
+            "got {err:?}"
+        );
     }
 
     #[test]

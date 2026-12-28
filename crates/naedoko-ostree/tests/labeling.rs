@@ -2,11 +2,13 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeMap;
-use std::io::Cursor;
+pub mod support;
 
-use naedoko_ostree::{LayerSource, flatten};
+use std::collections::BTreeMap;
+
+use naedoko_ostree::flatten;
 use naedoko_selinux::{Kind, Labeler};
+use support::*;
 
 const SYNTHETIC_FILE_CONTEXTS: &str = r#"/usr/bin/app	--	system_u:object_r:app_exec_t:s0
 /usr/bin(/.*)?		system_u:object_r:bin_t:s0
@@ -19,144 +21,6 @@ const SYNTHETIC_FILE_CONTEXTS: &str = r#"/usr/bin/app	--	system_u:object_r:app_e
 /var/etc(/.*)?		system_u:object_r:vetc_t:s0
 /var/run/k3s(/.*)?		system_u:object_r:k3s_var_run_t:s0
 "#;
-
-struct TestEntry {
-    name: String,
-    data: Vec<u8>,
-    mode: u32,
-    uid: u64,
-    gid: u64,
-    entry_type: tar::EntryType,
-    link_name: Option<String>,
-    dev_major: Option<u32>,
-    dev_minor: Option<u32>,
-    pax: Vec<(String, Vec<u8>)>,
-}
-
-fn build_tar(entries: &[TestEntry]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut builder = tar::Builder::new(&mut out);
-    for e in entries {
-        if !e.pax.is_empty() {
-            let pax_refs: Vec<(&str, &[u8])> = e
-                .pax
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_slice()))
-                .collect();
-            builder.append_pax_extensions(pax_refs).unwrap();
-        }
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(e.entry_type);
-        header.set_size(e.data.len() as u64);
-        header.set_mode(e.mode);
-        header.set_uid(e.uid);
-        header.set_gid(e.gid);
-        header.set_mtime(0);
-        if let Some(link) = &e.link_name {
-            header.set_link_name_literal(link.as_bytes()).unwrap();
-        }
-        if let Some(maj) = e.dev_major {
-            header.set_device_major(maj).unwrap();
-        }
-        if let Some(min) = e.dev_minor {
-            header.set_device_minor(min).unwrap();
-        }
-        if header.set_path(&e.name).is_err() {
-            let slot = &mut header.as_old_mut().name;
-            *slot = [0; 100];
-            let bytes = e.name.as_bytes();
-            let len = bytes.len().min(slot.len() - 1);
-            slot[..len].copy_from_slice(&bytes[..len]);
-        }
-        header.set_cksum();
-        builder.append(&header, e.data.as_slice()).unwrap();
-    }
-    builder.finish().unwrap();
-    drop(builder);
-    out
-}
-
-fn layer_source(name: &str, tar_bytes: Vec<u8>) -> LayerSource {
-    LayerSource {
-        name: name.to_string(),
-        reader: Box::new(Cursor::new(tar_bytes)),
-    }
-}
-
-fn reg(name: &str, data: &[u8]) -> TestEntry {
-    TestEntry {
-        name: name.to_string(),
-        data: data.to_vec(),
-        mode: 0o644,
-        uid: 0,
-        gid: 0,
-        entry_type: tar::EntryType::Regular,
-        link_name: None,
-        dev_major: None,
-        dev_minor: None,
-        pax: Vec::new(),
-    }
-}
-
-fn dir(name: &str, mode: u32) -> TestEntry {
-    TestEntry {
-        name: name.to_string(),
-        data: Vec::new(),
-        mode,
-        uid: 0,
-        gid: 0,
-        entry_type: tar::EntryType::Directory,
-        link_name: None,
-        dev_major: None,
-        dev_minor: None,
-        pax: Vec::new(),
-    }
-}
-
-fn sym(name: &str, target: &str) -> TestEntry {
-    TestEntry {
-        name: name.to_string(),
-        data: Vec::new(),
-        mode: 0o777,
-        uid: 0,
-        gid: 0,
-        entry_type: tar::EntryType::Symlink,
-        link_name: Some(target.to_string()),
-        dev_major: None,
-        dev_minor: None,
-        pax: Vec::new(),
-    }
-}
-
-fn hard(name: &str, target: &str) -> TestEntry {
-    TestEntry {
-        name: name.to_string(),
-        data: Vec::new(),
-        mode: 0o644,
-        uid: 0,
-        gid: 0,
-        entry_type: tar::EntryType::Link,
-        link_name: Some(target.to_string()),
-        dev_major: None,
-        dev_minor: None,
-        pax: Vec::new(),
-    }
-}
-
-fn wht(name: &str) -> TestEntry {
-    TestEntry {
-        name: name.to_string(),
-        data: Vec::new(),
-        mode: 0o644,
-        uid: 0,
-        gid: 0,
-        entry_type: tar::EntryType::Regular,
-        link_name: None,
-        dev_major: None,
-        dev_minor: None,
-        pax: Vec::new(),
-    }
-}
 
 #[test]
 fn flatten_then_label_synthetic_image() {

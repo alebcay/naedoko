@@ -300,6 +300,8 @@ mod parse;
 mod select;
 mod store;
 pub mod synth;
+#[cfg(test)]
+mod testutil;
 mod walk;
 mod write;
 

@@ -502,11 +502,7 @@ mod tests {
     use naedoko_gvariant::{Type, Value, encode};
 
     use super::*;
-
-    fn golden_bytes(name: &str) -> Vec<u8> {
-        let path = format!("{}/testdata/golden/{name}.gv", env!("CARGO_MANIFEST_DIR"));
-        std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"))
-    }
+    use crate::testutil::golden_bytes;
 
     #[test]
     fn parse_dir_meta_root() {

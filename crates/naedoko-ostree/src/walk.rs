@@ -494,14 +494,11 @@ mod tests {
     use crate::load::{LayerSource, load_object_store};
     use crate::parse::DirMeta;
     use crate::store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};
-    use naedoko_gvariant::{Type, Value, encode};
+    use crate::testutil::{
+        cycle_test_hash, encode_commit, encode_dir_meta, encode_dir_tree, golden_bytes,
+        insert_object, test_object,
+    };
     use std::collections::BTreeMap;
-    use std::sync::Arc;
-
-    fn golden_bytes(name: &str) -> Vec<u8> {
-        let path = format!("{}/testdata/golden/{name}.gv", env!("CARGO_MANIFEST_DIR"));
-        std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"))
-    }
 
     fn commit_hash() -> String {
         "dbcf9b0e0fa402f746de6d2db05a34d7c4064d42bb733fd10fa29fa60fd95429".to_string()
@@ -544,42 +541,38 @@ mod tests {
         // Use bare mode so objects are stored raw (no decompression needed in tests)
         store.set_repo_mode(RepoMode::new("bare"));
 
-        let mut insert = |hash: String, kind: ObjectKind, data: Vec<u8>| {
-            store.insert(
-                ObjectId::new(kind, hash),
-                Object {
-                    data: Arc::from(data.into_boxed_slice()),
-                    mode: 0o644,
-                    uid: 0,
-                    gid: 0,
-                    symlink: None,
-                    is_symlink: false,
-                },
-            );
-        };
-
-        insert(commit_hash(), ObjectKind::Commit, golden_bytes("Commit"));
-        insert(
+        insert_object(
+            &mut store,
+            commit_hash(),
+            ObjectKind::Commit,
+            golden_bytes("Commit"),
+        );
+        insert_object(
+            &mut store,
             dir_tree_root_hash(),
             ObjectKind::DirTree,
             golden_bytes("DirTreeRoot"),
         );
-        insert(
+        insert_object(
+            &mut store,
             dir_tree_etc_hash(),
             ObjectKind::DirTree,
             golden_bytes("DirTreeEtc"),
         );
-        insert(
+        insert_object(
+            &mut store,
             dir_tree_empty_hash(),
             ObjectKind::DirTree,
             golden_bytes("DirTreeEmpty"),
         );
-        insert(
+        insert_object(
+            &mut store,
             dir_meta_root_hash(),
             ObjectKind::DirMeta,
             golden_bytes("DirMetaRoot"),
         );
-        insert(
+        insert_object(
+            &mut store,
             dir_meta_etc_hash(),
             ObjectKind::DirMeta,
             golden_bytes("DirMetaEtc"),
@@ -590,39 +583,25 @@ mod tests {
         store.insert(
             ObjectId::new(ObjectKind::File, file_hash_a_txt()),
             Object {
-                data: Arc::from(b"hello from a.txt\n".as_slice().to_vec().into_boxed_slice()),
-                mode: 0o644,
                 uid: 1000,
                 gid: 1000,
-                symlink: None,
-                is_symlink: false,
+                ..test_object(b"hello from a.txt\n".to_vec())
             },
         );
         store.insert(
             ObjectId::new(ObjectKind::File, file_hash_passwd()),
             Object {
-                data: Arc::from(
-                    b"root:x:0:0:root:/root:/bin/bash\n"
-                        .as_slice()
-                        .to_vec()
-                        .into_boxed_slice(),
-                ),
                 mode: 0o640,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-                is_symlink: false,
+                ..test_object(b"root:x:0:0:root:/root:/bin/bash\n".to_vec())
             },
         );
         store.insert(
             ObjectId::new(ObjectKind::File, file_hash_empty()),
             Object {
-                data: Arc::from(Vec::<u8>::new().into_boxed_slice()),
                 mode: 0o777,
-                uid: 0,
-                gid: 0,
                 symlink: Some("/a.txt".to_string()),
                 is_symlink: true,
+                ..test_object(Vec::new())
             },
         );
 
@@ -711,10 +690,10 @@ mod tests {
             "deadbeef_deadbeef_deadbeef_deadbeef_deadbeef_deadbeef_deadbeef_0000",
         )
         .unwrap_err();
-        let msg = err.to_string();
         assert!(
-            msg.contains("load commit"),
-            "error = {msg:?}, want load commit failure"
+            matches!(&err, OstreeError::LoadCommit { hash, .. }
+                if hash == "deadbeef_deadbeef_deadbeef_deadbeef_deadbeef_deadbeef_deadbeef_0000"),
+            "got {err:?}"
         );
     }
 
@@ -731,10 +710,10 @@ mod tests {
             entries: Vec::new(),
         };
         let err = walk_commit(&source, &mut visitor, &commit_hash()).unwrap_err();
-        let msg = err.to_string();
         assert!(
-            msg.contains("dirmeta"),
-            "error = {msg:?}, want dirmeta failure"
+            matches!(&err, OstreeError::WalkDir { source, .. }
+                if matches!(&**source, OstreeError::LoadDirMeta { .. })),
+            "got {err:?}"
         );
     }
 
@@ -742,16 +721,11 @@ mod tests {
     fn walk_commit_corrupt_dirtree() {
         let mut store = build_synthetic_store();
         // Corrupt the etc dirtree
-        store.insert(
-            ObjectId::new(ObjectKind::DirTree, dir_tree_etc_hash()),
-            Object {
-                data: Arc::from(vec![0xde, 0xad, 0xbe, 0xef].into_boxed_slice()),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-                is_symlink: false,
-            },
+        insert_object(
+            &mut store,
+            dir_tree_etc_hash(),
+            ObjectKind::DirTree,
+            vec![0xde, 0xad, 0xbe, 0xef],
         );
         let source = StoreSource::new(&store);
         let mut visitor = CollectingVisitor {
@@ -760,10 +734,10 @@ mod tests {
             entries: Vec::new(),
         };
         let err = walk_commit(&source, &mut visitor, &commit_hash()).unwrap_err();
-        let msg = err.to_string();
         assert!(
-            msg.contains("dirtree"),
-            "error = {msg:?}, want dirtree failure"
+            matches!(&err, OstreeError::WalkDir { source, .. }
+                if matches!(&**source, OstreeError::ParseDirTree { .. })),
+            "got {err:?}"
         );
     }
 
@@ -780,102 +754,10 @@ mod tests {
             entries: Vec::new(),
         };
         let err = walk_commit(&source, &mut visitor, &commit_hash()).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("file"), "error = {msg:?}, want file failure");
-    }
-
-    // Helper to build cycle/diamond tests via gvariant encode
-
-    fn cycle_test_hash(prefix: &str) -> String {
-        format!("{}{}", prefix, "0".repeat(64 - prefix.len()))
-    }
-
-    fn encode_dir_meta(uid: u32, gid: u32, mode: u32) -> Vec<u8> {
-        let ty = Type::parse("(uuua{say})").unwrap();
-        let xattrs = Value::Array {
-            element: Type::parse("{say}").unwrap(),
-            items: Vec::new(),
-        };
-        let value = Value::Tuple(vec![
-            Value::Uint32(uid.to_be_bytes()),
-            Value::Uint32(gid.to_be_bytes()),
-            Value::Uint32(mode.to_be_bytes()),
-            xattrs,
-        ]);
-        encode(&ty, &value).unwrap()
-    }
-
-    fn encode_dir_tree(files: Vec<(&str, &str)>, dirs: Vec<(&str, &str, &str)>) -> Vec<u8> {
-        let ty = Type::parse("(a(say)a(sayay))").unwrap();
-        let file_hashes: Vec<Vec<u8>> =
-            files.iter().map(|(_, h)| hex::decode(h).unwrap()).collect();
-        let dir_tree_hashes: Vec<Vec<u8>> = dirs
-            .iter()
-            .map(|(_, t, _)| hex::decode(t).unwrap())
-            .collect();
-        let dir_meta_hashes: Vec<Vec<u8>> = dirs
-            .iter()
-            .map(|(_, _, m)| hex::decode(m).unwrap())
-            .collect();
-        let mut file_items = Vec::new();
-        for (i, (name, _)) in files.iter().enumerate() {
-            file_items.push(Value::Tuple(vec![
-                Value::Str(name),
-                Value::Bytes(&file_hashes[i]),
-            ]));
-        }
-        let mut dir_items = Vec::new();
-        for (i, (name, _, _)) in dirs.iter().enumerate() {
-            dir_items.push(Value::Tuple(vec![
-                Value::Str(name),
-                Value::Bytes(&dir_tree_hashes[i]),
-                Value::Bytes(&dir_meta_hashes[i]),
-            ]));
-        }
-        let files_val = Value::Array {
-            element: Type::parse("(say)").unwrap(),
-            items: file_items,
-        };
-        let dirs_val = Value::Array {
-            element: Type::parse("(sayay)").unwrap(),
-            items: dir_items,
-        };
-        let value = Value::Tuple(vec![files_val, dirs_val]);
-        encode(&ty, &value).unwrap()
-    }
-
-    fn encode_commit(tree_hash_hex: &str, meta_hash_hex: &str, ts: u64) -> Vec<u8> {
-        let ty = Type::parse("(a{sv}aya(say)sstayay)").unwrap();
-        let meta_entries = Value::Array {
-            element: Type::parse("{sv}").unwrap(),
-            items: vec![Value::DictEntry(
-                Box::new(Value::Str("version")),
-                Box::new(Value::Variant(Box::new(Value::Str("1.0")))),
-            )],
-        };
-        let parent = Value::Bytes(&[]);
-        let related = Value::Array {
-            element: Type::parse("(say)").unwrap(),
-            items: Vec::new(),
-        };
-        let subject = Value::Str("");
-        let body = Value::Str("");
-        let timestamp = Value::Uint64(ts.to_be_bytes());
-        let tree_bytes = hex::decode(tree_hash_hex).unwrap();
-        let meta_bytes = hex::decode(meta_hash_hex).unwrap();
-        let tree = Value::Bytes(&tree_bytes);
-        let dirmeta = Value::Bytes(&meta_bytes);
-        let value = Value::Tuple(vec![
-            meta_entries,
-            parent,
-            related,
-            subject,
-            body,
-            timestamp,
-            tree,
-            dirmeta,
-        ]);
-        encode(&ty, &value).unwrap()
+        assert!(
+            matches!(&err, OstreeError::File { path, .. } if path == "/a.txt"),
+            "got {err:?}"
+        );
     }
 
     #[test]
@@ -890,39 +772,9 @@ mod tests {
 
         let mut store = ObjectStore::new();
         store.set_repo_mode(RepoMode::new("bare"));
-        store.insert(
-            ObjectId::new(ObjectKind::DirTree, tree_hash.clone()),
-            Object {
-                data: Arc::from(dirtree.into_boxed_slice()),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-                is_symlink: false,
-            },
-        );
-        store.insert(
-            ObjectId::new(ObjectKind::DirMeta, meta_hash.clone()),
-            Object {
-                data: Arc::from(dirmeta.into_boxed_slice()),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-                is_symlink: false,
-            },
-        );
-        store.insert(
-            ObjectId::new(ObjectKind::Commit, commit_hash.clone()),
-            Object {
-                data: Arc::from(commit.into_boxed_slice()),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-                is_symlink: false,
-            },
-        );
+        insert_object(&mut store, tree_hash.clone(), ObjectKind::DirTree, dirtree);
+        insert_object(&mut store, meta_hash.clone(), ObjectKind::DirMeta, dirmeta);
+        insert_object(&mut store, commit_hash.clone(), ObjectKind::Commit, commit);
 
         let source = StoreSource::new(&store);
         let mut visitor = CollectingVisitor {
@@ -931,11 +783,11 @@ mod tests {
             entries: Vec::new(),
         };
         let err = walk_commit(&source, &mut visitor, &commit_hash).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("cycle"), "error = {msg:?}, want cycle");
         assert!(
-            msg.contains(&tree_hash),
-            "error = {msg:?}, want it to name dirtree {tree_hash}"
+            matches!(&err, OstreeError::WalkDir { source, .. }
+                if matches!(&**source, OstreeError::Cycle { hash, path, .. }
+                    if hash == &tree_hash && path == "/loop")),
+            "got {err:?}"
         );
     }
 
@@ -959,71 +811,31 @@ mod tests {
 
         let mut store = ObjectStore::new();
         store.set_repo_mode(RepoMode::new("bare"));
-        store.insert(
-            ObjectId::new(ObjectKind::DirTree, root_tree.clone()),
-            Object {
-                data: Arc::from(root.into_boxed_slice()),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-                is_symlink: false,
-            },
+        insert_object(&mut store, root_tree.clone(), ObjectKind::DirTree, root);
+        insert_object(&mut store, shared_tree.clone(), ObjectKind::DirTree, shared);
+        insert_object(
+            &mut store,
+            root_meta.clone(),
+            ObjectKind::DirMeta,
+            encode_dir_meta(0, 0, 0o40755),
         );
-        store.insert(
-            ObjectId::new(ObjectKind::DirTree, shared_tree.clone()),
-            Object {
-                data: Arc::from(shared.into_boxed_slice()),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-                is_symlink: false,
-            },
+        insert_object(
+            &mut store,
+            shared_meta.clone(),
+            ObjectKind::DirMeta,
+            encode_dir_meta(0, 0, 0o700),
         );
-        store.insert(
-            ObjectId::new(ObjectKind::DirMeta, root_meta.clone()),
-            Object {
-                data: Arc::from(encode_dir_meta(0, 0, 0o40755).into_boxed_slice()),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-                is_symlink: false,
-            },
+        insert_object(
+            &mut store,
+            file_hash.clone(),
+            ObjectKind::File,
+            b"leaf-content\n".to_vec(),
         );
-        store.insert(
-            ObjectId::new(ObjectKind::DirMeta, shared_meta.clone()),
-            Object {
-                data: Arc::from(encode_dir_meta(0, 0, 0o700).into_boxed_slice()),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-                is_symlink: false,
-            },
-        );
-        store.insert(
-            ObjectId::new(ObjectKind::File, file_hash.clone()),
-            Object {
-                data: Arc::from(b"leaf-content\n".as_slice().to_vec().into_boxed_slice()),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-                is_symlink: false,
-            },
-        );
-        store.insert(
-            ObjectId::new(ObjectKind::Commit, commit_hash.clone()),
-            Object {
-                data: Arc::from(encode_commit(&root_tree, &root_meta, 0).into_boxed_slice()),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-                is_symlink: false,
-            },
+        insert_object(
+            &mut store,
+            commit_hash.clone(),
+            ObjectKind::Commit,
+            encode_commit(&root_tree, &root_meta, 0),
         );
 
         let source = StoreSource::new(&store);
@@ -1058,39 +870,15 @@ mod tests {
         let commit_hash_local = cycle_test_hash("bb");
 
         // Commit with dirmeta as empty bytes (0 length, not 32) => DirMetaHash absent.
-        let ty = Type::parse("(a{sv}aya(say)sstayay)").unwrap();
-        let meta_entries = Value::Array {
-            element: Type::parse("{sv}").unwrap(),
-            items: Vec::new(),
-        };
-        let tree_bytes_local = hex::decode(&tree_hash).unwrap();
-        let value = Value::Tuple(vec![
-            meta_entries,
-            Value::Bytes(&[]),
-            Value::Array {
-                element: Type::parse("(say)").unwrap(),
-                items: Vec::new(),
-            },
-            Value::Str(""),
-            Value::Str(""),
-            Value::Uint64(0u64.to_be_bytes()),
-            Value::Bytes(&tree_bytes_local),
-            Value::Bytes(&[]), // empty dirmeta -> None
-        ]);
-        let commit = encode(&ty, &value).unwrap();
+        let commit = encode_commit(&tree_hash, "", 0);
 
         let mut store = ObjectStore::new();
         store.set_repo_mode(RepoMode::new("bare"));
-        store.insert(
-            ObjectId::new(ObjectKind::Commit, commit_hash_local.clone()),
-            Object {
-                data: Arc::from(commit.into_boxed_slice()),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-                is_symlink: false,
-            },
+        insert_object(
+            &mut store,
+            commit_hash_local.clone(),
+            ObjectKind::Commit,
+            commit,
         );
 
         let source = StoreSource::new(&store);
@@ -1190,17 +978,7 @@ mod tests {
         store.set_repo_mode(RepoMode::new("archive"));
 
         let mut insert = |hash: String, kind: ObjectKind, data: Vec<u8>| {
-            store.insert(
-                ObjectId::new(kind, hash),
-                Object {
-                    data: Arc::from(data.into_boxed_slice()),
-                    mode: 0o644,
-                    uid: 0,
-                    gid: 0,
-                    symlink: None,
-                    is_symlink: false,
-                },
-            );
+            insert_object(&mut store, hash, kind, data)
         };
         // Store commit and dirtrees raw (decompress_object will pass through),
         // but dirmetas compressed to exercise non-bare decompression path.
@@ -1234,39 +1012,25 @@ mod tests {
         store.insert(
             ObjectId::new(ObjectKind::File, file_hash_a_txt.clone()),
             Object {
-                data: Arc::from(b"hello from a.txt\n".as_slice().to_vec().into_boxed_slice()),
-                mode: 0o644,
                 uid: 1000,
                 gid: 1000,
-                symlink: None,
-                is_symlink: false,
+                ..test_object(b"hello from a.txt\n".to_vec())
             },
         );
         store.insert(
             ObjectId::new(ObjectKind::File, file_hash_passwd.clone()),
             Object {
-                data: Arc::from(
-                    b"root:x:0:0:root:/root:/bin/bash\n"
-                        .as_slice()
-                        .to_vec()
-                        .into_boxed_slice(),
-                ),
                 mode: 0o640,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-                is_symlink: false,
+                ..test_object(b"root:x:0:0:root:/root:/bin/bash\n".to_vec())
             },
         );
         store.insert(
             ObjectId::new(ObjectKind::File, file_hash_empty.clone()),
             Object {
-                data: Arc::from(Vec::<u8>::new().into_boxed_slice()),
                 mode: 0o777,
-                uid: 0,
-                gid: 0,
                 symlink: Some("/a.txt".to_string()),
                 is_symlink: true,
+                ..test_object(Vec::new())
             },
         );
 
@@ -1468,17 +1232,7 @@ mod tests {
         let mut store = ObjectStore::new();
         store.set_repo_mode(RepoMode::new("bare"));
         let mut insert = |hash: String, kind: ObjectKind, data: Vec<u8>| {
-            store.insert(
-                ObjectId::new(kind, hash),
-                Object {
-                    data: Arc::from(data.into_boxed_slice()),
-                    mode: 0o644,
-                    uid: 0,
-                    gid: 0,
-                    symlink: None,
-                    is_symlink: false,
-                },
-            );
+            insert_object(&mut store, hash, kind, data)
         };
         insert(
             meta_hash.clone(),
@@ -1544,17 +1298,7 @@ mod tests {
         let mut store = ObjectStore::new();
         store.set_repo_mode(RepoMode::new("bare"));
         let mut insert = |hash: String, kind: ObjectKind, data: Vec<u8>| {
-            store.insert(
-                ObjectId::new(kind, hash),
-                Object {
-                    data: Arc::from(data.into_boxed_slice()),
-                    mode: 0o644,
-                    uid: 0,
-                    gid: 0,
-                    symlink: None,
-                    is_symlink: false,
-                },
-            );
+            insert_object(&mut store, hash, kind, data)
         };
         insert(
             meta_hash.clone(),
