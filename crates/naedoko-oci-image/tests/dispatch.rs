@@ -189,9 +189,13 @@ fn dispatch_docker_archive_prefix_routes_to_archive() {
 // --- Bare ref local-path wins ---
 
 #[test]
+#[cfg(unix)]
 fn dispatch_bare_ref_local_path_wins_over_registry() {
     // A bare ref that names an existing local path resolves locally,
-    // not through the container tool.
+    // not through the container tool. Colons are legal in Unix file
+    // names but not in Win32 path components, so the test is
+    // Unix-only; the colon-free local-file case below covers the
+    // Windows cell.
     let tmp = tempfile::tempdir().unwrap();
     // Create a docker-save dir whose path string looks like a
     // registry ref (contains a colon and slash). filesystem allows
