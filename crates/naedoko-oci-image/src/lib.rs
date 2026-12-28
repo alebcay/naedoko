@@ -24,8 +24,7 @@ pub use manifest::{
     parse_manifest, resolve_in_dir,
 };
 pub use resolve::{
-    Extraction, resolve_archive, resolve_docker_save_dir, resolve_image,
-    resolve_image_with_tool_lookup, resolve_oci_layout,
+    Extraction, resolve_archive, resolve_docker_save_dir, resolve_image, resolve_oci_layout,
 };
 pub use safe_entry::{SafeEntry, SafeEntryKind};
 
