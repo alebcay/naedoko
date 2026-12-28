@@ -603,6 +603,7 @@ mod tests {
 
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     // Guard serializes PATH manipulation across parallel test threads.
