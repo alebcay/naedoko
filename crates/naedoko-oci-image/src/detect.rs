@@ -30,6 +30,40 @@ impl std::fmt::Display for Backend {
     }
 }
 
+/// Why an image could not be classified as an OSTree or bootc image.
+///
+/// The two failures need different remediation hints, so they stay
+/// distinguishable for the caller instead of collapsing into one
+/// sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotBootcReason {
+    /// A composefs artifact was present without an OSTree repository
+    /// config; the repository is the backing store for a composefs
+    /// deployment.
+    ComposefsWithoutRepo,
+    /// Neither a repository config nor a bootc marker was found in
+    /// any layer.
+    NoRepoOrBootc,
+}
+
+impl std::fmt::Display for NotBootcReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ComposefsWithoutRepo => write!(
+                f,
+                "composefs artifact present but no OSTree repository config found in layers (the \
+                 repository is the backing store for a composefs deployment)"
+            ),
+            Self::NoRepoOrBootc => {
+                write!(
+                    f,
+                    "not an OSTree/bootc image: no repository config found in layers"
+                )
+            }
+        }
+    }
+}
+
 /// Classifies the image backend from its layer tar headers.
 ///
 /// The scan reads tar headers only, gzip-sniffed, with no extraction to
@@ -43,7 +77,7 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
     let mut found_bootc = false;
 
     for path in layer_paths {
-        let mut file = std::fs::File::open(path)?;
+        let mut file = std::fs::File::open(path).map_err(|err| layer_io(path, "open", err))?;
         // Short-layer divergence from the Go anchor: the Go sniff reads
         // two bytes with io.ReadFull and fails on a layer shorter than
         // that with a read error, while maybe_gzip treats a short file
@@ -51,8 +85,11 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
         // marker scan.
         let reader = crate::maybe_gzip(&mut file)?;
         let mut archive = tar::Archive::new(reader);
-        for entry in archive.entries()? {
-            let entry = entry?;
+        let entries = archive
+            .entries()
+            .map_err(|err| layer_io(path, "read", err))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| layer_io(path, "read", err))?;
             let raw = entry.path_bytes();
             // The tar crate already resolves GNU long names and PAX headers,
             // so the bytes are the decoded name. Use lossy UTF-8 as markers
@@ -79,7 +116,7 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
     }
     if found_composefs {
         return Err(ImageError::NotBootcImage {
-            detail: "composefs artifact present but no OSTree repository config found in layers (the repository is the backing store for a composefs deployment)".to_string(),
+            reason: NotBootcReason::ComposefsWithoutRepo,
         });
     }
     if found_config {
@@ -89,8 +126,18 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
         return Ok(Backend::Repoless);
     }
     Err(ImageError::NotBootcImage {
-        detail: "not an OSTree/bootc image: no repository config found in layers".to_string(),
+        reason: NotBootcReason::NoRepoOrBootc,
     })
+}
+
+// I/O failures name the layer and the failed operation, as the Go
+// anchor does ("open layer %s", "read layer %s"), so a multi-layer
+// image reports which layer failed.
+fn layer_io(path: &std::path::Path, op: &str, err: std::io::Error) -> ImageError {
+    ImageError::Io(std::io::Error::new(
+        err.kind(),
+        format!("{op} layer {}: {err}", path.display()),
+    ))
 }
 
 // Helpers follow the Go anchor exactly: the composefs artifact check
@@ -275,10 +322,12 @@ mod tests {
             false,
         );
         let err = detect(&[layer]).unwrap_err();
-        assert!(
-            matches!(err, ImageError::NotBootcImage { .. }),
-            "want NotBootcImage, got {err:?}"
-        );
+        match &err {
+            ImageError::NotBootcImage { reason } => {
+                assert_eq!(*reason, NotBootcReason::ComposefsWithoutRepo)
+            }
+            other => panic!("want NotBootcImage, got {other:?}"),
+        }
     }
 
     #[test]
@@ -381,10 +430,30 @@ mod tests {
             false,
         );
         let err = detect(&[layer]).unwrap_err();
-        assert!(
-            matches!(err, ImageError::NotBootcImage { .. }),
-            "want NotBootcImage, got {err:?}"
-        );
+        match &err {
+            ImageError::NotBootcImage { reason } => {
+                assert_eq!(*reason, NotBootcReason::NoRepoOrBootc)
+            }
+            other => panic!("want NotBootcImage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn detect_io_error_names_the_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.tar");
+        let err = detect(std::slice::from_ref(&missing)).unwrap_err();
+        match err {
+            ImageError::Io(e) => {
+                let msg = e.to_string();
+                assert!(msg.contains("open layer"), "{msg}");
+                assert!(
+                    msg.contains(missing.display().to_string().as_str()),
+                    "{msg}"
+                );
+            }
+            other => panic!("want Io, got {other:?}"),
+        }
     }
 
     #[test]

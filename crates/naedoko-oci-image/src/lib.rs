@@ -17,7 +17,7 @@ mod safe_entry;
 
 use thiserror::Error;
 
-pub use detect::{Backend, detect};
+pub use detect::{Backend, NotBootcReason, detect};
 pub use extract::{extract_tar, maybe_gzip, validate_tar};
 pub use manifest::{
     DockerSaveManifest, canonical_ref_from_repo_tags, docker_save_manifest_json, hash_file,
@@ -39,12 +39,17 @@ pub enum ImageError {
         /// The offending entry name.
         name: String,
     },
-    /// A tar entry escaped the extraction destination after the join;
-    /// the containment check failed.
-    #[error("extracted path escapes the destination: {path}")]
+    /// A path escaped its allowed root: a tar entry escaped the
+    /// extraction destination after the join, or a docker-save
+    /// manifest `Config`/`Layers` entry was absolute within or
+    /// escaped the directory being resolved.
+    #[error("unsafe {what}: {path:?} escapes the allowed root")]
     Traversal {
-        /// The offending entry name.
+        /// The offending entry name or path, verbatim.
         path: String,
+        /// What was being resolved, e.g. "tar entry", "layer 0",
+        /// "config".
+        what: String,
     },
     /// The archive or blob uses a compression this tool does not support.
     #[error("unsupported compression")]
@@ -70,7 +75,15 @@ pub enum ImageError {
         /// What is wrong with the manifest.
         detail: String,
     },
-    /// The container tool failed or is unusable.
+    /// No container tool was available to fetch the image.
+    #[error(
+        "image {image:?} not found locally and neither podman nor docker is available to fetch it"
+    )]
+    ToolUnavailable {
+        /// The image reference that needed a container tool.
+        image: String,
+    },
+    /// The container tool failed during execution.
     #[error("{tool}: {detail}")]
     Tool {
         /// The container tool that failed.
@@ -82,9 +95,9 @@ pub enum ImageError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     /// The image does not contain a recognizable OSTree or bootc payload.
-    #[error("{detail}")]
+    #[error("{reason}")]
     NotBootcImage {
         /// Why the image could not be classified.
-        detail: String,
+        reason: NotBootcReason,
     },
 }
