@@ -38,6 +38,14 @@
 # Any other path to libc still fails, and -sys crates are never
 # allowed.
 #
+# signal-hook (5d-only per the roadmap ruling) links libc through
+# signal-hook-registry, which the gate rejects. The tool uses
+# signal-hook for the staging cleanup and the signal-time child-kill;
+# it brings no C code beyond what std already links. The gate allows
+# libc only when every path to it goes through signal-hook-registry
+# and signal-hook into workspace members, following the naedoko-ostree
+# precedent.
+#
 # Exits non-zero and prints every offending dependency line.
 set -eu
 
@@ -142,6 +150,73 @@ if [ -n "$libc_line" ]; then
 				# brings no C code beyond what std already links.
 				workspace_pkgs=$(cargo tree --workspace -e normal --depth 0 --prefix none 2>/dev/null | cut -d' ' -f1 | grep -v '^$' || true)
 				if ! printf '%s\n' "$workspace_pkgs" | grep -qx "naedoko-ostree"; then
+					libc_ok=false
+					break
+				fi
+				;;
+			signal-hook-registry)
+				# Approved: libc -> signal-hook-registry -> signal-hook -> workspace (5d signal handling).
+				shr_parents=$(cargo tree -i signal-hook-registry -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
+				shr_parent_count=$(printf '%s\n' "$shr_parents" | grep -c . || true)
+				if [ "$shr_parent_count" -ne 1 ] || ! printf '%s\n' "$shr_parents" | grep -qE '^signal-hook v'; then
+					libc_ok=false
+					break
+				fi
+				sh_parents=$(cargo tree -i signal-hook -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
+				sh_parent_count=$(printf '%s\n' "$sh_parents" | grep -c . || true)
+				if [ "$sh_parent_count" -eq 0 ]; then
+					libc_ok=false
+					break
+				fi
+				if ! workspace_parents_only "$sh_parents"; then
+					libc_ok=false
+					break
+				fi
+				;;
+			errno)
+				# Approved: libc -> errno -> signal-hook-registry -> signal-hook -> workspace.
+				errno_parents=$(cargo tree -i errno -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
+				errno_parent_count=$(printf '%s\n' "$errno_parents" | grep -c . || true)
+				if [ "$errno_parent_count" -ne 1 ] || ! printf '%s\n' "$errno_parents" | grep -qE '^signal-hook-registry v'; then
+					libc_ok=false
+					break
+				fi
+				shr_parents=$(cargo tree -i signal-hook-registry -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
+				shr_parent_count=$(printf '%s\n' "$shr_parents" | grep -c . || true)
+				if [ "$shr_parent_count" -ne 1 ] || ! printf '%s\n' "$shr_parents" | grep -qE '^signal-hook v'; then
+					libc_ok=false
+					break
+				fi
+				sh_parents=$(cargo tree -i signal-hook -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
+				sh_parent_count=$(printf '%s\n' "$sh_parents" | grep -c . || true)
+				if [ "$sh_parent_count" -eq 0 ]; then
+					libc_ok=false
+					break
+				fi
+				if ! workspace_parents_only "$sh_parents"; then
+					libc_ok=false
+					break
+				fi
+				;;
+			signal-hook)
+				# Approved: libc -> signal-hook -> workspace (direct link on some platforms).
+				sh_parents=$(cargo tree -i signal-hook -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
+				sh_parent_count=$(printf '%s\n' "$sh_parents" | grep -c . || true)
+				if [ "$sh_parent_count" -eq 0 ]; then
+					libc_ok=false
+					break
+				fi
+				if ! workspace_parents_only "$sh_parents"; then
+					libc_ok=false
+					break
+				fi
+				;;
+			naedoko)
+				# Approved: libc -> naedoko -> workspace (child-kill via kill(2)).
+				# naedoko links libc for the D1 child-kill seam and brings no
+				# C code beyond what std already links.
+				workspace_pkgs=$(cargo tree --workspace -e normal --depth 0 --prefix none 2>/dev/null | cut -d' ' -f1 | grep -v '^$' || true)
+				if ! printf '%s\n' "$workspace_pkgs" | grep -qx "naedoko"; then
 					libc_ok=false
 					break
 				fi

@@ -9,6 +9,14 @@ use std::path::Path;
 use clap::{Arg, ArgAction, Command, error::ContextKind, error::ErrorKind};
 use naedoko_seed::Manifest;
 
+/// Exits the process with the given code, for signal handling.
+///
+/// This wrapper adapts `std::process::exit` (which diverges) to the
+/// `fn(i32)` type expected by the cleanup registry.
+fn exit_process(code: i32) {
+    std::process::exit(code);
+}
+
 /// Parsed command-line options.
 #[derive(Debug, Clone)]
 pub struct CliOptions {
@@ -425,6 +433,7 @@ pub fn run(
     stdout: &mut impl std::io::Write,
     stderr: &mut impl std::io::Write,
 ) -> i32 {
+    crate::cleanup::install_signal_handlers(exit_process);
     let opts = match parse_args(args) {
         Ok(o) => o,
         Err(e) => {
