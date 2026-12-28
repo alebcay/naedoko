@@ -89,8 +89,12 @@ impl SafeEntry {
 /// After cleaning, a name equal to `.`, an absolute name or a
 /// `..`-prefixed name is rejected. The raw leading-slash form is
 /// rejected too: the cleaned form would not look absolute on Windows.
+/// Backslashes are normalized to slashes first so a Windows-style
+/// traversal that the tar decoder has already converted, or that it
+/// might in a future release, is still rejected on Unix.
 fn validate_name(raw: &str) -> Result<String, ImageError> {
-    let cleaned = clean(raw);
+    let normalized = raw.replace('\\', "/");
+    let cleaned = clean(&normalized);
     if cleaned == "."
         || cleaned.starts_with('/')
         || cleaned.starts_with("..")
