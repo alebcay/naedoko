@@ -5,8 +5,6 @@
 //! [`naedoko_gvariant::encode`] with the pinned type strings verified
 //! against GLib goldens.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -18,12 +16,16 @@ use crate::store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};
 
 mod checksum;
 
+fn pinned_type(s: &'static str) -> Type {
+    Type::parse(s).unwrap_or_else(|e| panic!("invalid pinned type string {s}: {e}"))
+}
+
 pub use checksum::synth_file_checksum;
 
 /// Serializes a `.file-xattrs-link` object: `a(ayay)` sorted by name.
 #[must_use]
 pub fn synth_xattrs_link(xattrs: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
-    let ty = Type::parse("a(ayay)").unwrap();
+    let ty = pinned_type("a(ayay)");
     // Owned name buffers for the borrowed Values.
     let mut name_buffers: Vec<Vec<u8>> = Vec::with_capacity(xattrs.len());
     for k in xattrs.keys() {
@@ -38,7 +40,7 @@ pub fn synth_xattrs_link(xattrs: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
         items.push(entry);
     }
     let value = Value::Array {
-        element: Type::parse("(ayay)").unwrap(),
+        element: pinned_type("(ayay)"),
         items,
     };
     encode(&ty, &value).unwrap_or_else(|e| panic!("encode xattrs link failed: {e}"))
@@ -52,7 +54,7 @@ pub fn synth_dir_meta(
     mode: u32,
     xattrs: &BTreeMap<String, Vec<u8>>,
 ) -> Vec<u8> {
-    let ty = Type::parse("(uuua(ayay))").unwrap();
+    let ty = pinned_type("(uuua(ayay))");
     let mut name_buffers: Vec<Vec<u8>> = Vec::with_capacity(xattrs.len());
     for k in xattrs.keys() {
         let mut nb = k.as_bytes().to_vec();
@@ -66,7 +68,7 @@ pub fn synth_dir_meta(
         items.push(entry);
     }
     let xattrs_array = Value::Array {
-        element: Type::parse("(ayay)").unwrap(),
+        element: pinned_type("(ayay)"),
         items,
     };
     let value = Value::Tuple(vec![
@@ -103,7 +105,7 @@ pub struct SynthDirEntry {
 /// Entries are written in the order given.
 #[must_use]
 pub fn synth_dir_tree(files: &[SynthFileEntry], dirs: &[SynthDirEntry]) -> Vec<u8> {
-    let ty = Type::parse("(a(say)a(sayay))").unwrap();
+    let ty = pinned_type("(a(say)a(sayay))");
     // Files: a(say)
     let mut file_items = Vec::with_capacity(files.len());
     let mut file_hash_buffers: Vec<Vec<u8>> = Vec::with_capacity(files.len());
@@ -116,7 +118,7 @@ pub fn synth_dir_tree(files: &[SynthFileEntry], dirs: &[SynthDirEntry]) -> Vec<u
         file_items.push(entry);
     }
     let files_array = Value::Array {
-        element: Type::parse("(say)").unwrap(),
+        element: pinned_type("(say)"),
         items: file_items,
     };
     // Dirs: a(sayay)
@@ -136,7 +138,7 @@ pub fn synth_dir_tree(files: &[SynthFileEntry], dirs: &[SynthDirEntry]) -> Vec<u
         dir_items.push(entry);
     }
     let dirs_array = Value::Array {
-        element: Type::parse("(sayay)").unwrap(),
+        element: pinned_type("(sayay)"),
         items: dir_items,
     };
     let value = Value::Tuple(vec![files_array, dirs_array]);
@@ -195,6 +197,11 @@ pub struct SynthCommitInput {
     pub meta_checksum: String,
 }
 
+/// Returns whether `s` is 64 hexadecimal characters.
+///
+/// Go's `synth.go:172-177` accepted any 64-character string; Rust rejects non-hex as a
+/// recorded divergence. Garbage cannot reach this path through `synthesize_repo` or the
+/// pipeline's merge-commit path.
 fn is_valid_hex64(s: &str) -> bool {
     if s.len() != 64 {
         return false;
@@ -230,7 +237,7 @@ pub fn synth_commit(input: &SynthCommitInput) -> Result<Vec<u8>, OstreeError> {
     {
         return Err(OstreeError::InvalidCommitParent);
     }
-    let ty = Type::parse("(a{sv}aya(say)sstayay)").unwrap();
+    let ty = pinned_type("(a{sv}aya(say)sstayay)");
 
     // Decode checksums into owned buffers that outlive the Values.
     let parent_bytes = match &input.parent {
@@ -259,7 +266,7 @@ pub fn synth_commit(input: &SynthCommitInput) -> Result<Vec<u8>, OstreeError> {
         meta_items.push(dict_entry);
     }
     let meta_array = Value::Array {
-        element: Type::parse("{sv}").unwrap(),
+        element: pinned_type("{sv}"),
         items: meta_items,
     };
 
@@ -278,7 +285,7 @@ pub fn synth_commit(input: &SynthCommitInput) -> Result<Vec<u8>, OstreeError> {
         related_items.push(entry);
     }
     let related_array = Value::Array {
-        element: Type::parse("(say)").unwrap(),
+        element: pinned_type("(say)"),
         items: related_items,
     };
 
