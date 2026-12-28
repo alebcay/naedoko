@@ -33,6 +33,7 @@
 
 mod closure;
 mod decompress;
+mod flatten;
 mod load;
 mod parse;
 mod select;
@@ -43,6 +44,7 @@ mod write;
 
 pub use closure::collect_closure;
 pub use decompress::{MAX_METADATA_BYTES, OstreeError, decompress_object};
+pub use flatten::{FlattenStats, flatten, flatten_paths};
 pub use load::{LayerSource, load_object_store, load_object_store_paths, parse_object_path};
 pub use parse::{
     CommitInfo, DirMeta, RelatedRef, TreeEntry, TreeEntryChild, metadata_string, parse_commit,
