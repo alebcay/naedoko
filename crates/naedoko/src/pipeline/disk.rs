@@ -145,6 +145,15 @@ fn copy_at(dst: &mut dyn BlockDevice, src_path: &Path, offset: u64) -> io::Resul
     Ok(())
 }
 
+/// Returns the root partition size in bytes for a given disk size in GiB.
+pub(crate) fn root_partition_bytes(disk_gib: i64) -> u64 {
+    let total_bytes = disk_gib as u64 * 1024 * 1024 * 1024;
+    total_bytes
+        - naedoko_gpt::ESP_START_LBA * 512
+        - naedoko_gpt::ESP_SIZE_SECTORS * 512
+        - naedoko_gpt::BACKUP_SECTORS * 512
+}
+
 /// Assembles the raw GPT disk image at `raw_path` containing the ESP and root.
 ///
 /// `root_type_guid` is the GPT type GUID for the root partition.
@@ -169,10 +178,7 @@ pub fn assemble_disk(
 
     let root_size = fs::metadata(root_path)?.len();
     let total_bytes = disk_gib as u64 * 1024 * 1024 * 1024;
-    let expected_root = total_bytes
-        - naedoko_gpt::ESP_START_LBA * 512
-        - naedoko_gpt::ESP_SIZE_SECTORS * 512
-        - naedoko_gpt::BACKUP_SECTORS * 512;
+    let expected_root = root_partition_bytes(disk_gib);
 
     if root_size > expected_root {
         return Err(DiskError::RootTooLarge {

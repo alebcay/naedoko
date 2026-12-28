@@ -192,8 +192,9 @@ pub fn write_loader_entries_tree(
             "image has no /usr/lib/os-release at {deploy_prefix}"
         )));
     };
+    // Divergence: Go's string() preserves non-UTF-8 bytes; Rust uses from_utf8_lossy, replacing invalid bytes with U+FFFD (hostile-only difference).
     let pretty =
-        pretty_name_from_os_release(std::str::from_utf8(&os_release.content).unwrap_or(""));
+        pretty_name_from_os_release(&String::from_utf8_lossy(&os_release.content));
 
     let k_vmlinuz = format!("/boot/ostree/default-{commit}/vmlinuz-{kver}");
     if !tree.has(&k_vmlinuz) {
@@ -523,6 +524,7 @@ pub fn emit_composefs_image(
         );
     }
     let mut xattrs = BTreeMap::new();
+    // The cfs file has no prior xattr, so the existing-xattr check siblings use is unnecessary here; Go behaves identically.
     xattrs.insert(
         "security.selinux".to_string(),
         b"system_u:object_r:system_conf_t:s0\x00".to_vec(),
@@ -668,37 +670,25 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
                     let mode_u16 = (child_node.mode & 0o7777) as u16;
                     let content = child_node.content.to_vec();
                     let hash_opt = child_node.object_hash.clone();
-                    let file_content = if let Some(h) = hash_opt {
-                        // Validate 64 hex lower
-                        if h.len() == 64
-                            && h.chars().all(|c| {
-                                c.is_ascii_hexdigit()
-                                    && (c.is_ascii_digit() || ('a'..='f').contains(&c))
-                            })
-                        {
-                            FileContent::Object {
-                                hash: h.clone(),
-                                size: content.len() as u64,
+                    let file_content = match &hash_opt {
+                        Some(h) if h.is_empty() => FileContent::Bytes(content.clone()),
+                        Some(h) => {
+                            if h.len() == 64
+                                && h.chars()
+                                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+                            {
+                                FileContent::Object {
+                                    hash: h.clone(),
+                                    size: content.len() as u64,
+                                }
+                            } else {
+                                return Err(PipelineError::Other(format!(
+                                    "node {rel}: malformed object hash {h:?}"
+                                )));
                             }
-                        } else {
-                            FileContent::Bytes(content.clone())
                         }
-                    } else {
-                        FileContent::Bytes(content.clone())
+                        None => FileContent::Bytes(content.clone()),
                     };
-                    // Reject if content hash malformed when present?
-                    // Already handled: invalid hash falls back to Bytes, but Go's synthesizeXattrs would error on malformed hash !=64 hex.
-                    // We replicate Go's check: if objectHash != "" and not 64 hex lower, error.
-                    if let Some(h) = &child_node.object_hash
-                        && !h.is_empty()
-                        && !(h.len() == 64
-                            && h.chars()
-                                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)))
-                    {
-                        return Err(PipelineError::Other(format!(
-                            "node {rel}: malformed object hash {h:?}"
-                        )));
-                    }
                     children.push(EntrySpec::File(FileSpec::new(
                         name,
                         mode_u16,

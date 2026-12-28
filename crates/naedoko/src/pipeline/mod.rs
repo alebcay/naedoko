@@ -145,11 +145,7 @@ impl Drop for WorkDirGuard {
 
 /// Returns the root partition sectors for a given disk size in GiB.
 fn root_partition_sectors(disk_gib: i64) -> u64 {
-    let total_sectors = disk_gib as u64 * 1024 * 1024 * 1024 / 512;
-    total_sectors
-        - naedoko_gpt::ESP_START_LBA
-        - naedoko_gpt::ESP_SIZE_SECTORS
-        - naedoko_gpt::BACKUP_SECTORS
+    crate::pipeline::disk::root_partition_bytes(disk_gib) / 512
 }
 
 /// Inputs needed alongside the extraction to build the offline tree.
@@ -237,32 +233,54 @@ pub fn run_offline_bootable_fs(
         crate::cleanup::register(&work_path_str);
     }
     let _guard = WorkDirGuard::new(work_path.clone(), keep_work);
-    run_inner(
-        image_ref,
+    run_inner(RunInnerArgs {
+        _image_ref: image_ref,
         output_path,
         disk_gib,
         filesystem,
         seed_spec,
         verbose,
         w,
-        &extraction,
-        &work_path,
-    )
+        extraction: &extraction,
+        work_path: &work_path,
+    })
+}
+
+/// Arguments for the inner pipeline after work dir setup.
+struct RunInnerArgs<'a> {
+    /// Image reference, currently unused inside the inner pipeline.
+    _image_ref: &'a str,
+    /// Output qcow2 path.
+    output_path: &'a Path,
+    /// Disk size in GiB.
+    disk_gib: i64,
+    /// Filesystem name.
+    filesystem: &'a str,
+    /// Seed specification, when present.
+    seed_spec: Option<&'a SeedSpec>,
+    /// Verbose flag.
+    verbose: bool,
+    /// Writer for log lines.
+    w: &'a mut dyn std::io::Write,
+    /// Resolved image extraction.
+    extraction: &'a naedoko_oci_image::Extraction,
+    /// Work directory path.
+    work_path: &'a Path,
 }
 
 /// Inner pipeline after work dir setup.
-#[allow(clippy::too_many_arguments)]
-fn run_inner(
-    _image_ref: &str,
-    output_path: &Path,
-    disk_gib: i64,
-    filesystem: &str,
-    seed_spec: Option<&SeedSpec>,
-    verbose: bool,
-    w: &mut dyn std::io::Write,
-    extraction: &naedoko_oci_image::Extraction,
-    work_path: &Path,
-) -> Result<(), PipelineError> {
+fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
+    let RunInnerArgs {
+        _image_ref: _,
+        output_path,
+        disk_gib,
+        filesystem,
+        seed_spec,
+        verbose,
+        w,
+        extraction,
+        work_path,
+    } = args;
     // Generate the root filesystem UUID up front.
     let rootfs_uuid = uuid::Uuid::new_v4().to_string();
     if verbose {

@@ -3512,4 +3512,79 @@ mod tests {
             "want Truncated 9096/8192, got {err:?}"
         );
     }
+
+    #[test]
+    fn whiteout_under_prefixed_walk_accepted() {
+        use crate::emit::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec};
+        use std::collections::BTreeMap;
+        // Build a minimal deployment tree via emit: root with one file.
+        let file = FileSpec::new(
+            "hello".to_string(),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            FileContent::Bytes(b"hello-world".to_vec()),
+        );
+        let root = DirSpec::new(
+            "/".to_string(),
+            0o755,
+            0,
+            0,
+            BTreeMap::new(),
+            vec![EntrySpec::File(file)],
+        );
+        let spec = ImageSpec {
+            prefix: "/".to_string(),
+            root,
+        };
+        let image = crate::emit::emit(&spec).expect("emit");
+        // Composefs path: walk with a deployment prefix (the prefix arm).
+        // The file is stored as an overlay redirect; the resolver must return its backing bytes.
+        let mut resolve = |p: &str| -> Result<Vec<u8>, std::io::Error> {
+            if p.ends_with(".file") {
+                Ok(b"hello-world".to_vec())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("no backing for {p}"),
+                ))
+            }
+        };
+        let prefixed = "/ostree/deploy/default/deploy/abc.0";
+        let tree_prefixed = walk(&image, prefixed, &mut resolve).expect("prefixed walk must accept whiteout");
+        assert!(
+            tree_prefixed.entries.contains_key(&format!("{prefixed}/hello")),
+            "prefixed walk missing file"
+        );
+        // Whiteouts must be filtered, not present as entries.
+        for (path, _) in &tree_prefixed.entries {
+            assert!(
+                !path.ends_with("/00") && !is_hex_whiteout(path),
+                "whiteout leaked into tree: {path}"
+            );
+        }
+        // Un-prefixed form must keep existing behavior: walk with "/" also succeeds
+        // and contains the file at "/hello" with whiteouts filtered.
+        let tree_root = walk(&image, "/", &mut resolve).expect("un-prefixed walk must keep existing behavior");
+        assert!(
+            tree_root.entries.contains_key("/hello"),
+            "un-prefixed walk missing file"
+        );
+        for (path, _) in &tree_root.entries {
+            assert!(
+                !path.ends_with("/00") && !is_hex_whiteout(path),
+                "whiteout leaked into un-prefixed tree: {path}"
+            );
+        }
+    }
+
+    fn is_hex_whiteout(path: &str) -> bool {
+        // Whiteout paths are /xx where xx is 00..ff (two hex digits).
+        if path.len() < 3 {
+            return false;
+        }
+        let base = path.rsplit('/').next().unwrap_or("");
+        base.len() == 2 && base.chars().all(|c| c.is_ascii_hexdigit())
+    }
 }
