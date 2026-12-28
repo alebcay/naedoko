@@ -138,6 +138,19 @@ fn set_permissions(_path: &Path, _mode: u32) -> Result<(), OstreeError> {
     Ok(())
 }
 
+/// Builds an [`OsString`] from raw hash bytes so shard and file names
+/// can carry non-UTF-8 bytes exactly like Go's string slicing.
+#[cfg(unix)]
+fn os_bytes(bytes: &[u8]) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(bytes.to_vec())
+}
+
+#[cfg(not(unix))]
+fn os_bytes(bytes: &[u8]) -> std::ffi::OsString {
+    String::from_utf8_lossy(bytes).into_owned().into()
+}
+
 #[cfg(unix)]
 fn mkdir_all_with_mode(path: &Path, mode: u32) -> Result<(), OstreeError> {
     use std::os::unix::fs::DirBuilderExt;
@@ -201,17 +214,22 @@ impl SynthRepo {
         set_permissions(&ref_path, 0o644)?;
 
         for obj in &self.objects {
-            if obj.hash.len() < 2 {
+            // Slice the hash by bytes, like Go's o.Name[:2]: a hand-built
+            // SynthRepo may carry a hash with multi-byte UTF-8, and str
+            // slicing would panic on the character boundary.
+            let hash_bytes = obj.hash.as_bytes();
+            if hash_bytes.len() < 2 {
                 return Err(OstreeError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!("invalid hash {}", obj.hash),
                 )));
             }
-            let shard = dir.join("objects").join(&obj.hash[..2]);
+            let shard = dir.join("objects").join(os_bytes(&hash_bytes[..2]));
             mkdir_all_with_mode(&shard, 0o755)?;
 
-            let file_name = format!("{}{}", &obj.hash[2..], obj.kind.extension());
-            let path = shard.join(file_name);
+            let mut file_name = hash_bytes[2..].to_vec();
+            file_name.extend_from_slice(obj.kind.extension().as_bytes());
+            let path = shard.join(os_bytes(&file_name));
 
             match &obj.body {
                 SynthBody::Symlink { target } => {

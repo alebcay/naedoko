@@ -14,7 +14,11 @@ use crate::{OstreeError, decompress_object};
 /// decompressed or parsed.
 pub fn select_commit(store: &ObjectStore) -> Result<String, OstreeError> {
     let mut best_hash: Option<String> = None;
-    let mut best_time: u64 = 0;
+    // Go compares through time.Unix(int64(ts), 0): a timestamp >= 2^63
+    // wraps negative and sorts as an older commit. Compare through the
+    // same i64 conversion so hostile timestamps select the same commit
+    // as the Go tool.
+    let mut best_time: i64 = 0;
 
     let mut found = false;
     for (id, obj) in store.iter() {
@@ -30,7 +34,7 @@ pub fn select_commit(store: &ObjectStore) -> Result<String, OstreeError> {
             hash: id.hash.clone(),
             source: Box::new(e),
         })?;
-        let ts = info.timestamp;
+        let ts = info.timestamp as i64;
         match &best_hash {
             None => {
                 best_hash = Some(id.hash.clone());
@@ -151,6 +155,34 @@ mod tests {
         assert!(!err.to_string().is_empty());
         // Should contain the Go message substring
         assert!(err.to_string().contains("no .commit objects"));
+    }
+
+    #[test]
+    fn select_commit_hostile_timestamp_wraps_like_go() {
+        // Go converts through time.Unix(int64(ts), 0), so a timestamp
+        // >= 2^63 wraps negative and sorts as an older commit. A junk
+        // commit carrying such a timestamp must not outrank a real one.
+        let mut store = ObjectStore::new();
+        store.set_repo_mode(RepoMode::new("bare"));
+        for (hash, ts) in [
+            ("realcommit", 1_000u64),
+            ("zzz_junk_max", u64::MAX),
+            ("aaa_junk_2p63", 1u64 << 63),
+        ] {
+            store.insert(
+                ObjectId::new(ObjectKind::Commit, hash.to_string()),
+                Object {
+                    data: Arc::from(make_commit(ts).into_boxed_slice()),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    symlink: None,
+                    is_symlink: false,
+                },
+            );
+        }
+        let got = select_commit(&store).unwrap();
+        assert_eq!(got, "realcommit");
     }
 
     #[test]
