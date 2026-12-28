@@ -12,9 +12,11 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
-use crate::{ImageError, canonical_ref_from_repo_tags, docker_save_manifest_json, parse_manifest};
+use crate::manifest::sha256_hex;
+use crate::{
+    DockerSaveManifest, ImageError, canonical_ref_from_repo_tags, docker_save_manifest_json,
+    parse_manifest,
+};
 
 /// An extracted docker-save image.
 ///
@@ -23,7 +25,7 @@ use crate::{ImageError, canonical_ref_from_repo_tags, docker_save_manifest_json,
 /// manifest, `manifest_digest` its `sha256:`-prefixed digest and
 /// `manifest_sha256` the hex SHA-256 of the original `manifest.json` file.
 /// `canonical_ref` is the first repository tag. The owned temporary directory,
-/// when present, is removed on [`Drop`].
+/// when present, is removed when the extraction drops.
 pub struct Extraction {
     /// Absolute paths to layer tarballs, in manifest order.
     pub layer_paths: Vec<PathBuf>,
@@ -37,14 +39,19 @@ pub struct Extraction {
     pub manifest_sha256: String,
     /// Canonical registry reference from the first repository tag.
     pub canonical_ref: String,
-    temp_dir: Option<PathBuf>,
+    temp_dir: Option<TempDir>,
 }
 
-impl Drop for Extraction {
+/// A temporary directory removed when dropped.
+///
+/// Ownership replaces the disarm protocol: the guard moves into the
+/// [`Extraction`] on success and drops on every error path, so the
+/// directory dies exactly when the extraction does.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
     fn drop(&mut self) {
-        if let Some(dir) = self.temp_dir.take() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -57,8 +64,39 @@ impl std::fmt::Debug for Extraction {
             .field("manifest_digest", &self.manifest_digest)
             .field("manifest_sha256", &self.manifest_sha256)
             .field("canonical_ref", &self.canonical_ref)
-            .field("temp_dir", &self.temp_dir)
+            .field("temp_dir", &self.temp_dir.as_ref().map(|d| &d.0))
             .finish()
+    }
+}
+
+impl Extraction {
+    /// Assembles the extraction of a parsed docker-save manifest: the
+    /// synthesized OCI manifest, the config stash and both manifest
+    /// hashes.
+    ///
+    /// `manifest_path` is the `manifest.json` the entries were resolved
+    /// from; its bytes are hashed for `manifest_sha256`. The temp dir,
+    /// when present, is owned by the result and dropped with it.
+    fn from_docker_save(
+        manifest_path: &Path,
+        manifest: DockerSaveManifest,
+        canonical_ref: String,
+        temp_dir: Option<TempDir>,
+    ) -> Result<Self, ImageError> {
+        let manifest_json = docker_save_manifest_json(&manifest.config, &manifest.layers)?;
+        let config_json = std::fs::read(&manifest.config)?;
+        let manifest_data = std::fs::read(manifest_path)?;
+        let manifest_digest = format!("sha256:{}", sha256_hex(&manifest_json));
+        let manifest_sha256 = sha256_hex(&manifest_data);
+        Ok(Extraction {
+            layer_paths: manifest.layers,
+            config_json,
+            manifest_json,
+            manifest_digest,
+            manifest_sha256,
+            canonical_ref,
+            temp_dir,
+        })
     }
 }
 
@@ -67,7 +105,7 @@ impl std::fmt::Debug for Extraction {
 ///
 /// The path is valid UTF-8, so `extract_tar`'s lossy round-trip of a
 /// non-UTF-8 `dst` never fires.
-fn create_temp_dir() -> Result<PathBuf, ImageError> {
+fn create_temp_dir() -> Result<TempDir, ImageError> {
     let base = std::env::temp_dir();
     for _ in 0..100 {
         let suffix = uuid::Uuid::new_v4().to_string();
@@ -76,7 +114,7 @@ fn create_temp_dir() -> Result<PathBuf, ImageError> {
         {
             use std::os::unix::fs::DirBuilderExt;
             match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(path),
+                Ok(()) => return Ok(TempDir(path)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
             }
@@ -84,7 +122,7 @@ fn create_temp_dir() -> Result<PathBuf, ImageError> {
         #[cfg(not(unix))]
         {
             match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(path),
+                Ok(()) => return Ok(TempDir(path)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
             }
@@ -107,22 +145,7 @@ pub fn resolve_docker_save_dir(dir: &Path) -> Result<Extraction, ImageError> {
     let canonical_ref =
         canonical_ref_from_repo_tags(&manifest.repo_tags, &dir.display().to_string())?;
 
-    // Synthesized OCI manifest: deterministic, from the config and layer digests.
-    let manifest_json = docker_save_manifest_json(&manifest.config, &manifest.layers)?;
-    let config_json = std::fs::read(&manifest.config)?;
-    let manifest_data = std::fs::read(&manifest_path)?;
-    let manifest_sha256 = hex::encode(Sha256::digest(&manifest_data));
-    let manifest_digest = format!("sha256:{}", hex::encode(Sha256::digest(&manifest_json)));
-
-    Ok(Extraction {
-        layer_paths: manifest.layers,
-        config_json,
-        manifest_json,
-        manifest_digest,
-        manifest_sha256,
-        canonical_ref,
-        temp_dir: None,
-    })
+    Extraction::from_docker_save(&manifest_path, manifest, canonical_ref, None)
 }
 
 /// Resolves a docker-save archive, gzip-sniffed, extracting to a temporary
@@ -134,48 +157,18 @@ pub fn resolve_docker_save_dir(dir: &Path) -> Result<Extraction, ImageError> {
 /// prefix and is owned by the returned [`Extraction`]; it is removed on every
 /// error path after creation.
 pub fn resolve_archive(archive_path: &Path) -> Result<Extraction, ImageError> {
-    let temp_path = create_temp_dir()?;
-    // Guard removes the temp directory on every error path after creation.
-    struct Guard {
-        path: Option<PathBuf>,
-    }
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            if let Some(p) = self.path.take() {
-                let _ = std::fs::remove_dir_all(p);
-            }
-        }
-    }
-    let mut guard = Guard {
-        path: Some(temp_path.clone()),
-    };
+    let temp_dir = create_temp_dir()?;
 
     let mut file = File::open(archive_path)?;
     let reader = crate::maybe_gzip(&mut file)?;
-    crate::extract_tar(&temp_path, reader)?;
+    crate::extract_tar(&temp_dir.0, reader)?;
 
-    let manifest_path = temp_path.join("manifest.json");
+    let manifest_path = temp_dir.0.join("manifest.json");
     let manifest = parse_manifest(&manifest_path)?;
     let canonical_ref =
         canonical_ref_from_repo_tags(&manifest.repo_tags, &archive_path.display().to_string())?;
 
-    let manifest_json = docker_save_manifest_json(&manifest.config, &manifest.layers)?;
-    let config_json = std::fs::read(&manifest.config)?;
-    let manifest_data = std::fs::read(&manifest_path)?;
-    let manifest_sha256 = hex::encode(Sha256::digest(&manifest_data));
-    let manifest_digest = format!("sha256:{}", hex::encode(Sha256::digest(&manifest_json)));
-
-    // Success: disarm the guard and transfer ownership to Extraction.
-    guard.path = None;
-    Ok(Extraction {
-        layer_paths: manifest.layers,
-        config_json,
-        manifest_json,
-        manifest_digest,
-        manifest_sha256,
-        canonical_ref,
-        temp_dir: Some(temp_path),
-    })
+    Extraction::from_docker_save(&manifest_path, manifest, canonical_ref, Some(temp_dir))
 }
 
 /// Validates that `digest` is a `sha256` digest with no path separators.
@@ -331,27 +324,15 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
         }
     }
 
-    // Create temp dir and guard for leak-free failure paths.
-    let temp_path = create_temp_dir()?;
-    struct Guard {
-        path: Option<PathBuf>,
-    }
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            if let Some(p) = self.path.take() {
-                let _ = std::fs::remove_dir_all(p);
-            }
-        }
-    }
-    let mut guard = Guard {
-        path: Some(temp_path.clone()),
-    };
+    // Create the temp dir; it is owned by the guard and moved into the
+    // extraction on success.
+    let temp_dir = create_temp_dir()?;
 
     let mut layer_paths = Vec::with_capacity(manifest.layers().len());
     for (i, desc) in manifest.layers().iter().enumerate() {
         let digest_str = desc.digest().to_string();
         let src = blob_path_for(&digest_str)?;
-        let dst = temp_path.join(format!("layer-{i}.tar"));
+        let dst = temp_dir.0.join(format!("layer-{i}.tar"));
         link_or_copy(&src, &dst).map_err(|err| {
             ImageError::Io(std::io::Error::new(
                 err.kind(),
@@ -361,7 +342,7 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
         layer_paths.push(dst);
     }
 
-    let manifest_sha256 = hex::encode(Sha256::digest(&manifest_data));
+    let manifest_sha256 = sha256_hex(&manifest_data);
     let manifest_digest = format!("sha256:{manifest_sha256}");
 
     // Config blob is best-effort, like the Go anchor: only set if readable.
@@ -379,15 +360,14 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
         config_json = data;
     }
 
-    guard.path = None;
     Ok(Extraction {
         layer_paths,
         config_json,
-        manifest_json: manifest_data.clone(),
+        manifest_json: manifest_data,
         manifest_digest,
         manifest_sha256,
         canonical_ref,
-        temp_dir: Some(temp_path),
+        temp_dir: Some(temp_dir),
     })
 }
 
@@ -526,22 +506,9 @@ where
         .unwrap_or("podman")
         .to_string();
 
-    let temp_path = create_temp_dir()?;
-    struct Guard {
-        path: Option<PathBuf>,
-    }
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            if let Some(p) = self.path.take() {
-                let _ = std::fs::remove_dir_all(p);
-            }
-        }
-    }
-    let mut guard = Guard {
-        path: Some(temp_path.clone()),
-    };
+    let temp_dir = create_temp_dir()?;
 
-    let target = temp_path.join("image.tar");
+    let target = temp_dir.0.join("image.tar");
     let Some(target_str) = target.to_str() else {
         return Err(ImageError::BadManifest {
             detail: format!("temp path is not valid UTF-8: {}", target.display()),
@@ -568,7 +535,7 @@ where
         });
     }
 
-    let extracted = temp_path.join("extracted");
+    let extracted = temp_dir.0.join("extracted");
     std::fs::create_dir(&extracted)?;
     let mut file = File::open(&target)?;
     let reader = crate::maybe_gzip(&mut file).map_err(ImageError::Io)?;
@@ -579,22 +546,12 @@ where
     let manifest = parse_manifest(&manifest_path)?;
     // Go's container-tool path uses the input ref as the canonical ref,
     // not the RepoTags, so the deployment origin tracks the requested ref.
-    let manifest_json = docker_save_manifest_json(&manifest.config, &manifest.layers)?;
-    let config_json = std::fs::read(&manifest.config)?;
-    let manifest_data = std::fs::read(&manifest_path)?;
-    let manifest_sha256 = hex::encode(Sha256::digest(&manifest_data));
-    let manifest_digest = format!("sha256:{}", hex::encode(Sha256::digest(&manifest_json)));
-
-    guard.path = None;
-    Ok(Extraction {
-        layer_paths: manifest.layers,
-        config_json,
-        manifest_json,
-        manifest_digest,
-        manifest_sha256,
-        canonical_ref: image_ref.to_string(),
-        temp_dir: Some(temp_path),
-    })
+    Extraction::from_docker_save(
+        &manifest_path,
+        manifest,
+        image_ref.to_string(),
+        Some(temp_dir),
+    )
 }
 
 #[cfg(test)]
