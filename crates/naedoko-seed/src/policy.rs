@@ -142,7 +142,10 @@ fn parse_file_contexts_lines(data: &[u8], entries: &mut Vec<FcEntry>, start_orde
             ctx_fields[2].to_string()
         };
         let anchored = format!("^(?:{pattern})$");
-        let re = match Regex::new(&anchored) {
+        // Go compiles RE2 octal escapes; without the flag the regex
+        // crate rejects them as backreferences and the rule would be
+        // silently dropped.
+        let re = match regex::RegexBuilder::new(&anchored).octal(true).build() {
             Ok(r) => r,
             Err(_) => continue,
         };
@@ -549,6 +552,15 @@ mod tests {
             p.match_path("/var/lib/other", false).as_deref(),
             Some("var_t")
         );
+    }
+
+    #[test]
+    fn octal_escape_rule_is_kept() {
+        // Go compiles RE2 octal escapes; the rule must stay in the
+        // policy instead of being dropped for a compile failure.
+        let p = Policy::new(b"/dev/\\0123 system_u:object_r:dev_t:s0\n", b"", b"", b"");
+        assert_eq!(p.entry_count(), 1, "the octal-escape rule was dropped");
+        assert_eq!(p.match_path("/dev/\n3", false).as_deref(), Some("dev_t"));
     }
 
     #[test]
