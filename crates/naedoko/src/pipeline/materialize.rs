@@ -234,10 +234,7 @@ pub fn build_from_commit(
         return Err(e);
     }
     walk_result.map_err(PipelineError::Ostree)?;
-    // Move tree out
-    // Visitor borrowed tree mutably; we need to extract it. We took &mut reference, so we need to replace trick.
-    // Since visitor.tree is a mutable reference, we can't move out directly. Instead we created tree outside and visitor borrows it, so after walk we return the tree we created (still owned).
-    // But we moved tree into visitor? Actually we gave &mut tree to visitor, tree still owned here. So return it.
+    // Visitor borrows &mut tree; tree stays owned here — return it directly.
     Ok(tree)
 }
 

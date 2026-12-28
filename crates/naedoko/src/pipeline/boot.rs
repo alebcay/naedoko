@@ -315,6 +315,8 @@ fn escape_for_ref(s: &str) -> Result<String, PipelineError> {
 /// - `/ostree/repo/refs/heads/ostree/container/image/<escaped>` → `<commit>\n`
 ///   where `layer_commit` is `container_commit` when present, else `commit`.
 ///   `manifest_json` is the reconstructed manifest with `layers[].digest`.
+///   `manifest_json` is always the synthesized OCI manifest; empty/array
+///   leniency exists only at this boundary (Go fails at offline_build.go:675).
 pub fn write_repo_refs(
     tree: &mut Tree,
     commit: &str,
@@ -449,10 +451,7 @@ pub fn write_aleph_json_tree(
         .get("org.opencontainers.image.version")
         .cloned()
         .unwrap_or_default();
-    // Go encodes absent version as "" via labels["..."] which is "" when missing.
-    // But spec says version is string value; when missing, Go writes ""? Actually labels["..."] returns "" if missing, so version = "".
-    // However json.Marshal of map["version": labels["org.open..."]] where that key missing returns "" (empty string).
-    // We replicate: use version string directly, even if empty.
+    // Absent label writes "" — Go's labels["..."] is "" when missing (offline_build.go:1262).
     map.insert("version".to_string(), serde_json::Value::String(version));
 
     let blob = serde_json::to_vec(&map)
@@ -503,14 +502,9 @@ pub fn write_bootc_storage_skeleton_tree(tree: &mut Tree) -> Result<(), Pipeline
 
 /// Emits the composefs image (`.ostree.cfs`) of the deployment subtree.
 ///
-/// Mirrors step 15 in Go: `composefs.EmitImage(tree, commitPrefix)` with a
-/// byte-count log line and writing the artifact at `<deploy>/.ostree.cfs`
-/// with `0600`? Actually `0644` and `system_conf_t` xattrs. The log line is
-/// `composefs deployment image emitted (<N> bytes)` (verbose-gated in Go via
-/// `logf`, but here we log when `verbose` is true? The brief says two
-/// extraction lines are verbose-gated; the composefs byte-count log line is
-/// also verbose? In Go it is `logf` which is verbose-gated. We mirror that:
-/// only log when verbose is true.
+/// Mirrors step 15 in Go: `composefs.EmitImage(tree, commitPrefix)` with
+/// mode 0644 and `system_conf_t` xattrs, byte-count log verbose-gated
+/// (offline_build.go:744, :746).
 ///
 /// The deployment prefix must be a directory and must not already contain
 /// `.ostree.cfs`.
