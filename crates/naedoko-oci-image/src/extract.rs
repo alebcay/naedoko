@@ -102,6 +102,7 @@ fn target_path(dst: &Path, name: &str) -> Result<PathBuf, ImageError> {
     if !joined.starts_with(&format!("{dst_clean}/")) {
         return Err(ImageError::Traversal {
             path: name.to_string(),
+            what: "tar entry".to_string(),
         });
     }
     Ok(PathBuf::from(joined))

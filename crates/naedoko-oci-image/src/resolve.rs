@@ -159,9 +159,12 @@ pub fn resolve_docker_save_dir(dir: &Path) -> Result<Extraction, ImageError> {
 pub fn resolve_archive(archive_path: &Path) -> Result<Extraction, ImageError> {
     let temp_dir = create_temp_dir()?;
 
-    let mut file = File::open(archive_path)?;
-    let reader = crate::maybe_gzip(&mut file)?;
-    crate::extract_tar(&temp_dir.0, reader)?;
+    let mut file = File::open(archive_path)
+        .map_err(|err| io_context("open archive".to_string(), err.into()))?;
+    let reader = crate::maybe_gzip(&mut file)
+        .map_err(|err| io_context("read archive".to_string(), err.into()))?;
+    crate::extract_tar(&temp_dir.0, reader)
+        .map_err(|err| io_context(format!("extract {}", archive_path.display()), err))?;
 
     let manifest_path = temp_dir.0.join("manifest.json");
     let manifest = parse_manifest(&manifest_path)?;
@@ -381,6 +384,18 @@ fn link_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::copy(src, dst).map(|_| ())
 }
 
+/// Adds context to an error's I/O cause, keeping the error kind, as
+/// the Go anchor does ("open archive: %w", "extract %s: %w").
+/// Non-I/O errors keep their variants so callers can match them.
+fn io_context(context: String, err: ImageError) -> ImageError {
+    match err {
+        ImageError::Io(e) => {
+            ImageError::Io(std::io::Error::new(e.kind(), format!("{context}: {e}")))
+        }
+        other => other,
+    }
+}
+
 /// Resolves an image reference into an [`Extraction`] following the
 /// frozen dispatch order from `internal/image/extract.go:137-169`.
 ///
@@ -563,11 +578,8 @@ fn resolve_via_container_tool<F>(image_ref: &str, find_tool: F) -> Result<Extrac
 where
     F: Fn() -> Option<PathBuf>,
 {
-    let tool_path = find_tool().ok_or_else(|| ImageError::Tool {
-        tool: "podman".to_string(),
-        detail: format!(
-            "image {image_ref:?} not found locally and neither podman nor docker is available to fetch it"
-        ),
+    let tool_path = find_tool().ok_or_else(|| ImageError::ToolUnavailable {
+        image: image_ref.to_string(),
     })?;
     let tool_display = tool_path
         .file_name()
@@ -606,9 +618,12 @@ where
 
     let extracted = temp_dir.0.join("extracted");
     std::fs::create_dir(&extracted)?;
-    let mut file = File::open(&target)?;
-    let reader = crate::maybe_gzip(&mut file).map_err(ImageError::Io)?;
-    crate::extract_tar(&extracted, reader)?;
+    let mut file = File::open(&target)
+        .map_err(|err| io_context("open saved image".to_string(), err.into()))?;
+    let reader = crate::maybe_gzip(&mut file)
+        .map_err(|err| io_context("read saved image".to_string(), err.into()))?;
+    crate::extract_tar(&extracted, reader)
+        .map_err(|err| io_context("extract saved image".to_string(), err))?;
     let _ = std::fs::remove_file(&target);
 
     let manifest_path = extracted.join("manifest.json");
@@ -639,20 +654,24 @@ mod tests {
     fn dispatch_docker_prefix_routes_to_tool() {
         let ref_str = "docker://ghcr.io/example/dispatch-docker-test:latest";
         let err = resolve_image_with_tool_lookup(ref_str, || None::<PathBuf>).unwrap_err();
-        assert!(
-            matches!(err, crate::ImageError::Tool { .. }),
-            "docker:// must route to container tool, got {err:?}: {err}"
-        );
+        match &err {
+            // The docker:// prefix is stripped before the tool path, as
+            // in Go, so the payload carries the bare ref.
+            crate::ImageError::ToolUnavailable { image } => {
+                assert_eq!(image, "ghcr.io/example/dispatch-docker-test:latest")
+            }
+            other => panic!("docker:// must route to the container tool, got {other:?}"),
+        }
     }
 
     #[test]
     fn dispatch_bare_ref_tool_path_without_spawn() {
         let fake_ref = "ghcr.io/example/nonexistent-dispatch-test:latest";
         let err = resolve_image_with_tool_lookup(fake_ref, || None::<PathBuf>).unwrap_err();
-        assert!(
-            matches!(err, crate::ImageError::Tool { .. }),
-            "nonexistent bare ref must route to container tool, got {err:?}: {err}"
-        );
+        match &err {
+            crate::ImageError::ToolUnavailable { image } => assert_eq!(image, fake_ref),
+            other => panic!("nonexistent bare ref must route to the container tool, got {other:?}"),
+        }
     }
 
     #[test]

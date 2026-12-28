@@ -42,7 +42,8 @@ pub fn resolve_in_dir(dir: &Path, p: &str, what: &str) -> Result<PathBuf, ImageE
     // would not fire. Do the same here.
     if p.starts_with('/') || Path::new(p).is_absolute() {
         return Err(ImageError::Traversal {
-            path: format!("unsafe {what} path in manifest: {p:?} is absolute"),
+            path: p.to_string(),
+            what: what.to_string(),
         });
     }
     let dir_str = dir.to_string_lossy().replace('\\', "/");
@@ -54,10 +55,8 @@ pub fn resolve_in_dir(dir: &Path, p: &str, what: &str) -> Result<PathBuf, ImageE
     let joined_clean = crate::safe_entry::clean(&joined_str);
     if !joined_clean.starts_with(&format!("{dir_clean}/")) {
         return Err(ImageError::Traversal {
-            path: format!(
-                "unsafe {what} path in manifest: {p:?} escapes {}",
-                dir.display()
-            ),
+            path: p.to_string(),
+            what: what.to_string(),
         });
     }
     Ok(PathBuf::from(joined_clean))
@@ -416,6 +415,28 @@ mod tests {
         let err = resolve_in_dir(dir.path(), "../../outside.tar", "layer 0").unwrap_err();
         assert!(err.to_string().contains("../../outside.tar"));
         assert!(matches!(err, ImageError::Traversal { .. }));
+    }
+
+    #[test]
+    fn resolve_in_dir_traversal_carries_the_entry_verbatim() {
+        // The payload holds the offending entry and its context as
+        // data, not a pre-formatted sentence; the tar extractor's
+        // Traversal errors carry the same shape.
+        let dir = tempfile::tempdir().unwrap();
+        match resolve_in_dir(dir.path(), "../../outside.tar", "layer 0").unwrap_err() {
+            ImageError::Traversal { path, what } => {
+                assert_eq!(path, "../../outside.tar");
+                assert_eq!(what, "layer 0");
+            }
+            other => panic!("want Traversal, got {other:?}"),
+        }
+        match resolve_in_dir(dir.path(), "/etc/passwd", "config").unwrap_err() {
+            ImageError::Traversal { path, what } => {
+                assert_eq!(path, "/etc/passwd");
+                assert_eq!(what, "config");
+            }
+            other => panic!("want Traversal, got {other:?}"),
+        }
     }
 
     #[test]

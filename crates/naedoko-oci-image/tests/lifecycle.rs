@@ -393,3 +393,21 @@ fn docker_save_dir_rejects_escaping_config() {
         "error must name the escaping config path: {err}"
     );
 }
+
+#[test]
+fn archive_io_error_names_the_archive() {
+    let _guard = leak_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let bad_archive = tmp.path().join("image.tar");
+    fs::write(&bad_archive, b"this is not a tar archive").unwrap();
+    let err = resolve_archive(&bad_archive).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("extract"),
+        "archive failure must name the operation: {msg}"
+    );
+    assert!(
+        msg.contains(bad_archive.display().to_string().as_str()),
+        "archive failure must name the archive path: {msg}"
+    );
+}
