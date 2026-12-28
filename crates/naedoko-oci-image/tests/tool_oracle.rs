@@ -43,6 +43,58 @@ fn find_container_tool() -> Option<PathBuf> {
     find_in_path("podman").or_else(|| find_in_path("docker"))
 }
 
+/// Pre-pulls `image_ref` through `tool`. Returns `None` when the
+/// oracle must skip: a spawn failure of any kind (absent tool,
+/// non-executable decoy, broken installation) or a failed pull, per
+/// the failure-as-skip contract.
+fn try_pull(tool: &Path, image_ref: &str) -> Option<std::process::Output> {
+    match std::process::Command::new(tool)
+        .args(["pull", image_ref])
+        .output()
+    {
+        Ok(output) => {
+            if output.status.success() {
+                Some(output)
+            } else {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let combined = format!("{stdout}{stderr}");
+                eprintln!(
+                    "SKIP: pull {image_ref} via {} failed (status {}): {}",
+                    tool.display(),
+                    output.status,
+                    combined.trim()
+                );
+                None
+            }
+        }
+        Err(err) => {
+            eprintln!("SKIP: spawn {} pull: {err}", tool.display());
+            None
+        }
+    }
+}
+
+#[test]
+fn spawn_error_skips_instead_of_failing() {
+    // A decoy non-executable docker placeholder makes the pull spawn
+    // fail with PermissionDenied (the local lookup has no exec-bit
+    // filter, a recorded divergence). The failure-as-skip contract
+    // turns any spawn error into a skip, never a panic.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let docker = dir.path().join("docker");
+        std::fs::write(&docker, b"not executable").unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            try_pull(&docker, "docker.io/library/oracle-skip-probe:latest").is_none(),
+            "spawn error must skip, not fail"
+        );
+    }
+}
+
 #[test]
 fn oracle_resolve_via_container_tool() {
     let image_ref = std::env::var("NAEDOKO_OCI_IMAGE_REF").unwrap_or_default();
@@ -61,33 +113,13 @@ fn oracle_resolve_via_container_tool() {
         }
     };
 
-    // Pull the image first; `save` alone requires a local copy. A pull
-    // failure is a skip, not a failure, to avoid flakiness on network
-    // or registry auth. The local store is shared, so we never remove
-    // pre-existing images and prefer leaving the pulled image in place.
-    let pull_output = match std::process::Command::new(&tool)
-        .args(["pull", &image_ref])
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("SKIP: tool not found at {}: {e}", tool.display());
-            return;
-        }
-        Err(e) => panic!("spawn {} pull: {e}", tool.display()),
-    };
-    if !pull_output.status.success() {
-        let stdout = String::from_utf8_lossy(&pull_output.stdout);
-        let stderr = String::from_utf8_lossy(&pull_output.stderr);
-        let combined = format!("{stdout}{stderr}");
-        eprintln!(
-            "SKIP: pull {image_ref} via {} failed (status {}): {}",
-            tool.display(),
-            pull_output.status,
-            combined.trim()
-        );
+    // Pull the image first; `save` alone requires a local copy. The
+    // local store is shared, so we never remove pre-existing images
+    // and prefer leaving the pulled image in place. Every pull or
+    // spawn failure is a skip, per the failure-as-skip contract.
+    let Some(_pull_output) = try_pull(&tool, &image_ref) else {
         return;
-    }
+    };
 
     // The resolve creates a long-lived `naedoko-` temp dir; hold the
     // leak lock across it so the lifecycle tests' before/after temp
