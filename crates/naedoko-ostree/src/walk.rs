@@ -401,7 +401,7 @@ fn enter_dir(
 
     visitor
         .on_dir(&path, &dir_meta)
-        .map_err(|e| OstreeError::Mkdir {
+        .map_err(|e| OstreeError::VisitDir {
             path: path.clone(),
             source: Box::new(e),
         })?;
@@ -468,7 +468,7 @@ fn visit_next(
                 link_target,
                 object_hash: hash.clone(),
             };
-            let res = visitor.on_entry(&we).map_err(|e| OstreeError::WriteEntry {
+            let res = visitor.on_entry(&we).map_err(|e| OstreeError::VisitEntry {
                 path: full_path,
                 source: Box::new(e),
             });

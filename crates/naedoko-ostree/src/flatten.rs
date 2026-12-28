@@ -11,10 +11,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::OstreeError;
-use crate::load::{LayerSource, maybe_wrap_gzip};
+use crate::load::{LayerSource, maybe_wrap_gzip, wrap_layer_err};
 
 /// Statistics for a flatten run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FlattenStats {
     /// Number of layers processed.
     pub layers: usize,
@@ -42,11 +42,12 @@ pub struct FlattenStats {
 /// empty; `/.`-segments and `//` collapse only when present.
 #[must_use]
 pub fn normalize_entry_name(name: &str) -> String {
-    let mut n = name.to_string();
-    while n.starts_with("./") {
-        n = n[2..].to_string();
+    let mut start = 0;
+    while name[start..].starts_with("./") {
+        start += 2;
     }
-    if n.ends_with('/') && !n.is_empty() {
+    let mut n = name[start..].to_string();
+    if n.ends_with('/') {
         n.pop();
     }
     if n == "." {
@@ -415,27 +416,12 @@ pub fn flatten(
     let mut tree = naedoko_stage::Tree::new();
     let mut stats = FlattenStats {
         layers: layers.len(),
-        directories: 0,
-        files: 0,
-        symlinks: 0,
-        xattrs: 0,
-        hardlinks: 0,
-        whiteouts: 0,
-        opaque_dirs: 0,
-        content_bytes: 0,
+        ..Default::default()
     };
     for layer in layers {
         let name = layer.name.clone();
         if let Err(e) = apply_layer(&mut tree, layer, &mut stats) {
-            match e {
-                OstreeError::OpenLayer { .. } | OstreeError::Layer { .. } => return Err(e),
-                other => {
-                    return Err(OstreeError::Layer {
-                        name,
-                        source: Box::new(other),
-                    });
-                }
-            }
+            return Err(wrap_layer_err(e, name));
         }
     }
     // Validate tree
@@ -468,17 +454,9 @@ where
 {
     let mut tree = naedoko_stage::Tree::new();
     let mut stats = FlattenStats {
-        layers: 0,
-        directories: 0,
-        files: 0,
-        symlinks: 0,
-        xattrs: 0,
-        hardlinks: 0,
-        whiteouts: 0,
-        opaque_dirs: 0,
-        content_bytes: 0,
+        layers: layers.len(),
+        ..Default::default()
     };
-    stats.layers = layers.len();
     for path in layers {
         let path_ref = path.as_ref();
         let file = std::fs::File::open(path_ref).map_err(|e| OstreeError::OpenLayer {
@@ -491,15 +469,7 @@ where
             reader,
         };
         if let Err(e) = apply_layer(&mut tree, source, &mut stats) {
-            match e {
-                OstreeError::OpenLayer { .. } | OstreeError::Layer { .. } => return Err(e),
-                other => {
-                    return Err(OstreeError::Layer {
-                        name: path_ref.display().to_string(),
-                        source: Box::new(other),
-                    });
-                }
-            }
+            return Err(wrap_layer_err(e, path_ref.display().to_string()));
         }
     }
     tree.validate().map_err(|e| OstreeError::InvalidTree {
@@ -1130,26 +1100,12 @@ mod tests {
         let mut tree = naedoko_stage::Tree::new();
         let mut stats = FlattenStats {
             layers: total,
-            directories: 0,
-            files: 0,
-            symlinks: 0,
-            xattrs: 0,
-            hardlinks: 0,
-            whiteouts: 0,
-            opaque_dirs: 0,
-            content_bytes: 0,
+            ..Default::default()
         };
         for layer in layers {
             let name = layer.name.clone();
             if let Err(e) = apply_layer(&mut tree, layer, &mut stats) {
-                let err = match e {
-                    OstreeError::OpenLayer { .. } | OstreeError::Layer { .. } => e,
-                    other => OstreeError::Layer {
-                        name,
-                        source: Box::new(other),
-                    },
-                };
-                return (stats, Err(err));
+                return (stats, Err(wrap_layer_err(e, name)));
             }
         }
         // On success fill surviving stats like flatten does
@@ -1165,7 +1121,7 @@ mod tests {
                 stats.content_bytes += node.content.len() as u64;
             }
         }
-        (stats.clone(), Ok(tree))
+        (stats, Ok(tree))
     }
 
     #[test]

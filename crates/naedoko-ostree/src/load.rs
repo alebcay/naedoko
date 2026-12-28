@@ -143,6 +143,16 @@ pub(crate) fn maybe_wrap_gzip(mut reader: Box<dyn Read>) -> Result<Box<dyn Read>
     }
 }
 
+/// Wraps a layer-processing failure with the layer name for context,
+/// matching Go's `layer %d (%s): %w` framing. Open errors surface
+/// before this wrap through `?` and never carry a layer name twice.
+pub(crate) fn wrap_layer_err(e: OstreeError, name: String) -> OstreeError {
+    OstreeError::Layer {
+        name,
+        source: Box::new(e),
+    }
+}
+
 fn load_layer_into(store: &mut ObjectStore, source: LayerSource) -> Result<(), OstreeError> {
     let reader = maybe_wrap_gzip(source.reader)?;
     let mut archive = tar::Archive::new(reader);
@@ -237,15 +247,7 @@ where
     for layer in layers {
         let name = layer.name.clone();
         if let Err(e) = load_layer_into(&mut store, layer) {
-            match e {
-                OstreeError::OpenLayer { .. } | OstreeError::Layer { .. } => return Err(e),
-                other => {
-                    return Err(OstreeError::Layer {
-                        name,
-                        source: Box::new(other),
-                    });
-                }
-            }
+            return Err(wrap_layer_err(e, name));
         }
     }
     Ok(store)
@@ -279,15 +281,7 @@ where
             reader,
         };
         if let Err(e) = load_layer_into(&mut store, source) {
-            match e {
-                OstreeError::OpenLayer { .. } | OstreeError::Layer { .. } => return Err(e),
-                other => {
-                    return Err(OstreeError::Layer {
-                        name: path_ref.display().to_string(),
-                        source: Box::new(other),
-                    });
-                }
-            }
+            return Err(wrap_layer_err(e, path_ref.display().to_string()));
         }
     }
     Ok(store)
@@ -516,8 +510,8 @@ mod tests {
         assert_eq!(got_b.data.as_ref(), b"fake commit bytes");
 
         assert_eq!(store.len(), 2);
-        assert_eq!(store.count_kind(&ObjectKind::File), 1);
-        assert_eq!(store.count_kind(&ObjectKind::Commit), 1);
+        assert_eq!(store.count_kind(ObjectKind::File), 1);
+        assert_eq!(store.count_kind(ObjectKind::Commit), 1);
     }
 
     #[test]

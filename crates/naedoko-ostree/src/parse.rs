@@ -138,27 +138,28 @@ pub fn parse_commit(data: &[u8]) -> Result<CommitInfo<'_>, OstreeError> {
     let ty =
         Type::parse("(a{sv}aya(say)sstayay)").map_err(|e| parse_error("commit", e.to_string()))?;
     let value = decode(&ty, data).map_err(|e| decode_error("commit", e))?;
+    // The decoder is type-directed: a successful decode of the pinned
+    // tuple type always yields a Tuple of exactly eight members with
+    // the decoded kind for each, so the Go shape checks below the
+    // decode are unreachable and omitted.
     let members = match value {
         Value::Tuple(m) => m,
-        _ => return Err(parse_error("commit", "expected tuple")),
+        _ => unreachable!("decode of a tuple type always yields Value::Tuple"),
     };
-    if members.len() < 8 {
-        return Err(parse_error(
-            "commit",
-            format!("commit has only {} members", members.len()),
-        ));
-    }
 
     let metadata = {
         let mut map = BTreeMap::new();
-        if let Value::Array { items, .. } = &members[0] {
-            for item in items {
-                if let Value::DictEntry(k, v) = item
-                    && let Value::Str(key) = k.as_ref()
-                {
-                    map.insert(*key, (**v).clone());
-                }
-            }
+        let Value::Array { items, .. } = &members[0] else {
+            unreachable!("decode of a{{sv}} always yields Value::Array");
+        };
+        for item in items {
+            let Value::DictEntry(k, v) = item else {
+                unreachable!("decode of a{{sv}} always yields dict entries");
+            };
+            let Value::Str(key) = k.as_ref() else {
+                unreachable!("decode of a{{sv}} keys always yields Value::Str");
+            };
+            map.insert(*key, (**v).clone());
         }
         map
     };
@@ -169,37 +170,37 @@ pub fn parse_commit(data: &[u8]) -> Result<CommitInfo<'_>, OstreeError> {
         _ => None,
     };
 
-    // Related: a(say) — skip entries whose child tuple lacks 2 members
+    // Related: a(say) — a non-32-byte hash still records an entry with
+    // an empty hash (Go parity).
     let mut related = Vec::new();
-    if let Value::Array { items, .. } = &members[2] {
+    {
+        let Value::Array { items, .. } = &members[2] else {
+            unreachable!("decode of a(say) always yields Value::Array");
+        };
         for item in items {
             let tuple_members = match item {
                 Value::Tuple(m) => m,
-                _ => continue,
+                _ => unreachable!("decode of a(say) always yields tuples"),
             };
-            if tuple_members.len() != 2 {
-                continue;
-            }
-            let key = match &tuple_members[0] {
-                Value::Str(s) => s.to_string(),
-                _ => continue,
+            let Value::Str(key) = &tuple_members[0] else {
+                unreachable!("decode of a(say) keys always yields Value::Str");
             };
-            let hash_bytes = match &tuple_members[1] {
-                Value::Bytes(b) => *b,
-                _ => continue,
+            let Value::Bytes(b) = &tuple_members[1] else {
+                unreachable!("decode of a(say) values always yields Value::Bytes");
             };
-            let hash = bytes_to_sha256_hex(hash_bytes).unwrap_or_default();
-            related.push(RelatedRef { key, hash });
+            let hash = bytes_to_sha256_hex(b).unwrap_or_default();
+            related.push(RelatedRef {
+                key: (*key).to_string(),
+                hash,
+            });
         }
     }
 
-    let subject = match &members[3] {
-        Value::Str(s) => s.to_string(),
-        _ => String::new(),
+    let Value::Str(subject) = &members[3] else {
+        unreachable!("decode of s always yields Value::Str");
     };
-    let body = match &members[4] {
-        Value::Str(s) => s.to_string(),
-        _ => String::new(),
+    let Value::Str(body) = &members[4] else {
+        unreachable!("decode of s always yields Value::Str");
     };
 
     let timestamp = members[5].u64_be().ok_or_else(|| {
@@ -209,22 +210,22 @@ pub fn parse_commit(data: &[u8]) -> Result<CommitInfo<'_>, OstreeError> {
         )
     })?;
 
-    let tree_hash = match &members[6] {
-        Value::Bytes(b) => bytes_to_sha256_hex(b),
-        _ => None,
+    let Value::Bytes(tree_bytes) = &members[6] else {
+        unreachable!("decode of ay always yields Value::Bytes");
     };
+    let tree_hash = bytes_to_sha256_hex(tree_bytes);
 
-    let dir_meta_hash = match &members[7] {
-        Value::Bytes(b) => bytes_to_sha256_hex(b),
-        _ => None,
+    let Value::Bytes(meta_bytes) = &members[7] else {
+        unreachable!("decode of ay always yields Value::Bytes");
     };
+    let dir_meta_hash = bytes_to_sha256_hex(meta_bytes);
 
     Ok(CommitInfo {
         metadata,
         parent,
         related,
-        subject,
-        body,
+        subject: subject.to_string(),
+        body: body.to_string(),
         timestamp,
         tree_hash,
         dir_meta_hash,
@@ -239,16 +240,12 @@ pub fn parse_commit(data: &[u8]) -> Result<CommitInfo<'_>, OstreeError> {
 pub fn parse_dir_meta(data: &[u8]) -> Result<DirMeta, OstreeError> {
     let ty = Type::parse("(uuua{say})").map_err(|e| parse_error("dirmeta", e.to_string()))?;
     let value = decode(&ty, data).map_err(|e| decode_error("dirmeta", e))?;
+    // Type-directed decode: the pinned tuple type always yields a
+    // four-member Tuple.
     let members = match value {
         Value::Tuple(m) => m,
-        _ => return Err(parse_error("dirmeta", "expected tuple")),
+        _ => unreachable!("decode of a tuple type always yields Value::Tuple"),
     };
-    if members.len() < 4 {
-        return Err(parse_error(
-            "dirmeta",
-            format!("dirmeta has {} members, expected 4", members.len()),
-        ));
-    }
 
     let uid = members[0].u32_be().ok_or_else(|| {
         parse_error(
@@ -279,7 +276,10 @@ pub fn parse_dir_meta(data: &[u8]) -> Result<DirMeta, OstreeError> {
     })?;
 
     let mut xattrs = BTreeMap::new();
-    if let Value::Array { items, .. } = &members[3] {
+    {
+        let Value::Array { items, .. } = &members[3] else {
+            unreachable!("decode of a{{say}} always yields Value::Array");
+        };
         for item in items {
             let (name, val) = match xattr_entry(item) {
                 Some((n, v)) => (n, v),
@@ -305,68 +305,60 @@ pub fn parse_dir_meta(data: &[u8]) -> Result<DirMeta, OstreeError> {
 pub fn parse_dir_tree(data: &[u8]) -> Result<Vec<TreeEntry>, OstreeError> {
     let ty = Type::parse("(a(say)a(sayay))").map_err(|e| parse_error("dirtree", e.to_string()))?;
     let value = decode(&ty, data).map_err(|e| decode_error("dirtree", e))?;
+    // Type-directed decode: the pinned tuple type always yields a
+    // two-member Tuple; the entry arrays always hold tuples of the
+    // decoded kinds.
     let members = match value {
         Value::Tuple(m) => m,
-        _ => return Err(parse_error("dirtree", "expected tuple")),
+        _ => unreachable!("decode of a tuple type always yields Value::Tuple"),
     };
-    if members.len() < 2 {
-        return Err(parse_error(
-            "dirtree",
-            format!("dirtree has {} members, expected 2", members.len()),
-        ));
-    }
 
     let mut entries = Vec::new();
 
     // Files: a(say) — skip entries whose hash is not 64 hex
-    if let Value::Array { items, .. } = &members[0] {
+    {
+        let Value::Array { items, .. } = &members[0] else {
+            unreachable!("decode of a(say) always yields Value::Array");
+        };
         for item in items {
             let tuple_members = match item {
                 Value::Tuple(m) => m,
-                _ => continue,
+                _ => unreachable!("decode of a(say) always yields tuples"),
             };
-            if tuple_members.len() != 2 {
-                continue;
-            }
-            let name = match &tuple_members[0] {
-                Value::Str(s) => s.to_string(),
-                _ => continue,
+            let Value::Str(name) = &tuple_members[0] else {
+                unreachable!("decode of a(say) names always yields Value::Str");
             };
-            let hash_bytes = match &tuple_members[1] {
-                Value::Bytes(b) => *b,
-                _ => continue,
+            let Value::Bytes(hash_bytes) = &tuple_members[1] else {
+                unreachable!("decode of a(say) hashes always yields Value::Bytes");
             };
             let Some(hash) = bytes_to_sha256_hex(hash_bytes) else {
                 continue;
             };
             entries.push(TreeEntry {
-                name,
+                name: (*name).to_string(),
                 child: TreeEntryChild::File { hash },
             });
         }
     }
 
     // Directories: a(sayay) — skip where either hash is not 64 hex
-    if let Value::Array { items, .. } = &members[1] {
+    {
+        let Value::Array { items, .. } = &members[1] else {
+            unreachable!("decode of a(sayay) always yields Value::Array");
+        };
         for item in items {
             let tuple_members = match item {
                 Value::Tuple(m) => m,
-                _ => continue,
+                _ => unreachable!("decode of a(sayay) always yields tuples"),
             };
-            if tuple_members.len() != 3 {
-                continue;
-            }
-            let name = match &tuple_members[0] {
-                Value::Str(s) => s.to_string(),
-                _ => continue,
+            let Value::Str(name) = &tuple_members[0] else {
+                unreachable!("decode of a(sayay) names always yields Value::Str");
             };
-            let tree_bytes = match &tuple_members[1] {
-                Value::Bytes(b) => *b,
-                _ => continue,
+            let Value::Bytes(tree_bytes) = &tuple_members[1] else {
+                unreachable!("decode of a(sayay) tree hashes always yields Value::Bytes");
             };
-            let meta_bytes = match &tuple_members[2] {
-                Value::Bytes(b) => *b,
-                _ => continue,
+            let Value::Bytes(meta_bytes) = &tuple_members[2] else {
+                unreachable!("decode of a(sayay) meta hashes always yields Value::Bytes");
             };
             let Some(tree_hash) = bytes_to_sha256_hex(tree_bytes) else {
                 continue;
@@ -375,7 +367,7 @@ pub fn parse_dir_tree(data: &[u8]) -> Result<Vec<TreeEntry>, OstreeError> {
                 continue;
             };
             entries.push(TreeEntry {
-                name,
+                name: (*name).to_string(),
                 child: TreeEntryChild::Dir {
                     tree_hash,
                     meta_hash,
@@ -395,10 +387,10 @@ pub fn parse_dir_tree(data: &[u8]) -> Result<Vec<TreeEntry>, OstreeError> {
 pub fn parse_xattrs_link(data: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, OstreeError> {
     let ty = Type::parse("a{say}").map_err(|e| parse_error("xattrs-link", e.to_string()))?;
     let value = decode(&ty, data).map_err(|e| decode_error("xattrs-link", e))?;
-
-    let items = match value {
-        Value::Array { items, .. } => items,
-        _ => return Err(parse_error("xattrs-link", "expected array")),
+    // Type-directed decode: the pinned array type always yields an
+    // Array.
+    let Value::Array { items, .. } = value else {
+        unreachable!("decode of an array type always yields Value::Array");
     };
 
     let mut xattrs = BTreeMap::new();
@@ -440,6 +432,27 @@ fn xattr_entry(value: &Value<'_>) -> Option<(String, Vec<u8>)> {
     }
 }
 
+/// Renders one basic value for `metadata_string`, or `None` for
+/// composite values.
+fn basic_to_string(v: &Value<'_>) -> Option<String> {
+    match v {
+        Value::Str(s) => Some((*s).to_string()),
+        Value::ObjectPath(s) => Some((*s).to_string()),
+        Value::Signature(s) => Some((*s).to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Byte(b) => Some(b.to_string()),
+        Value::Int16(raw) => Some(i16::from_le_bytes(*raw).to_string()),
+        Value::Uint16(raw) => Some(u16::from_le_bytes(*raw).to_string()),
+        Value::Int32(raw) => Some(i32::from_le_bytes(*raw).to_string()),
+        Value::Uint32(raw) => Some(u32::from_le_bytes(*raw).to_string()),
+        Value::Int64(raw) => Some(i64::from_le_bytes(*raw).to_string()),
+        Value::Uint64(raw) => Some(u64::from_le_bytes(*raw).to_string()),
+        Value::Double(d) => Some(format!("{d}")),
+        Value::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
+        _ => None,
+    }
+}
+
 /// Reads a string/numeric metadata value, porting Go's `MetadataString`.
 ///
 /// For a variant wrapping a basic string, returns the string. For a
@@ -467,46 +480,13 @@ pub fn metadata_string<'a>(metadata: &BTreeMap<&'a str, Value<'a>>, key: &str) -
     };
     // Entries are Variant-wrapped values from a{sv}
     if let Value::Variant(inner) = entry {
-        match inner.as_ref() {
-            Value::Str(s) => return (*s).to_string(),
-            Value::ObjectPath(s) => return (*s).to_string(),
-            Value::Signature(s) => return (*s).to_string(),
-            Value::Bool(b) => return b.to_string(),
-            Value::Byte(b) => return b.to_string(),
-            Value::Int16(raw) => return i16::from_le_bytes(*raw).to_string(),
-            Value::Uint16(raw) => return u16::from_le_bytes(*raw).to_string(),
-            Value::Int32(raw) => return i32::from_le_bytes(*raw).to_string(),
-            Value::Uint32(raw) => return u32::from_le_bytes(*raw).to_string(),
-            Value::Int64(raw) => return i64::from_le_bytes(*raw).to_string(),
-            Value::Uint64(raw) => return u64::from_le_bytes(*raw).to_string(),
-            Value::Double(d) => return format!("{d}"),
-            Value::Bytes(b) => return String::from_utf8_lossy(b).to_string(),
+        return match inner.as_ref() {
             Value::Array { items, .. } => {
-                let mut parts = Vec::new();
-                for item in items {
-                    match item {
-                        Value::Str(s) => parts.push((*s).to_string()),
-                        Value::ObjectPath(s) => parts.push((*s).to_string()),
-                        Value::Signature(s) => parts.push((*s).to_string()),
-                        Value::Bool(b) => parts.push(b.to_string()),
-                        Value::Byte(b) => parts.push(b.to_string()),
-                        Value::Int16(raw) => parts.push(i16::from_le_bytes(*raw).to_string()),
-                        Value::Uint16(raw) => parts.push(u16::from_le_bytes(*raw).to_string()),
-                        Value::Int32(raw) => parts.push(i32::from_le_bytes(*raw).to_string()),
-                        Value::Uint32(raw) => parts.push(u32::from_le_bytes(*raw).to_string()),
-                        Value::Int64(raw) => parts.push(i64::from_le_bytes(*raw).to_string()),
-                        Value::Uint64(raw) => parts.push(u64::from_le_bytes(*raw).to_string()),
-                        Value::Double(d) => parts.push(format!("{d}")),
-                        _ => {}
-                    }
-                }
-                return parts.join(" ");
+                let parts: Vec<String> = items.iter().filter_map(basic_to_string).collect();
+                parts.join(" ")
             }
-            other => {
-                let kind = value_kind(other);
-                return format!("<{kind}>");
-            }
-        }
+            other => basic_to_string(other).unwrap_or_else(|| format!("<{}>", value_kind(other))),
+        };
     }
     match entry {
         Value::Str(s) => s.to_string(),

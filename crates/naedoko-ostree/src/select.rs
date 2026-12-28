@@ -13,19 +13,12 @@ use crate::{OstreeError, decompress_object};
 /// Returns an error if the store has no commits or if a commit cannot be
 /// decompressed or parsed.
 pub fn select_commit(store: &ObjectStore) -> Result<String, OstreeError> {
-    let mut best_hash: Option<String> = None;
     // Go compares through time.Unix(int64(ts), 0): a timestamp >= 2^63
     // wraps negative and sorts as an older commit. Compare through the
     // same i64 conversion so hostile timestamps select the same commit
     // as the Go tool.
-    let mut best_time: i64 = 0;
-
-    let mut found = false;
-    for (id, obj) in store.iter() {
-        if id.kind != ObjectKind::Commit {
-            continue;
-        }
-        found = true;
+    let mut best: Option<(String, i64)> = None;
+    for (id, obj) in store.iter().filter(|(id, _)| id.kind == ObjectKind::Commit) {
         let content = decompress_object(&obj.data).map_err(|e| OstreeError::DecompressCommit {
             hash: id.hash.clone(),
             source: Box::new(e),
@@ -35,25 +28,16 @@ pub fn select_commit(store: &ObjectStore) -> Result<String, OstreeError> {
             source: Box::new(e),
         })?;
         let ts = info.timestamp as i64;
-        match &best_hash {
-            None => {
-                best_hash = Some(id.hash.clone());
-                best_time = ts;
-            }
-            Some(current_best) => {
-                if ts > best_time || (ts == best_time && id.hash < *current_best) {
-                    best_hash = Some(id.hash.clone());
-                    best_time = ts;
-                }
-            }
+        let take = match &best {
+            None => true,
+            Some((hash, time)) => ts > *time || (ts == *time && id.hash < *hash),
+        };
+        if take {
+            best = Some((id.hash.clone(), ts));
         }
     }
-
-    if !found {
-        return Err(OstreeError::NoCommitObjects);
-    }
-
-    best_hash.ok_or(OstreeError::NoCommitObjects)
+    best.map(|(hash, _)| hash)
+        .ok_or(OstreeError::NoCommitObjects)
 }
 
 #[cfg(test)]

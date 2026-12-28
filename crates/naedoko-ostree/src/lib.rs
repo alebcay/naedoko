@@ -220,6 +220,22 @@ pub enum OstreeError {
         /// Underlying error.
         source: Box<OstreeError>,
     },
+    /// The visitor's on_dir callback failed.
+    #[error("visit dir {path}: {source}")]
+    VisitDir {
+        /// Directory path.
+        path: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// The visitor's on_entry callback failed.
+    #[error("visit entry {path}: {source}")]
+    VisitEntry {
+        /// Entry path.
+        path: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
     /// Commit tree or meta checksum invalid.
     #[error("commit tree/meta checksums must be 64 hex chars")]
     InvalidCommitChecksums,

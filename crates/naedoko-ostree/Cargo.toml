@@ -22,8 +22,6 @@ thiserror.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
-hex.workspace = true
 naedoko-oci-image = { path = "../naedoko-oci-image" }
 naedoko-selinux = { path = "../naedoko-selinux" }
-sha2.workspace = true
 tempfile.workspace = true
