@@ -11,11 +11,26 @@
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::expect_used)]
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 /// Stateroot var directory inside the image.
 ///
 /// ostree mounts it at `/var` at boot, so a stanza path `/var/x` lands
 /// at `STATEROOT_VAR` plus `/x` on the built tree.
 pub const STATEROOT_VAR: &str = "/ostree/deploy/default/var";
+
+/// SELinux type charset: ASCII letters, digits and underscore.
+///
+/// Shared by the manifest label validation and the xattr type check;
+/// the same pattern is the anchor's `labelRe`.
+pub(crate) static SELINUX_TYPE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[allow(clippy::unwrap_used)]
+    {
+        Regex::new(r"^[A-Za-z0-9_]+$").unwrap()
+    }
+});
 
 mod inject;
 mod label;

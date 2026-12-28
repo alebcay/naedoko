@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use std::sync::LazyLock;
@@ -330,13 +330,6 @@ static MACHINE_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
     }
 });
 
-static LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    #[allow(clippy::unwrap_used)]
-    {
-        Regex::new(r"^[A-Za-z0-9_]+$").unwrap()
-    }
-});
-
 /// Validates and canonicalizes an absolute slash-separated path.
 ///
 /// Rejects non-absolute paths, `.`, `..`, empty segments and components
@@ -352,27 +345,30 @@ fn normalize(path: &str) -> Result<String, SeedError> {
     if path == "/" {
         return Ok("/".to_string());
     }
-    let parts: Vec<&str> = path.split('/').skip(1).collect();
-    let mut out: Vec<&str> = Vec::with_capacity(parts.len());
-    for p in parts {
-        if p.is_empty() || p == "." || p == ".." {
+    let mut canon = String::with_capacity(path.len());
+    canon.push('/');
+    for (i, seg) in path.split('/').skip(1).enumerate() {
+        if seg.is_empty() || seg == "." || seg == ".." {
             return Err(SeedError::InvalidPath {
                 path: path.to_string(),
-                reason: format!("bad segment {p:?}"),
+                reason: format!("bad segment {seg:?}"),
             });
         }
-        if p.len() > 255 {
+        if seg.len() > 255 {
             return Err(SeedError::InvalidPath {
                 path: path.to_string(),
                 reason: format!(
-                    "segment {p:?} is {} bytes; name components are limited to 255 bytes (NAME_MAX)",
-                    p.len()
+                    "segment {seg:?} is {} bytes; name components are limited to 255 bytes (NAME_MAX)",
+                    seg.len()
                 ),
             });
         }
-        out.push(p);
+        if i > 0 {
+            canon.push('/');
+        }
+        canon.push_str(seg);
     }
-    Ok(format!("/{}", out.join("/")))
+    Ok(canon)
 }
 
 impl Manifest {
@@ -411,30 +407,7 @@ impl Manifest {
         })?;
 
         // Schema version: absent defaults to 1, only 1 accepted.
-        let schema_version: u32 = match raw.schema_version {
-            None => 1,
-            Some(ref v) => {
-                // Must be an integer 1.
-                match v.as_integer() {
-                    Some(n) => {
-                        if n != 1 {
-                            return Err(SeedError::UnsupportedSchemaVersion {
-                                path: path.to_path_buf(),
-                                version: n,
-                            });
-                        }
-                        1
-                    }
-                    None => {
-                        // Wrong TOML type (string, bool, float, etc.) — surface as parse error.
-                        return Err(SeedError::Parse {
-                            path: path.to_path_buf(),
-                            message: format!("schema_version must be an integer, got {v}"),
-                        });
-                    }
-                }
-            }
-        };
+        let schema_version = parse_schema_version(raw.schema_version, path)?;
 
         let raw_machines = raw.machines.unwrap_or_default();
         if raw_machines.is_empty() {
@@ -446,16 +419,15 @@ impl Manifest {
         let manifest_dir = path.parent().unwrap_or_else(|| Path::new("."));
 
         // Duplicate machine names.
-        let mut seen_names: BTreeMap<String, bool> = BTreeMap::new();
+        let mut seen_names: BTreeSet<String> = BTreeSet::new();
         let mut machines: Vec<Machine> = Vec::with_capacity(raw_machines.len());
 
         for rm in raw_machines {
-            if seen_names.contains_key(&rm.name) {
+            if !seen_names.insert(rm.name.clone()) {
                 return Err(SeedError::DuplicateMachineName {
                     name: rm.name.clone(),
                 });
             }
-            seen_names.insert(rm.name.clone(), true);
 
             let machine_name = rm.name.clone();
             let mc = build_machine(manifest_dir, rm).map_err(|e| SeedError::MachineContext {
@@ -484,14 +456,33 @@ impl Manifest {
                 count: self.machines.len(),
             });
         }
-        for m in &self.machines {
-            if m.name == node {
-                return Ok(m);
-            }
-        }
-        Err(SeedError::NoSuchMachine {
-            name: node.to_string(),
-        })
+        self.machines
+            .iter()
+            .find(|m| m.name == node)
+            .ok_or_else(|| SeedError::NoSuchMachine {
+                name: node.to_string(),
+            })
+    }
+}
+
+/// Resolves the schema version of a manifest.
+///
+/// Absent means 1; an integer other than 1 is unsupported; a
+/// non-integer (string, bool, float) is a parse error.
+fn parse_schema_version(raw: Option<toml::Value>, path: &Path) -> Result<u32, SeedError> {
+    let Some(v) = raw else {
+        return Ok(1);
+    };
+    match v.as_integer() {
+        Some(1) => Ok(1),
+        Some(n) => Err(SeedError::UnsupportedSchemaVersion {
+            path: path.to_path_buf(),
+            version: n,
+        }),
+        None => Err(SeedError::Parse {
+            path: path.to_path_buf(),
+            message: format!("schema_version must be an integer, got {v}"),
+        }),
     }
 }
 
@@ -510,18 +501,17 @@ fn build_machine(manifest_dir: &Path, rm: RawMachine) -> Result<Machine, SeedErr
     }
 
     let raw_files = rm.files.unwrap_or_default();
-    let mut paths: BTreeMap<String, bool> = BTreeMap::new();
+    let mut paths: BTreeSet<String> = BTreeSet::new();
     let mut files: Vec<FileStanza> = Vec::with_capacity(raw_files.len());
 
     for rf in raw_files {
         let f = build_file_stanza(manifest_dir, rf)?;
-        if paths.contains_key(&f.path) {
+        if !paths.insert(f.path.clone()) {
             return Err(SeedError::DuplicateStanzaPath {
                 path: f.path.clone(),
                 machine: rm.name.clone(),
             });
         }
-        paths.insert(f.path.clone(), true);
         files.push(f);
     }
 
@@ -556,45 +546,16 @@ fn build_file_stanza(manifest_dir: &Path, rf: RawFileStanza) -> Result<FileStanz
         });
     }
 
-    let has_content = rf.content.is_some();
-    let has_source = rf.source.is_some();
-    if has_content == has_source {
-        return Err(SeedError::ContentSourceConflict { path: p.clone() });
-    }
-
-    let content: Vec<u8> = if let Some(c) = rf.content {
-        c.into_bytes()
-    } else {
-        let Some(src) = rf.source else {
-            return Err(SeedError::ContentSourceConflict { path: p.clone() });
-        };
-        if src.is_empty() {
-            return Err(SeedError::EmptySource { path: p.clone() });
-        }
-        let src_path = Path::new(&src);
-        let full_path = if src_path.is_absolute() {
-            src_path.to_path_buf()
-        } else {
-            manifest_dir.join(src_path)
-        };
-        let data = std::fs::read(&full_path).map_err(|source| SeedError::ReadSource {
-            path: p.clone(),
-            source,
-        })?;
-        // Strict UTF-8 boundary: Go carried raw bytes, Rust fails loudly.
-        // See crate rustdoc for the divergence note.
-        if std::str::from_utf8(&data).is_err() {
-            return Err(SeedError::SourceNotUtf8 {
-                path: p.clone(),
-                source_path: full_path.clone(),
-            });
-        }
-        data
+    let content: Vec<u8> = match (rf.content, rf.source) {
+        (Some(c), None) => c.into_bytes(),
+        (None, Some(src)) => resolve_source(&src, manifest_dir, &p)?,
+        // Both or neither: the stanza must pick exactly one.
+        _ => return Err(SeedError::ContentSourceConflict { path: p.clone() }),
     };
 
     if let Some(ref label) = rf.label
         && !label.is_empty()
-        && !LABEL_RE.is_match(label)
+        && !crate::SELINUX_TYPE_RE.is_match(label)
     {
         return Err(SeedError::InvalidLabel {
             label: label.clone(),
@@ -610,6 +571,36 @@ fn build_file_stanza(manifest_dir: &Path, rf: RawFileStanza) -> Result<FileStanz
         content,
         label,
     })
+}
+
+/// Reads a stanza's `source` file, resolved against the manifest
+/// directory when not absolute.
+///
+/// Strict UTF-8 boundary: Go carried raw bytes, Rust fails loudly. See
+/// the crate rustdoc for the divergence note.
+fn resolve_source(src: &str, manifest_dir: &Path, stanza_path: &str) -> Result<Vec<u8>, SeedError> {
+    if src.is_empty() {
+        return Err(SeedError::EmptySource {
+            path: stanza_path.to_string(),
+        });
+    }
+    let src_path = Path::new(src);
+    let full_path = if src_path.is_absolute() {
+        src_path.to_path_buf()
+    } else {
+        manifest_dir.join(src_path)
+    };
+    let data = std::fs::read(&full_path).map_err(|source| SeedError::ReadSource {
+        path: stanza_path.to_string(),
+        source,
+    })?;
+    if std::str::from_utf8(&data).is_err() {
+        return Err(SeedError::SourceNotUtf8 {
+            path: stanza_path.to_string(),
+            source_path: full_path.clone(),
+        });
+    }
+    Ok(data)
 }
 
 #[cfg(test)]
