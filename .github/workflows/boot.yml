@@ -478,3 +478,358 @@ jobs:
           path: |
             serial*.log
             qemu*.log
+
+  build-rust:
+    name: Build the disk (Rust, ${{ matrix.arch }}, ${{ matrix.fs }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+        fs: [ext4, xfs]
+    env:
+      GOMEMLIMIT: 7GiB
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build naedoko (Rust)
+        shell: bash
+        run: cargo build --release
+
+      - name: Choose the scratch directory
+        shell: bash
+        run: |
+          if [ -d /mnt ] && avail=$(df --output=avail -B1M /mnt 2>/dev/null | tail -1) && [ "$avail" -ge 15000 ] && mkdir -p /mnt/boot-scratch-rust 2>/dev/null; then
+            echo "WORK=/mnt/boot-scratch-rust" >> "$GITHUB_ENV"
+          else
+            mkdir -p work
+            echo "WORK=$PWD/work" >> "$GITHUB_ENV"
+          fi
+          df -h
+
+      - name: Pull and extract the subject image
+        env:
+          ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          if [ "$ARCH" = x86_64 ]; then
+            image="$SUBJECT_IMAGE_AMD64"
+            platform=linux/amd64
+          else
+            image="$SUBJECT_IMAGE_ARM64"
+            platform=linux/arm64
+          fi
+          podman pull --platform "$platform" "$image"
+          podman tag "$image" "$SUBJECT_TAG"
+          podman save -o "$WORK/image.tar" "$SUBJECT_TAG"
+          mkdir "$WORK/imgdir"
+          tar -xf "$WORK/image.tar" -C "$WORK/imgdir"
+          rm "$WORK/image.tar"
+          podman rmi "$image" "$SUBJECT_TAG"
+          df -h
+
+      - name: Build the disk (Rust)
+        env:
+          ARCH: ${{ matrix.arch }}
+          FS: ${{ matrix.fs }}
+        shell: bash
+        run: |
+          ./target/release/naedoko --verbose --filesystem="$FS" --disk-size="$DISK_GIB" "$WORK/imgdir" "$WORK/disk.qcow2" 2>&1 | tee build.log
+          uuid=$(sed -n 's/^root filesystem UUID //p' build.log | head -1)
+          read -r commit kver < <(sed -nE 's/^staged deployment for commit ([0-9a-f]{64}) \(kernel ([^)]+)\)\.?$/\1 \2/p' build.log | head -1)
+          test -n "$uuid" -a -n "$commit" -a -n "$kver"
+          printf 'arch=%s\nfs=%s\nuuid=%s\ncommit=%s\nkver=%s\n' \
+            "$ARCH" "$FS" "$uuid" "$commit" "$kver" > "$WORK/meta"
+          cat "$WORK/meta"
+          rm -rf "$WORK/imgdir"
+          df -h
+
+      - name: Upload the disk (Rust)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: disk-rust-${{ matrix.arch }}-${{ matrix.fs }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ env.WORK }}/disk.qcow2
+            ${{ env.WORK }}/meta
+
+  gate-rust:
+    name: Gate boot (Rust, ${{ matrix.arch }}, ${{ matrix.fs }})
+    needs: build-rust
+    if: >-
+      github.event_name != 'schedule' ||
+      github.event.schedule == '0 3 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+        fs: [ext4, xfs]
+    steps:
+      - name: Install QEMU and the UEFI firmware
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64
+          ls -la /usr/share/OVMF /usr/share/AAVMF
+
+      - name: Download the disk (Rust)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: disk-rust-${{ matrix.arch }}-${{ matrix.fs }}
+
+      - name: Boot the disk (Rust)
+        env:
+          ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          if [ "$ARCH" = x86_64 ]; then
+            qemu="qemu-system-x86_64"
+            machine=q35
+            cpu=max
+            code=/usr/share/OVMF/OVMF_CODE_4M.fd
+            vars=/usr/share/OVMF/OVMF_VARS_4M.fd
+          else
+            qemu="qemu-system-aarch64"
+            machine=virt
+            cpu=cortex-a57
+            code=/usr/share/AAVMF/AAVMF_CODE.fd
+            vars=/usr/share/AAVMF/AAVMF_VARS.fd
+          fi
+          test -f "$code" -a -f "$vars"
+          cp "$vars" vars.fd
+          rm -f serial.log qemu.log serial-attempt-*.log qemu-attempt-*.log
+          attempt=1
+          found=0
+          deadline=$((SECONDS + 36*60))
+          while :; do
+            start=$SECONDS
+            "$qemu" -accel tcg -machine "$machine" -cpu "$cpu" -smp 2 -m 4096 \
+              -drive if=pflash,format=raw,file="$code",readonly=on \
+              -drive if=pflash,format=raw,file=vars.fd \
+              -drive file=disk.qcow2,if=virtio,format=qcow2 \
+              -display none -serial file:serial.log \
+              -nic none -no-reboot > qemu.log 2>&1 &
+            qemu_pid=$!
+            attempt_deadline=$((SECONDS + 18*60))
+            if [ "$attempt_deadline" -gt "$deadline" ]; then
+              attempt_deadline=$deadline
+            fi
+            stage1=0
+            stage1_at=0
+            while [ $SECONDS -lt $attempt_deadline ]; do
+              if [ "$stage1" = 0 ] && grep -aq 'Linux version' serial.log 2>/dev/null; then
+                stage1=1
+                stage1_at=$SECONDS
+                echo "stage 1 (kernel banner on serial) after $((SECONDS - start))s"
+              fi
+              if grep -aq 'Reached target.*multi-user.target' serial.log 2>/dev/null; then
+                found=1
+                break
+              fi
+              kill -0 "$qemu_pid" 2>/dev/null || break
+              sleep 10
+            done
+            kill "$qemu_pid" 2>/dev/null || true
+            wait "$qemu_pid" 2>/dev/null || true
+            mv serial.log "serial-attempt-$attempt.log" 2>/dev/null || true
+            mv qemu.log "qemu-attempt-$attempt.log" 2>/dev/null || true
+            if [ "$found" = 1 ]; then
+              break
+            fi
+            if [ "$attempt" -lt 2 ]; then
+              echo "attempt $attempt timed out without the stage-2 marker; one retry"
+              attempt=$((attempt + 1))
+              continue
+            fi
+            echo "=== stage 2 never appeared (attempt $attempt); stage 1 seen: $stage1 ==="
+            tail -n 80 "serial-attempt-$attempt.log" || true
+            echo "=== qemu stderr ==="
+            tail -c 2000 "qemu-attempt-$attempt.log" || true
+            exit 1
+          done
+          test "$stage1" = 1
+          winner="serial-attempt-$attempt.log"
+          echo "stage 1 at +$((stage1_at - start))s; stage 2 (multi-user.target reached) at +$((SECONDS - start))s (attempt $attempt)"
+          grep -a 'Reached target.*multi-user.target' "$winner" | head -1 || true
+          if grep -aq 'fedora login:' "$winner"; then
+            echo "observation: the serial login prompt also appeared"
+          else
+            echo "observation: the serial login prompt did not appear within the window"
+          fi
+          if grep -aqE 'erofs \(device [^)]+\): mounted with root inode' "$winner"; then
+            grep -aE 'erofs \(device [^)]+\): mounted with root inode' "$winner"
+          else
+            echo "=== multi-user reached without the composefs engagement line ==="
+            grep -a 'ostree-prepare-root' "$winner" | tail -20 || true
+            exit 1
+          fi
+
+      - name: Upload the serial log (Rust)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: serial-gate-rust-${{ matrix.arch }}-${{ matrix.fs }}
+          retention-days: 3
+          path: |
+            serial*.log
+            qemu*.log
+
+
+  variety-rust:
+    name: Variety boot (Rust, ${{ matrix.arch }}, ${{ matrix.fs }})
+    needs: build-rust
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.variety ||
+      github.event_name == 'schedule' && github.event.schedule == '0 4 * * 0'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+        fs: [ext4, xfs]
+    steps:
+      - name: Install QEMU, the UEFI firmware and mtools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 qemu-utils mtools
+
+      - name: Download the disk (Rust)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: disk-rust-${{ matrix.arch }}-${{ matrix.fs }}
+
+      - name: Force the classic fallback boot (Rust)
+        env:
+          ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          uuid=$(sed -n 's/^uuid=//p' meta | head -1)
+          commit=$(sed -n 's/^commit=//p' meta | head -1)
+          kver=$(sed -n 's/^kver=//p' meta | head -1)
+          test -n "$uuid" -a -n "$commit" -a -n "$kver"
+          qemu-img convert -O raw disk.qcow2 disk.raw
+          if [ "$ARCH" = x86_64 ]; then
+            console="console=tty0 console=ttyS0,115200n8"
+          else
+            console=""
+          fi
+          cat > grub-direct.cfg <<EOF
+          search --fs-uuid "$uuid" --set=root --no-floppy
+          linux /boot/ostree/default-$commit/vmlinuz-$kver root=UUID=$uuid rw ostree=/ostree/boot.0/default/$commit/0 ostree.prepare-root.composefs=0 $console
+          initrd /boot/ostree/default-$commit/initramfs-$kver.img
+          boot
+          EOF
+          mcopy -o -i disk.raw@@1048576 grub-direct.cfg ::/EFI/fedora/grub.cfg
+          mdir -i disk.raw@@1048576 ::/EFI/fedora | grep -i grub
+          df -h .
+
+      - name: Boot the disk (Rust)
+        env:
+          ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          if [ "$ARCH" = x86_64 ]; then
+            qemu="qemu-system-x86_64"
+            machine=q35
+            cpu=max
+            code=/usr/share/OVMF/OVMF_CODE_4M.fd
+            vars=/usr/share/OVMF/OVMF_VARS_4M.fd
+          else
+            qemu="qemu-system-aarch64"
+            machine=virt
+            cpu=cortex-a57
+            code=/usr/share/AAVMF/AAVMF_CODE.fd
+            vars=/usr/share/AAVMF/AAVMF_VARS.fd
+          fi
+          test -f "$code" -a -f "$vars"
+          cp "$vars" vars.fd
+          rm -f serial.log qemu.log serial-attempt-*.log qemu-attempt-*.log
+          attempt=1
+          found=0
+          deadline=$((SECONDS + 36*60))
+          while :; do
+            start=$SECONDS
+            "$qemu" -accel tcg -machine "$machine" -cpu "$cpu" -smp 2 -m 4096 \
+              -drive if=pflash,format=raw,file="$code",readonly=on \
+              -drive if=pflash,format=raw,file=vars.fd \
+              -drive file=disk.raw,if=virtio,format=raw \
+              -display none -serial file:serial.log \
+              -nic none -no-reboot > qemu.log 2>&1 &
+            qemu_pid=$!
+            attempt_deadline=$((SECONDS + 18*60))
+            if [ "$attempt_deadline" -gt "$deadline" ]; then
+              attempt_deadline=$deadline
+            fi
+            stage1=0
+            stage1_at=0
+            while [ $SECONDS -lt $attempt_deadline ]; do
+              if [ "$stage1" = 0 ] && grep -aq 'Linux version' serial.log 2>/dev/null; then
+                stage1=1
+                stage1_at=$SECONDS
+                echo "stage 1 (kernel banner on serial) after $((SECONDS - start))s"
+              fi
+              if grep -aq 'Reached target.*multi-user.target' serial.log 2>/dev/null; then
+                found=1
+                break
+              fi
+              kill -0 "$qemu_pid" 2>/dev/null || break
+              sleep 10
+            done
+            kill "$qemu_pid" 2>/dev/null || true
+            wait "$qemu_pid" 2>/dev/null || true
+            mv serial.log "serial-attempt-$attempt.log" 2>/dev/null || true
+            mv qemu.log "qemu-attempt-$attempt.log" 2>/dev/null || true
+            if [ "$found" = 1 ]; then
+              break
+            fi
+            if [ "$attempt" -lt 2 ]; then
+              echo "attempt $attempt timed out without the stage-2 marker; one retry"
+              attempt=$((attempt + 1))
+              continue
+            fi
+            echo "=== stage 2 never appeared (attempt $attempt); stage 1 seen: $stage1 ==="
+            tail -n 80 "serial-attempt-$attempt.log" || true
+            echo "=== qemu stderr ==="
+            tail -c 2000 "qemu-attempt-$attempt.log" || true
+            exit 1
+          done
+          test "$stage1" = 1
+          winner="serial-attempt-$attempt.log"
+          echo "stage 1 at +$((stage1_at - start))s; stage 2 (multi-user.target reached) at +$((SECONDS - start))s (attempt $attempt)"
+          grep -a 'Reached target.*multi-user.target' "$winner" | head -1 || true
+          if grep -aq 'fedora login:' "$winner"; then
+            echo "observation: the serial login prompt also appeared"
+          else
+            echo "observation: the serial login prompt did not appear within the window"
+          fi
+          grep -a 'Kernel command line' "$winner" | grep -a 'ostree.prepare-root.composefs=0'
+          if grep -aqE 'erofs \(device [^)]+\): mounted with root inode' "$winner"; then
+            echo "=== composefs engaged despite the bypass argument ==="
+            exit 1
+          fi
+          echo "classic fallback boot confirmed"
+
+      - name: Upload the serial log (Rust)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: serial-variety-rust-${{ matrix.arch }}-${{ matrix.fs }}
+          retention-days: 3
+          path: |
+            serial*.log
+            qemu*.log
+
