@@ -87,7 +87,11 @@ pub struct Object {
     pub uid: u32,
     /// Owning group id.
     pub gid: u32,
-    /// Symlink target if this object represents a symlink.
+    /// Symlink target from the tar header's link name.
+    ///
+    /// Go always records `hdr.Linkname` for every tar entry, regardless of
+    /// type; an empty link name means no symlink. This field narrows Go's
+    /// `string` to `Option<String>` with `None` for empty/absent.
     pub symlink: Option<String>,
 }
 
