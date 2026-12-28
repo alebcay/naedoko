@@ -938,6 +938,80 @@ name = "hci-02"
     }
 
     #[test]
+    fn load_contract_fixtures() {
+        let fixtures: [(&str, &str, &[&str]); 3] = [
+            (
+                "testdata/golden-hci-01.toml",
+                "hci-01",
+                &[
+                    "/var/lib/ucore/hostname",
+                    "/var/lib/k3s/env",
+                    "/var/lib/k3s/config.yaml",
+                ],
+            ),
+            (
+                "testdata/golden-hci-02.toml",
+                "hci-02",
+                &[
+                    "/var/lib/ucore/hostname",
+                    "/var/lib/k3s/env",
+                    "/var/lib/k3s/config.yaml",
+                ],
+            ),
+            ("testdata/example-hci-01.toml", "hci-01", &[]),
+        ];
+        for (rel, want_name, want_paths) in fixtures {
+            let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+            let m = Manifest::load(&manifest_path)
+                .unwrap_or_else(|e| panic!("Load the contract fixture {rel}: {e}"));
+            assert_eq!(
+                m.schema_version, 1,
+                "{rel}: SchemaVersion = {}, want 1",
+                m.schema_version
+            );
+            assert_eq!(
+                m.machines.len(),
+                1,
+                "{rel}: machines = {}, want 1",
+                m.machines.len()
+            );
+            let mc = m
+                .select("")
+                .unwrap_or_else(|e| panic!("Select({rel}): {e}"));
+            assert_eq!(mc.name, want_name);
+            assert_eq!(
+                mc.machine_id, "",
+                "{rel}: machine = {mc:?}, want {want_name} with an empty (generated) machine id"
+            );
+            assert!(
+                !mc.files.is_empty(),
+                "{rel}: the machine holds no file stanzas"
+            );
+            for want in want_paths {
+                assert!(
+                    mc.files.iter().any(|f| f.path == *want),
+                    "{rel} is missing the stanza {want}"
+                );
+            }
+        }
+        // Decimal TOML mode pin: golden fixtures write mode = 384 (decimal for 0o600).
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/golden-hci-01.toml");
+        let m = Manifest::load(&manifest_path).expect("load golden-hci-01 for mode pin");
+        let mc = m.select("").expect("select golden-hci-01");
+        let hostname = mc
+            .files
+            .iter()
+            .find(|f| f.path == "/var/lib/ucore/hostname")
+            .expect("hostname stanza");
+        assert_eq!(
+            hostname.mode, 0o600,
+            "golden-hci-01 hostname mode = {:o}, want 0o600 (decimal 384)",
+            hostname.mode
+        );
+    }
+
+    #[test]
     fn load_example_seed_manifest() {
         let manifest_path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/seed/basic.toml");
