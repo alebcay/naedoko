@@ -58,6 +58,14 @@ jobs:
         # decoding.
         run: cargo fuzz run reader -- -max_total_time=300 -max_len=8388608
 
+      - name: Fuzz extract
+        working-directory: crates/naedoko-oci-image
+        # The largest corpus seed is the 64 KiB regular file. Pin
+        # max_len to 1 MiB: without the cap libFuzzer trends above it
+        # and the 300 s budget goes to allocation instead of
+        # validation.
+        run: cargo fuzz run extract -- -max_total_time=300 -max_len=1048576
+
       - name: Upload the crash artifacts
         # Always upload, so a crash that fails the job above still
         # leaves its reproducer attached to the run. The directory
@@ -71,4 +79,5 @@ jobs:
             crates/naedoko-qcow2/fuzz/artifacts
             crates/naedoko-erofs/fuzz/artifacts
             crates/naedoko-xfs/fuzz/artifacts
+            crates/naedoko-oci-image/fuzz/artifacts
           if-no-files-found: warn
