@@ -10,6 +10,8 @@ workspace = true
 [dependencies]
 flate2.workspace = true
 lzma-rust2.workspace = true
+hex.workspace = true
+naedoko-gvariant = { workspace = true }
 tar.workspace = true
 thiserror.workspace = true
 
