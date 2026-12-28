@@ -60,9 +60,7 @@ pub fn validate_tar(reader: impl Read) -> Result<u64, ImageError> {
 
 /// Reader over a file that may or may not be gzip-compressed.
 enum MaybeGzip<'a> {
-    /// The file is not gzip-compressed.
     Plain(&'a File),
-    /// The file starts with the gzip magic.
     Gzip(GzDecoder<&'a mut File>),
 }
 

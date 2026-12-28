@@ -144,19 +144,13 @@ fn layer_io(path: &std::path::Path, op: &str, err: std::io::Error) -> ImageError
 // distinguishes the tools under usr/ from the artifact locations.
 
 fn is_composefs_artifact(name: &str) -> bool {
-    let slash = name.rfind('/');
-    let base = if let Some(idx) = slash {
-        &name[idx + 1..]
-    } else {
-        name
-    };
+    let (dir, base) = name.rsplit_once('/').unwrap_or(("", name));
     if base == ".ostree.cfs" {
         return true;
     }
     if !base.ends_with(".cfs") && !base.ends_with(".composefs") {
         return false;
     }
-    let dir = &name[..name.len() - base.len()];
     dir.is_empty() || dir.starts_with("ostree/") || dir.starts_with("sysroot/")
 }
 

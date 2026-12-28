@@ -18,6 +18,12 @@ use std::path::{Path, PathBuf};
 
 use support::leak_lock;
 
+// This lookup intentionally diverges from src/resolve.rs's
+// find_in_path: it omits the Unix exec-bit filter and the Windows
+// PATHEXT rules, keeping the oracle's probe simple. A miss or a bad
+// candidate makes the oracle skip, never fail, per the
+// failure-as-skip contract; see src/resolve.rs for the production
+// rule.
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
