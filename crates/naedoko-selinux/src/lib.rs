@@ -409,7 +409,9 @@ fn match_wild(s: &Substitution, key: &str) -> Option<usize> {
 /// with the curated escape set, else `None`.
 ///
 /// Mirrors `simplifyRegex` in `selinux.go:194-226` with the curated
-/// escape set verbatim.
+/// escape set verbatim. Bytes above 127 copy into the literal the way
+/// Go copies raw bytes: multi-byte UTF-8 holds no ASCII metacharacter,
+/// so the scan stays correct on char boundaries.
 pub fn simplify_regex(pattern: &str) -> Option<String> {
     // Curated escapes: the set that may be unescaped and still count as literal.
     // Verbose per spec: curatedEscapes variable at :194-200.
@@ -434,36 +436,22 @@ pub fn simplify_regex(pattern: &str) -> Option<String> {
         )
     };
 
-    let bytes = pattern.as_bytes();
-    // Literal fast path is ASCII-only; non-ASCII bytes fall through to regex.
-    if bytes.iter().any(|b| *b > 127) {
-        return None;
-    }
-    let mut out = String::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
+    let mut chars = pattern.chars();
+    let mut out = String::with_capacity(pattern.len());
+    while let Some(c) = chars.next() {
         match c {
-            b'.' | b'^' | b'$' | b'?' | b'*' | b'+' | b'|' | b'[' | b'(' | b'{' | b']' | b')'
-            | b'}' => {
+            '.' | '^' | '$' | '?' | '*' | '+' | '|' | '[' | '(' | '{' | ']' | ')' | '}' => {
                 return None;
             }
-            b'\\' => {
-                i += 1;
-                if i >= bytes.len() {
+            '\\' => {
+                let next = chars.next()?;
+                if !next.is_ascii() || !curated(next as u8) {
                     return None;
                 }
-                let next = bytes[i];
-                if !curated(next) {
-                    return None;
-                }
-                out.push(next as char);
+                out.push(next);
             }
-            _ => {
-                out.push(c as char);
-            }
+            _ => out.push(c),
         }
-        i += 1;
     }
     Some(out)
 }
@@ -554,23 +542,26 @@ fn new_entry(
             line,
         });
     }
-    // libselinux anchors as ^(?:pattern)$ with PCRE2_DOTALL.
+    // libselinux anchors as ^(?:pattern)$ with PCRE2_DOTALL. Octal
+    // escapes are enabled because Go's regexp accepts them; the regex
+    // crate otherwise rejects them as backreferences.
     let anchored = format!("(?s)^(?:{pattern})$");
-    match regex::Regex::new(&anchored) {
-        Ok(re) => Ok(Entry {
+    regex::RegexBuilder::new(&anchored)
+        .octal(true)
+        .build()
+        .map_err(|e| SelinuxError::InvalidRegex {
+            file: file.to_string(),
+            line,
+            pattern: pattern.to_string(),
+            cause: e.to_string(),
+        })
+        .map(|re| Entry {
             pattern: Pattern::Regex(re),
             kind,
             context,
             input,
             line,
-        }),
-        Err(e) => Err(SelinuxError::InvalidRegex {
-            file: file.to_string(),
-            line,
-            pattern: pattern.to_string(),
-            cause: e.to_string(),
-        }),
-    }
+        })
 }
 
 /// Parses a substitution file's bytes into rules.
@@ -1227,7 +1218,33 @@ mod tests {
     }
 
     #[test]
-    fn simplify_regex_rejects_non_ascii() {
-        assert!(simplify_regex("/etc/café").is_none());
+    fn simplify_regex_accepts_non_ascii_literals() {
+        // Go's simplifyRegex copies bytes > 127 verbatim; multi-byte
+        // UTF-8 holds no ASCII metacharacter.
+        assert_eq!(
+            simplify_regex("/home/café/config").as_deref(),
+            Some("/home/café/config")
+        );
+        assert!(simplify_regex("/home/café(x)?").is_none());
+    }
+
+    #[test]
+    fn non_ascii_literal_beats_overlapping_regex() {
+        // The literal fast path must win the contest, as in Go; the
+        // report's repro: Rust competed as a regex and re_t answered.
+        let l = must_labeler("/home/café/config\tlit_t\n/home/café(/.*)?\tre_t\n");
+        let (got, ok) = lookup(&l, "/home/café/config", Kind::Any);
+        assert!(ok, "the non-ASCII literal must match");
+        assert_eq!(got.as_deref(), Some("lit_t"));
+    }
+
+    #[test]
+    fn octal_escape_pattern_compiles_and_matches() {
+        // Go's regexp accepts RE2 octal escapes; \012 is a newline byte
+        // and the trailing 3 is literal, so the rule must build and match.
+        let l = must_labeler("/dev/\\0123\tsystem_u:object_r:dev_t:s0\n");
+        let (got, ok) = lookup(&l, "/dev/\n3", Kind::Any);
+        assert!(ok, "octal-escape pattern must match its byte path");
+        assert_eq!(got.as_deref(), Some("system_u:object_r:dev_t:s0"));
     }
 }
