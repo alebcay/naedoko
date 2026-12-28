@@ -39,6 +39,7 @@ mod select;
 mod store;
 pub mod synth;
 mod walk;
+mod write;
 
 pub use closure::collect_closure;
 pub use decompress::{MAX_METADATA_BYTES, OstreeError, decompress_object};

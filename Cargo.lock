@@ -493,12 +493,14 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "hex",
+ "libc",
  "lzma-rust2",
  "naedoko-gvariant",
  "naedoko-oci-image",
  "naedoko-stage",
  "sha2",
  "tar",
+ "tempfile",
  "thiserror",
 ]
 
