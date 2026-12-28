@@ -9,6 +9,7 @@
 //! and regular files are extracted. Unsafe path shapes are rejected;
 //! symlinks, hardlinks, devices and other special kinds are skipped.
 
+mod detect;
 mod extract;
 mod manifest;
 mod resolve;
@@ -16,6 +17,7 @@ mod safe_entry;
 
 use thiserror::Error;
 
+pub use detect::{Backend, detect};
 pub use extract::{extract_tar, maybe_gzip, validate_tar};
 pub use manifest::{
     DockerSaveManifest, canonical_ref_from_repo_tags, docker_save_manifest_json, hash_file,
@@ -71,4 +73,10 @@ pub enum ImageError {
     /// An I/O error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// The image does not contain a recognizable OSTree or bootc payload.
+    #[error("{detail}")]
+    NotBootcImage {
+        /// Why the image could not be classified.
+        detail: String,
+    },
 }

@@ -1,0 +1,406 @@
+//! Backend detection from layer tar headers.
+//!
+//! The detector scans tar headers only, without extracting file contents.
+//! Gzip-compressed layers are sniffed via [`crate::maybe_gzip`].
+
+use std::path::PathBuf;
+
+use crate::ImageError;
+
+/// How the image ships its OSTree payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// Classic OSTree repository image: the object store carries the deployment.
+    Ostree,
+    /// Composefs-backed image: metadata ships as an EROFS image and the
+    /// backing files live in the OSTree repository.
+    Composefs,
+    /// Bootc container image that ships no OSTree repository; the pipeline
+    /// synthesizes the repository from the flattened container filesystem.
+    Repoless,
+}
+
+impl std::fmt::Display for Backend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Backend::Ostree => write!(f, "ostree"),
+            Backend::Composefs => write!(f, "composefs"),
+            Backend::Repoless => write!(f, "repoless"),
+        }
+    }
+}
+
+/// Classifies the image backend from its layer tar headers.
+///
+/// The scan reads tar headers only, gzip-sniffed, with no extraction to
+/// disk. The rules follow `internal/backend/detect.go`:
+/// composefs artifacts (`.ostree.cfs`, `rootfs.composefs`) with a repo
+/// config classify as composefs; a repo config alone is ostree; a bootc
+/// marker without a repo is repoless; anything else is an error.
+pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
+    let mut found_config = false;
+    let mut found_composefs = false;
+    let mut found_bootc = false;
+
+    for path in layer_paths {
+        let mut file = std::fs::File::open(path)?;
+        let reader = crate::maybe_gzip(&mut file)?;
+        let mut archive = tar::Archive::new(reader);
+        for entry in archive.entries()? {
+            let entry = entry?;
+            let raw = entry.path_bytes();
+            // The tar crate already resolves GNU long names and PAX headers,
+            // so the bytes are the decoded name. Use lossy UTF-8 as markers
+            // are ASCII; non-UTF-8 names simply do not match.
+            let decoded = String::from_utf8_lossy(&raw);
+            // docker-save layers sometimes carry a "./" prefix.
+            let name = decoded.strip_prefix("./").unwrap_or(&decoded);
+            if is_repo_config(name) {
+                found_config = true;
+            }
+            if is_bootc_marker(name) {
+                found_bootc = true;
+            }
+            // Only regular files count as composefs artifacts; directories
+            // with the same name must not be mistaken for the artifact.
+            if entry.header().entry_type().is_file() && is_composefs_artifact(name) {
+                found_composefs = true;
+            }
+        }
+    }
+
+    if found_composefs && found_config {
+        return Ok(Backend::Composefs);
+    }
+    if found_composefs {
+        return Err(ImageError::NotBootcImage {
+            detail: "composefs artifact present but no OSTree repository config found in layers (the repository is the backing store for a composefs deployment)".to_string(),
+        });
+    }
+    if found_config {
+        return Ok(Backend::Ostree);
+    }
+    if found_bootc {
+        return Ok(Backend::Repoless);
+    }
+    Err(ImageError::NotBootcImage {
+        detail: "not an OSTree/bootc image: no repository config found in layers".to_string(),
+    })
+}
+
+// Helpers follow the Go anchor exactly: the composefs artifact check
+// distinguishes the tools under usr/ from the artifact locations.
+
+fn is_composefs_artifact(name: &str) -> bool {
+    let slash = name.rfind('/');
+    let base = if let Some(idx) = slash {
+        &name[idx + 1..]
+    } else {
+        name
+    };
+    if base == ".ostree.cfs" {
+        return true;
+    }
+    if !base.ends_with(".cfs") && !base.ends_with(".composefs") {
+        return false;
+    }
+    let dir = &name[..name.len() - base.len()];
+    dir.is_empty() || dir.starts_with("ostree/") || dir.starts_with("sysroot/")
+}
+
+fn is_repo_config(name: &str) -> bool {
+    name == "sysroot/ostree/repo/config" || name.ends_with("/sysroot/ostree/repo/config")
+}
+
+fn is_bootc_marker(name: &str) -> bool {
+    name == "usr/bin/bootc"
+        || name == "usr/libexec/bootc"
+        || name.starts_with("usr/lib/bootc/install/")
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::path::Path;
+
+    fn write_layer_tar(
+        dir: &Path,
+        name: &str,
+        entries: &BTreeMap<String, Vec<u8>>,
+        gz: bool,
+    ) -> PathBuf {
+        let path = dir.join(name);
+        if gz {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut names: Vec<&String> = entries.keys().collect();
+            names.sort();
+            for n in names {
+                let data = &entries[n.as_str()];
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_path(n).unwrap();
+                header.set_cksum();
+                builder.append(&header, data.as_slice()).unwrap();
+            }
+            let tar_bytes = builder.into_inner().unwrap();
+            encoder.write_all(&tar_bytes).unwrap();
+            encoder.finish().unwrap();
+        } else {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut builder = tar::Builder::new(file);
+            let mut names: Vec<&String> = entries.keys().collect();
+            names.sort();
+            for n in names {
+                let data = &entries[n.as_str()];
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_path(n).unwrap();
+                header.set_cksum();
+                builder.append(&header, data.as_slice()).unwrap();
+            }
+            builder.into_inner().unwrap();
+        }
+        path
+    }
+
+    fn entries(pairs: &[(&str, &[u8])]) -> BTreeMap<String, Vec<u8>> {
+        let mut m = BTreeMap::new();
+        for (k, v) in pairs {
+            m.insert((*k).to_string(), v.to_vec());
+        }
+        m
+    }
+
+    #[test]
+    fn detect_ostree() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[
+                (
+                    "sysroot/ostree/repo/config",
+                    b"[core]\nrepo_version=1\nmode=bare-split-xattrs\n",
+                ),
+                (
+                    "sysroot/ostree/repo/objects/00/abc.dirtree",
+                    b"fake-dirtree",
+                ),
+            ]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got, Backend::Ostree);
+    }
+
+    #[test]
+    fn detect_ostree_gzip() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar.gz",
+            &entries(&[(
+                "sysroot/ostree/repo/config",
+                b"[core]\nrepo_version=1\nmode=bare\n",
+            )]),
+            true,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got, Backend::Ostree);
+    }
+
+    #[test]
+    fn detect_composefs() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[
+                (
+                    "sysroot/ostree/repo/config",
+                    b"[core]\nrepo_version=1\nmode=bare\nreadonly=true\n",
+                ),
+                ("sysroot/ostree/deploy/x/.ostree.cfs", b"fake-erofs-image"),
+            ]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got, Backend::Composefs);
+    }
+
+    #[test]
+    fn detect_composefs_rootfs_composefs() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[
+                (
+                    "sysroot/ostree/repo/config",
+                    b"[core]\nrepo_version=1\nmode=bare\n",
+                ),
+                (
+                    "sysroot/ostree/deploy/x/rootfs.composefs",
+                    b"fake-erofs-image",
+                ),
+            ]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got, Backend::Composefs);
+    }
+
+    #[test]
+    fn detect_composefs_without_repo_is_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[("sysroot/ostree/deploy/x/.ostree.cfs", b"fake-erofs-image")]),
+            false,
+        );
+        let err = detect(&[layer]).unwrap_err();
+        assert!(
+            matches!(err, ImageError::NotBootcImage { .. }),
+            "want NotBootcImage, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn detect_composefs_tool_binaries_are_not_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[
+                (
+                    "sysroot/ostree/repo/config",
+                    b"[core]\nrepo_version=1\nmode=bare\n",
+                ),
+                ("usr/bin/mount.composefs", b"ELF-binary"),
+                ("usr/bin/mkcomposefs", b"ELF-binary"),
+                ("usr/bin/composefs-info", b"ELF-binary"),
+                ("usr/lib64/libcomposefs.so.1.4.0", b"ELF-binary"),
+            ]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got, Backend::Ostree);
+    }
+
+    #[test]
+    fn detect_composefs_artifact_at_image_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[
+                (
+                    "sysroot/ostree/repo/config",
+                    b"[core]\nrepo_version=1\nmode=bare\n",
+                ),
+                ("rootfs.composefs", b"fake-erofs-image"),
+            ]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got, Backend::Composefs);
+    }
+
+    #[test]
+    fn detect_repoless_bootc_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[("usr/bin/bootc", b"ELF-binary")]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got, Backend::Repoless);
+        assert_eq!(got.to_string(), "repoless");
+    }
+
+    #[test]
+    fn detect_repoless_bootc_image_with_bootc_lib_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[("usr/lib/bootc/install/README.md", b"doc")]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got, Backend::Repoless);
+    }
+
+    #[test]
+    fn detect_repo_takes_precedence_over_bootc_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[
+                (
+                    "sysroot/ostree/repo/config",
+                    b"[core]\nrepo_version=1\nmode=bare-split-xattrs\n",
+                ),
+                ("usr/bin/bootc", b"ELF-binary"),
+            ]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got, Backend::Ostree);
+    }
+
+    #[test]
+    fn detect_unknown_image_is_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[(
+                "usr/lib/os-release",
+                b"PRETTY_NAME=\"not an ostree image\"\n",
+            )]),
+            false,
+        );
+        let err = detect(&[layer]).unwrap_err();
+        assert!(
+            matches!(err, ImageError::NotBootcImage { .. }),
+            "want NotBootcImage, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn detect_multiple_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer1 = write_layer_tar(
+            dir.path(),
+            "layer1.tar",
+            &entries(&[("usr/lib/os-release", b"PRETTY_NAME=\"x\"\n")]),
+            false,
+        );
+        let layer2 = write_layer_tar(
+            dir.path(),
+            "layer2.tar",
+            &entries(&[(
+                "sysroot/ostree/repo/config",
+                b"[core]\nrepo_version=1\nmode=bare\n",
+            )]),
+            false,
+        );
+        let got = detect(&[layer1, layer2]).unwrap();
+        assert_eq!(got, Backend::Ostree);
+    }
+}
