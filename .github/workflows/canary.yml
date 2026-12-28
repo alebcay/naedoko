@@ -548,11 +548,11 @@ jobs:
 
   file-issue:
     name: Open an issue for the failure
-    needs: [oracles, boot]
+    needs: [oracles, boot, oracles-rust, boot-rust]
     # A timeout cancels a job rather than failing it, and a cancelled
     # run skips dependents unless their condition includes always();
     # file an issue unless both needed jobs succeeded.
-    if: always() && (needs.oracles.result != 'success' || needs.boot.result != 'success')
+    if: always() && (needs.oracles.result != 'success' || needs.boot.result != 'success' || needs.oracles-rust.result != 'success' || needs.boot-rust.result != 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -620,6 +620,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.25'
 
       - name: Install the pinned toolchain
         run: rustup show
@@ -883,6 +888,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.25'
 
       - name: Install the pinned toolchain
         run: rustup show
