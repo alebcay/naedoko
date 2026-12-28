@@ -244,6 +244,12 @@ pub enum OstreeError {
         /// The offending path.
         path: String,
     },
+    /// Tar entry name is not valid UTF-8.
+    #[error("entry name is not valid UTF-8: {name:02x?}")]
+    NonUtf8EntryName {
+        /// The raw name bytes.
+        name: Vec<u8>,
+    },
     /// Device or FIFO entry.
     #[error("device or fifo entry (major {major} minor {minor}); bootc images carry none")]
     DeviceEntry {

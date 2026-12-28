@@ -365,9 +365,21 @@ fn apply_layer(
     for entry_res in entries {
         let mut entry = entry_res.map_err(OstreeError::Io)?;
         let header = entry.header().clone();
+        // Entry names that are not valid UTF-8 fail loudly here: Go
+        // carried the raw bytes into the image, which the phase-5
+        // loud-failure ruling replaces with a named error at the tar
+        // boundary (recorded divergence; 5b validates only the outer
+        // docker-save tar, not these inner layer tars).
         let raw_name = {
             let pb = entry.path_bytes();
-            String::from_utf8_lossy(&pb).into_owned()
+            match std::str::from_utf8(&pb) {
+                Ok(s) => s.to_string(),
+                Err(_) => {
+                    return Err(OstreeError::NonUtf8EntryName {
+                        name: pb.into_owned(),
+                    });
+                }
+            }
         };
         if let Err(e) = apply_entry(tree, &header, &mut entry, stats, &raw_name) {
             return Err(OstreeError::Entry {
@@ -385,7 +397,17 @@ fn apply_layer(
 /// `1f 8b` magic and decompressed transparently. Empty names skip silently;
 /// unsafe paths error. PAX xattrs are extracted per the `SCHILY`/`LIBARCHIVE`
 /// rules. Type transitions remove the existing node of differing kind before
-/// upsert.
+/// upsert. Entry names that are not valid UTF-8 fail with
+/// [`OstreeError::NonUtf8EntryName`].
+///
+/// # tar-rs PAX edges
+///
+/// The `tar` reader diverges from Go's `archive/tar` on three hostile-only
+/// PAX edges: a dangling `x` header at the end of the archive errors instead
+/// of finishing cleanly, unparseable PAX numeric records fall back to the
+/// ustar field instead of erroring, and duplicate `path` records resolve
+/// first-wins instead of last-wins. Fixing them needs a fork of the reader;
+/// the divergence is recorded in the roadmap corrections.
 pub fn flatten(
     layers: impl IntoIterator<Item = LayerSource>,
 ) -> Result<(naedoko_stage::Tree, FlattenStats), OstreeError> {
@@ -438,7 +460,8 @@ pub fn flatten(
 /// Flattens a slice of paths onto a stage tree.
 ///
 /// Missing files produce an error that includes the path. Other errors are
-/// wrapped with the layer path for context.
+/// wrapped with the layer path for context. See [`flatten`] for the
+/// non-UTF-8 name boundary and the tar-rs PAX edges.
 pub fn flatten_paths<P>(layers: &[P]) -> Result<(naedoko_stage::Tree, FlattenStats), OstreeError>
 where
     P: AsRef<Path>,
@@ -849,6 +872,48 @@ mod tests {
         assert_eq!(d.xattrs.get("user.marker").unwrap(), b"dir");
         let s = tree.node("/srv/link").unwrap();
         assert_eq!(s.xattrs.get("user.marker").unwrap(), b"sym");
+    }
+
+    /// Builds a one-entry tar whose name field carries raw bytes, for
+    /// fixtures the `tar` builder refuses (non-UTF-8 names).
+    fn build_tar_raw_name(entry: &TestEntry, raw_name: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut builder = tar::Builder::new(&mut out);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(entry.entry_type);
+        header.set_size(entry.data.len() as u64);
+        header.set_mode(entry.mode);
+        header.set_uid(entry.uid);
+        header.set_gid(entry.gid);
+        header.set_mtime(0);
+        let slot = &mut header.as_old_mut().name;
+        *slot = [0; 100];
+        let len = raw_name.len().min(slot.len() - 1);
+        slot[..len].copy_from_slice(&raw_name[..len]);
+        header.set_cksum();
+        builder.append(&header, entry.data.as_slice()).unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+        out
+    }
+
+    #[test]
+    fn flatten_rejects_non_utf8_entry_name() {
+        // Go carried the raw bytes into the image; the loud-failure
+        // ruling for the tar boundary turns non-UTF-8 entry names into
+        // a named error (recorded divergence). 5b validates the outer
+        // docker-save tar; these inner layer tars are validated here.
+        let e = reg("placeholder", b"x");
+        let tar_bytes = build_tar_raw_name(&e, b"etc\xff/passwd");
+        let err = match flatten(vec![layer_source("l.tar", tar_bytes)]) {
+            Ok(_) => panic!("non-UTF-8 entry name accepted"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(&err, OstreeError::Layer { source, .. }
+                if matches!(&**source, OstreeError::NonUtf8EntryName { .. })),
+            "got {err:?}"
+        );
     }
 
     #[test]

@@ -90,6 +90,13 @@ pub trait Visitor {
 pub struct WalkEntry {
     /// Full path within the root (`/usr/bin/bash`) — leading slash, no
     /// trailing.
+    ///
+    /// The path carries dirtree entry names verbatim (Go parity): a
+    /// hostile dirtree can name a child `..`, `.`, an empty string, a
+    /// name with an embedded `/`, or an absolute-looking name, and the
+    /// walk performs no validation. Consumers must validate; the 5d
+    /// checkout routes every path through `stage::normalize` before
+    /// touching the filesystem.
     pub path: String,
     /// For files: file content. For symlinks: `None`.
     pub data: Option<Arc<[u8]>>,
@@ -100,6 +107,9 @@ pub struct WalkEntry {
     /// Owning group id.
     pub gid: u32,
     /// Symlink target, if this entry is a symlink.
+    ///
+    /// Verbatim from the file object's tar link name; the walk
+    /// performs no validation, matching Go.
     pub link_target: Option<String>,
     /// Object hash referenced by the parent dirtree.
     pub object_hash: String,

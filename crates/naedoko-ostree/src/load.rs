@@ -220,6 +220,15 @@ fn load_layer_into(store: &mut ObjectStore, source: LayerSource) -> Result<(), O
 /// Later layers overwrite earlier entries with the same identity.
 /// Gzip layers are detected by the `1f 8b` magic and decompressed
 /// transparently.
+///
+/// # tar-rs PAX edges
+///
+/// The `tar` reader diverges from Go's `archive/tar` on three hostile-only
+/// PAX edges: a dangling `x` header at the end of the archive errors instead
+/// of finishing cleanly, unparseable PAX numeric records fall back to the
+/// ustar field instead of erroring, and duplicate `path` records resolve
+/// first-wins instead of last-wins. Fixing them needs a fork of the reader;
+/// the divergence is recorded in the roadmap corrections.
 pub fn load_object_store<I>(layers: I) -> Result<ObjectStore, OstreeError>
 where
     I: IntoIterator<Item = LayerSource>,
@@ -251,6 +260,8 @@ where
 /// The signature uses `AsRef<Path>` so callers can pass `PathBuf` or
 /// `&Path` slices; the brief's `&[Path]` spelling is not `Sized` and
 /// cannot compile.
+///
+/// See [`load_object_store`] for the tar-rs PAX edges.
 pub fn load_object_store_paths<P>(layers: &[P]) -> Result<ObjectStore, OstreeError>
 where
     P: AsRef<Path>,
