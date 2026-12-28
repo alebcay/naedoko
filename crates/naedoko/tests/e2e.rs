@@ -906,16 +906,25 @@ fn e2e_ucore_image_ref_synth_repo() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap_or_else(|e| panic!("spawn podman for {check}: {e}"));
-        {
+        let write_res = {
             let stdin = child.stdin.as_mut().expect("podman stdin");
             std::io::Write::write_all(stdin, &repo_tar)
-                .unwrap_or_else(|e| panic!("write tar for {check}: {e}"));
-        }
+        };
+        // Drop the write end so the container's `tar -C /repo -xf -` sees
+        // EOF. The parent must not wait while it still holds the pipe.
+        drop(child.stdin.take());
         let output = child
             .wait_with_output()
             .unwrap_or_else(|e| panic!("wait podman for {check}: {e}"));
         let mut combined = output.stdout;
         combined.extend_from_slice(&output.stderr);
+        if let Err(e) = write_res {
+            // Broken pipe: the container exited before it consumed the tar.
+            panic!(
+                "write tar for {check}: {e}\n{}",
+                String::from_utf8_lossy(&combined)
+            );
+        }
         if !output.status.success() {
             panic!(
                 "{} failed: {:?}\n{}",
