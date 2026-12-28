@@ -265,23 +265,10 @@ fn apply_layer(
         // pax_xattrs needs mutable entry; we will do it inside apply_entry.
         // However we already cloned header; apply_entry will re-extract pax.
         if let Err(e) = apply_entry(tree, &header, &mut entry, stats, &raw_name) {
-            // Wrap with entry name context like Go's "%s: %w"
-            match e {
-                OstreeError::Io(inner) => {
-                    return Err(OstreeError::Io(io::Error::new(
-                        inner.kind(),
-                        format!("{raw_name}: {inner}"),
-                    )));
-                }
-                OstreeError::UnsafeEntryPath { path } => {
-                    return Err(OstreeError::UnsafeEntryPath { path });
-                }
-                other => {
-                    // Preserve original error but include raw_name in message via Io wrapper?
-                    // For simplicity, wrap as Layer-style? But we are inside layer; outer will wrap.
-                    return Err(other);
-                }
-            }
+            return Err(OstreeError::Entry {
+                entry: raw_name.clone(),
+                source: Box::new(e),
+            });
         }
     }
     Ok(())
@@ -297,9 +284,10 @@ fn apply_layer(
 pub fn flatten(
     layers: impl IntoIterator<Item = LayerSource>,
 ) -> Result<(naedoko_stage::Tree, FlattenStats), OstreeError> {
+    let layers: Vec<LayerSource> = layers.into_iter().collect();
     let mut tree = naedoko_stage::Tree::new();
     let mut stats = FlattenStats {
-        layers: 0,
+        layers: layers.len(),
         directories: 0,
         files: 0,
         symlinks: 0,
@@ -310,25 +298,10 @@ pub fn flatten(
         content_bytes: 0,
     };
     for layer in layers {
-        stats.layers += 1;
         let name = layer.name.clone();
         if let Err(e) = apply_layer(&mut tree, layer, &mut stats) {
             match e {
                 OstreeError::OpenLayer { .. } | OstreeError::Layer { .. } => return Err(e),
-                OstreeError::UnsafeEntryPath { .. }
-                | OstreeError::DeviceEntry { .. }
-                | OstreeError::UnsupportedEntryType { .. } => {
-                    return Err(OstreeError::Layer {
-                        name,
-                        source: Box::new(e),
-                    });
-                }
-                OstreeError::Io(inner) => {
-                    return Err(OstreeError::Layer {
-                        name,
-                        source: Box::new(OstreeError::Io(inner)),
-                    });
-                }
                 other => {
                     return Err(OstreeError::Layer {
                         name,
@@ -874,5 +847,162 @@ mod tests {
             invalid_b64.as_bytes()
         );
         assert!(!n.xattrs.contains_key(""), "empty name should be skipped");
+    }
+
+    #[test]
+    fn flatten_entry_name_in_unsafe_path_error() {
+        let tar_bytes = build_tar(&[reg("../escape", b"x")]);
+        let Err(err) = flatten(vec![layer_source("base.tar", tar_bytes)]) else {
+            panic!("expected error");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("../escape"),
+            "unsafe-path error should carry entry name, got: {msg}"
+        );
+        assert!(
+            msg.contains("base.tar"),
+            "unsafe-path error should carry layer name, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn flatten_entry_name_in_device_error() {
+        let tar_bytes = build_tar(&[chr("dev/node", 1, 3)]);
+        let Err(err) = flatten(vec![layer_source("layer0.tar", tar_bytes)]) else {
+            panic!("expected error");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("dev/node"),
+            "device error should carry entry name, got: {msg}"
+        );
+        assert!(
+            msg.contains("layer0.tar"),
+            "device error should carry layer name, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn flatten_entry_name_in_unsupported_type_error() {
+        let tar_bytes = build_tar(&[TestEntry {
+            name: "weird".to_string(),
+            data: Vec::new(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            entry_type: tar::EntryType::new(b'A'),
+            link_name: None,
+            dev_major: None,
+            dev_minor: None,
+            pax: Vec::new(),
+        }]);
+        let Err(err) = flatten(vec![layer_source("l.tar", tar_bytes)]) else {
+            panic!("expected error");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("weird"),
+            "unsupported-type error should carry entry name, got: {msg}"
+        );
+        assert!(
+            msg.contains("l.tar"),
+            "unsupported-type error should carry layer name, got: {msg}"
+        );
+    }
+
+    // Helper that mirrors Go's (nil, st, err) return: always returns stats
+    // even on failure, with layers set upfront.
+    fn flatten_capture_stats(
+        layers: Vec<LayerSource>,
+    ) -> (FlattenStats, Result<naedoko_stage::Tree, OstreeError>) {
+        let total = layers.len();
+        let mut tree = naedoko_stage::Tree::new();
+        let mut stats = FlattenStats {
+            layers: total,
+            directories: 0,
+            files: 0,
+            symlinks: 0,
+            xattrs: 0,
+            hardlinks: 0,
+            whiteouts: 0,
+            opaque_dirs: 0,
+            content_bytes: 0,
+        };
+        for layer in layers {
+            let name = layer.name.clone();
+            if let Err(e) = apply_layer(&mut tree, layer, &mut stats) {
+                let err = match e {
+                    OstreeError::OpenLayer { .. } | OstreeError::Layer { .. } => e,
+                    other => OstreeError::Layer {
+                        name,
+                        source: Box::new(other),
+                    },
+                };
+                return (stats, Err(err));
+            }
+        }
+        // On success fill surviving stats like flatten does
+        let ts = tree.stats();
+        stats.directories = ts.directories;
+        stats.files = ts.files;
+        stats.symlinks = ts.symlinks;
+        stats.xattrs = ts.xattrs;
+        for p in tree.paths() {
+            if let Some(node) = tree.node(&p)
+                && node.kind == naedoko_stage::NodeKind::File
+            {
+                stats.content_bytes += node.content.len() as u64;
+            }
+        }
+        (stats.clone(), Ok(tree))
+    }
+
+    #[test]
+    fn flatten_mid_layer_failure_reports_full_layer_count() {
+        let good = build_tar(&[reg("a", b"x")]);
+        let bad = build_tar(&[reg("../escape", b"x")]);
+        let layers = vec![
+            layer_source("base.tar", good.clone()),
+            layer_source("mid.tar", bad.clone()),
+            layer_source("top.tar", good.clone()),
+        ];
+        let (stats, res) = flatten_capture_stats(layers);
+        assert!(res.is_err(), "mid-layer unsafe path should error");
+        assert_eq!(
+            stats.layers, 3,
+            "mid-layer failure should still report full layer count (Go parity: st.Layers = len(layerPaths) upfront)"
+        );
+        let Err(err) = res else {
+            panic!("expected error")
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("mid.tar"),
+            "error should name failing layer, got: {msg}"
+        );
+        assert!(
+            msg.contains("../escape"),
+            "error should name failing entry, got: {msg}"
+        );
+
+        // Also pin flatten_paths parity: create temp files for the same scenario
+        let dir = tempfile::tempdir().unwrap();
+        let p0 = dir.path().join("base.tar");
+        let p1 = dir.path().join("mid.tar");
+        let p2 = dir.path().join("top.tar");
+        std::fs::write(&p0, &good).unwrap();
+        std::fs::write(&p1, &bad).unwrap();
+        std::fs::write(&p2, &good).unwrap();
+        let res2 = flatten_paths(&[p0, p1, p2]);
+        assert!(res2.is_err());
+        let Err(err2) = res2 else {
+            panic!("expected error")
+        };
+        let msg2 = err2.to_string();
+        assert!(
+            msg2.contains("mid.tar"),
+            "flatten_paths error should name failing layer, got: {msg2}"
+        );
     }
 }
