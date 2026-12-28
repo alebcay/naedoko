@@ -44,6 +44,11 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
 
     for path in layer_paths {
         let mut file = std::fs::File::open(path)?;
+        // Short-layer divergence from the Go anchor: the Go sniff reads
+        // two bytes with io.ReadFull and fails on a layer shorter than
+        // that with a read error, while maybe_gzip treats a short file
+        // as plain tar; such a layer surfaces as NotBootcImage from the
+        // marker scan.
         let reader = crate::maybe_gzip(&mut file)?;
         let mut archive = tar::Archive::new(reader);
         for entry in archive.entries()? {
