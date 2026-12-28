@@ -230,6 +230,14 @@ pub enum OstreeError {
         /// Entry kind.
         kind: String,
     },
+    /// Error while processing a tar entry.
+    #[error("entry {entry}: {source}")]
+    Entry {
+        /// Entry name.
+        entry: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
 }
 
 /// Magic-sniffed OSTree object decompression. Empty input passes
