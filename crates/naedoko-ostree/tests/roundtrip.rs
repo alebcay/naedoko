@@ -176,6 +176,15 @@ mod roundtrip {
             let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o755, "dir {sub} mode {mode:o} != 0755");
         }
+        // Intermediate directories read back 0755 too (Go's MkdirAll
+        // creates every missing level at 0o755; the cleared umask must
+        // not loosen them to 0777).
+        for sub in ["refs", "objects"] {
+            let p = dir.path().join(sub);
+            assert!(p.is_dir(), "missing intermediate dir {sub}");
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "intermediate dir {sub} mode {mode:o} != 0755");
+        }
         // Also check object shards at 0755
         let objects_dir = dir.path().join("objects");
         if objects_dir.exists() {
