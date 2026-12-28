@@ -15,7 +15,7 @@ mod roundtrip {
     use std::sync::Arc;
 
     use naedoko_ostree::synth::{SynthBody, SynthOptions, synthesize_repo};
-    use naedoko_ostree::{ObjectId, ObjectKind, UmaskHoldGuard, load_object_store};
+    use naedoko_ostree::{ObjectId, ObjectKind, OstreeError, UmaskHoldGuard, load_object_store};
     use naedoko_stage::{NodeKind, Tree};
 
     fn build_synth_tree() -> Tree {
@@ -448,6 +448,45 @@ mod roundtrip {
             if !tree.has(p) {
                 panic!("extra node {} after round-trip", p);
             }
+        }
+    }
+
+    #[test]
+    fn write_repo_multibyte_hash_slices_by_byte() {
+        // A hand-built SynthRepo can carry a hash that splits at a
+        // non-char boundary; Go slices o.Name[:2] by bytes and never
+        // panics, so write_repo must not either.
+        let repo = naedoko_ostree::synth::SynthRepo {
+            objects: vec![naedoko_ostree::synth::SynthObject {
+                hash: "€abc".to_string(),
+                kind: ObjectKind::File,
+                uid: 0,
+                gid: 0,
+                body: SynthBody::File {
+                    data: Arc::from(b"x".as_slice()),
+                    mode: 0o644,
+                },
+            }],
+            commit: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string(),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let res = repo.write_repo(dir.path());
+        match res {
+            Ok(()) => {
+                // The shard directory is named with the first two raw
+                // bytes of the hash, not with a character boundary.
+                use std::os::unix::ffi::OsStrExt;
+                let shard = dir
+                    .path()
+                    .join("objects")
+                    .join(std::ffi::OsStr::from_bytes(&"€".as_bytes()[..2]));
+                assert!(shard.is_dir(), "shard {:?} missing", shard);
+            }
+            // macOS rejects non-UTF-8 directory names ("illegal byte
+            // sequence"); Go's MkdirAll fails the same way there. The
+            // pin is the clean error, never a panic on the boundary.
+            Err(OstreeError::Mkdir { .. } | OstreeError::WriteEntry { .. }) => {}
+            Err(other) => panic!("unexpected error: {other:?}"),
         }
     }
 
