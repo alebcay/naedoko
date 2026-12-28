@@ -20,14 +20,16 @@ fn pinned_type(s: &'static str) -> Type {
     Type::parse(s).unwrap_or_else(|e| panic!("invalid pinned type string {s}: {e}"))
 }
 
-pub use checksum::synth_file_checksum;
-
-/// Serializes a `.file-xattrs-link` object: `a(ayay)` sorted by name.
-#[must_use]
-pub fn synth_xattrs_link(xattrs: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
-    let ty = pinned_type("a(ayay)");
-    // Owned name buffers for the borrowed Values.
-    let mut name_buffers: Vec<Vec<u8>> = Vec::with_capacity(xattrs.len());
+/// Builds the `a(ayay)` xattrs array shared by the file-header, dirmeta
+/// and xattrs-link encoders.
+///
+/// Fills `name_buffers` with each xattr name plus its trailing NUL and
+/// returns the array value borrowing those buffers; the caller keeps
+/// `name_buffers` alive until `encode` consumes the value.
+fn xattrs_array<'a>(
+    name_buffers: &'a mut Vec<Vec<u8>>,
+    xattrs: &'a BTreeMap<String, Vec<u8>>,
+) -> Value<'a> {
     for k in xattrs.keys() {
         let mut nb = k.as_bytes().to_vec();
         nb.push(0);
@@ -35,14 +37,25 @@ pub fn synth_xattrs_link(xattrs: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
     }
     let mut items = Vec::with_capacity(xattrs.len());
     for (i, (_, v)) in xattrs.iter().enumerate() {
-        let name_bytes = name_buffers[i].as_slice();
-        let entry = Value::Tuple(vec![Value::Bytes(name_bytes), Value::Bytes(v.as_slice())]);
-        items.push(entry);
+        items.push(Value::Tuple(vec![
+            Value::Bytes(name_buffers[i].as_slice()),
+            Value::Bytes(v.as_slice()),
+        ]));
     }
-    let value = Value::Array {
+    Value::Array {
         element: pinned_type("(ayay)"),
         items,
-    };
+    }
+}
+
+pub use checksum::synth_file_checksum;
+
+/// Serializes a `.file-xattrs-link` object: `a(ayay)` sorted by name.
+#[must_use]
+pub fn synth_xattrs_link(xattrs: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+    let ty = pinned_type("a(ayay)");
+    let mut name_buffers = Vec::with_capacity(xattrs.len());
+    let value = xattrs_array(&mut name_buffers, xattrs);
     encode(&ty, &value).unwrap_or_else(|e| panic!("encode xattrs link failed: {e}"))
 }
 
@@ -55,27 +68,13 @@ pub fn synth_dir_meta(
     xattrs: &BTreeMap<String, Vec<u8>>,
 ) -> Vec<u8> {
     let ty = pinned_type("(uuua(ayay))");
-    let mut name_buffers: Vec<Vec<u8>> = Vec::with_capacity(xattrs.len());
-    for k in xattrs.keys() {
-        let mut nb = k.as_bytes().to_vec();
-        nb.push(0);
-        name_buffers.push(nb);
-    }
-    let mut items = Vec::with_capacity(xattrs.len());
-    for (i, (_, v)) in xattrs.iter().enumerate() {
-        let name_bytes = name_buffers[i].as_slice();
-        let entry = Value::Tuple(vec![Value::Bytes(name_bytes), Value::Bytes(v.as_slice())]);
-        items.push(entry);
-    }
-    let xattrs_array = Value::Array {
-        element: pinned_type("(ayay)"),
-        items,
-    };
+    let mut name_buffers = Vec::with_capacity(xattrs.len());
+    let xattrs_value = xattrs_array(&mut name_buffers, xattrs);
     let value = Value::Tuple(vec![
         Value::Uint32(uid.to_be_bytes()),
         Value::Uint32(gid.to_be_bytes()),
         Value::Uint32(mode.to_be_bytes()),
-        xattrs_array,
+        xattrs_value,
     ]);
     encode(&ty, &value).unwrap_or_else(|e| panic!("encode dirmeta failed: {e}"))
 }
@@ -302,6 +301,7 @@ pub fn synth_commit(input: &SynthCommitInput) -> Result<Vec<u8>, OstreeError> {
     let encoded = encode(&ty, &value).map_err(|e| OstreeError::Parse {
         kind: "commit",
         message: e.to_string(),
+        source: None,
     })?;
     Ok(encoded)
 }
@@ -421,8 +421,6 @@ pub fn synthesize_repo(
         objects.push(obj);
     };
 
-    // Recursive dir synthesis via stack to avoid borrow issues.
-    // We use a function that captures children, tree, objects, seen.
     fn synth_dir(
         path: &str,
         tree: &naedoko_stage::Tree,

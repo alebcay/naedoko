@@ -38,30 +38,15 @@ fn synth_file_header(
     xattrs: &BTreeMap<String, Vec<u8>>,
 ) -> Vec<u8> {
     let ty = pinned_type("(uuuusa(ayay))");
-    // Build xattrs items with owned name buffers.
-    let mut name_buffers: Vec<Vec<u8>> = Vec::with_capacity(xattrs.len());
-    for k in xattrs.keys() {
-        let mut nb = k.as_bytes().to_vec();
-        nb.push(0);
-        name_buffers.push(nb);
-    }
-    let mut xattrs_items = Vec::with_capacity(xattrs.len());
-    for (i, (_, v)) in xattrs.iter().enumerate() {
-        let name_bytes = name_buffers[i].as_slice();
-        let entry = Value::Tuple(vec![Value::Bytes(name_bytes), Value::Bytes(v.as_slice())]);
-        xattrs_items.push(entry);
-    }
-    let xattrs_array = Value::Array {
-        element: pinned_type("(ayay)"),
-        items: xattrs_items,
-    };
+    let mut name_buffers = Vec::with_capacity(xattrs.len());
+    let xattrs_value = super::xattrs_array(&mut name_buffers, xattrs);
     let value = Value::Tuple(vec![
         Value::Uint32(uid.to_be_bytes()),
         Value::Uint32(gid.to_be_bytes()),
         Value::Uint32(mode.to_be_bytes()),
         Value::Uint32(0u32.to_be_bytes()),
         Value::Str(symlink_target.unwrap_or("")),
-        xattrs_array,
+        xattrs_value,
     ]);
     let body = encode(&ty, &value).unwrap_or_else(|e| panic!("encode file header failed: {e}"));
     let mut out = Vec::with_capacity(8 + body.len());
