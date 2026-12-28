@@ -207,6 +207,16 @@ fn validate_digest(digest: &str) -> Result<(), ImageError> {
 /// [`ImageError::UnsupportedCompression`]. Blobs enter the extraction through
 /// `link_or_copy` (hard link with copy fallback). The manifest bytes are kept
 /// verbatim with their digest and SHA-256.
+///
+/// Recorded loud-failure divergence from the Go anchor: parsing runs
+/// through oci-spec's serde types, which mark `schemaVersion` on the
+/// index and the manifest, `mediaType`, `digest` and `size` on every
+/// descriptor, and `architecture`/`os` on a platform object as
+/// required. The Go anchor reads only `digest` and `annotations`
+/// through anonymous structs, so a layout that omits those fields
+/// resolves in Go and fails with [`ImageError::BadManifest`] here.
+/// Rust rejects more and never accepts more; the failure is loud
+/// (docs/plans/2026-12-27-rust-phase5.md, 5b corrections).
 pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
     // Marker check: the Go anchor rejects a directory without oci-layout.
     if std::fs::metadata(layout_dir.join("oci-layout")).is_err() {
@@ -227,7 +237,9 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
         detail: format!("index.json is not valid UTF-8: {err}"),
     })?;
 
-    // Use oci-spec types for parsing per the brief. Digest-related parse
+    // Use oci-spec types for parsing per the brief; the required-field
+    // strictness this brings over the Go anchor is recorded on
+    // resolve_oci_layout. Digest-related parse
     // failures are mapped to BadDigest to preserve the frozen invariant
     // that only sha256 is accepted and digests are sanitized against
     // path separators, even when the strict oci-spec parser rejects them
@@ -287,6 +299,9 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
             detail: format!("manifest blob is not valid UTF-8: {err}"),
         })?;
 
+    // Same oci-spec strictness as the index parse: schemaVersion and
+    // descriptor mediaType/digest/size are required here, a recorded
+    // divergence from the Go anchor (see resolve_oci_layout).
     let manifest: oci_spec::image::ImageManifest =
         serde_json::from_str(manifest_text).map_err(|err| {
             let msg = err.to_string();
