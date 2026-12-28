@@ -381,3 +381,84 @@ fn archive_rejects_escaping_layer_path() {
         "escaping layer path should be rejected, got {err:?}"
     );
 }
+
+#[test]
+fn archive_rejects_absolute_layer_path() {
+    // Port of the Go TestResolveImageArchiveRejectsAbsoluteLayerPath:
+    // an absolute Layers entry points anywhere on the host and must be
+    // rejected. The target exists, so the pre-fix resolve would
+    // succeed.
+    let _guard = leak_lock();
+    let before = work_dirs_in_temp_dir();
+    let tmp = tempfile::tempdir().unwrap();
+    let abs_layer = tmp.path().join("absolute-layer.tar");
+    fs::write(&abs_layer, b"host file").unwrap();
+    let manifest = serde_json::json!([{
+        "Config": "config.json",
+        "RepoTags": ["evil:tag"],
+        "Layers": [abs_layer.to_string_lossy()],
+    }]);
+    let manifest_str = manifest.to_string();
+    let entries = vec![
+        ("manifest.json", manifest_str.as_bytes()),
+        ("config.json", b"{}" as &[u8]),
+    ];
+    let tar_bytes = tar_of(&entries);
+    let archive_path = tmp.path().join("image.tar");
+    fs::write(&archive_path, &tar_bytes).unwrap();
+
+    let err = resolve_archive(&archive_path).unwrap_err();
+    let after = work_dirs_in_temp_dir();
+    assert_eq!(
+        before, after,
+        "failed resolve left a temp dir behind: before {before:?} after {after:?}"
+    );
+    assert!(
+        matches!(err, naedoko_oci_image::ImageError::Traversal { .. }),
+        "absolute layer path must be rejected, got {err:?}"
+    );
+    let abs_str = abs_layer.to_string_lossy();
+    assert!(
+        err.to_string().contains(abs_str.as_ref()),
+        "error must name the absolute layer path: {err}"
+    );
+}
+
+#[test]
+fn docker_save_dir_rejects_escaping_config() {
+    // Port of the Go TestResolveImageDockerSaveDirRejectsEscapingConfig:
+    // a manifest whose Config points at a host file outside the image
+    // directory. The victim file is planted, so the pre-fix code would
+    // read it as the image config; the resolver must reject the
+    // manifest instead.
+    let _guard = leak_lock();
+    let before = work_dirs_in_temp_dir();
+    let tmp = tempfile::tempdir().unwrap();
+    // From nested/deep, ../../etc/passwd reaches the planted file.
+    let img_dir = tmp.path().join("nested").join("deep");
+    fs::create_dir_all(&img_dir).unwrap();
+    fs::create_dir_all(tmp.path().join("etc")).unwrap();
+    fs::write(tmp.path().join("etc").join("passwd"), b"victim-host-file").unwrap();
+    write_manifest(
+        &img_dir,
+        "../../etc/passwd",
+        &["layer1.tar"],
+        Some(&["evil:tag"]),
+    );
+    fs::write(img_dir.join("layer1.tar"), b"layer").unwrap();
+
+    let err = resolve_docker_save_dir(&img_dir).unwrap_err();
+    let after = work_dirs_in_temp_dir();
+    assert_eq!(
+        before, after,
+        "failed resolve left a temp dir behind: before {before:?} after {after:?}"
+    );
+    assert!(
+        matches!(err, naedoko_oci_image::ImageError::Traversal { .. }),
+        "escaping config path must be rejected, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("../../etc/passwd"),
+        "error must name the escaping config path: {err}"
+    );
+}
