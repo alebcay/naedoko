@@ -100,6 +100,7 @@ mod tests {
     use super::*;
     use crate::store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};
     use naedoko_gvariant::{Type, Value, encode};
+    use std::collections::BTreeSet;
     use std::sync::Arc;
 
     fn cycle_test_hash(prefix: &str) -> String {
@@ -395,9 +396,103 @@ mod tests {
 
     #[test]
     fn collect_closure_union_of_multiple_commits() {
-        let (store, _) = build_fixture_store();
-        let closure = collect_closure(&store, &[]).unwrap();
-        assert!(!closure.is_empty());
+        // Two commits with disjoint object sets: two roots, two dirtrees,
+        // two dirmetas, two files. Union must contain every object of both
+        // commits and nothing else, both with explicit roots and with empty
+        // roots (all commits).
+        let tree_a = cycle_test_hash("a1");
+        let meta_a = cycle_test_hash("a2");
+        let file_a = cycle_test_hash("a3");
+        let commit_a = cycle_test_hash("a4");
+
+        let tree_b = cycle_test_hash("b1");
+        let meta_b = cycle_test_hash("b2");
+        let file_b = cycle_test_hash("b3");
+        let commit_b = cycle_test_hash("b4");
+
+        let dirtree_a = encode_dir_tree(vec![("afile", &file_a)], vec![]);
+        let dirmeta_a = encode_dir_meta(0, 0, 0o40755);
+        let commit_bytes_a = encode_commit(&tree_a, &meta_a, 100);
+
+        let dirtree_b = encode_dir_tree(vec![("bfile", &file_b)], vec![]);
+        let dirmeta_b = encode_dir_meta(0, 0, 0o40755);
+        let commit_bytes_b = encode_commit(&tree_b, &meta_b, 200);
+
+        let mut store = ObjectStore::new();
+        store.set_repo_mode(RepoMode::new("bare"));
+        for (hash, kind, data) in [
+            (tree_a.clone(), ObjectKind::DirTree, dirtree_a),
+            (meta_a.clone(), ObjectKind::DirMeta, dirmeta_a),
+            (commit_a.clone(), ObjectKind::Commit, commit_bytes_a),
+            (tree_b.clone(), ObjectKind::DirTree, dirtree_b),
+            (meta_b.clone(), ObjectKind::DirMeta, dirmeta_b),
+            (commit_b.clone(), ObjectKind::Commit, commit_bytes_b),
+        ] {
+            store.insert(
+                ObjectId::new(kind, hash),
+                Object {
+                    data: Arc::from(data.into_boxed_slice()),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    symlink: None,
+                },
+            );
+        }
+        store.insert(
+            ObjectId::new(ObjectKind::File, file_a.clone()),
+            Object {
+                data: Arc::from(b"content a\n".as_slice().to_vec().into_boxed_slice()),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                symlink: None,
+            },
+        );
+        store.insert(
+            ObjectId::new(ObjectKind::File, file_b.clone()),
+            Object {
+                data: Arc::from(b"content b\n".as_slice().to_vec().into_boxed_slice()),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                symlink: None,
+            },
+        );
+
+        let expected: BTreeSet<String> = [
+            tree_a.clone(),
+            meta_a.clone(),
+            file_a.clone(),
+            commit_a.clone(),
+            tree_b.clone(),
+            meta_b.clone(),
+            file_b.clone(),
+            commit_b.clone(),
+        ]
+        .into_iter()
+        .collect();
+
+        // Explicit roots: both commits.
+        let closure_explicit =
+            collect_closure(&store, &[commit_a.clone(), commit_b.clone()]).unwrap();
+        assert_eq!(
+            closure_explicit, expected,
+            "explicit union mismatch: got {:?}, want {:?}",
+            closure_explicit, expected
+        );
+
+        // Empty roots means all commits: same union.
+        let closure_all = collect_closure(&store, &[]).unwrap();
+        assert_eq!(
+            closure_all, expected,
+            "all-commits union mismatch: got {:?}, want {:?}",
+            closure_all, expected
+        );
+
+        // Nothing else: size is exactly 8.
+        assert_eq!(closure_all.len(), 8);
+        assert_eq!(closure_explicit.len(), 8);
     }
 
     #[test]
@@ -462,5 +557,84 @@ mod tests {
         let closure_explicit = collect_closure(&store, std::slice::from_ref(&commit_hash)).unwrap();
         let closure_all = collect_closure(&store, &[]).unwrap();
         assert_eq!(closure_explicit, closure_all);
+    }
+
+    #[test]
+    fn collect_closure_xattrs_link_hash_sharing() {
+        // Bare-split-xattrs: a .file and its .file-xattrs-link share the same
+        // 64-hex name. Walking records the file hash; the pipeline keeps the
+        // link when its hash is in the set. Prove the shared hash is present.
+        let tree_hash = cycle_test_hash("c1");
+        let meta_hash = cycle_test_hash("c2");
+        let shared_hash = cycle_test_hash("f1");
+        let commit_hash = cycle_test_hash("c3");
+
+        let dirtree = encode_dir_tree(vec![("myfile", &shared_hash)], vec![]);
+        let dirmeta = encode_dir_meta(0, 0, 0o40755);
+        let commit = encode_commit(&tree_hash, &meta_hash, 0);
+
+        let mut store = ObjectStore::new();
+        store.set_repo_mode(RepoMode::new("bare"));
+        store.insert(
+            ObjectId::new(ObjectKind::DirTree, tree_hash.clone()),
+            Object {
+                data: Arc::from(dirtree.into_boxed_slice()),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                symlink: None,
+            },
+        );
+        store.insert(
+            ObjectId::new(ObjectKind::DirMeta, meta_hash.clone()),
+            Object {
+                data: Arc::from(dirmeta.into_boxed_slice()),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                symlink: None,
+            },
+        );
+        store.insert(
+            ObjectId::new(ObjectKind::Commit, commit_hash.clone()),
+            Object {
+                data: Arc::from(commit.into_boxed_slice()),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                symlink: None,
+            },
+        );
+        store.insert(
+            ObjectId::new(ObjectKind::File, shared_hash.clone()),
+            Object {
+                data: Arc::from(b"file content\n".as_slice().to_vec().into_boxed_slice()),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                symlink: None,
+            },
+        );
+        store.insert(
+            ObjectId::new(ObjectKind::FileXattrsLink, shared_hash.clone()),
+            Object {
+                data: Arc::from(b"xattrs content\n".as_slice().to_vec().into_boxed_slice()),
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                symlink: None,
+            },
+        );
+
+        let closure = collect_closure(&store, std::slice::from_ref(&commit_hash)).unwrap();
+        assert!(
+            closure.contains(&shared_hash),
+            "shared hash {shared_hash} must be in closure, got {:?}",
+            closure
+        );
+        // Also check the dirtree/dirmeta/commit themselves are present.
+        assert!(closure.contains(&tree_hash));
+        assert!(closure.contains(&meta_hash));
+        assert!(closure.contains(&commit_hash));
     }
 }

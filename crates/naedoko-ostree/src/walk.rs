@@ -1,8 +1,8 @@
 //! Tree walk over an OSTree commit.
 //!
 //! The walk parses the commit first; a missing root tree or root dirmeta
-//! errors. An empty dirmeta hash on the root falls back to `0755/0/0`.
-//! Directory paths are absolute with no trailing slash, root is `/`.
+//! errors with a dedicated variant. Directory paths are absolute with no
+//! trailing slash, root is `/`.
 //!
 //! Cycle detection covers the current root-to-leaf dirtree path only: a
 //! dirtree seen twice through different branches keeps walking (diamond
@@ -170,10 +170,7 @@ pub fn walk_commit(
         source: Box::new(e),
     })?;
     let tree_hash = info.tree_hash.ok_or(OstreeError::MissingRootTree)?;
-    // Empty dirmeta hash on the root falls back to 0755/0/0.
-    // `parse_commit` returns `None` for non-32-byte ay, which corresponds to
-    // Go's empty string.
-    let dir_meta_hash = info.dir_meta_hash.unwrap_or_default();
+    let dir_meta_hash = info.dir_meta_hash.ok_or(OstreeError::MissingRootDirMeta)?;
 
     walk_dir_tree(
         source,
@@ -201,27 +198,17 @@ fn walk_dir_tree(
     }
     ancestors.push(tree_hash.to_string());
 
-    // Load dirmeta (with empty-hash fallback for root).
-    let dir_meta = if dir_meta_hash.is_empty() {
-        DirMeta {
-            uid: 0,
-            gid: 0,
-            mode: 0o755,
-            xattrs: std::collections::BTreeMap::new(),
-        }
-    } else {
-        let dir_meta_id = ObjectId::new(ObjectKind::DirMeta, dir_meta_hash.to_string());
-        let meta_bytes = source
-            .metadata(&dir_meta_id)
-            .map_err(|e| OstreeError::LoadDirMeta {
-                hash: dir_meta_hash.to_string(),
-                source: Box::new(e),
-            })?;
-        parse_dir_meta(&meta_bytes).map_err(|e| OstreeError::LoadDirMeta {
+    let dir_meta_id = ObjectId::new(ObjectKind::DirMeta, dir_meta_hash.to_string());
+    let meta_bytes = source
+        .metadata(&dir_meta_id)
+        .map_err(|e| OstreeError::LoadDirMeta {
             hash: dir_meta_hash.to_string(),
             source: Box::new(e),
-        })?
-    };
+        })?;
+    let dir_meta = parse_dir_meta(&meta_bytes).map_err(|e| OstreeError::LoadDirMeta {
+        hash: dir_meta_hash.to_string(),
+        source: Box::new(e),
+    })?;
 
     // Load dirtree.
     let tree_id = ObjectId::new(ObjectKind::DirTree, tree_hash.to_string());
@@ -852,14 +839,13 @@ mod tests {
     }
 
     #[test]
-    fn walk_commit_empty_dirmeta_fallback() {
-        // Commit with empty dirmeta hash should fallback to 0755/0/0 for root.
+    fn walk_commit_missing_root_dirmeta_errors() {
+        // Commit with dirmeta ay not 32 bytes (empty) must error with MissingRootDirMeta.
+        // Go's WalkCommit errors with "commit has no root dirmeta" in this case.
         let tree_hash = cycle_test_hash("aa");
         let commit_hash_local = cycle_test_hash("bb");
-        let file_hash = cycle_test_hash("cc");
 
-        let dirtree = encode_dir_tree(vec![("hello.txt", &file_hash)], vec![]);
-        // Commit with empty dirmeta: we encode dirmeta as empty bytes (0 length)
+        // Commit with dirmeta as empty bytes (0 length, not 32) => DirMetaHash absent.
         let ty = Type::parse("(a{sv}aya(say)sstayay)").unwrap();
         let meta_entries = Value::Array {
             element: Type::parse("{sv}").unwrap(),
@@ -877,32 +863,12 @@ mod tests {
             Value::Str(""),
             Value::Uint64(0u64.to_be_bytes()),
             Value::Bytes(&tree_bytes_local),
-            Value::Bytes(&[]), // empty dirmeta
+            Value::Bytes(&[]), // empty dirmeta -> None
         ]);
         let commit = encode(&ty, &value).unwrap();
 
         let mut store = ObjectStore::new();
         store.set_repo_mode(RepoMode::new("bare"));
-        store.insert(
-            ObjectId::new(ObjectKind::DirTree, tree_hash.clone()),
-            Object {
-                data: Arc::from(dirtree.into_boxed_slice()),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-            },
-        );
-        store.insert(
-            ObjectId::new(ObjectKind::File, file_hash.clone()),
-            Object {
-                data: Arc::from(b"hi\n".as_slice().to_vec().into_boxed_slice()),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-            },
-        );
         store.insert(
             ObjectId::new(ObjectKind::Commit, commit_hash_local.clone()),
             Object {
@@ -920,10 +886,204 @@ mod tests {
             metas: BTreeMap::new(),
             entries: Vec::new(),
         };
-        walk_commit(&source, &mut visitor, &commit_hash_local).unwrap();
-        let root_meta = visitor.metas.get("/").expect("root meta missing");
-        assert_eq!(root_meta.mode, 0o755);
+        let err = walk_commit(&source, &mut visitor, &commit_hash_local).unwrap_err();
+        assert!(
+            matches!(err, OstreeError::MissingRootDirMeta),
+            "error = {err:?}, want MissingRootDirMeta"
+        );
+        assert!(
+            err.to_string().contains("commit has no root dirmeta"),
+            "message = {:?}, want 'commit has no root dirmeta'",
+            err.to_string()
+        );
+    }
+
+    #[test]
+    fn walk_commit_non_bare_decompresses_dirmeta_zlib() {
+        // StoreSource::metadata decompresses via decompress_object when the repo
+        // mode is not bare. Verify that a zlib-compressed dirmeta round-trips.
+        let golden_dirmeta = {
+            let path = format!(
+                "{}/testdata/golden/DirMetaRoot.gv",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            std::fs::read(&path).unwrap()
+        };
+        // Compress the golden dirmeta with zlib via flate2.
+        let compressed_dirmeta = {
+            let mut enc =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            std::io::Write::write_all(&mut enc, &golden_dirmeta).unwrap();
+            enc.finish().unwrap()
+        };
+        assert_eq!(
+            compressed_dirmeta[0], 0x78,
+            "zlib magic must be 0x78, got {:#x}",
+            compressed_dirmeta[0]
+        );
+
+        // Also compress commit and dirtrees for non-bare mode (they will be
+        // decompressed as well; raw bytes pass through decompress_object).
+        let golden_commit = {
+            let path = format!("{}/testdata/golden/Commit.gv", env!("CARGO_MANIFEST_DIR"));
+            std::fs::read(&path).unwrap()
+        };
+        let golden_dirtree_root = {
+            let path = format!(
+                "{}/testdata/golden/DirTreeRoot.gv",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            std::fs::read(&path).unwrap()
+        };
+        let golden_dirtree_etc = {
+            let path = format!(
+                "{}/testdata/golden/DirTreeEtc.gv",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            std::fs::read(&path).unwrap()
+        };
+        let golden_dirtree_empty = {
+            let path = format!(
+                "{}/testdata/golden/DirTreeEmpty.gv",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            std::fs::read(&path).unwrap()
+        };
+        let golden_dirmeta_etc = {
+            let path = format!(
+                "{}/testdata/golden/DirMetaEtc.gv",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            std::fs::read(&path).unwrap()
+        };
+        let compressed_dirmeta_etc = {
+            let mut enc =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            std::io::Write::write_all(&mut enc, &golden_dirmeta_etc).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let commit_hash = commit_hash();
+        let dir_tree_root_hash = dir_tree_root_hash();
+        let dir_tree_etc_hash = dir_tree_etc_hash();
+        let dir_tree_empty_hash = dir_tree_empty_hash();
+        let dir_meta_root_hash = dir_meta_root_hash();
+        let dir_meta_etc_hash = dir_meta_etc_hash();
+        let file_hash_a_txt = file_hash_a_txt();
+        let file_hash_passwd = file_hash_passwd();
+        let file_hash_empty = file_hash_empty();
+
+        let mut store = ObjectStore::new();
+        store.set_repo_mode(RepoMode::new("archive"));
+
+        let mut insert = |hash: String, kind: ObjectKind, data: Vec<u8>| {
+            store.insert(
+                ObjectId::new(kind, hash),
+                Object {
+                    data: Arc::from(data.into_boxed_slice()),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    symlink: None,
+                },
+            );
+        };
+        // Store commit and dirtrees raw (decompress_object will pass through),
+        // but dirmetas compressed to exercise non-bare decompression path.
+        insert(commit_hash.clone(), ObjectKind::Commit, golden_commit);
+        insert(
+            dir_tree_root_hash.clone(),
+            ObjectKind::DirTree,
+            golden_dirtree_root,
+        );
+        insert(
+            dir_tree_etc_hash.clone(),
+            ObjectKind::DirTree,
+            golden_dirtree_etc,
+        );
+        insert(
+            dir_tree_empty_hash.clone(),
+            ObjectKind::DirTree,
+            golden_dirtree_empty,
+        );
+        insert(
+            dir_meta_root_hash.clone(),
+            ObjectKind::DirMeta,
+            compressed_dirmeta,
+        );
+        insert(
+            dir_meta_etc_hash.clone(),
+            ObjectKind::DirMeta,
+            compressed_dirmeta_etc,
+        );
+
+        store.insert(
+            ObjectId::new(ObjectKind::File, file_hash_a_txt.clone()),
+            Object {
+                data: Arc::from(b"hello from a.txt\n".as_slice().to_vec().into_boxed_slice()),
+                mode: 0o644,
+                uid: 1000,
+                gid: 1000,
+                symlink: None,
+            },
+        );
+        store.insert(
+            ObjectId::new(ObjectKind::File, file_hash_passwd.clone()),
+            Object {
+                data: Arc::from(
+                    b"root:x:0:0:root:/root:/bin/bash\n"
+                        .as_slice()
+                        .to_vec()
+                        .into_boxed_slice(),
+                ),
+                mode: 0o640,
+                uid: 0,
+                gid: 0,
+                symlink: None,
+            },
+        );
+        store.insert(
+            ObjectId::new(ObjectKind::File, file_hash_empty.clone()),
+            Object {
+                data: Arc::from(Vec::<u8>::new().into_boxed_slice()),
+                mode: 0o777,
+                uid: 0,
+                gid: 0,
+                symlink: Some("/a.txt".to_string()),
+            },
+        );
+
+        let source = StoreSource::new(&store);
+        let mut visitor = CollectingVisitor {
+            dirs: Vec::new(),
+            metas: BTreeMap::new(),
+            entries: Vec::new(),
+        };
+        walk_commit(&source, &mut visitor, &commit_hash).unwrap();
+
+        // Verify directory metadata decoded to golden values.
+        let root_meta = visitor.metas.get("/").expect("no dirmeta for /");
+        assert_eq!(root_meta.mode, 0o40755);
         assert_eq!(root_meta.uid, 0);
         assert_eq!(root_meta.gid, 0);
+        assert!(root_meta.xattrs.is_empty());
+
+        let etc_meta = visitor.metas.get("/etc").expect("no dirmeta for /etc");
+        assert_eq!(etc_meta.mode, 0o40750);
+        let xattr = etc_meta
+            .xattrs
+            .get("security.selinux")
+            .expect("want security.selinux");
+        assert_eq!(xattr, b"system_u:object_r:etc_t:s0\0");
+
+        // Entries must still be walked.
+        assert_eq!(visitor.dirs, vec!["/", "/etc", "/empty"]);
+        let mut by_path: BTreeMap<String, &WalkEntry> = BTreeMap::new();
+        for e in &visitor.entries {
+            by_path.insert(e.path.clone(), e);
+        }
+        assert!(by_path.contains_key("/a.txt"));
+        assert!(by_path.contains_key("/link.txt"));
+        assert!(by_path.contains_key("/etc/passwd"));
     }
 }
