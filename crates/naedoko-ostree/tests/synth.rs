@@ -310,13 +310,14 @@ fn synth_commit_rejects_malformed_related_checksum() {
 
 #[test]
 fn synthesize_repo_deep_stage_tree_completes() {
-    // Go's growable goroutine stacks synthesize a stage tree of this
-    // depth; a fixed Rust thread stack cannot (the recursive form
-    // aborted the libtest harness below 1,000 levels). The synthesizer
-    // must complete the same input instead of aborting the process.
-    // The long-path stage-tree work makes this pin take tens of
-    // seconds in debug builds.
-    let depth = 14_000;
+    // Go's growable goroutine stacks synthesize stage trees of this
+    // depth and beyond; a fixed Rust thread stack cannot (the
+    // recursive form aborted the libtest harness below 1,000 levels).
+    // The synthesizer must complete the same input instead of
+    // aborting the process. The pin stays above the abort threshold;
+    // the O(depth^2) long-path work still costs seconds in debug
+    // builds, so the pin is trimmed rather than maximized.
+    let depth = 3_000;
     let mut tree = Tree::new();
     let mut path = String::new();
     for _ in 0..depth {
