@@ -9,10 +9,38 @@ use std::path::Path;
 use naedoko_oci_image::{docker_save_manifest_json, resolve_archive, resolve_docker_save_dir};
 use sha2::{Digest, Sha256};
 
-// Serializes the temp-dir leak checks: the system temp directory is shared
-// across test binaries, so only one `naedoko-*` inspection may run at
-// a time.
+// Serializes the temp-dir leak checks. The system temp directory is
+// shared across test binaries, and `std::sync::Mutex` alone is process-local.
+// A file lock under the system temp dir provides cross-process serialization
+// for `cargo test --workspace` parallelism; future tool-oracle test binaries
+// that create `naedoko-` entries must honor the same lock file or the
+// snapshot assertion would need to diff for new entries only.
 static LEAK_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_file_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("naedoko-oci-image-lifecycle.lock")
+}
+
+struct LeakLockGuard {
+    _mutex: std::sync::MutexGuard<'static, ()>,
+    _file: std::fs::File,
+}
+
+fn leak_lock() -> LeakLockGuard {
+    let mutex = LEAK_MUTEX.lock().unwrap();
+    let path = lock_file_path();
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    file.lock().unwrap();
+    LeakLockGuard {
+        _mutex: mutex,
+        _file: file,
+    }
+}
 
 fn tar_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
@@ -147,7 +175,7 @@ fn docker_save_dir_missing_repo_tag_fails() {
 
 #[test]
 fn archive_resolves_plain_tar() {
-    let _guard = LEAK_MUTEX.lock().unwrap();
+    let _guard = leak_lock();
     let tmp = tempfile::tempdir().unwrap();
     let config_data = br#"{"created":"2026-12-19T05:18:17Z"}"#;
     let layer_data = b"layer content";
@@ -177,7 +205,7 @@ fn archive_resolves_plain_tar() {
 
 #[test]
 fn archive_resolves_gzipped_tar() {
-    let _guard = LEAK_MUTEX.lock().unwrap();
+    let _guard = leak_lock();
     let tmp = tempfile::tempdir().unwrap();
     let config_data = br#"{"created":"2026-12-19T05:18:17Z"}"#;
     let layer_data = b"layer content";
@@ -202,7 +230,7 @@ fn archive_resolves_gzipped_tar() {
 
 #[test]
 fn archive_layer_order_and_digests() {
-    let _guard = LEAK_MUTEX.lock().unwrap();
+    let _guard = leak_lock();
     let tmp = tempfile::tempdir().unwrap();
     // Two layers to pin order.
     let layer1 = b"first";
@@ -243,7 +271,7 @@ fn archive_layer_order_and_digests() {
 
 #[test]
 fn failing_resolve_leaves_no_temp_dir() {
-    let _guard = LEAK_MUTEX.lock().unwrap();
+    let _guard = leak_lock();
     let before = work_dirs_in_temp_dir();
     let tmp = tempfile::tempdir().unwrap();
     let bad_archive = tmp.path().join("image.tar");
@@ -263,7 +291,7 @@ fn failing_resolve_leaves_no_temp_dir() {
 
 #[test]
 fn successful_extraction_drop_removes_temp_dir() {
-    let _guard = LEAK_MUTEX.lock().unwrap();
+    let _guard = leak_lock();
     let tmp = tempfile::tempdir().unwrap();
     let entries = vec![
         (
@@ -305,7 +333,8 @@ fn successful_extraction_drop_removes_temp_dir() {
 
 #[test]
 fn archive_rejects_escaping_layer_path() {
-    let _guard = LEAK_MUTEX.lock().unwrap();
+    let _guard = leak_lock();
+    let before = work_dirs_in_temp_dir();
     let tmp = tempfile::tempdir().unwrap();
     // Plant a host file outside the extraction to ensure the pre-fix code
     // would have read it; the resolver must reject the manifest.
@@ -333,10 +362,11 @@ fn archive_rejects_escaping_layer_path() {
     fs::write(&archive_path, &tar_bytes).unwrap();
 
     let err = resolve_archive(&archive_path).unwrap_err();
-    // Should be rejected; ensure no temp dir leak even on this early validation failure.
     let after = work_dirs_in_temp_dir();
-    // After should not contain a new dir beyond what existed before; but we
-    // didn't snapshot before, so just ensure the error is not MissingRefTag and is Traversal/BadManifest.
+    assert_eq!(
+        before, after,
+        "failed resolve left a temp dir behind: before {before:?} after {after:?}"
+    );
     assert!(
         matches!(
             err,
@@ -345,9 +375,4 @@ fn archive_rejects_escaping_layer_path() {
         ) || err.to_string().contains("escapes"),
         "escaping layer path should be rejected, got {err:?}"
     );
-    // Verify leak freedom by snapshotting again: we need before snapshot, but we
-    // didn't take it. Instead ensure that after Drop, no new dir remains beyond
-    // what a fresh snapshot shows as stable? This test's primary assertion is rejection.
-    // Leak freedom for this path is covered by the failing_resolve test.
-    drop(after);
 }
