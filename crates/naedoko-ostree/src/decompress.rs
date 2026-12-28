@@ -13,6 +13,7 @@
 //! matching the Go `readCapped` pattern. Record the vectors' provenance:
 //! Go `ulikunitz/xz` output, generated 2026-12-28.
 
+use std::borrow::Cow;
 use std::io::{self, Read};
 
 use crate::OstreeError;
@@ -24,14 +25,18 @@ pub const MAX_METADATA_BYTES: usize = 64 << 20;
 /// Magic-sniffed OSTree object decompression. Empty input passes
 /// through; `0x5d` means LZMA1-alone; `0x78` means zlib; anything else is
 /// raw. Output is capped at `MAX_METADATA_BYTES` (64 MiB).
-pub fn decompress_object(data: &[u8]) -> Result<Vec<u8>, OstreeError> {
+///
+/// Raw input is borrowed, not copied: the raw branch returns
+/// [`Cow::Borrowed`] over the caller's bytes like Go's slice return, so
+/// peak memory stays at one copy of the object.
+pub fn decompress_object(data: &[u8]) -> Result<Cow<'_, [u8]>, OstreeError> {
     if data.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Cow::Borrowed(data));
     }
     match data[0] {
-        0x5d => decompress_lzma(data),
-        0x78 => decompress_zlib(data),
-        _ => Ok(data.to_vec()),
+        0x5d => decompress_lzma(data).map(Cow::Owned),
+        0x78 => decompress_zlib(data).map(Cow::Owned),
+        _ => Ok(Cow::Borrowed(data)),
     }
 }
 
@@ -97,7 +102,7 @@ mod tests {
     fn decompress_raw_uncompressed() {
         let input = b"hello world";
         let got = decompress_object(input).unwrap();
-        assert_eq!(got, b"hello world");
+        assert_eq!(&*got, b"hello world");
     }
 
     #[test]
@@ -112,7 +117,7 @@ mod tests {
         let compressed = compress_zlib(original);
         assert_eq!(compressed[0], 0x78);
         let got = decompress_object(&compressed).unwrap();
-        assert_eq!(got, original);
+        assert_eq!(&*got, original);
     }
 
     #[test]
@@ -132,7 +137,7 @@ mod tests {
         let original = b"test content for zlib compression";
         let compressed = compress_zlib(original);
         let got = decompress_object(&compressed).unwrap();
-        assert_eq!(got, original);
+        assert_eq!(&*got, original);
     }
 
     #[test]
@@ -140,7 +145,7 @@ mod tests {
         let compressed = hex_to_bytes(LZMA_VECTOR_0_HEX);
         assert_eq!(compressed[0], 0x5d);
         let got = decompress_object(&compressed).unwrap();
-        assert_eq!(got, b"test content for LZMA compression");
+        assert_eq!(&*got, b"test content for LZMA compression");
     }
 
     #[test]

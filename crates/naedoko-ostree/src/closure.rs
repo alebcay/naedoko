@@ -10,6 +10,7 @@
 //! hash is in the set. Walking with the stock walker records every object
 //! file the walk touches, which is exactly the set a deployed system needs.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
@@ -76,7 +77,7 @@ struct RecordingSource<'a, 'b> {
 }
 
 impl ObjectSource for RecordingSource<'_, '_> {
-    fn metadata(&self, id: &ObjectId) -> Result<Vec<u8>, OstreeError> {
+    fn metadata(&self, id: &ObjectId) -> Result<Cow<'_, [u8]>, OstreeError> {
         let res = self.inner.metadata(id);
         if res.is_ok() {
             self.keep.borrow_mut().insert(id.hash.clone());
