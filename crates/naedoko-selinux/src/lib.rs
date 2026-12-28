@@ -224,8 +224,8 @@ impl Labeler {
         // Populate literals map: BTreeMap<String, Vec<usize>> (literal string to entry indices).
         let mut literals: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (idx, e) in entries.iter().enumerate() {
-            if let Pattern::Literal(lit) = &e.pattern {
-                literals.entry(lit.clone()).or_default().push(idx);
+            if let Some(lit) = e.literal_key() {
+                literals.entry(lit.to_string()).or_default().push(idx);
             }
         }
 
@@ -281,7 +281,7 @@ impl Labeler {
         if let Some(indices) = self.literals.get(&key) {
             for &idx in indices {
                 let e = &self.entries[idx];
-                if kind == Kind::Any || e.kind == Kind::Any || e.kind == kind {
+                if kind_matches(e.kind, kind) {
                     if e.context == "<<none>>" {
                         return Ok(None);
                     }
@@ -292,16 +292,14 @@ impl Labeler {
         // Regex entries in (input, line) descending order: the first
         // full, anchored, kind-compatible match wins.
         for e in &self.entries {
-            if matches!(e.pattern, Pattern::Literal(_)) {
+            if e.is_literal() {
                 continue;
             }
-            if kind != Kind::Any && e.kind != Kind::Any && e.kind != kind {
+            if !kind_matches(e.kind, kind) {
                 continue;
             }
-            // SAFETY: regex entries have Pattern::Regex.
-            let re = match &e.pattern {
-                Pattern::Regex(r) => r,
-                Pattern::Literal(_) => continue,
+            let Some(re) = e.regex() else {
+                continue;
             };
             if !re.is_match(&key) {
                 continue;
@@ -321,17 +319,17 @@ impl Labeler {
     /// are applied to the substituted result, otherwise to the
     /// original key. Each pass applies at most the first matching rule.
     fn substitute(&self, key: &str) -> String {
-        if let Some(s) = apply_subs(&self.subs, key) {
-            if let Some(s2) = apply_subs(&self.dist_subs, &s) {
-                return s2;
-            }
-            return s;
-        }
-        if let Some(s) = apply_subs(&self.dist_subs, key) {
-            return s;
-        }
-        key.to_string()
+        apply_subs(&self.subs, key)
+            .map(|s| apply_subs(&self.dist_subs, &s).unwrap_or(s))
+            .or_else(|| apply_subs(&self.dist_subs, key))
+            .unwrap_or_else(|| key.to_string())
     }
+}
+
+/// Reports whether an entry of kind `entry` answers a query of kind
+/// `query`; `Any` matches on either side.
+fn kind_matches(entry: Kind, query: Kind) -> bool {
+    query == Kind::Any || entry == Kind::Any || entry == query
 }
 
 /// Normalizes a lookup key.
@@ -339,9 +337,18 @@ impl Labeler {
 /// Mirrors `normalizeKey` in `selinux.go:282-292`: collapses duplicate
 /// slashes and drops a trailing slash, reproducing `lookup_all`.
 fn normalize_key(path: &str) -> String {
-    let mut key = path.to_string();
-    while key.contains("//") {
-        key = key.replace("//", "/");
+    let mut key = String::with_capacity(path.len());
+    let mut prev_slash = false;
+    for c in path.chars() {
+        if c == '/' {
+            if prev_slash {
+                continue;
+            }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+        key.push(c);
     }
     if key.len() > 1 && key.ends_with('/') {
         key.pop();
@@ -366,7 +373,7 @@ fn apply_subs(subs: &[Substitution], key: &str) -> Option<String> {
             }
             s.src.len()
         } else {
-            let Some(n) = match_wild(s, key) else {
+            let Some(n) = s.match_wild(key) else {
                 continue;
             };
             n
@@ -382,24 +389,26 @@ fn apply_subs(subs: &[Substitution], key: &str) -> Option<String> {
     None
 }
 
-/// Matches a wildcard substitution source.
-///
-/// Mirrors `matchWild` in `selinux.go:344-361`: a literal prefix plus
-/// a `*` that consumes exactly one non-empty path component. Returns
-/// the number of bytes of the key consumed by the source (the wildcard
-/// stops before the following slash).
-fn match_wild(s: &Substitution, key: &str) -> Option<usize> {
-    if !key.starts_with(s.prefix.as_str()) {
-        return None;
-    }
-    let after = &key[s.prefix.len()..];
-    if after.is_empty() || after.starts_with('/') {
-        return None;
-    }
-    if let Some(idx) = after.find('/') {
-        Some(s.prefix.len() + idx)
-    } else {
-        Some(key.len())
+impl Substitution {
+    /// Matches a wildcard substitution source.
+    ///
+    /// Mirrors `matchWild` in `selinux.go:344-361`: a literal prefix plus
+    /// a `*` that consumes exactly one non-empty path component. Returns
+    /// the number of bytes of the key consumed by the source (the wildcard
+    /// stops before the following slash).
+    fn match_wild(&self, key: &str) -> Option<usize> {
+        if !key.starts_with(self.prefix.as_str()) {
+            return None;
+        }
+        let after = &key[self.prefix.len()..];
+        if after.is_empty() || after.starts_with('/') {
+            return None;
+        }
+        if let Some(idx) = after.find('/') {
+            Some(self.prefix.len() + idx)
+        } else {
+            Some(key.len())
+        }
     }
 }
 
@@ -467,22 +476,7 @@ fn parse_file(
     input: usize,
     entries: &mut Vec<Entry>,
 ) -> Result<(), SelinuxError> {
-    let text = std::str::from_utf8(data).map_err(|e| {
-        // Map invalid byte offset to line number.
-        let valid = e.valid_up_to();
-        let line = data[..valid].iter().filter(|&&b| b == b'\n').count() + 1;
-        SelinuxError::InvalidUtf8 {
-            file: name.to_string(),
-            line,
-        }
-    })?;
-    for (idx, raw) in text.split('\n').enumerate() {
-        let line = idx + 1;
-        // TrimLeft " \t\r" only, matching Go's strings.TrimLeft(raw, " \t\r").
-        let s = raw.trim_start_matches(|c| [' ', '\t', '\r'].contains(&c));
-        if s.is_empty() || s.starts_with('#') {
-            continue;
-        }
+    for (line, s) in content_lines(name, data)? {
         let fields: Vec<&str> = s.split_whitespace().collect();
         if fields.len() < 2 {
             return Err(SelinuxError::Parse {
@@ -519,6 +513,34 @@ fn parse_file(
         entries.push(entry);
     }
     Ok(())
+}
+
+/// Yields the 1-indexed line number and the left-trimmed text of each
+/// non-blank, non-comment line.
+///
+/// Shared preamble of `parse_file` and `parse_subs_data`: fails loudly
+/// on invalid UTF-8 with the file and line mapping of the anchor, and
+/// drops blank and `#` lines without error.
+fn content_lines<'a>(name: &str, data: &'a [u8]) -> Result<Vec<(usize, &'a str)>, SelinuxError> {
+    let text = std::str::from_utf8(data).map_err(|e| {
+        // Map invalid byte offset to line number.
+        let valid = e.valid_up_to();
+        let line = data[..valid].iter().filter(|&&b| b == b'\n').count() + 1;
+        SelinuxError::InvalidUtf8 {
+            file: name.to_string(),
+            line,
+        }
+    })?;
+    Ok(text
+        .split('\n')
+        .enumerate()
+        .map(|(idx, raw)| {
+            // TrimLeft " \t\r" only, matching Go's strings.TrimLeft(raw, " \t\r").
+            let s = raw.trim_start_matches(|c| [' ', '\t', '\r'].contains(&c));
+            (idx + 1, s)
+        })
+        .filter(|(_, s)| !s.is_empty() && !s.starts_with('#'))
+        .collect())
 }
 
 /// Creates an entry, compiling the regex if not a literal.
@@ -569,24 +591,8 @@ fn new_entry(
 /// Lines of `src dst`, `#` starts a comment. A `*` in `src` must be a
 /// whole path component. Malformed lines error with file/line context.
 fn parse_subs_data(file: &str, data: &[u8]) -> Result<Vec<Substitution>, SelinuxError> {
-    if data.is_empty() {
-        return Ok(Vec::new());
-    }
-    let text = std::str::from_utf8(data).map_err(|e| {
-        let valid = e.valid_up_to();
-        let line = data[..valid].iter().filter(|&&b| b == b'\n').count() + 1;
-        SelinuxError::InvalidUtf8 {
-            file: file.to_string(),
-            line,
-        }
-    })?;
     let mut out: Vec<Substitution> = Vec::new();
-    for (idx, raw) in text.split('\n').enumerate() {
-        let line = idx + 1;
-        let s = raw.trim_start_matches(|c| [' ', '\t', '\r'].contains(&c));
-        if s.is_empty() || s.starts_with('#') {
-            continue;
-        }
+    for (line, s) in content_lines(file, data)? {
         let fields: Vec<&str> = s.split_whitespace().collect();
         if fields.len() != 2 {
             return Err(SelinuxError::Parse {
@@ -984,6 +990,14 @@ mod tests {
         let (got, ok) = lookup(&l, "//var///log/", Kind::Dir);
         assert!(ok);
         assert_eq!(got.as_deref(), Some("system_u:object_r:var_log_t:s0"));
+    }
+
+    #[test]
+    fn normalize_key_cases() {
+        assert_eq!(normalize_key("//var///log/"), "/var/log");
+        assert_eq!(normalize_key("/"), "/");
+        assert_eq!(normalize_key("//"), "/");
+        assert_eq!(normalize_key("a//"), "a");
     }
 
     #[test]
