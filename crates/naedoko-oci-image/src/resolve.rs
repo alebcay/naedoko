@@ -616,19 +616,6 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Saves an image through the container tool located by `find_tool`.
-///
-/// This function owns the single permitted `std::process::Command` call
-/// site in the crate. The lookup is injectable so dispatch tests can
-/// assert routing without spawning a process.
-#[allow(dead_code)]
-fn resolve_via_container_tool<F>(image_ref: &str, find_tool: F) -> Result<Extraction, ImageError>
-where
-    F: Fn() -> Option<PathBuf>,
-{
-    resolve_via_container_tool_inner(image_ref, find_tool, None)
-}
-
 fn resolve_via_container_tool_inner<F>(
     image_ref: &str,
     find_tool: F,

@@ -130,6 +130,11 @@ fn kill_registered_children() {
 /// `std::process::exit`. Handlers are installed once at process start,
 /// before any staging directory exists. Only `SIGKILL` escapes, the
 /// documented exception.
+///
+/// Test-shape divergence from Go `cleanup.go:55-62`: Go handles one
+/// signal then exits; Rust loops via `Signals::forever()` and relies on
+/// the injected shim to continue looping in tests where the shim does
+/// not diverge.
 pub fn install_signal_handlers(exit: fn(i32)) {
     {
         let mut guard = EXIT_FUNC.lock().unwrap_or_else(|e| e.into_inner());

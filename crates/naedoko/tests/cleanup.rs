@@ -188,6 +188,39 @@ fn test_signal_cleanup_on_sigterm() {
 
 #[cfg(unix)]
 #[test]
+fn test_signal_cleanup_on_sighup() {
+    let _serial = SIGNAL_SERIAL.lock().expect("serial poisoned");
+
+    let dir = make_staging_unique();
+    let dir_str = dir.to_string_lossy().to_string();
+    cleanup::register(&dir_str);
+
+    let (tx, rx) = mpsc::channel();
+    *EXIT_SENDER.lock().expect("exit sender poisoned") = Some(tx);
+    cleanup::install_signal_handlers(exit_shim);
+    std::thread::sleep(Duration::from_millis(100));
+
+    let pid = std::process::id();
+    let ret = unsafe { libc::kill(pid as i32, libc::SIGHUP) };
+    assert_eq!(ret, 0, "kill SIGHUP failed: {ret}");
+
+    let code = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("signal handler did not run for SIGHUP");
+    assert_eq!(
+        code,
+        128 + libc::SIGHUP,
+        "exit code = {code}, want {}",
+        128 + libc::SIGHUP
+    );
+    assert!(
+        !dir.exists(),
+        "staging directory not removed on SIGHUP: {dir:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 #[allow(clippy::zombie_processes)]
 fn test_child_killed_on_sigterm() {
     let _serial = SIGNAL_SERIAL.lock().expect("serial poisoned");
@@ -250,6 +283,7 @@ fn test_child_killed_on_sigterm() {
         // Already reaped via WNOHANG; prevent Child drop from double-waiting
         // by forgetting the handle's internal state (drop is harmless after
         // manual waitpid, but we avoid relying on it).
+        // Intentional anti-double-wait: the child was already reaped above.
         std::mem::forget(child);
     }
 
