@@ -199,6 +199,26 @@ fn type_mismatch_and_successes() {
 }
 
 #[test]
+fn variant_wrapping_nothing_round_trip_gap() {
+    // GLib normal form: a variant wrapping a Nothing maybe. The child
+    // bytes are empty, so the NUL doubles as the separator and the
+    // type string "ms" follows it. The decoder accepts the value; the
+    // encoder cannot re-encode it, because a Nothing carries no
+    // element type to infer the child type from. GLib round-trips
+    // this input; this gap is the one recorded round-trip divergence.
+    let ty = Type::parse("v").unwrap();
+    let value = decode(&ty, &[0x00, b'm', b's']).unwrap();
+    assert_eq!(value, Value::Variant(Box::new(Value::Maybe(None))));
+    assert_eq!(
+        encode(&ty, &value),
+        Err(EncodeError::TypeMismatch {
+            expected: "variant child type".to_string(),
+            found: "maybe".to_string(),
+        })
+    );
+}
+
+#[test]
 fn empty_tuple_one_byte() {
     let ty = Type::parse("()").unwrap();
     let value = Value::Tuple(vec![]);

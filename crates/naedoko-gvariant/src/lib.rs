@@ -25,6 +25,13 @@
 //! zero-length elements, such as an empty `ay` or a Nothing `m`,
 //! and the Go decoder replaces each with a bogus empty array
 //! instead of decoding it.
+//!
+//! The round trip through `decode` and `encode` holds for every
+//! value the corpus covers, with one recorded gap: a variant
+//! wrapping a `Nothing` decodes, but `encode` rejects it with
+//! [`EncodeError::TypeMismatch`], because a `Nothing` keeps no
+//! element type to infer the child type from. GLib round-trips such
+//! a value.
 
 /// The maximum nesting depth of a GVariant type.
 ///
