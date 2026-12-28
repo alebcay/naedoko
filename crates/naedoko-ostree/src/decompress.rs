@@ -78,6 +78,124 @@ pub enum OstreeError {
         /// Error message.
         message: String,
     },
+    /// Missing object.
+    #[error("missing {kind} object {hash}")]
+    MissingObject {
+        /// Object kind extension, including the dot.
+        kind: String,
+        /// Object hash.
+        hash: String,
+    },
+    /// Commit has no root tree.
+    #[error("commit has no root tree")]
+    MissingRootTree,
+    /// Commit has no root dirmeta.
+    #[error("commit has no root dirmeta")]
+    MissingRootDirMeta,
+    /// Cycle detected.
+    #[error("dirtree {hash} forms a cycle at {path}")]
+    Cycle {
+        /// Dirtree hash that forms the cycle.
+        hash: String,
+        /// Path where the cycle was detected.
+        path: String,
+    },
+    /// No commits in the object store.
+    #[error("no commits in the object store")]
+    NoCommits,
+    /// No commit objects for selection.
+    #[error("no .commit objects found in image; is this a bootc/ostree image?")]
+    NoCommitObjects,
+    /// Load commit failed.
+    #[error("load commit {hash}: {source}")]
+    LoadCommit {
+        /// Commit hash.
+        hash: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Decompress commit failed.
+    #[error("decompress commit {hash}: {source}")]
+    DecompressCommit {
+        /// Commit hash.
+        hash: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Parse commit failed.
+    #[error("parse commit {hash}: {source}")]
+    ParseCommit {
+        /// Commit hash.
+        hash: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Load dirmeta failed.
+    #[error("load dirmeta {hash}: {source}")]
+    LoadDirMeta {
+        /// Dirmeta hash.
+        hash: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Load dirtree failed.
+    #[error("load dirtree {hash}: {source}")]
+    LoadDirTree {
+        /// Dirtree hash.
+        hash: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Parse dirtree failed.
+    #[error("parse dirtree {hash}: {source}")]
+    ParseDirTree {
+        /// Dirtree hash.
+        hash: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// File resolution failed.
+    #[error("file {path} (hash {hash}): {source}")]
+    File {
+        /// File path.
+        path: String,
+        /// File hash.
+        hash: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Walk dir failed.
+    #[error("walk dir {path}: {source}")]
+    WalkDir {
+        /// Directory path.
+        path: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Walk commit failed.
+    #[error("walk commit {hash}: {source}")]
+    WalkCommit {
+        /// Commit hash.
+        hash: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Directory creation failed.
+    #[error("mkdir {path}: {source}")]
+    Mkdir {
+        /// Directory path.
+        path: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
+    /// Entry write failed.
+    #[error("write {path}: {source}")]
+    WriteEntry {
+        /// Entry path.
+        path: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
 }
 
 /// Magic-sniffed OSTree object decompression. Empty input passes
