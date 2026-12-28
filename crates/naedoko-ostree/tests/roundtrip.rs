@@ -12,20 +12,11 @@ mod roundtrip {
     use std::io::Cursor;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::Arc;
 
     use naedoko_ostree::synth::{SynthBody, SynthOptions, synthesize_repo};
-    use naedoko_ostree::{ObjectId, ObjectKind, load_object_store};
+    use naedoko_ostree::{ObjectId, ObjectKind, UmaskHoldGuard, load_object_store};
     use naedoko_stage::{NodeKind, Tree};
-
-    static TEST_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
-
-    fn lock_test() -> std::sync::MutexGuard<'static, ()> {
-        TEST_MUTEX
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
 
     fn build_synth_tree() -> Tree {
         let mut tree = Tree::new();
@@ -159,7 +150,7 @@ mod roundtrip {
 
     #[test]
     fn synthesize_repo_round_trip() {
-        let _guard = lock_test();
+        let _guard = UmaskHoldGuard::acquire();
         let tree = build_synth_tree();
         let opts = SynthOptions {
             subject: "synth test".to_string(),
@@ -453,7 +444,7 @@ mod roundtrip {
 
     #[test]
     fn write_repo_preserves_special_modes_and_ownership_never_set() {
-        let _guard = lock_test();
+        let _guard = UmaskHoldGuard::acquire();
         let mut tree = Tree::new();
         tree.add_file(
             "/shadow",

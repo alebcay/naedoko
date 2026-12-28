@@ -9,8 +9,25 @@ use std::sync::{Mutex, OnceLock};
 use crate::decompress::OstreeError;
 use crate::synth::{SynthBody, SynthRepo};
 
+/// Process-wide mutex protecting the `umask` global.
+///
+/// Both `write_repo`'s internal `UmaskGuard` and the roundtrip test's
+/// manual `umask(0o022)` probe must hold this same mutex for the entire
+/// window: the test sets a nonzero umask before calling `write_repo`,
+/// and `write_repo` clears it to 0 for the duration of the write. If
+/// the two used separate mutexes, a concurrent `write_repo` in another
+/// test thread could interleave with the test's manual umask manipulation
+/// and corrupt the global state. Sharing this one guard serializes all
+/// umask windows process-wide. Reentrancy is handled via a thread-local
+/// flag so the test can hold the mutex while calling `write_repo` without
+/// deadlocking (one-direction nesting: outer test hold, inner write guard).
 #[cfg(unix)]
 static UMASK_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[cfg(unix)]
+thread_local! {
+    static UMASK_LOCK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
 /// Guard that clears the process umask for the duration of the write and
 /// restores the previous value on drop.
@@ -21,19 +38,32 @@ static UMASK_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
 #[cfg(unix)]
 struct UmaskGuard {
     old: libc::mode_t,
-    _guard: std::sync::MutexGuard<'static, ()>,
+    _guard: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
 #[cfg(unix)]
 impl UmaskGuard {
     fn new() -> Self {
-        let guard = UMASK_MUTEX
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // SAFETY: umask is process-wide; the mutex ensures exclusive access.
-        let old = unsafe { libc::umask(0) };
-        Self { old, _guard: guard }
+        let depth = UMASK_LOCK_DEPTH.with(|c| c.get());
+        if depth > 0 {
+            // Already holding UMASK_MUTEX on this thread (outer test guard);
+            // do not lock again to avoid deadlock, just clear umask.
+            // SAFETY: umask is process-wide; outer mutex ensures exclusive access.
+            let old = unsafe { libc::umask(0) };
+            Self { old, _guard: None }
+        } else {
+            let guard = UMASK_MUTEX
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            UMASK_LOCK_DEPTH.with(|c| c.set(1));
+            // SAFETY: umask is process-wide; the mutex ensures exclusive access.
+            let old = unsafe { libc::umask(0) };
+            Self {
+                old,
+                _guard: Some(guard),
+            }
+        }
     }
 }
 
@@ -43,6 +73,45 @@ impl Drop for UmaskGuard {
         unsafe {
             libc::umask(self.old);
         }
+        if self._guard.is_some() {
+            UMASK_LOCK_DEPTH.with(|c| c.set(0));
+        }
+    }
+}
+
+/// Process-wide umask hold guard for tests that need to set a nonzero
+/// umask before calling `write_repo`.
+///
+/// Holding this guard keeps the global umask window under the same
+/// `UMASK_MUTEX` that `write_repo` uses, preventing a concurrent
+/// `write_repo` from interleaving. The inner `UmaskGuard` in
+/// `write_repo` detects the nesting via a thread-local flag and avoids
+/// deadlocking.
+#[cfg(unix)]
+#[doc(hidden)]
+pub struct UmaskHoldGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(unix)]
+impl UmaskHoldGuard {
+    /// Acquires the process-wide umask mutex for manual umask
+    /// manipulation in tests.
+    #[doc(hidden)]
+    pub fn acquire() -> Self {
+        let guard = UMASK_MUTEX
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        UMASK_LOCK_DEPTH.with(|c| c.set(c.get() + 1));
+        Self { _guard: guard }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UmaskHoldGuard {
+    fn drop(&mut self) {
+        UMASK_LOCK_DEPTH.with(|c| c.set(c.get() - 1));
     }
 }
 
