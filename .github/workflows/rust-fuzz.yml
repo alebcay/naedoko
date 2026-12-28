@@ -72,6 +72,13 @@ jobs:
         # the default 4096 max_len already covers it, so no cap is set.
         run: cargo fuzz run parse_objects -- -max_total_time=300
 
+      - name: Fuzz flatten
+        working-directory: crates/naedoko-ostree
+        # The largest corpus seed is the 4.4 KB long-pax tar; pin
+        # max_len above it so libFuzzer keeps exploring whole tars
+        # instead of growing the bytes past the seeds.
+        run: cargo fuzz run flatten -- -max_total_time=300 -max_len=8192
+
       - name: Upload the crash artifacts
         # Always upload, so a crash that fails the job above still
         # leaves its reproducer attached to the run. The directory
