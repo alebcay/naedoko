@@ -33,8 +33,13 @@
 
 mod decompress;
 mod load;
+mod parse;
 mod store;
 
 pub use decompress::{MAX_METADATA_BYTES, OstreeError, decompress_object};
 pub use load::{LayerSource, load_object_store, load_object_store_paths, parse_object_path};
+pub use parse::{
+    CommitInfo, DirMeta, RelatedRef, TreeEntry, TreeEntryChild, metadata_string, parse_commit,
+    parse_dir_meta, parse_dir_tree, parse_xattrs_link,
+};
 pub use store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};

@@ -70,6 +70,14 @@ pub enum OstreeError {
         /// Underlying error.
         source: Box<OstreeError>,
     },
+    /// Failed to parse an OSTree object.
+    #[error("parse {kind}: {message}")]
+    Parse {
+        /// Object kind that failed to parse.
+        kind: &'static str,
+        /// Error message.
+        message: String,
+    },
 }
 
 /// Magic-sniffed OSTree object decompression. Empty input passes

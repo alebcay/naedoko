@@ -15,6 +15,7 @@ expect_used = "deny"
 
 [workspace.dependencies]
 bitflags = "2"
+naedoko-gvariant = { path = "crates/naedoko-gvariant" }
 crc = "3"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"

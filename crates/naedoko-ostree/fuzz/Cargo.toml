@@ -1,0 +1,27 @@
+[package]
+name = "naedoko-ostree-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.naedoko-ostree]
+path = ".."
+
+# The fuzz crate is its own workspace: it must not join the main
+# workspace, whose members glob reaches crates/* only. This is also
+# the standard cargo-fuzz layout, and it keeps the workspace lints
+# and the workspace's stable toolchain pin away from the fuzz build.
+[workspace]
+
+[[bin]]
+name = "parse_objects"
+path = "fuzz_targets/parse_objects.rs"
+test = false
+doc = false
+bench = false
