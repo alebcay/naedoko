@@ -232,6 +232,7 @@ mod tests {
                     uid: 0,
                     gid: 0,
                     symlink: None,
+                    is_symlink: false,
                 },
             );
         };
@@ -274,6 +275,7 @@ mod tests {
                 uid: 1000,
                 gid: 1000,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -289,6 +291,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -299,6 +302,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: Some("/a.txt".to_string()),
+                is_symlink: true,
             },
         );
         (store, commit_hash)
@@ -354,6 +358,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -369,6 +374,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -384,6 +390,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
 
@@ -436,6 +443,7 @@ mod tests {
                     uid: 0,
                     gid: 0,
                     symlink: None,
+                    is_symlink: false,
                 },
             );
         }
@@ -447,6 +455,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -457,6 +466,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
 
@@ -522,6 +532,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -532,6 +543,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -542,6 +554,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
 
@@ -583,6 +596,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -593,6 +607,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -603,6 +618,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -613,6 +629,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -623,6 +640,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
 

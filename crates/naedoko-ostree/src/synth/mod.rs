@@ -624,16 +624,19 @@ impl ObjectStore {
         let mut store = ObjectStore::new();
         store.set_repo_mode(RepoMode::new("bare-split-xattrs"));
         for obj in &repo.objects {
-            let (data, mode, uid, gid, symlink) = match &obj.body {
-                SynthBody::File { data, mode } => (Arc::clone(data), *mode, obj.uid, obj.gid, None),
+            let (data, mode, uid, gid, symlink, is_symlink) = match &obj.body {
+                SynthBody::File { data, mode } => {
+                    (Arc::clone(data), *mode, obj.uid, obj.gid, None, false)
+                }
                 SynthBody::Symlink { target } => (
                     Arc::from(Vec::new()),
                     0o777,
                     obj.uid,
                     obj.gid,
                     Some(target.clone()),
+                    true,
                 ),
-                SynthBody::Metadata(d) => (Arc::clone(d), 0, 0, 0, None),
+                SynthBody::Metadata(d) => (Arc::clone(d), 0, 0, 0, None, false),
             };
             let id = ObjectId::new(obj.kind.clone(), obj.hash.clone());
             let object = Object {
@@ -642,6 +645,7 @@ impl ObjectStore {
                 uid,
                 gid,
                 symlink,
+                is_symlink,
             };
             store.insert(id, object);
         }

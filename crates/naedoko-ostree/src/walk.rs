@@ -28,6 +28,12 @@ pub struct FileContents {
     pub gid: u32,
     /// Symlink target, if the file is a symlink.
     pub symlink: Option<String>,
+    /// Whether the file is a symlink (the tar entry's typeflag).
+    ///
+    /// Classification comes from this flag, never from the link name:
+    /// a regular entry may carry a stray link name, and a symlink entry
+    /// may carry none.
+    pub is_symlink: bool,
 }
 
 /// Raw-byte object access for the walker.
@@ -144,6 +150,7 @@ impl ObjectSource for StoreSource<'_> {
             uid: obj.uid,
             gid: obj.gid,
             symlink: obj.symlink.clone(),
+            is_symlink: obj.is_symlink,
         })
     }
 }
@@ -252,7 +259,7 @@ fn walk_dir_tree(
                     hash: hash.clone(),
                     source: Box::new(e),
                 })?;
-                let is_symlink = fc.symlink.is_some();
+                let is_symlink = fc.is_symlink;
                 // Symlink entries carry no data, only the target.
                 let (data, link_target) = if is_symlink {
                     (None, fc.symlink.clone())
@@ -294,6 +301,7 @@ mod tests {
 
     use super::*;
     use crate::decompress::OstreeError;
+    use crate::load::{LayerSource, load_object_store};
     use crate::parse::DirMeta;
     use crate::store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};
     use naedoko_gvariant::{Type, Value, encode};
@@ -355,6 +363,7 @@ mod tests {
                     uid: 0,
                     gid: 0,
                     symlink: None,
+                    is_symlink: false,
                 },
             );
         };
@@ -396,6 +405,7 @@ mod tests {
                 uid: 1000,
                 gid: 1000,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -411,6 +421,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -421,6 +432,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: Some("/a.txt".to_string()),
+                is_symlink: true,
             },
         );
 
@@ -548,6 +560,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         let source = StoreSource::new(&store);
@@ -695,6 +708,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -705,6 +719,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -715,6 +730,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
 
@@ -761,6 +777,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -771,6 +788,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -781,6 +799,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -791,6 +810,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -801,6 +821,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -811,6 +832,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
 
@@ -877,6 +899,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
 
@@ -985,6 +1008,7 @@ mod tests {
                     uid: 0,
                     gid: 0,
                     symlink: None,
+                    is_symlink: false,
                 },
             );
         };
@@ -1025,6 +1049,7 @@ mod tests {
                 uid: 1000,
                 gid: 1000,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -1040,6 +1065,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -1050,6 +1076,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: Some("/a.txt".to_string()),
+                is_symlink: true,
             },
         );
 
@@ -1085,5 +1112,155 @@ mod tests {
         assert!(by_path.contains_key("/a.txt"));
         assert!(by_path.contains_key("/link.txt"));
         assert!(by_path.contains_key("/etc/passwd"));
+    }
+
+    fn object_path(hash: &str, ext: &str) -> String {
+        format!("objects/{}/{}{}", &hash[..2], &hash[2..], ext)
+    }
+
+    fn append_entry(
+        builder: &mut tar::Builder<Vec<u8>>,
+        path: &str,
+        data: &[u8],
+        entry_type: tar::EntryType,
+        linkname: Option<&str>,
+    ) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(entry_type);
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        if let Some(link) = linkname {
+            header.set_link_name(link).unwrap();
+        }
+        header.set_path(path).unwrap();
+        header.set_cksum();
+        builder.append(&header, data).unwrap();
+    }
+
+    /// Loads the golden metadata objects from a tar layer, replacing the
+    /// two `.file` objects with divergent tar shapes: a regular entry
+    /// carrying a stray link name, and a symlink entry with an empty
+    /// link name.
+    fn divergent_shapes_store() -> ObjectStore {
+        let mut builder = tar::Builder::new(Vec::new());
+        append_entry(
+            &mut builder,
+            "config",
+            b"[core]\nmode=bare\n",
+            tar::EntryType::Regular,
+            None,
+        );
+        append_entry(
+            &mut builder,
+            &object_path(&commit_hash(), ".commit"),
+            &golden_bytes("Commit"),
+            tar::EntryType::Regular,
+            None,
+        );
+        for (hash, name) in [
+            (dir_tree_root_hash(), "DirTreeRoot"),
+            (dir_tree_etc_hash(), "DirTreeEtc"),
+            (dir_tree_empty_hash(), "DirTreeEmpty"),
+        ] {
+            append_entry(
+                &mut builder,
+                &object_path(&hash, ".dirtree"),
+                &golden_bytes(name),
+                tar::EntryType::Regular,
+                None,
+            );
+        }
+        for (hash, name) in [
+            (dir_meta_root_hash(), "DirMetaRoot"),
+            (dir_meta_etc_hash(), "DirMetaEtc"),
+        ] {
+            append_entry(
+                &mut builder,
+                &object_path(&hash, ".dirmeta"),
+                &golden_bytes(name),
+                tar::EntryType::Regular,
+                None,
+            );
+        }
+        append_entry(
+            &mut builder,
+            &object_path(&file_hash_a_txt(), ".file"),
+            b"hello from a.txt\n",
+            tar::EntryType::Regular,
+            Some("/stray/target"),
+        );
+        append_entry(
+            &mut builder,
+            &object_path(&file_hash_passwd(), ".file"),
+            b"root:x:0:0:root:/root:/bin/bash\n",
+            tar::EntryType::Regular,
+            None,
+        );
+        append_entry(
+            &mut builder,
+            &object_path(&file_hash_empty(), ".file"),
+            b"",
+            tar::EntryType::Symlink,
+            None,
+        );
+        let tar_bytes = builder.into_inner().unwrap();
+        load_object_store(vec![LayerSource {
+            name: "layer0".to_string(),
+            reader: Box::new(std::io::Cursor::new(tar_bytes)),
+        }])
+        .unwrap()
+    }
+
+    fn walk_all(store: &ObjectStore) -> Vec<WalkEntry> {
+        let source = StoreSource::new(store);
+        let mut visitor = CollectingVisitor {
+            dirs: Vec::new(),
+            metas: BTreeMap::new(),
+            entries: Vec::new(),
+        };
+        walk_commit(&source, &mut visitor, &commit_hash()).unwrap();
+        visitor.entries
+    }
+
+    #[test]
+    fn walk_regular_file_with_stray_linkname_is_file() {
+        // Go classifies through the tar typeflag, independent of the
+        // link name: a regular `.file` entry that carries a stray link
+        // name walks as a file and keeps its data. The link name is
+        // still stored for every entry (load_symlink_target_always_
+        // captured).
+        let entries = walk_all(&divergent_shapes_store());
+        let a_txt = entries
+            .iter()
+            .find(|e| e.path == "/a.txt")
+            .expect("/a.txt entry");
+        assert_eq!(
+            a_txt
+                .data
+                .as_ref()
+                .expect("regular entry must keep its data")
+                .as_ref(),
+            b"hello from a.txt\n"
+        );
+        assert!(
+            a_txt.link_target.is_none(),
+            "a regular entry is not a symlink"
+        );
+    }
+
+    #[test]
+    fn walk_symlink_with_empty_linkname_is_symlink() {
+        // A symlink entry with an empty link name walks as a symlink:
+        // it carries no data, and no target is available.
+        let entries = walk_all(&divergent_shapes_store());
+        let link = entries
+            .iter()
+            .find(|e| e.path == "/link.txt")
+            .expect("/link.txt entry");
+        assert!(link.data.is_none(), "symlink entry must not carry data");
+        assert!(link.link_target.is_none());
     }
 }

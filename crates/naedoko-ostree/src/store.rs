@@ -89,10 +89,21 @@ pub struct Object {
     pub gid: u32,
     /// Symlink target from the tar header's link name.
     ///
-    /// Go always records `hdr.Linkname` for every tar entry, regardless of
-    /// type; an empty link name means no symlink. This field narrows Go's
-    /// `string` to `Option<String>` with `None` for empty/absent.
+    /// Go always records `hdr.Linkname` for every tar entry, regardless
+    /// of type; this field narrows Go's `string` to `Option<String>` with
+    /// `None` for empty/absent. The link name is metadata on the entry,
+    /// not the classification: whether an entry is a symlink is recorded
+    /// separately in [`Object::is_symlink`].
     pub symlink: Option<String>,
+    /// Whether the tar entry that stored this object was a symlink
+    /// (Go: `hdr.Typeflag == tar.TypeSymlink`).
+    ///
+    /// The walk classifies entries through this flag, never through the
+    /// link name: a regular entry may carry a stray link name, and a
+    /// symlink entry may carry none. Synthesized stores set it from the
+    /// object body (symlink objects are symlinks, everything else is
+    /// regular).
+    pub is_symlink: bool,
 }
 
 /// Repository compression mode from the `config` file's `mode=` line.
