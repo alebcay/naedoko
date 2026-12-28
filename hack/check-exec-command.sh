@@ -52,6 +52,8 @@ fi
 # with NAEDOKO_EROFS_UTILS/PATH/podman discovery; the crate itself stays pure.
 # crates/naedoko-xfs/tests/oracle.rs: xfs_repair -n and xfs_db oracles, skip-if-absent
 # with NAEDOKO_XFSPROGS/PATH/podman discovery; the crate itself stays pure.
+# crates/naedoko-oci-image/src/resolve.rs: podman/docker save for registry refs, the only permitted subprocess.
+# crates/naedoko-oci-image/tests/tool_oracle.rs: env-gated podman/docker pull+save oracle, skip-if-absent; the crate itself stays pure (one Command in resolve.rs).
 rust_bad=$(grep -rnE 'std::process::Command|process::Command' --include='*.rs' crates/ \
 	| grep -v -e '^crates/naedoko-ext4/tests/tools\.rs:' \
 	          -e '^crates/naedoko-qcow2/tests/oracle\.rs:' \
@@ -59,6 +61,8 @@ rust_bad=$(grep -rnE 'std::process::Command|process::Command' --include='*.rs' c
 	          -e '^crates/naedoko-compose-tests/tests/composed_disk\.rs:' \
 	          -e '^crates/naedoko-erofs/tests/oracle\.rs:' \
 	          -e '^crates/naedoko-xfs/tests/oracle\.rs:' \
+	          -e '^crates/naedoko-oci-image/src/resolve\.rs:' \
+	          -e '^crates/naedoko-oci-image/tests/tool_oracle\.rs:' \
 || true)
 
 if [ -n "$rust_bad" ]; then

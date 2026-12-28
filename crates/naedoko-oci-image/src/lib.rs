@@ -23,7 +23,10 @@ pub use manifest::{
     DockerSaveManifest, canonical_ref_from_repo_tags, docker_save_manifest_json, hash_file,
     parse_manifest, resolve_in_dir,
 };
-pub use resolve::{Extraction, resolve_archive, resolve_docker_save_dir, resolve_oci_layout};
+pub use resolve::{
+    Extraction, resolve_archive, resolve_docker_save_dir, resolve_image,
+    resolve_image_with_tool_lookup, resolve_oci_layout,
+};
 pub use safe_entry::{SafeEntry, SafeEntryKind};
 
 /// Errors from image resolution and extraction.
