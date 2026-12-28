@@ -105,6 +105,7 @@ mod tests {
                     uid: 0,
                     gid: 0,
                     symlink: None,
+                    is_symlink: false,
                 },
             );
         }
@@ -125,6 +126,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         store.insert(
@@ -135,6 +137,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         let got = select_commit(&store).unwrap();
@@ -162,6 +165,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         let err = select_commit(&store).unwrap_err();
@@ -185,6 +189,7 @@ mod tests {
                 uid: 0,
                 gid: 0,
                 symlink: None,
+                is_symlink: false,
             },
         );
         let err = select_commit(&store).unwrap_err();

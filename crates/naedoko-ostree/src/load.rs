@@ -194,6 +194,9 @@ fn load_layer_into(store: &mut ObjectStore, source: LayerSource) -> Result<(), O
             Ok(None) => None,
             Err(e) => return Err(OstreeError::Io(e)),
         };
+        // Classification comes from the tar typeflag, never from the link
+        // name (Go: `hdr.Typeflag == tar.TypeSymlink`).
+        let is_symlink = entry.header().entry_type() == tar::EntryType::Symlink;
         let mut data = Vec::new();
         io::copy(&mut entry, &mut data).map_err(OstreeError::Io)?;
         let object = Object {
@@ -202,6 +205,7 @@ fn load_layer_into(store: &mut ObjectStore, source: LayerSource) -> Result<(), O
             uid,
             gid,
             symlink: symlink_target,
+            is_symlink,
         };
         store.insert(obj_id, object);
     }
