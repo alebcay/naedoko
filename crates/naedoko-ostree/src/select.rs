@@ -45,35 +45,18 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};
-    use naedoko_gvariant::{Type, Value, encode};
-    use std::sync::Arc;
+    use crate::store::{ObjectId, ObjectKind, ObjectStore, RepoMode};
+    use crate::testutil::{encode_commit, test_object};
 
     fn make_commit(ts: u64) -> Vec<u8> {
-        let ty = Type::parse("(a{sv}aya(say)sstayay)").unwrap();
-        let dict = Value::Array {
-            element: Type::parse("{sv}").unwrap(),
-            items: vec![Value::DictEntry(
-                Box::new(Value::Str("version")),
-                Box::new(Value::Variant(Box::new(Value::Str("1.0")))),
-            )],
-        };
-        let tree_bytes = vec![0xaa; 32];
-        let meta_bytes = vec![0xbb; 32];
-        let value = Value::Tuple(vec![
-            dict,
-            Value::Bytes(&[]),
-            Value::Array {
-                element: Type::parse("(say)").unwrap(),
-                items: Vec::new(),
-            },
-            Value::Str(""),
-            Value::Str(""),
-            Value::Uint64(ts.to_be_bytes()),
-            Value::Bytes(&tree_bytes),
-            Value::Bytes(&meta_bytes),
-        ]);
-        encode(&ty, &value).unwrap()
+        encode_commit(&hex::encode([0xaa; 32]), &hex::encode([0xbb; 32]), ts)
+    }
+
+    fn insert_commit(store: &mut ObjectStore, hash: &str, data: Vec<u8>) {
+        store.insert(
+            ObjectId::new(ObjectKind::Commit, hash.to_string()),
+            test_object(data),
+        );
     }
 
     #[test]
@@ -85,17 +68,7 @@ mod tests {
             ("newcommit", 0x2222222222222222u64),
             ("midcommit", 0x1111111111111111u64),
         ] {
-            store.insert(
-                ObjectId::new(ObjectKind::Commit, hash.to_string()),
-                Object {
-                    data: Arc::from(make_commit(ts).into_boxed_slice()),
-                    mode: 0o644,
-                    uid: 0,
-                    gid: 0,
-                    symlink: None,
-                    is_symlink: false,
-                },
-            );
+            insert_commit(&mut store, hash, make_commit(ts));
         }
         let got = select_commit(&store).unwrap();
         assert_eq!(got, "newcommit");
@@ -106,28 +79,8 @@ mod tests {
         let mut store = ObjectStore::new();
         store.set_repo_mode(RepoMode::new("bare"));
         let ts = 0x1111111111111111u64;
-        store.insert(
-            ObjectId::new(ObjectKind::Commit, "b_commit".to_string()),
-            Object {
-                data: Arc::from(make_commit(ts).into_boxed_slice()),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-                is_symlink: false,
-            },
-        );
-        store.insert(
-            ObjectId::new(ObjectKind::Commit, "a_commit".to_string()),
-            Object {
-                data: Arc::from(make_commit(ts).into_boxed_slice()),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-                is_symlink: false,
-            },
-        );
+        insert_commit(&mut store, "b_commit", make_commit(ts));
+        insert_commit(&mut store, "a_commit", make_commit(ts));
         let got = select_commit(&store).unwrap();
         assert_eq!(got, "a_commit");
     }
@@ -136,9 +89,7 @@ mod tests {
     fn select_commit_empty() {
         let store = ObjectStore::new();
         let err = select_commit(&store).unwrap_err();
-        assert!(!err.to_string().is_empty());
-        // Should contain the Go message substring
-        assert!(err.to_string().contains("no .commit objects"));
+        assert!(matches!(err, OstreeError::NoCommitObjects), "got {err:?}");
     }
 
     #[test]
@@ -153,17 +104,7 @@ mod tests {
             ("zzz_junk_max", u64::MAX),
             ("aaa_junk_2p63", 1u64 << 63),
         ] {
-            store.insert(
-                ObjectId::new(ObjectKind::Commit, hash.to_string()),
-                Object {
-                    data: Arc::from(make_commit(ts).into_boxed_slice()),
-                    mode: 0o644,
-                    uid: 0,
-                    gid: 0,
-                    symlink: None,
-                    is_symlink: false,
-                },
-            );
+            insert_commit(&mut store, hash, make_commit(ts));
         }
         let got = select_commit(&store).unwrap();
         assert_eq!(got, "realcommit");
@@ -173,21 +114,12 @@ mod tests {
     fn select_commit_corrupt() {
         let mut store = ObjectStore::new();
         store.set_repo_mode(RepoMode::new("bare"));
-        store.insert(
-            ObjectId::new(ObjectKind::Commit, "bad".to_string()),
-            Object {
-                data: Arc::from(vec![0xde, 0xad].into_boxed_slice()),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-                is_symlink: false,
-            },
-        );
+        insert_commit(&mut store, "bad", vec![0xde, 0xad]);
         let err = select_commit(&store).unwrap_err();
-        assert!(!err.to_string().is_empty());
-        // Decompression or parse failure should name the hash
-        assert!(err.to_string().contains("bad"));
+        assert!(
+            matches!(&err, OstreeError::ParseCommit { hash, .. } if hash == "bad"),
+            "got {err:?}"
+        );
     }
 
     #[test]
@@ -197,18 +129,11 @@ mod tests {
         store.set_repo_mode(RepoMode::new("archive-z2")); // non-bare, but select_commit decompresses regardless via decompress_object
         // Create a zlib header but invalid stream: 0x78 0x9c is common zlib magic
         let bad_zlib: Vec<u8> = vec![0x78, 0x9c, 0xde, 0xad, 0xbe, 0xef];
-        store.insert(
-            ObjectId::new(ObjectKind::Commit, "badzlib".to_string()),
-            Object {
-                data: Arc::from(bad_zlib.into_boxed_slice()),
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                symlink: None,
-                is_symlink: false,
-            },
-        );
+        insert_commit(&mut store, "badzlib", bad_zlib);
         let err = select_commit(&store).unwrap_err();
-        assert!(err.to_string().contains("badzlib"));
+        assert!(
+            matches!(&err, OstreeError::DecompressCommit { hash, .. } if hash == "badzlib"),
+            "got {err:?}"
+        );
     }
 }

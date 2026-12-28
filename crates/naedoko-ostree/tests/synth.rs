@@ -2,8 +2,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+pub mod support;
+
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use naedoko_ostree::OstreeError;
 use naedoko_ostree::synth::{
@@ -11,6 +12,7 @@ use naedoko_ostree::synth::{
     synth_dir_tree, synth_file_checksum, synth_xattrs_link, synthesize_repo,
 };
 use naedoko_stage::Tree;
+use support::build_synth_tree;
 
 fn hex_bytes(s: &str) -> Vec<u8> {
     hex::decode(s).unwrap()
@@ -121,42 +123,6 @@ fn synth_file_checksum_matches_reference_repo_vector() {
     assert_ne!(a, d, "checksum ignores the xattrs");
     let e = synth_file_checksum(1000, 0, 0o100644, None, &xa, b"payload");
     assert_ne!(a, e, "checksum ignores the uid");
-}
-
-fn build_synth_tree() -> Tree {
-    let mut tree = Tree::new();
-    let selinux = |v: &str| {
-        let mut m = BTreeMap::new();
-        m.insert("security.selinux".to_string(), v.as_bytes().to_vec());
-        m
-    };
-    tree.add_directory("/etc", 0o750, 0, 0, selinux("system_u:object_r:etc_t:s0\0"))
-        .unwrap();
-    tree.add_file(
-        "/etc/passwd",
-        Arc::from(b"root:x:0:0:root:/root:/bin/bash\n".as_slice()),
-        0o644,
-        0,
-        0,
-        BTreeMap::new(),
-        None,
-    )
-    .unwrap();
-    tree.add_directory("/empty", 0o755, 0, 0, BTreeMap::new())
-        .unwrap();
-    tree.add_file(
-        "/a.txt",
-        Arc::from(b"hello from a.txt\n".as_slice()),
-        0o644,
-        0,
-        0,
-        selinux("system_u:object_r:usr_t:s0\0"),
-        None,
-    )
-    .unwrap();
-    tree.add_symlink("/link.txt", "a.txt", 0, 0, BTreeMap::new(), None)
-        .unwrap();
-    tree
 }
 
 #[test]
