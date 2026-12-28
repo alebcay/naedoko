@@ -288,7 +288,7 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
         })?;
 
     let manifest: oci_spec::image::ImageManifest =
-        serde_json::from_str(&manifest_text).map_err(|err| {
+        serde_json::from_str(manifest_text).map_err(|err| {
             let msg = err.to_string();
             let lower = msg.to_lowercase();
             if lower.contains("digest") || lower.contains("encoded") || lower.contains("algorithm")
