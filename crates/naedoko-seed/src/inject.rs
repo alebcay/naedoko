@@ -7,8 +7,8 @@ use naedoko_stage::{NodeKind, Tree};
 
 use crate::STATEROOT_VAR;
 use crate::label::resolve_label;
-use crate::manifest::{Machine, SeedError};
-use crate::policy::load_policy;
+use crate::manifest::{FileStanza, Machine, SeedError};
+use crate::policy::{Policy, load_policy};
 
 /// Builds the `security.selinux` xattr value for a type.
 ///
@@ -29,10 +29,10 @@ pub fn selinux_xattr(label: &str) -> BTreeMap<String, Vec<u8>> {
 /// `/var/lib/dbus`.
 pub fn ancestors_of(path: &str) -> Vec<String> {
     let trimmed = path.trim_start_matches('/');
-    let parts: Vec<&str> = trimmed.split('/').collect();
+    let n = trimmed.split('/').count();
     let mut out = Vec::new();
     let mut acc = String::new();
-    for part in parts.iter().take(parts.len().saturating_sub(1)) {
+    for part in trimmed.split('/').take(n.saturating_sub(1)) {
         acc.push('/');
         acc.push_str(part);
         out.push(acc.clone());
@@ -50,26 +50,45 @@ pub fn inject_machine_id_karg(
     machine_id: &str,
     bls_path: &str,
 ) -> Result<(), SeedError> {
-    let bls = tree.node(bls_path).ok_or_else(|| SeedError::BlsMissing {
-        path: bls_path.to_string(),
-    })?;
-    if bls.kind != NodeKind::File {
-        return Err(SeedError::BlsMissing {
+    // One fetch: the metadata of the entry is captured before the
+    // write below replaces it.
+    let (content, mode, uid, gid, xattrs, object_hash) = {
+        let bls = tree.node(bls_path).ok_or_else(|| SeedError::BlsMissing {
             path: bls_path.to_string(),
-        });
-    }
-    let content_str = std::str::from_utf8(&bls.content)
-        .map_err(|_| SeedError::BlsNotUtf8 {
-            path: bls_path.to_string(),
-        })?
-        .to_string();
-    let mut lines: Vec<String> = content_str.split('\n').map(|s| s.to_string()).collect();
+        })?;
+        if bls.kind != NodeKind::File {
+            return Err(SeedError::BlsMissing {
+                path: bls_path.to_string(),
+            });
+        }
+        let content = std::str::from_utf8(&bls.content)
+            .map_err(|_| SeedError::BlsNotUtf8 {
+                path: bls_path.to_string(),
+            })?
+            .to_string();
+        (
+            content,
+            bls.mode,
+            bls.uid,
+            bls.gid,
+            bls.xattrs.clone(),
+            bls.object_hash.clone(),
+        )
+    };
+    let mut new_content =
+        String::with_capacity(content.len() + " systemd.machine_id=".len() + machine_id.len());
     let mut found = false;
-    for line in &mut lines {
+    for (i, line) in content.split('\n').enumerate() {
+        if i > 0 {
+            new_content.push('\n');
+        }
         if line.starts_with("options ") {
-            line.push_str(" systemd.machine_id=");
-            line.push_str(machine_id);
+            new_content.push_str(line);
+            new_content.push_str(" systemd.machine_id=");
+            new_content.push_str(machine_id);
             found = true;
+        } else {
+            new_content.push_str(line);
         }
     }
     if !found {
@@ -77,15 +96,6 @@ pub fn inject_machine_id_karg(
             path: bls_path.to_string(),
         });
     }
-    let new_content = lines.join("\n");
-    let bls2 = tree.node(bls_path).ok_or_else(|| SeedError::BlsMissing {
-        path: bls_path.to_string(),
-    })?;
-    let mode = bls2.mode;
-    let uid = bls2.uid;
-    let gid = bls2.gid;
-    let xattrs = bls2.xattrs.clone();
-    let object_hash = bls2.object_hash.clone();
     tree.upsert_file(
         bls_path,
         Arc::from(new_content.into_bytes()),
@@ -113,12 +123,11 @@ pub fn etc_is_transient(conf: &[u8]) -> Result<bool, SeedError> {
     let mut in_etc = false;
     for raw_line in text.split('\n') {
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+        if let Some(section) = section_name(line) {
+            in_etc = section == "etc";
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let inner = line[1..line.len() - 1].trim();
-            in_etc = inner == "etc";
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
         if !in_etc {
@@ -139,14 +148,16 @@ pub fn etc_is_transient(conf: &[u8]) -> Result<bool, SeedError> {
     Ok(false)
 }
 
+/// Returns the section name of an INI section header line.
+fn section_name(line: &str) -> Option<&str> {
+    Some(line.strip_prefix('[')?.strip_suffix(']')?.trim())
+}
+
 /// Reports whether the deployment ships an SELinux policy.
 pub fn tree_has_file_contexts(tree: &Tree) -> bool {
-    for p in tree.paths() {
-        if p.contains("/selinux/") && p.ends_with("/contexts/files/file_contexts") {
-            return true;
-        }
-    }
-    false
+    tree.paths()
+        .iter()
+        .any(|p| p.contains("/selinux/") && p.ends_with("/contexts/files/file_contexts"))
 }
 
 /// Maps a booted-machine path to its tree location.
@@ -178,13 +189,176 @@ pub fn booted_to_tree(target: &str, deploy_etc: &str) -> String {
 /// version and variant fields, leaving 122 random bits. Machine IDs are
 /// not security tokens, so the entropy difference is acceptable.
 pub fn generate_machine_id() -> String {
-    let id = uuid::Uuid::new_v4();
-    let bytes = id.as_bytes();
-    let mut out = String::with_capacity(32);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// One file the seed writes: the machine-id primitive or one stanza.
+struct SeedEntry {
+    /// Booted-machine path.
+    path: String,
+    /// File mode.
+    mode: u32,
+    /// File content.
+    content: Vec<u8>,
+    /// Explicit label from the manifest; empty when absent.
+    label: String,
+    /// Label after resolution.
+    resolved_label: String,
+    /// Whether a fallback label logs a warning.
+    warn_on_fallback: bool,
+}
+
+/// Fails when the deployment declares a transient `/etc` and a stanza
+/// targets it: the booted system never reads the deployment copy, so an
+/// `/etc` stanza would silently do nothing.
+fn ensure_not_transient(
+    tree: &Tree,
+    deploy_prefix: &str,
+    files: &[FileStanza],
+) -> Result<(), SeedError> {
+    for f in files {
+        if f.path.starts_with("/etc/") {
+            let conf_path = format!("{deploy_prefix}/usr/lib/ostree/prepare-root.conf");
+            if let Some(node) = tree.node(&conf_path)
+                && node.kind == NodeKind::File
+                && etc_is_transient(&node.content)?
+            {
+                return Err(SeedError::TransientEtc {
+                    path: f.path.clone(),
+                });
+            }
+            break;
+        }
     }
-    out
+    Ok(())
+}
+
+/// Collects the entries to write: the machine-id primitive first, then
+/// the manifest stanzas in order.
+fn seed_entries(machine: &Machine, id: &str) -> Vec<SeedEntry> {
+    let mut entries = vec![SeedEntry {
+        path: "/var/lib/dbus/machine-id".to_string(),
+        mode: 0o600,
+        content: format!("{id}\n").into_bytes(),
+        label: String::new(),
+        resolved_label: String::new(),
+        warn_on_fallback: false,
+    }];
+    for f in &machine.files {
+        entries.push(SeedEntry {
+            path: f.path.clone(),
+            mode: f.mode,
+            content: f.content.clone(),
+            label: f.label.clone(),
+            resolved_label: String::new(),
+            warn_on_fallback: true,
+        });
+    }
+    entries
+}
+
+/// Resolves every label before the first write, so a directory the seed
+/// creates cannot supply a label to the next lookup. Also collects the
+/// label of every missing parent directory.
+fn resolve_labels(
+    tree: &Tree,
+    deploy_usr_etc: &str,
+    entries: &mut [SeedEntry],
+    policy: Option<&Policy>,
+    selinux_enabled: bool,
+    log: &mut impl FnMut(String),
+) -> BTreeMap<String, String> {
+    let mut dir_labels: BTreeMap<String, String> = BTreeMap::new();
+    for entry in entries.iter_mut() {
+        if !entry.label.is_empty() {
+            entry.resolved_label = entry.label.clone();
+        } else {
+            let (label, fell_back) =
+                resolve_label(tree, &entry.path, deploy_usr_etc, policy, false);
+            if fell_back && entry.warn_on_fallback && selinux_enabled {
+                log(format!(
+                    "seed: label for {} fell back to {}; set label= in the manifest when the booted label is wrong",
+                    entry.path, label
+                ));
+            }
+            entry.resolved_label = label;
+        }
+        for dir in ancestors_of(&entry.path) {
+            if dir_labels.contains_key(&dir) {
+                continue;
+            }
+            let (label, _) = resolve_label(tree, &dir, deploy_usr_etc, policy, true);
+            dir_labels.insert(dir, label);
+        }
+    }
+    dir_labels
+}
+
+/// Creates the missing parent directories, outermost first.
+fn ensure_dirs(
+    tree: &mut Tree,
+    dir_labels: &BTreeMap<String, String>,
+    deploy_etc: &str,
+) -> Result<(), SeedError> {
+    let mut dirs: Vec<String> = dir_labels.keys().cloned().collect();
+    dirs.sort_by_key(|d| d.matches('/').count());
+    for d in &dirs {
+        let tp = booted_to_tree(d, deploy_etc);
+        if tree.has(&tp) {
+            continue;
+        }
+        let Some(label) = dir_labels.get(d) else {
+            continue;
+        };
+        tree.add_directory(&tp, 0o755, 0, 0, selinux_xattr(label))
+            .map_err(|e| SeedError::CreateDirectory {
+                path: d.clone(),
+                reason: e.to_string(),
+            })?;
+    }
+    Ok(())
+}
+
+/// Writes the files: `/var` adds (collision is a mistake), `/etc` upserts.
+fn write_entries(
+    tree: &mut Tree,
+    entries: &[SeedEntry],
+    deploy_etc: &str,
+) -> Result<(), SeedError> {
+    for entry in entries {
+        let tp = booted_to_tree(&entry.path, deploy_etc);
+        let xattrs = selinux_xattr(&entry.resolved_label);
+        if entry.path.starts_with("/var/") {
+            tree.add_file(
+                &tp,
+                Arc::from(entry.content.clone()),
+                entry.mode,
+                0,
+                0,
+                xattrs,
+                None,
+            )
+            .map_err(|e| SeedError::WriteFile {
+                path: entry.path.clone(),
+                reason: e.to_string(),
+            })?;
+        } else {
+            tree.upsert_file(
+                &tp,
+                Arc::from(entry.content.clone()),
+                entry.mode,
+                0,
+                0,
+                xattrs,
+                None,
+            )
+            .map_err(|e| SeedError::WriteFile {
+                path: entry.path.clone(),
+                reason: e.to_string(),
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Writes the machine identity of one machine into the tree.
@@ -202,22 +376,7 @@ pub fn seed(
     let deploy_etc = format!("{deploy_prefix}/etc");
     let deploy_usr_etc = format!("{deploy_prefix}/usr/etc");
 
-    // A transient /etc never reads the deployment copy; an /etc stanza
-    // would silently do nothing.
-    for f in &machine.files {
-        if f.path.starts_with("/etc/") {
-            let conf_path = format!("{deploy_prefix}/usr/lib/ostree/prepare-root.conf");
-            if let Some(node) = tree.node(&conf_path)
-                && node.kind == NodeKind::File
-                && etc_is_transient(&node.content)?
-            {
-                return Err(SeedError::TransientEtc {
-                    path: f.path.clone(),
-                });
-            }
-            break;
-        }
-    }
+    ensure_not_transient(tree, deploy_prefix, &machine.files)?;
 
     // The machine-id primitive: the file in the stateroot var.
     let id = if machine.machine_id.is_empty() {
@@ -226,116 +385,21 @@ pub fn seed(
         machine.machine_id.clone()
     };
 
-    struct SeedEntry {
-        path: String,
-        mode: u32,
-        content: Vec<u8>,
-        label: String,
-        resolved_label: String,
-        warn_on_fallback: bool,
-    }
+    let mut entries = seed_entries(machine, &id);
 
-    let mut entries: Vec<SeedEntry> = Vec::new();
-    entries.push(SeedEntry {
-        path: "/var/lib/dbus/machine-id".to_string(),
-        mode: 0o600,
-        content: format!("{id}\n").into_bytes(),
-        label: String::new(),
-        resolved_label: String::new(),
-        warn_on_fallback: false,
-    });
-    for f in &machine.files {
-        entries.push(SeedEntry {
-            path: f.path.clone(),
-            mode: f.mode,
-            content: f.content.clone(),
-            label: f.label.clone(),
-            resolved_label: String::new(),
-            warn_on_fallback: true,
-        });
-    }
-
-    // Resolve every label before the first write, so a directory the seed
-    // creates cannot supply a label to the next lookup.
     let policy = load_policy(tree, &deploy_usr_etc);
     let selinux_enabled = tree_has_file_contexts(tree);
-    let mut dir_labels: BTreeMap<String, String> = BTreeMap::new();
+    let dir_labels = resolve_labels(
+        tree,
+        &deploy_usr_etc,
+        &mut entries,
+        policy.as_ref(),
+        selinux_enabled,
+        log,
+    );
 
-    for entry in &mut entries {
-        if !entry.label.is_empty() {
-            entry.resolved_label = entry.label.clone();
-        } else {
-            let (label, fell_back) =
-                resolve_label(tree, &entry.path, &deploy_usr_etc, policy.as_ref(), false);
-            if fell_back && entry.warn_on_fallback && selinux_enabled {
-                log(format!(
-                    "seed: label for {} fell back to {}; set label= in the manifest when the booted label is wrong",
-                    entry.path, label
-                ));
-            }
-            entry.resolved_label = label;
-        }
-        for dir in ancestors_of(&entry.path) {
-            if dir_labels.contains_key(&dir) {
-                continue;
-            }
-            let (label, _) = resolve_label(tree, &dir, &deploy_usr_etc, policy.as_ref(), true);
-            dir_labels.insert(dir, label);
-        }
-    }
-
-    // Directories first, outermost first.
-    let mut dirs: Vec<String> = dir_labels.keys().cloned().collect();
-    dirs.sort_by_key(|d| d.matches('/').count());
-    for d in &dirs {
-        let tree_path = booted_to_tree(d, &deploy_etc);
-        if tree.has(&tree_path) {
-            continue;
-        }
-        let Some(label) = dir_labels.get(d) else {
-            continue;
-        };
-        tree.add_directory(&tree_path, 0o755, 0, 0, selinux_xattr(label))
-            .map_err(|e| SeedError::CreateDirectory {
-                path: d.clone(),
-                reason: e.to_string(),
-            })?;
-    }
-
-    // Files: /var adds (collision is a mistake), /etc upserts.
-    for entry in &entries {
-        let tree_path = booted_to_tree(&entry.path, &deploy_etc);
-        let xattrs = selinux_xattr(&entry.resolved_label);
-        if entry.path.starts_with("/var/") {
-            tree.add_file(
-                &tree_path,
-                Arc::from(entry.content.clone()),
-                entry.mode,
-                0,
-                0,
-                xattrs,
-                None,
-            )
-            .map_err(|e| SeedError::WriteFile {
-                path: entry.path.clone(),
-                reason: e.to_string(),
-            })?;
-        } else {
-            tree.upsert_file(
-                &tree_path,
-                Arc::from(entry.content.clone()),
-                entry.mode,
-                0,
-                0,
-                xattrs,
-                None,
-            )
-            .map_err(|e| SeedError::WriteFile {
-                path: entry.path.clone(),
-                reason: e.to_string(),
-            })?;
-        }
-    }
+    ensure_dirs(tree, &dir_labels, &deploy_etc)?;
+    write_entries(tree, &entries, &deploy_etc)?;
 
     Ok(id)
 }
@@ -372,6 +436,22 @@ mod tests {
             .unwrap_or_else(|| panic!("no selinux label on {path}"));
         crate::label::selinux_type_from_xattr(v)
             .unwrap_or_else(|| panic!("no selinux type on {path}"))
+    }
+
+    #[test]
+    fn ancestors_of_cases() {
+        // Pin the contract the seed and the label walk rely on.
+        assert_eq!(
+            ancestors_of("/var/lib/dbus/machine-id"),
+            vec![
+                "/var".to_string(),
+                "/var/lib".to_string(),
+                "/var/lib/dbus".to_string()
+            ]
+        );
+        assert_eq!(ancestors_of("/a/b"), vec!["/a".to_string()]);
+        assert!(ancestors_of("/var").is_empty());
+        assert!(ancestors_of("bare").is_empty());
     }
 
     #[test]

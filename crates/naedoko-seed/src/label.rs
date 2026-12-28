@@ -15,6 +15,12 @@ use crate::policy::Policy;
 /// Machine-id primitive label for `/var/lib/dbus` and everything below it.
 const MACHINE_ID_LABEL: &str = "system_dbusd_var_lib_t";
 
+/// Default type when nothing in the image or the policy answers under `/etc`.
+const DEFAULT_ETC_LABEL: &str = "etc_t";
+
+/// Default type when nothing in the image or the policy answers under `/var`.
+const DEFAULT_VAR_LABEL: &str = "var_t";
+
 /// Extracts the SELinux type from a `security.selinux` xattr value.
 ///
 /// The value has the form `system_u:object_r:<type>:<level>` with a
@@ -56,27 +62,14 @@ pub fn resolve_label(
     policy: Option<&Policy>,
     is_dir: bool,
 ) -> (String, bool) {
-    let root;
-    let suffix;
-    let mut floor = "";
-
-    if target == "/etc" || target.starts_with("/etc/") {
-        root = deploy_usr_etc.to_string();
-        suffix = target.strip_prefix("/etc").unwrap_or("").to_string();
-    } else if target == "/var" || target.starts_with("/var/") {
-        root = STATEROOT_VAR.to_string();
-        suffix = target.strip_prefix("/var").unwrap_or("").to_string();
-        if target == "/var/lib/dbus" || target.starts_with("/var/lib/dbus/") {
-            floor = "/lib/dbus";
-        }
-    } else {
-        return ("var_t".to_string(), true);
-    }
+    let Some((root, suffix, floor)) = classify_target(target, deploy_usr_etc) else {
+        return (DEFAULT_VAR_LABEL.to_string(), true);
+    };
 
     // 1. The exact node in the image tree.
     {
-        let tree_path = format!("{root}{suffix}");
-        if let Some(node) = tree.node(&tree_path)
+        let tp = tree_path(&root, &suffix);
+        if let Some(node) = tree.node(&tp)
             && let Some(xattr) = node.xattrs.get("security.selinux")
             && let Some(typ) = selinux_type_from_xattr(xattr)
         {
@@ -111,8 +104,8 @@ pub fn resolve_label(
             } else {
                 s = String::new();
             }
-            let tree_path = format!("{root}{s}");
-            if let Some(node) = tree.node(&tree_path)
+            let tp = tree_path(&root, &s);
+            if let Some(node) = tree.node(&tp)
                 && let Some(xattr) = node.xattrs.get("security.selinux")
                 && let Some(typ) = selinux_type_from_xattr(xattr)
             {
@@ -138,9 +131,43 @@ pub fn resolve_label(
 
     // Nothing answered: defaults.
     if target == "/etc" || target.starts_with("/etc/") {
-        return ("etc_t".to_string(), true);
+        return (DEFAULT_ETC_LABEL.to_string(), true);
     }
-    ("var_t".to_string(), true)
+    (DEFAULT_VAR_LABEL.to_string(), true)
+}
+
+/// Maps a booted-machine path to its subtree.
+///
+/// Returns the tree root, the path suffix below it, and the
+/// parent-walk floor (empty when there is none). Paths outside `/etc`
+/// and `/var` map to nothing; `Load` rejects them, and the caller
+/// answers with the default.
+fn classify_target(target: &str, deploy_usr_etc: &str) -> Option<(String, String, String)> {
+    if target == "/etc" || target.starts_with("/etc/") {
+        return Some((
+            deploy_usr_etc.to_string(),
+            target.strip_prefix("/etc").unwrap_or("").to_string(),
+            String::new(),
+        ));
+    }
+    if target == "/var" || target.starts_with("/var/") {
+        let floor = if target == "/var/lib/dbus" || target.starts_with("/var/lib/dbus/") {
+            "/lib/dbus".to_string()
+        } else {
+            String::new()
+        };
+        return Some((
+            STATEROOT_VAR.to_string(),
+            target.strip_prefix("/var").unwrap_or("").to_string(),
+            floor,
+        ));
+    }
+    None
+}
+
+/// Joins a subtree root and the suffix below it.
+fn tree_path(root: &str, suffix: &str) -> String {
+    format!("{root}{suffix}")
 }
 
 #[cfg(test)]
