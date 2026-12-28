@@ -153,10 +153,10 @@ fn decode_tuple_members<'a>(
     if let Some((layout, total)) = crate::ty::fixed_member_layout(members, ty.alignment()) {
         check_exact_size(bytes, total)?;
         let mut items = Vec::with_capacity(members.len());
-        for ((offset, size), member) in layout.iter().zip(members) {
-            let start = *offset as usize;
+        for (field, member) in layout.iter().zip(members) {
+            let start = field.offset as usize;
             let end = start
-                .checked_add(*size as usize)
+                .checked_add(field.size as usize)
                 .ok_or(DecodeError::BadFraming)?;
             // The layout ends at the tuple's total size, which the
             // exact-size check just matched to the buffer.
