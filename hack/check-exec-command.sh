@@ -55,6 +55,7 @@ fi
 # crates/naedoko-oci-image/src/resolve.rs: podman/docker save for registry refs, the only permitted subprocess.
 # crates/naedoko-oci-image/tests/tool_oracle.rs: env-gated podman/docker pull+save oracle, skip-if-absent; the crate itself stays pure (one Command in resolve.rs).
 # crates/naedoko/tests/cleanup.rs: mock save child via self-exec (current_exe + NAEDOKO_CLEANUP_CHILD), the D1 seam test; gated, no new production subprocess.
+# crates/naedoko/tests/e2e.rs: env-gated (UCORE_IMAGE/UCORE_IMAGE_REF) Phase 8c gate; streams the synthesized bare-split-xattrs repo tar into podman and runs the image's own ostree fsck/log/ls checks (five in-image validations), podman_available-guarded, skipped without podman.
 rust_bad=$(grep -rnE 'std::process::Command|process::Command' --include='*.rs' crates/ \
 	| grep -v -e '^crates/naedoko-ext4/tests/tools\.rs:' \
 	          -e '^crates/naedoko-qcow2/tests/oracle\.rs:' \
@@ -65,6 +66,7 @@ rust_bad=$(grep -rnE 'std::process::Command|process::Command' --include='*.rs' c
 	          -e '^crates/naedoko-oci-image/src/resolve\.rs:' \
 	          -e '^crates/naedoko-oci-image/tests/tool_oracle\.rs:' \
 	          -e '^crates/naedoko/tests/cleanup\.rs:' \
+	          -e '^crates/naedoko/tests/e2e\.rs:' \
 || true)
 
 if [ -n "$rust_bad" ]; then
