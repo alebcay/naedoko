@@ -175,6 +175,16 @@ fn rejects_invalid_dict_key() {
 }
 
 #[test]
+fn rejects_dict_entry_value_edges() {
+    // A `}` where the value member belongs reads as a bad type
+    // character; a second member means no `}` followed the value;
+    // end of input after the key is an unterminated entry.
+    assert_eq!(Type::parse("{s}").unwrap_err(), TypeError::BadChar('}'));
+    assert_eq!(Type::parse("{svs}").unwrap_err(), TypeError::Unterminated);
+    assert_eq!(Type::parse("{s").unwrap_err(), TypeError::Unterminated);
+}
+
+#[test]
 fn rejects_empty() {
     assert_eq!(Type::parse("").unwrap_err(), TypeError::Empty);
 }

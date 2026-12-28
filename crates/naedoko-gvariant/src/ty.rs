@@ -223,17 +223,17 @@ fn parse_at(s: &str, pos: usize, depth: usize) -> Result<(Type, usize), TypeErro
         '(' => parse_tuple(s, pos, depth),
         '{' => parse_dict_entry(s, pos, depth),
         'a' | 'm' => {
-            let next = advance(pos, TypeError::Trailing)?;
+            let next = pos.checked_add(1).ok_or(TypeError::Trailing)?;
             let (element, end) = parse_at(s, next, depth + 1)?;
             let kind = if c == 'a' { Kind::Array } else { Kind::Maybe };
             Ok((Type::container(kind, &s[pos..end], element), end))
         }
         'v' => {
-            let next = advance(pos, TypeError::Trailing)?;
+            let next = pos.checked_add(1).ok_or(TypeError::Trailing)?;
             Ok((Type::variant(), next))
         }
         'b' | 'y' | 'n' | 'q' | 'i' | 'u' | 'h' | 'x' | 't' | 'd' | 's' | 'o' | 'g' => {
-            let next = advance(pos, TypeError::Trailing)?;
+            let next = pos.checked_add(1).ok_or(TypeError::Trailing)?;
             Ok((Type::basic(c), next))
         }
         c => Err(TypeError::BadChar(c)),
@@ -242,15 +242,64 @@ fn parse_at(s: &str, pos: usize, depth: usize) -> Result<(Type, usize), TypeErro
 
 /// Parses a tuple that starts at `start`, which holds `(`.
 fn parse_tuple(s: &str, start: usize, depth: usize) -> Result<(Type, usize), TypeError> {
-    let mut pos = advance(start, TypeError::Unterminated)?;
+    let open_end = start.checked_add(1).ok_or(TypeError::Unterminated)?;
+    let (members, close) = parse_members_until(s, open_end, depth, ')')?;
+    let end = close.checked_add(1).ok_or(TypeError::Trailing)?;
+    Ok((Type::composite(Kind::Tuple, &s[start..end], members), end))
+}
+
+/// Parses a dictionary entry that starts at `start`, which holds `{`.
+fn parse_dict_entry(s: &str, start: usize, depth: usize) -> Result<(Type, usize), TypeError> {
+    let key_pos = start.checked_add(1).ok_or(TypeError::Unterminated)?;
+    let Some(key) = char_at(s, key_pos) else {
+        return Err(TypeError::Unterminated);
+    };
+    // The key is exactly one basic-type character, the set GLib's
+    // dict-entry rule allows.
+    if !matches!(
+        key,
+        'b' | 'y' | 'n' | 'q' | 'i' | 'h' | 'u' | 't' | 'x' | 'd' | 's' | 'o' | 'g'
+    ) {
+        return Err(TypeError::BadDictKey(key));
+    }
+    let value_pos = key_pos.checked_add(1).ok_or(TypeError::Trailing)?;
+    let (values, close) = parse_members_until(s, value_pos, depth, '}')?;
+    if values.len() > 1 {
+        // A dict entry holds exactly one value member; a second member
+        // means the value ended where no `}` followed.
+        return Err(TypeError::Unterminated);
+    }
+    let Some(value) = values.into_iter().next() else {
+        // The `}` sits where the value member belongs; read as a type
+        // character it is a bad one, the error the direct parse gave.
+        return Err(TypeError::BadChar('}'));
+    };
+    let end = close.checked_add(1).ok_or(TypeError::Trailing)?;
+    let members = vec![Type::basic(key), value];
+    Ok((
+        Type::composite(Kind::DictEntry, &s[start..end], members),
+        end,
+    ))
+}
+
+/// Parses member types until the closing `terminator` and returns them
+/// with the position of the terminator itself.
+///
+/// The members parse one level below `depth`, the nesting level of the
+/// composite being parsed. A list longer than [`MAX_MEMBERS`] is
+/// rejected before the next member parses.
+fn parse_members_until(
+    s: &str,
+    pos: usize,
+    depth: usize,
+    terminator: char,
+) -> Result<(Vec<Type>, usize), TypeError> {
     let mut members = Vec::new();
+    let mut pos = pos;
     loop {
         match char_at(s, pos) {
             None => return Err(TypeError::Unterminated),
-            Some(')') => {
-                pos = advance(pos, TypeError::Trailing)?;
-                return Ok((Type::composite(Kind::Tuple, &s[start..pos], members), pos));
-            }
+            Some(c) if c == terminator => return Ok((members, pos)),
             Some(_) => {
                 if members.len() >= MAX_MEMBERS {
                     return Err(TypeError::TooLarge);
@@ -263,33 +312,6 @@ fn parse_tuple(s: &str, start: usize, depth: usize) -> Result<(Type, usize), Typ
     }
 }
 
-/// Parses a dictionary entry that starts at `start`, which holds `{`.
-fn parse_dict_entry(s: &str, start: usize, depth: usize) -> Result<(Type, usize), TypeError> {
-    let mut pos = advance(start, TypeError::Unterminated)?;
-    let Some(key) = char_at(s, pos) else {
-        return Err(TypeError::Unterminated);
-    };
-    // The key is exactly one basic-type character, the set GLib's
-    // dict-entry rule allows.
-    if !matches!(
-        key,
-        'b' | 'y' | 'n' | 'q' | 'i' | 'h' | 'u' | 't' | 'x' | 'd' | 's' | 'o' | 'g'
-    ) {
-        return Err(TypeError::BadDictKey(key));
-    }
-    pos = advance(pos, TypeError::Trailing)?;
-    let (value, value_end) = parse_at(s, pos, depth + 1)?;
-    if char_at(s, value_end) != Some('}') {
-        return Err(TypeError::Unterminated);
-    }
-    let end = advance(value_end, TypeError::Trailing)?;
-    let members = vec![Type::basic(key), value];
-    Ok((
-        Type::composite(Kind::DictEntry, &s[start..end], members),
-        end,
-    ))
-}
-
 /// Returns the character at byte position `pos`, or `None` at or past
 /// the end of the string.
 ///
@@ -297,15 +319,6 @@ fn parse_dict_entry(s: &str, start: usize, depth: usize) -> Result<(Type, usize)
 /// past whole characters and successfully parsed types.
 fn char_at(s: &str, pos: usize) -> Option<char> {
     s.get(pos..).and_then(|rest| rest.chars().next())
-}
-
-/// Advances one byte, mapping overflow to the caller-chosen error.
-///
-/// Every basic type, array, maybe, variant and closing delimiter advances
-/// by exactly one byte; overflow is unreachable in practice but maps to
-/// the appropriate `TypeError` for that site.
-fn advance(pos: usize, err: TypeError) -> Result<usize, TypeError> {
-    pos.checked_add(1).ok_or(err)
 }
 
 /// Rounds `n` up to the next multiple of `a`, a power of two.
