@@ -1,7 +1,7 @@
 //! The GVariant encoder: [`EncodeError`] and [`encode`].
 
 use crate::ty::{Kind, Type};
-use crate::value::Value;
+use crate::value::{TypeStringError, Value};
 use crate::{MAX_DEPTH, MAX_ELEMENTS, MAX_MEMBERS, MAX_TYPE_LEN};
 use thiserror::Error;
 
@@ -188,41 +188,6 @@ fn encode_basic(ty: &Type, value: &Value<'_>) -> Result<Vec<u8>, EncodeError> {
     }
 }
 
-/// Returns the inferred type string for a value, or `None` when the
-/// value does not carry enough information (a `Nothing` maybe).
-fn infer_type_string(value: &Value<'_>) -> Option<String> {
-    Some(match value {
-        Value::Bool(_) => String::from("b"),
-        Value::Byte(_) => String::from("y"),
-        Value::Int16(_) => String::from("n"),
-        Value::Uint16(_) => String::from("q"),
-        Value::Int32(_) => String::from("i"),
-        Value::Uint32(_) => String::from("u"),
-        Value::Int64(_) => String::from("x"),
-        Value::Uint64(_) => String::from("t"),
-        Value::Double(_) => String::from("d"),
-        Value::Str(_) => String::from("s"),
-        Value::ObjectPath(_) => String::from("o"),
-        Value::Signature(_) => String::from("g"),
-        Value::Tuple(items) => {
-            let mut s = String::from("(");
-            for item in items {
-                s.push_str(&infer_type_string(item)?);
-            }
-            s.push(')');
-            s
-        }
-        Value::Bytes(_) => String::from("ay"),
-        Value::Array { element, .. } => format!("a{}", element.as_str()),
-        Value::DictEntry(key, val) => {
-            format!("{{{}{}}}", infer_type_string(key)?, infer_type_string(val)?)
-        }
-        Value::Variant(_) => String::from("v"),
-        Value::Maybe(Some(inner)) => format!("m{}", infer_type_string(inner)?),
-        Value::Maybe(None) => return None,
-    })
-}
-
 fn encode_variant(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, EncodeError> {
     if ty.as_str() != "v" {
         return Err(EncodeError::TypeMismatch {
@@ -236,9 +201,12 @@ fn encode_variant(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>,
             found: value_kind(value),
         });
     };
-    let child_type_str = infer_type_string(inner).ok_or_else(|| EncodeError::TypeMismatch {
-        expected: "variant child type".to_string(),
-        found: value_kind(inner),
+    let child_type_str = inner.type_string(depth + 1).map_err(|e| match e {
+        TypeStringError::Nothing => EncodeError::TypeMismatch {
+            expected: "variant child type".to_string(),
+            found: value_kind(inner),
+        },
+        TypeStringError::TooDeep => EncodeError::DepthCapExceeded,
     })?;
     if child_type_str.len() > MAX_TYPE_LEN {
         return Err(EncodeError::LimitExceeded {

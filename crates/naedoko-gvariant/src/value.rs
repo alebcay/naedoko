@@ -1,7 +1,17 @@
 //! The decoded GVariant value: `Value`.
 
+use crate::MAX_DEPTH;
 use crate::ty::{Kind, Type};
 use std::fmt::Write as _;
+
+/// Why a value's type string cannot be inferred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TypeStringError {
+    /// A `Nothing` maybe carries no element type.
+    Nothing,
+    /// The value nests deeper than [`MAX_DEPTH`] levels.
+    TooDeep,
+}
 
 /// A decoded GVariant value.
 ///
@@ -123,9 +133,14 @@ impl Value<'_> {
     ///
     /// Doubles print like C's `%.17g`, with `.0` appended when the
     /// result holds no `.`, `e` or `n`.
+    ///
+    /// A value nested deeper than [`MAX_DEPTH`] levels prints the
+    /// marker `<max-depth>` where the cap fires, instead of the
+    /// value below it. Only a caller can build such a value: the
+    /// decoder rejects wire data past the same cap.
     pub fn print(&self) -> String {
         let mut out = String::new();
-        self.print_into(&mut out, false);
+        self.print_into(&mut out, false, 0);
         out
     }
 
@@ -135,7 +150,15 @@ impl Value<'_> {
     /// writes for values nested inside a variant. Arrays and
     /// dictionaries annotate their first element only; tuples annotate
     /// every member; a maybe annotates nothing below its prefix.
-    fn print_into(&self, out: &mut String, mut annotate: bool) {
+    ///
+    /// `depth` is the value's nesting level; past [`MAX_DEPTH`] the
+    /// append stops with the `<max-depth>` marker, which keeps `print`
+    /// infallible on caller-built values of any depth.
+    fn print_into(&self, out: &mut String, mut annotate: bool, depth: usize) {
+        if depth > MAX_DEPTH {
+            out.push_str("<max-depth>");
+            return;
+        }
         match self {
             Value::Bool(true) => out.push_str("true"),
             Value::Bool(false) => out.push_str("false"),
@@ -179,7 +202,7 @@ impl Value<'_> {
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    item.print_into(out, annotate);
+                    item.print_into(out, annotate, depth + 1);
                 }
                 if items.len() == 1 {
                     out.push(',');
@@ -202,14 +225,14 @@ impl Value<'_> {
                         }
                         match entry {
                             Value::DictEntry(key, val) => {
-                                key.print_into(out, annotate);
+                                key.print_into(out, annotate, depth + 1);
                                 out.push_str(": ");
-                                val.print_into(out, annotate);
+                                val.print_into(out, annotate, depth + 1);
                             }
                             // decode pairs every element of a
                             // dictionary array with a DictEntry;
                             // hand-built values print as themselves.
-                            other => other.print_into(out, annotate),
+                            other => other.print_into(out, annotate, depth + 1),
                         }
                         annotate = false;
                     }
@@ -220,7 +243,7 @@ impl Value<'_> {
                         if i > 0 {
                             out.push_str(", ");
                         }
-                        item.print_into(out, annotate);
+                        item.print_into(out, annotate, depth + 1);
                         annotate = false;
                     }
                     out.push(']');
@@ -228,26 +251,33 @@ impl Value<'_> {
             }
             Value::DictEntry(key, val) => {
                 out.push('{');
-                key.print_into(out, annotate);
+                key.print_into(out, annotate, depth + 1);
                 out.push_str(", ");
-                val.print_into(out, annotate);
+                val.print_into(out, annotate, depth + 1);
                 out.push('}');
             }
             Value::Variant(inner) => {
                 out.push('<');
-                inner.print_into(out, true);
+                inner.print_into(out, true, depth + 1);
                 out.push('>');
             }
-            Value::Maybe(_) => print_maybe(self, out, annotate),
+            Value::Maybe(_) => print_maybe(self, out, annotate, depth),
         }
     }
 
-    /// Returns the type string this value decodes from, or `None`
-    /// where the decoded value does not carry enough information: a
-    /// `Nothing` maybe's element type, and the `h` behind an
-    /// [`Value::Int32`].
-    fn type_string(&self) -> Option<String> {
-        Some(match self {
+    /// Returns the type string this value decodes from.
+    ///
+    /// `depth` is the value's nesting level. The call fails where the
+    /// value does not carry enough information: a `Nothing` maybe
+    /// keeps no element type, and the `h` behind an [`Value::Int32`]
+    /// reads as the `i` it decodes to. Past [`MAX_DEPTH`] levels the
+    /// call stops with [`TypeStringError::TooDeep`] instead of
+    /// recursing without a bound.
+    pub(crate) fn type_string(&self, depth: usize) -> Result<String, TypeStringError> {
+        if depth > MAX_DEPTH {
+            return Err(TypeStringError::TooDeep);
+        }
+        Ok(match self {
             Value::Bool(_) => String::from("b"),
             Value::Byte(_) => String::from("y"),
             Value::Int16(_) => String::from("n"),
@@ -263,7 +293,7 @@ impl Value<'_> {
             Value::Tuple(items) => {
                 let mut s = String::from("(");
                 for item in items {
-                    s.push_str(&item.type_string()?);
+                    s.push_str(&item.type_string(depth + 1)?);
                 }
                 s.push(')');
                 s
@@ -271,11 +301,15 @@ impl Value<'_> {
             Value::Bytes(_) => String::from("ay"),
             Value::Array { element, .. } => format!("a{}", element.as_str()),
             Value::DictEntry(key, val) => {
-                format!("{{{}{}}}", key.type_string()?, val.type_string()?)
+                format!(
+                    "{{{}{}}}",
+                    key.type_string(depth + 1)?,
+                    val.type_string(depth + 1)?
+                )
             }
             Value::Variant(_) => String::from("v"),
-            Value::Maybe(Some(inner)) => format!("m{}", inner.type_string()?),
-            Value::Maybe(None) => return None,
+            Value::Maybe(Some(inner)) => format!("m{}", inner.type_string(depth + 1)?),
+            Value::Maybe(None) => return Err(TypeStringError::Nothing),
         })
     }
 }
@@ -285,10 +319,11 @@ impl Value<'_> {
 /// `just` per level above it, and a top-level nothing prints bare.
 ///
 /// Under `annotate`, GLib prefixes the maybe's full type string. That
-/// string needs the element type, which a `Nothing` does not carry, so
-/// such a value prints without the prefix.
-fn print_maybe(value: &Value, out: &mut String, annotate: bool) {
-    if annotate && let Some(ty) = value.type_string() {
+/// string needs the element type, which a `Nothing` does not carry
+/// and a value past the depth cap does not report, so such values
+/// print without the prefix.
+fn print_maybe(value: &Value, out: &mut String, annotate: bool, depth: usize) {
+    if annotate && let Ok(ty) = value.type_string(depth) {
         out.push('@');
         out.push_str(&ty);
         out.push(' ');
@@ -306,7 +341,7 @@ fn print_maybe(value: &Value, out: &mut String, annotate: bool) {
             }
             out.push_str("nothing");
         }
-        other => other.print_into(out, false),
+        other => other.print_into(out, false, depth + justs),
     }
 }
 
