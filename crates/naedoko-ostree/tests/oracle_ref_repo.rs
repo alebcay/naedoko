@@ -70,6 +70,24 @@ fn synth_matches_reference_repo() {
         }
     }
 
+    // xattrs links: parse, re-encode, byte-compare.
+    let mut link_bad = 0;
+    for (id, obj) in store.iter() {
+        if id.kind != naedoko_ostree::ObjectKind::FileXattrsLink {
+            continue;
+        }
+        let xa = naedoko_ostree::parse_xattrs_link(&obj.data)
+            .unwrap_or_else(|e| panic!("xattrs-link {}: parse: {:?}", id.hash, e));
+        let got = naedoko_ostree::synth::synth_xattrs_link(&xa);
+        if got != obj.data.as_ref() {
+            eprintln!("xattrs-link {}: re-encode differs", &id.hash[..12]);
+            link_bad += 1;
+            if link_bad > 5 {
+                panic!("too many xattrs-link mismatches");
+            }
+        }
+    }
+
     // files checksum
     let mut file_bad = 0;
     for (id, obj) in store.iter() {
@@ -84,12 +102,12 @@ fn synth_matches_reference_repo() {
             .map(|link_obj| naedoko_ostree::parse_xattrs_link(&link_obj.data).unwrap())
             .unwrap_or_default();
 
-        let got = if let Some(target) = &obj.symlink {
+        let got = if obj.is_symlink {
             naedoko_ostree::synth::synth_file_checksum(
                 obj.uid,
                 obj.gid,
                 0o120000 | 0o777,
-                Some(target.as_str()),
+                obj.symlink.as_deref(),
                 &xattrs,
                 &[],
             )
@@ -112,7 +130,18 @@ fn synth_matches_reference_repo() {
         }
     }
 
-    if dirmeta_bad + dirtree_bad + file_bad != 0 {
+    // The commit is only parsed: its rpmostree metadata carries
+    // arbitrary variant shapes the encoder does not model, so
+    // object-level correctness is covered by the checks above.
+    for (id, obj) in store.iter() {
+        if id.kind != naedoko_ostree::ObjectKind::Commit {
+            continue;
+        }
+        naedoko_ostree::parse_commit(&obj.data)
+            .unwrap_or_else(|e| panic!("commit {}: parse: {:?}", id.hash, e));
+    }
+
+    if dirmeta_bad + dirtree_bad + link_bad + file_bad != 0 {
         panic!("encoders do not reproduce the reference repository");
     }
     assert!(
