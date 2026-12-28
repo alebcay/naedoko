@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use naedoko::pipeline::disk::uuid_to_guid_bytes;
 use naedoko::pipeline::emit::{
     build_esp_image, tree_to_xfs_spec, write_ext4_image, write_root_image_to_device,
     write_xfs_image,
@@ -699,8 +700,11 @@ fn synthetic_composed_disk_gpt_layout() {
     .unwrap();
 
     let root_uuid = uuid::Uuid::new_v4();
-    let disk_gib: i64 = 2;
-    let total_bytes = disk_gib as u64 * 1024 * 1024 * 1024;
+    // Minimum geometry that still exercises assemble+convert: keep ESP
+    // geometry (512 MiB) and shrink total to ~600 MiB (root ~70 MiB) so
+    // the qcow2 walk cost drops from ~50 s (2 GiB) to ~15 s while all
+    // assertions remain meaningful.
+    let total_bytes = 600 * 1024 * 1024u64;
     let root_sectors = {
         let total_sectors = total_bytes / 512;
         total_sectors
@@ -816,17 +820,4 @@ fn resolve(fs: &naedoko_ext4::FileSystem, path: &str) -> naedoko_ext4::Inode {
     cur
 }
 
-fn uuid_to_guid_bytes(uuid: uuid::Uuid) -> [u8; 16] {
-    let bytes = uuid.as_bytes();
-    let mut out = [0u8; 16];
-    out[0] = bytes[3];
-    out[1] = bytes[2];
-    out[2] = bytes[1];
-    out[3] = bytes[0];
-    out[4] = bytes[5];
-    out[5] = bytes[4];
-    out[6] = bytes[7];
-    out[7] = bytes[6];
-    out[8..16].copy_from_slice(&bytes[8..16]);
-    out
-}
+// uuid_to_guid_bytes is now imported from naedoko::pipeline::disk to avoid duplication.

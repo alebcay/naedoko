@@ -22,7 +22,6 @@ use naedoko_ostree::{
     },
 };
 use naedoko_stage::{NodeKind, Tree};
-use sha2::{Digest, Sha256};
 
 use crate::pipeline::{MetaInputs, OfflineImageMeta, PipelineError};
 
@@ -140,7 +139,7 @@ pub fn repoless_commit_info(
         meta.version = ver.clone();
     }
     if !manifest_json.is_empty() {
-        meta.manifest_digest = format!("sha256:{}", sha256_hex(manifest_json));
+        meta.manifest_digest = format!("sha256:{}", crate::pipeline::sha256_hex(manifest_json));
     }
     meta
 }
@@ -322,13 +321,6 @@ fn days_since_epoch(year: i32, month: u32, day: u32) -> Option<u64> {
         return None;
     }
     Some(days as u64)
-}
-
-/// Computes the SHA-256 hex digest of `data`.
-fn sha256_hex(data: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(data);
-    hex::encode(h.finalize())
 }
 
 /// Warns when the image carries layers beyond the OSTree commit layer.
@@ -536,7 +528,7 @@ pub fn repo_backed_merge_commit(
     };
 
     let data = synth_commit(&input).map_err(PipelineError::Ostree)?;
-    let hash = sha256_hex(&data);
+    let hash = crate::pipeline::sha256_hex(&data);
     Ok((hash, data))
 }
 

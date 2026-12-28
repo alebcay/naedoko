@@ -582,7 +582,8 @@ mod tests {
     #[test]
     fn hardlink_guard_rejects_directory_ext4() {
         let mut tree = Tree::new();
-        tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new()).unwrap();
+        tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
         tree.add_file(
             "/b",
             Arc::from(b"data".as_slice()),
@@ -629,7 +630,8 @@ mod tests {
     #[test]
     fn hardlink_guard_rejects_directory_xfs() {
         let mut tree = Tree::new();
-        tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new()).unwrap();
+        tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
         tree.add_file(
             "/b",
             Arc::from(b"data".as_slice()),

@@ -54,7 +54,7 @@ fn podman_available() -> bool {
             continue;
         }
         let candidate = Path::new(dir).join("podman");
-        if candidate.is_file() {
+        if candidate.is_file() && is_executable(&candidate) {
             return true;
         }
         if cfg!(windows) {
@@ -65,6 +65,21 @@ fn podman_available() -> bool {
         }
     }
     false
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            m.permissions().mode() & 0o111 != 0
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(_path: &Path) -> bool {
+    true
 }
 
 /// Simple file-backed BlockDevice for e2e helpers.
@@ -99,6 +114,7 @@ impl BlockDevice for FileDevice {
                 format!("read past end {offset}..{end} size {}", self.size),
             ));
         }
+        // Not atomic (seek+read on a shared handle); single test owns the handle.
         let mut f = &self.file;
         f.seek(SeekFrom::Start(offset))?;
         f.read_exact(buf)
@@ -218,6 +234,7 @@ fn read_root_bytes(path: &Path) -> Result<Vec<u8>, String> {
 fn open_root_ext4(path: &Path) -> Result<naedoko_ext4::FileSystem<'static>, String> {
     let buf = read_root_bytes(path)?;
     let mem = InMemory::with_data(buf);
+    // Process-lifetime leak: the filesystem borrows the backing store for 'static.
     let leaked: &'static InMemory = Box::leak(Box::new(mem));
     naedoko_ext4::FileSystem::open(leaked).map_err(|e| format!("open ext4: {e}"))
 }
@@ -411,13 +428,11 @@ fn e2e_ucore_image_tree_matches_container() {
         }
     };
     eprintln!("resolved CanonicalRef={}", extraction.canonical_ref);
-    if extraction.canonical_ref != "localhost/ucore:latest" {
-        // This is expected for ucore image; if different, just warn but still check
-        eprintln!(
-            "warning: CanonicalRef = {:?}, want localhost/ucore:latest",
-            extraction.canonical_ref
-        );
-    }
+    assert_eq!(
+        extraction.canonical_ref, "localhost/ucore:latest",
+        "CanonicalRef = {:?}, want localhost/ucore:latest",
+        extraction.canonical_ref
+    );
 
     // Flatten container
     let flat = match naedoko_ostree::flatten_paths(&extraction.layer_paths) {
@@ -759,6 +774,51 @@ fn e2e_ucore_image_tree_matches_container() {
     assert!(
         bls_str.contains("root=UUID="),
         "BLS entry missing root=UUID"
+    );
+
+    // Var.mount unit covers the generator race for /var.
+    let var_mount = tree
+        .node(&format!("{deploy}/usr/lib/systemd/system/var.mount"))
+        .expect("var.mount unit missing");
+    assert_eq!(
+        var_mount.kind,
+        naedoko_stage::NodeKind::File,
+        "var.mount is not a file"
+    );
+    let var_mount_content = String::from_utf8_lossy(&var_mount.content);
+    assert!(
+        var_mount_content.contains("What=/sysroot/ostree/deploy/default/var"),
+        "var.mount unit = {:?}, want the stateroot var bind",
+        var_mount_content
+    );
+
+    // Ucore carries coreos-boot-mount-generator: the deployment /etc must
+    // carry the /boot bind fstab opt-out.
+    let fstab = tree
+        .node(&format!("{deploy}/etc/fstab"))
+        .expect("deployment /etc/fstab missing (coreos-boot-mount-generator opt-out)");
+    assert_eq!(
+        fstab.kind,
+        naedoko_stage::NodeKind::File,
+        "deployment /etc/fstab is not a file"
+    );
+    let fstab_content = String::from_utf8_lossy(&fstab.content);
+    assert_eq!(
+        fstab_content, "/sysroot/boot /boot none ro,bind 0 0\n",
+        "deployment /etc/fstab = {:?}, want the /sysroot/boot bind opt-out",
+        fstab_content
+    );
+
+    // Refs/heads/default must point at the synthesized commit.
+    let ref_node = tree
+        .node("/ostree/repo/refs/heads/default")
+        .expect("refs/heads/default missing");
+    let ref_content = String::from_utf8_lossy(&ref_node.content);
+    assert_eq!(
+        ref_content.trim(),
+        commit,
+        "refs/heads/default does not point at the synthesized commit: got {:?} want {commit}",
+        ref_content
     );
 
     // Deployment /var must be empty

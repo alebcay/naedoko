@@ -68,7 +68,10 @@ pub fn parse_disk_size(s: &str) -> Result<i64, String> {
 
 /// Builds the clap command for the given program name.
 fn build_command(prog: &str) -> Command {
-    Command::new(prog)
+    // Clap's Command::new only accepts &'static str; leak the owned copy to
+    // thread the real prog through (matching Go's printUsage(w, prog)).
+    let leaked: &'static str = Box::leak(prog.to_string().into_boxed_str());
+    Command::new(leaked)
         .disable_version_flag(true)
         .disable_help_flag(true)
         .arg(

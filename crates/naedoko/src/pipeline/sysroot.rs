@@ -17,23 +17,13 @@ use std::sync::Arc;
 use naedoko_oci_image::Backend;
 use naedoko_ostree::{ObjectId, ObjectKind, ObjectStore, decompress_object, parse_xattrs_link};
 use naedoko_stage::{NodeKind, Tree};
-use sha2::{Digest, Sha256};
 
 use crate::pipeline::materialize;
 use crate::pipeline::{OfflineImageMeta, PipelineError};
-
-/// Bare repository config written into the staged sysroot.
 ///
 /// Mirrors `bareRepoConfig` in Go: mode=bare plus sysroot bootloader keys.
 const BARE_REPO_CONFIG: &str =
     "[core]\nrepo_version=1\nmode=bare\n\n[sysroot]\nbootloader=none\nbootprefix=true\n";
-
-/// Returns the hex SHA-256 of `data`.
-fn sha256_hex(data: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(data);
-    hex::encode(h.finalize())
-}
 
 /// Mirrors `isRepoShardDir` in Go.
 fn is_repo_shard_dir(p: &str) -> bool {
@@ -75,33 +65,6 @@ fn object_hash_from_path(p: &str) -> Option<String> {
         return None;
     }
     Some(hash)
-}
-
-/// Mirrors `escapeForRef` in Go.
-fn escape_for_ref(s: &str) -> Result<String, PipelineError> {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = String::new();
-    let mut prev_alnum = false;
-    for (i, c) in chars.iter().enumerate() {
-        if c.is_ascii_alphanumeric() {
-            out.push(*c);
-            prev_alnum = true;
-            continue;
-        }
-        if (*c == '/' && prev_alnum && i + 1 < chars.len()) || *c == '-' {
-            out.push(*c);
-        } else if *c == '_' {
-            out.push_str("__");
-        } else if *c == '\0' {
-            return Err(PipelineError::Other(
-                "invalid NUL in string for ostree ref".to_string(),
-            ));
-        } else {
-            out.push_str(&format!("_{:02X}_", *c as u32));
-        }
-        prev_alnum = false;
-    }
-    Ok(out)
 }
 
 /// Maps an archive entry name to its staged repository destination.
@@ -443,8 +406,8 @@ fn stage_chunk_layer_refs(
         let dirmeta = naedoko_ostree::synth::synth_dir_meta(0, 0, 0o40755, &BTreeMap::new());
         let dirtree =
             naedoko_ostree::synth::synth_dir_tree(&files, &[]).map_err(PipelineError::Ostree)?;
-        let dirmeta_hash = sha256_hex(&dirmeta);
-        let dirtree_hash = sha256_hex(&dirtree);
+        let dirmeta_hash = crate::pipeline::sha256_hex(&dirmeta);
+        let dirtree_hash = crate::pipeline::sha256_hex(&dirtree);
         let commit =
             naedoko_ostree::synth::synth_commit(&naedoko_ostree::synth::SynthCommitInput {
                 timestamp: 0,
@@ -457,7 +420,7 @@ fn stage_chunk_layer_refs(
                 body: String::new(),
             })
             .map_err(PipelineError::Ostree)?;
-        let commit_hash = sha256_hex(&commit);
+        let commit_hash = crate::pipeline::sha256_hex(&commit);
         for (ext, data, hash) in [
             (".dirmeta", dirmeta, dirmeta_hash),
             (".dirtree", dirtree, dirtree_hash),
@@ -475,7 +438,7 @@ fn stage_chunk_layer_refs(
             )
             .map_err(PipelineError::Stage)?;
         }
-        let ref_escaped = escape_for_ref(&digests[i])?;
+        let ref_escaped = crate::pipeline::escape_for_ref(&digests[i])?;
         let p = format!("/ostree/repo/refs/heads/ostree/container/blob/{ref_escaped}");
         tree.upsert_file(
             &p,

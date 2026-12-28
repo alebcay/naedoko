@@ -3552,13 +3552,16 @@ mod tests {
             }
         };
         let prefixed = "/ostree/deploy/default/deploy/abc.0";
-        let tree_prefixed = walk(&image, prefixed, &mut resolve).expect("prefixed walk must accept whiteout");
+        let tree_prefixed =
+            walk(&image, prefixed, &mut resolve).expect("prefixed walk must accept whiteout");
         assert!(
-            tree_prefixed.entries.contains_key(&format!("{prefixed}/hello")),
+            tree_prefixed
+                .entries
+                .contains_key(&format!("{prefixed}/hello")),
             "prefixed walk missing file"
         );
         // Whiteouts must be filtered, not present as entries.
-        for (path, _) in &tree_prefixed.entries {
+        for path in tree_prefixed.entries.keys() {
             assert!(
                 !path.ends_with("/00") && !is_hex_whiteout(path),
                 "whiteout leaked into tree: {path}"
@@ -3566,12 +3569,13 @@ mod tests {
         }
         // Un-prefixed form must keep existing behavior: walk with "/" also succeeds
         // and contains the file at "/hello" with whiteouts filtered.
-        let tree_root = walk(&image, "/", &mut resolve).expect("un-prefixed walk must keep existing behavior");
+        let tree_root =
+            walk(&image, "/", &mut resolve).expect("un-prefixed walk must keep existing behavior");
         assert!(
             tree_root.entries.contains_key("/hello"),
             "un-prefixed walk missing file"
         );
-        for (path, _) in &tree_root.entries {
+        for path in tree_root.entries.keys() {
             assert!(
                 !path.ends_with("/00") && !is_hex_whiteout(path),
                 "whiteout leaked into un-prefixed tree: {path}"
