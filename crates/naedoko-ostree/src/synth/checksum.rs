@@ -2,12 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use naedoko_gvariant::{Type, Value, encode};
+use naedoko_gvariant::{Value, encode};
 use sha2::{Digest, Sha256};
 
-fn pinned_type(s: &'static str) -> Type {
-    Type::parse(s).unwrap_or_else(|e| panic!("invalid pinned type string {s}: {e}"))
-}
+use super::pinned_type;
 
 /// Computes the `.file` object hash.
 ///

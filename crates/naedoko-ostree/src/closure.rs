@@ -62,7 +62,6 @@ pub fn collect_closure(
                 source: Box::new(e),
             });
         }
-        keep.borrow_mut().insert(root.clone());
     }
     Ok(keep.into_inner())
 }

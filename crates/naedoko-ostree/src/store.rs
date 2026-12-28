@@ -220,10 +220,10 @@ impl ObjectStore {
 
     /// Counts objects of a given kind.
     #[must_use]
-    pub fn count_kind(&self, kind: &ObjectKind) -> usize {
+    pub fn count_kind(&self, kind: ObjectKind) -> usize {
         self.objects
             .iter()
-            .filter(|(id, _)| &id.kind == kind)
+            .filter(|(id, _)| id.kind == kind)
             .count()
     }
 

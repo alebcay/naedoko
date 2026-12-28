@@ -16,7 +16,7 @@ use crate::store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};
 
 mod checksum;
 
-fn pinned_type(s: &'static str) -> Type {
+pub(crate) fn pinned_type(s: &'static str) -> Type {
     Type::parse(s).unwrap_or_else(|e| panic!("invalid pinned type string {s}: {e}"))
 }
 
