@@ -29,10 +29,13 @@ pub struct DockerSaveManifest {
 
 /// Validates that `p` stays inside `dir`.
 ///
-/// Absolute paths and those that escape `dir` after joining are
-/// rejected, as the manifest is attacker-controlled. The check mirrors
-/// the Go `resolveInDir` guard: an absolute path is rejected outright,
-/// and the joined path must stay under the cleaned `dir` prefix.
+/// Absolute paths and paths that escape `dir` after the join are
+/// rejected, as the manifest is attacker-controlled. The absolute
+/// check and the containment under the cleaned `dir` prefix mirror
+/// the Go `resolveInDir` guard. One deliberate divergence: the joined
+/// path is normalized from backslashes to slashes before the
+/// containment check, so a backslash-traversal shape that the Go
+/// Linux build would accept as a literal file name is rejected here.
 pub fn resolve_in_dir(dir: &Path, p: &str, what: &str) -> Result<PathBuf, ImageError> {
     // Absolute check: Go tests both filepath.IsAbs and HasPrefix("/"),
     // the latter to catch slash-rooted paths on Windows where IsAbs
@@ -45,11 +48,10 @@ pub fn resolve_in_dir(dir: &Path, p: &str, what: &str) -> Result<PathBuf, ImageE
     let dir_str = dir.to_string_lossy().replace('\\', "/");
     let dir_clean = crate::safe_entry::clean(&dir_str);
     let joined_path = dir.join(p);
+    // Normalize backslashes to slashes (Windows traversal that the
+    // tar decoder may have already converted), then clean.
     let joined_str = joined_path.to_string_lossy().replace('\\', "/");
-    // Normalize backslashes first (Windows traversal that the tar
-    // decoder may have already converted), then clean.
-    let joined_normalized = joined_str.replace('\\', "/");
-    let joined_clean = crate::safe_entry::clean(&joined_normalized);
+    let joined_clean = crate::safe_entry::clean(&joined_str);
     if !joined_clean.starts_with(&format!("{dir_clean}/")) {
         return Err(ImageError::Traversal {
             path: format!(
