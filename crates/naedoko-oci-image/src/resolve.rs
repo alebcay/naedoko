@@ -444,7 +444,10 @@ fn find_container_tool() -> Option<PathBuf> {
     find_in_path("podman").or_else(|| find_in_path("docker"))
 }
 
-/// Looks up `name` on `PATH` using the platform's split rule.
+/// Looks up `name` on `PATH`, mirroring the Go `exec.LookPath` loop:
+/// empty PATH entries are skipped and a candidate needs the execute
+/// bit.
+#[cfg(unix)]
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -452,27 +455,93 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
             continue;
         }
         let candidate = dir.join(name);
-        if candidate.is_file() {
-            #[cfg(unix)]
-            {
-                if is_executable(&candidate) {
-                    return Some(candidate);
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                return Some(candidate);
-            }
-        }
-        #[cfg(windows)]
-        {
-            let exe = dir.join(format!("{name}.exe"));
-            if exe.is_file() {
-                return Some(exe);
-            }
+        if candidate.is_file() && is_executable(&candidate) {
+            return Some(candidate);
         }
     }
     None
+}
+
+/// Looks up `name` on `PATH`, mirroring the Go `exec.LookPath` rules
+/// on Windows: the current directory is probed first, so an unset or
+/// empty `PATH` still searches it; candidates are probed through the
+/// PATHEXT extension list; an extensionless candidate is never
+/// accepted. Go's `NoDefaultCurrentDirectoryInExePath` opt-out is not
+/// mirrored; the CWD probe stays unconditional.
+#[cfg(not(unix))]
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let exts = path_exts();
+    if let Some(found) = find_executable(Path::new("."), name, &exts) {
+        return Some(found);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        if let Some(found) = find_executable(&dir, name, &exts) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Returns the PATHEXT extensions: the environment variable, split on
+/// `;`, lowercased and dot-prefixed, with Go's `.com;.exe;.bat;.cmd`
+/// default when it is unset or empty.
+#[cfg(not(unix))]
+fn path_exts() -> Vec<String> {
+    match std::env::var("PATHEXT") {
+        Ok(v) if !v.is_empty() => v
+            .to_lowercase()
+            .split(';')
+            .filter(|e| !e.is_empty())
+            .map(|e| {
+                if e.starts_with('.') {
+                    e.to_string()
+                } else {
+                    format!(".{e}")
+                }
+            })
+            .collect(),
+        _ => [".com", ".exe", ".bat", ".cmd"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    }
+}
+
+/// Probes `name` under `dir` with the PATHEXT rules of Go's
+/// `findExecutable`: a name that already carries an extension is
+/// tried as-is first, then each extension is appended. An
+/// extensionless candidate is only reachable through the extension
+/// list.
+#[cfg(not(unix))]
+fn find_executable(dir: &Path, name: &str, exts: &[String]) -> Option<PathBuf> {
+    if has_ext(name) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    for ext in exts {
+        let candidate = dir.join(format!("{name}{ext}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Returns whether `name` carries an extension: the last `.` comes
+/// after any path separator, as in Go's `hasExt`.
+#[cfg(not(unix))]
+fn has_ext(name: &str) -> bool {
+    match (name.rfind('.'), name.rfind([':', '\\', '/'])) {
+        (Some(dot), Some(sep)) => sep < dot,
+        (Some(_), None) => true,
+        _ => false,
+    }
 }
 
 #[cfg(unix)]
@@ -684,6 +753,149 @@ mod tests {
             tool_found.as_ref().unwrap(),
             &docker_path,
             "container tool should be docker when podman is not executable"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn find_in_path_unix_accepts_extensionless_executables() {
+        // Pins the unix rule against the Windows PATHEXT refactor:
+        // Go's LookPath accepts an extensionless executable on Unix.
+        let _guard = PATH_GUARD.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let podman = dir.path().join("podman");
+        fs::write(&podman, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&podman, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let original = std::env::var_os("PATH");
+        unsafe { std::env::set_var("PATH", dir.path().as_os_str()) };
+
+        let found = find_in_path("podman");
+
+        unsafe {
+            match original {
+                Some(v) => std::env::set_var("PATH", v),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+
+        assert_eq!(
+            found.as_deref(),
+            Some(podman.as_path()),
+            "extensionless executable must be found on unix"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn find_in_path_windows_probes_pathext_extensions() {
+        let _guard = PATH_GUARD.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // A .bat shim is invisible to a plain-name probe; PATHEXT
+        // finds it, as Go's LookPath does.
+        fs::write(dir.path().join("podman.bat"), b"@echo off\r\n").unwrap();
+
+        let original = std::env::var_os("PATH");
+        let original_pathext = std::env::var_os("PATHEXT");
+        unsafe { std::env::remove_var("PATHEXT") };
+        unsafe { std::env::set_var("PATH", dir.path().as_os_str()) };
+        let found_default = find_in_path("podman");
+        // A PATHEXT without .BAT restricts the probe to the other
+        // extensions and misses the shim.
+        unsafe { std::env::set_var("PATHEXT", ".EXE") };
+        let found_restricted = find_in_path("podman");
+        unsafe {
+            match original {
+                Some(v) => std::env::set_var("PATH", v),
+                None => std::env::remove_var("PATH"),
+            }
+            match original_pathext {
+                Some(v) => std::env::set_var("PATHEXT", v),
+                None => std::env::remove_var("PATHEXT"),
+            }
+        }
+
+        assert_eq!(
+            found_default.as_deref(),
+            Some(dir.path().join("podman.bat").as_path()),
+            "default PATHEXT probing must find podman.bat"
+        );
+        assert!(
+            found_restricted.is_none(),
+            "PATHEXT=.EXE must not find podman.bat, got {found_restricted:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn find_in_path_windows_rejects_extensionless_candidates() {
+        let _guard = PATH_GUARD.lock().unwrap();
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        // An extensionless decoy in an earlier PATH entry is skipped,
+        // as Go's LookPath does; the probe continues to podman.exe.
+        fs::write(dir1.path().join("podman"), b"decoy").unwrap();
+        fs::write(dir2.path().join("podman.exe"), b"placeholder").unwrap();
+
+        let original = std::env::var_os("PATH");
+        let original_pathext = std::env::var_os("PATHEXT");
+        unsafe { std::env::remove_var("PATHEXT") };
+        unsafe {
+            std::env::set_var(
+                "PATH",
+                std::env::join_paths([dir1.path(), dir2.path()]).unwrap(),
+            )
+        };
+        let found = find_in_path("podman");
+        unsafe {
+            match original {
+                Some(v) => std::env::set_var("PATH", v),
+                None => std::env::remove_var("PATH"),
+            }
+            match original_pathext {
+                Some(v) => std::env::set_var("PATHEXT", v),
+                None => std::env::remove_var("PATHEXT"),
+            }
+        }
+
+        assert_eq!(
+            found.as_deref(),
+            Some(dir2.path().join("podman.exe").as_path()),
+            "extensionless decoy must be skipped for podman.exe"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn find_in_path_windows_unset_path_searches_cwd() {
+        let _guard = PATH_GUARD.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("podman.exe"), b"placeholder").unwrap();
+
+        let original = std::env::var_os("PATH");
+        let original_pathext = std::env::var_os("PATHEXT");
+        let original_cwd = std::env::current_dir().unwrap();
+        unsafe { std::env::remove_var("PATHEXT") };
+        unsafe { std::env::remove_var("PATH") };
+        std::env::set_current_dir(dir.path()).unwrap();
+        let found = find_in_path("podman");
+        // Restore before asserting so later tests keep a normal
+        // process state.
+        std::env::set_current_dir(&original_cwd).unwrap();
+        unsafe {
+            match original {
+                Some(v) => std::env::set_var("PATH", v),
+                None => std::env::remove_var("PATH"),
+            }
+            match original_pathext {
+                Some(v) => std::env::set_var("PATHEXT", v),
+                None => std::env::remove_var("PATHEXT"),
+            }
+        }
+
+        assert!(
+            found.is_some(),
+            "unset PATH must still search the current directory"
         );
     }
 }
