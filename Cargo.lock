@@ -516,6 +516,7 @@ dependencies = [
  "hex",
  "libc",
  "naedoko-block",
+ "naedoko-erofs",
  "naedoko-gpt",
  "naedoko-gvariant",
  "naedoko-oci-image",

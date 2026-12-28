@@ -271,8 +271,7 @@ fn run_inner(
     let meta_inputs = MetaInputs {
         rootfs_uuid: rootfs_uuid.clone(),
     };
-    let (tree, meta) =
-        store::build_offline_tree_from_layers(extraction, &meta_inputs, verbose, w)?;
+    let (tree, meta) = store::build_offline_tree_from_layers(extraction, &meta_inputs, verbose, w)?;
     if verbose {
         let _ = writeln!(
             w,

@@ -1257,6 +1257,7 @@ fn read_file_content(
 
 fn check_whiteout_for_read(
     path: &str,
+    prefix: &str,
     mode: u16,
     xattrs: &BTreeMap<String, Vec<u8>>,
     _nid: u64,
@@ -1265,7 +1266,9 @@ fn check_whiteout_for_read(
         return Ok(false);
     }
     // Whiteout validation similar to verify's check_whiteout_node
-    // Path must be root-level 00..ff
+    // Path must be root-level 00..ff. For a prefixed walk (composefs
+    // deployment at `prefix`), the image root maps to `prefix`, so
+    // whiteouts appear at `prefix/00`, not at `/00`.
     let (dir, base) = match split_last(path) {
         Some(v) => v,
         None => {
@@ -1276,7 +1279,8 @@ fn check_whiteout_for_read(
             });
         }
     };
-    if dir != "/" || !is_hex_n(&base, 2) {
+    let allowed_dir = dir == "/" || dir == prefix;
+    if !allowed_dir || !is_hex_n(&base, 2) {
         return Err(ErofsError::InvalidStructure {
             detail: format!(
                 "whiteout at unexpected path {path:?} (only root-level 00..ff are allowed)"
@@ -1728,8 +1732,13 @@ fn walk_body(
 
             // Whiteout handling: if child is whiteout, validate and skip
             if child_meta.mode & 0xf000 == 0x2000 {
-                let is_whiteout =
-                    check_whiteout_for_read(&child_abs, child_meta.mode, &child_xattrs, e_nid)?;
+                let is_whiteout = check_whiteout_for_read(
+                    &child_abs,
+                    prefix,
+                    child_meta.mode,
+                    &child_xattrs,
+                    e_nid,
+                )?;
                 if is_whiteout {
                     // Skip adding to tree, do not recurse
                     continue;

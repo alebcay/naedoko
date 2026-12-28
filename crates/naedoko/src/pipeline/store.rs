@@ -15,8 +15,7 @@ use std::sync::Arc;
 
 use naedoko_oci_image::{Backend, Extraction, detect};
 use naedoko_ostree::{
-    ObjectStore,
-    collect_closure, load_object_store_paths, select_commit,
+    ObjectStore, collect_closure, load_object_store_paths, select_commit,
     synth::{
         SynthCommitInput, SynthMetaEntry, SynthMetaValue, SynthObject, SynthOptions,
         SynthRelatedEntry, synth_commit, synthesize_repo,
@@ -37,8 +36,7 @@ const SYNTH_SUBJECT: &str = "naedoko synthesized deployment";
 
 /// Path to the CoreOS boot mount generator whose presence triggers the
 /// fstab opt-out.
-const COREOS_GENERATOR: &str =
-    "/usr/lib/systemd/system-generators/coreos-boot-mount-generator";
+const COREOS_GENERATOR: &str = "/usr/lib/systemd/system-generators/coreos-boot-mount-generator";
 
 /// Runtime toplevels whose children are dropped in the commit.
 const EXCLUDED_TOPLEVELS: &[&str] = &["run", "tmp", "proc", "sys", "dev"];
@@ -130,15 +128,12 @@ pub fn repoless_commit_info(
         manifest_json: String::from_utf8_lossy(manifest_json).into_owned(),
         image_config: String::from_utf8_lossy(config_json).into_owned(),
     };
-    if !config_json.is_empty() {
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(config_json) {
-            if let Some(created) = v.get("created").and_then(|c| c.as_str()) {
-                if let Some(ts) = rfc3339_to_unix(created) {
+    if !config_json.is_empty()
+        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(config_json)
+            && let Some(created) = v.get("created").and_then(|c| c.as_str())
+                && let Some(ts) = rfc3339_to_unix(created) {
                     meta.timestamp = ts;
                 }
-            }
-        }
-    }
     if let Some(ver) = labels.get("org.opencontainers.image.version") {
         meta.version = ver.clone();
     }
@@ -216,7 +211,9 @@ fn parse_offset(s: &str, sign: i64) -> Option<i64> {
     if parts[0].is_empty() || parts[1].is_empty() {
         return None;
     }
-    if !parts[0].chars().all(|c| c.is_ascii_digit()) || !parts[1].chars().all(|c| c.is_ascii_digit()) {
+    if !parts[0].chars().all(|c| c.is_ascii_digit())
+        || !parts[1].chars().all(|c| c.is_ascii_digit())
+    {
         return None;
     }
     let h: i64 = parts[0].parse().ok()?;
@@ -420,16 +417,14 @@ pub fn repo_backed_merge_commit(
     let str_meta = |key: &str| -> Option<String> {
         let v = ci.metadata.get(key)?;
         if let Value::Variant(inner) = v {
-            if let Value::Str(s) = inner.as_ref() {
-                if !s.is_empty() {
+            if let Value::Str(s) = inner.as_ref()
+                && !s.is_empty() {
                     return Some((*s).to_string());
                 }
-            }
-        } else if let Value::Str(s) = v {
-            if !s.is_empty() {
+        } else if let Value::Str(s) = v
+            && !s.is_empty() {
                 return Some(s.to_string());
             }
-        }
         None
     };
 
@@ -448,21 +443,19 @@ pub fn repo_backed_merge_commit(
 
     // ostree.bootable: default true unless explicitly false.
     let mut bootable = true;
-    if let Some(v) = ci.metadata.get("ostree.bootable") {
-        if let Value::Variant(inner) = v {
-            if let Value::Bool(b) = inner.as_ref() {
+    if let Some(v) = ci.metadata.get("ostree.bootable")
+        && let Value::Variant(inner) = v
+            && let Value::Bool(b) = inner.as_ref() {
                 bootable = *b;
             }
-        }
-    }
     meta.push(SynthMetaEntry {
         key: "ostree.bootable".to_string(),
         value: SynthMetaValue::Bool(bootable),
     });
 
     // composefs digest if present.
-    if let Some(v) = ci.metadata.get("ostree.composefs.digest.v0") {
-        if let Value::Variant(inner) = v {
+    if let Some(v) = ci.metadata.get("ostree.composefs.digest.v0")
+        && let Value::Variant(inner) = v {
             match inner.as_ref() {
                 Value::Bytes(b) => {
                     if !b.is_empty() {
@@ -492,7 +485,6 @@ pub fn repo_backed_merge_commit(
                 _ => {}
             }
         }
-    }
 
     if let Some(v) = str_meta("ostree.linux") {
         meta.push(SynthMetaEntry {
@@ -565,7 +557,11 @@ pub fn flatten_layers(
 }
 
 /// Injects the fstab opt-out for CoreOS generator images.
-pub fn inject_repoless_fstab(tree: &mut Tree, verbose: bool, w: &mut dyn Write) -> Result<(), PipelineError> {
+pub fn inject_repoless_fstab(
+    tree: &mut Tree,
+    verbose: bool,
+    w: &mut dyn Write,
+) -> Result<(), PipelineError> {
     if !tree.has(COREOS_GENERATOR) {
         return Ok(());
     }
@@ -631,15 +627,18 @@ pub fn inject_repoless_fstab(tree: &mut Tree, verbose: bool, w: &mut dyn Write) 
 }
 
 /// Labels the flattened tree with the image's own SELinux policy.
-pub fn label_repoless_tree(tree: &mut Tree, verbose: bool, w: &mut dyn Write) -> Result<(), PipelineError> {
+pub fn label_repoless_tree(
+    tree: &mut Tree,
+    verbose: bool,
+    w: &mut dyn Write,
+) -> Result<(), PipelineError> {
     // Helper to read policy file content.
     let policy = |name: &str| -> Vec<u8> {
         let path = format!("/etc/selinux/targeted/contexts/files/{name}");
-        if let Some(node) = tree.node(&path) {
-            if node.kind == NodeKind::File {
+        if let Some(node) = tree.node(&path)
+            && node.kind == NodeKind::File {
                 return node.content.to_vec();
             }
-        }
         Vec::new()
     };
 
@@ -673,9 +672,7 @@ pub fn label_repoless_tree(tree: &mut Tree, verbose: bool, w: &mut dyn Write) ->
             NodeKind::File => naedoko_selinux::Kind::Reg,
             NodeKind::Symlink => naedoko_selinux::Kind::Lnk,
         };
-        let ctx = labeler
-            .lookup(p, kind)
-            .map_err(PipelineError::Selinux)?;
+        let ctx = labeler.lookup(p, kind).map_err(PipelineError::Selinux)?;
         if let Some(c) = ctx {
             let mut new_xattrs = node.xattrs.clone();
             let mut val = c.into_bytes();
@@ -737,7 +734,11 @@ pub fn label_repoless_tree(tree: &mut Tree, verbose: bool, w: &mut dyn Write) ->
 }
 
 /// Applies the bootc commit-tree semantics to the flattened tree.
-pub fn repoless_commit_tree(tree: &mut Tree, verbose: bool, w: &mut dyn Write) -> Result<(), PipelineError> {
+pub fn repoless_commit_tree(
+    tree: &mut Tree,
+    verbose: bool,
+    w: &mut dyn Write,
+) -> Result<(), PipelineError> {
     match (tree.has("/etc"), tree.has("/usr/etc")) {
         (true, true) => {
             return Err(PipelineError::Other(
@@ -877,6 +878,7 @@ pub fn build_repoless_store(
 /// helper logic lives in `sysroot.rs` and `materialize.rs` per the task
 /// file structure. The store, closure and merge-commit data are retained
 /// from the store assembly steps and passed through without re-derivation.
+#[allow(clippy::too_many_arguments)]
 fn assemble_sysroot_tree(
     store: &ObjectStore,
     closure: &std::collections::BTreeSet<String>,
@@ -964,7 +966,11 @@ pub fn build_offline_tree_from_layers(
 
     let total = store.len();
     if verbose {
-        let _ = writeln!(w, "repository closure: {} of {total} objects kept", closure.len());
+        let _ = writeln!(
+            w,
+            "repository closure: {} of {total} objects kept",
+            closure.len()
+        );
         let files = store.count_kind(naedoko_ostree::ObjectKind::File);
         let dirmetas = store.count_kind(naedoko_ostree::ObjectKind::DirMeta);
         let dirtrees = store.count_kind(naedoko_ostree::ObjectKind::DirTree);
@@ -1018,13 +1024,10 @@ pub fn build_offline_tree_from_layers(
 
         // Merge commit synthesis.
         let container_commit = selected.clone();
-        let (merge_hash, merge_bytes) =
-            repo_backed_merge_commit(&store, &container_commit, &cm)?;
+        let (merge_hash, merge_bytes) = repo_backed_merge_commit(&store, &container_commit, &cm)?;
         // Insert merge commit into store.
-        let oid = naedoko_ostree::ObjectId::new(
-            naedoko_ostree::ObjectKind::Commit,
-            merge_hash.clone(),
-        );
+        let oid =
+            naedoko_ostree::ObjectId::new(naedoko_ostree::ObjectKind::Commit, merge_hash.clone());
         let obj = naedoko_ostree::Object {
             data: Arc::from(merge_bytes.clone()),
             mode: 0o644,
@@ -1044,10 +1047,7 @@ pub fn build_offline_tree_from_layers(
     };
 
     // Kernel version source: labels["ostree.linux"] if present else empty (later step fills from tree).
-    let kernel = labels
-        .get("ostree.linux")
-        .cloned()
-        .unwrap_or_default();
+    let kernel = labels.get("ostree.linux").cloned().unwrap_or_default();
 
     let mut meta = OfflineImageMeta {
         commit: final_commit.clone(),

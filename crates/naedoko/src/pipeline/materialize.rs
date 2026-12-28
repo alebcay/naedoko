@@ -10,7 +10,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use naedoko_ostree::{ObjectId, ObjectKind, ObjectStore, StoreSource, WalkEntry, decompress_object, parse_xattrs_link, walk_commit};
+use naedoko_ostree::{
+    ObjectId, ObjectKind, ObjectStore, StoreSource, WalkEntry, decompress_object,
+    parse_xattrs_link, walk_commit,
+};
 use naedoko_stage::Tree;
 
 use crate::pipeline::PipelineError;
@@ -21,7 +24,9 @@ use crate::pipeline::PipelineError;
 /// segments, no `.` or `..`.
 pub fn normalize_prefix(path: &str) -> Result<String, PipelineError> {
     if !path.starts_with('/') {
-        return Err(PipelineError::Other(format!("path must be absolute: {path:?}")));
+        return Err(PipelineError::Other(format!(
+            "path must be absolute: {path:?}"
+        )));
     }
     if path == "/" {
         return Ok("/".to_string());
@@ -30,7 +35,9 @@ pub fn normalize_prefix(path: &str) -> Result<String, PipelineError> {
     let mut out: Vec<&str> = Vec::with_capacity(parts.len());
     for p in parts {
         if p.is_empty() || p == "." || p == ".." {
-            return Err(PipelineError::Other(format!("invalid path {path:?}: bad segment {p:?}")));
+            return Err(PipelineError::Other(format!(
+                "invalid path {path:?}: bad segment {p:?}"
+            )));
         }
         out.push(p);
     }
@@ -79,10 +86,16 @@ impl XattrsCache {
         let data: Vec<u8> = if store.repo_mode().is_bare() {
             raw.to_vec()
         } else {
-            decompress_object(raw).map_err(PipelineError::Ostree)? .to_vec()
+            decompress_object(raw)
+                .map_err(PipelineError::Ostree)?
+                .to_vec()
         };
         let xa = parse_xattrs_link(&data).map_err(PipelineError::Ostree)?;
-        let result = if xa.is_empty() { None } else { Some(xa.clone()) };
+        let result = if xa.is_empty() {
+            None
+        } else {
+            Some(xa.clone())
+        };
         // Cache cloned value
         self.map.insert(hash.to_string(), result.clone());
         Ok(result)
@@ -98,21 +111,28 @@ struct Visitor<'a> {
 }
 
 impl naedoko_ostree::Visitor for Visitor<'_> {
-    fn on_dir(&mut self, path: &str, meta: &naedoko_ostree::DirMeta) -> Result<(), naedoko_ostree::OstreeError> {
+    fn on_dir(
+        &mut self,
+        path: &str,
+        meta: &naedoko_ostree::DirMeta,
+    ) -> Result<(), naedoko_ostree::OstreeError> {
         let p = join_tree(&self.prefix, path);
         if p == "/" {
-            self.tree.set_root_attributes(meta.mode, meta.uid, meta.gid, meta.xattrs.clone());
+            self.tree
+                .set_root_attributes(meta.mode, meta.uid, meta.gid, meta.xattrs.clone());
             return Ok(());
         }
-        match self.tree.add_directory(&p, meta.mode, meta.uid, meta.gid, meta.xattrs.clone()) {
+        match self
+            .tree
+            .add_directory(&p, meta.mode, meta.uid, meta.gid, meta.xattrs.clone())
+        {
             Ok(()) => Ok(()),
             Err(e) => {
                 let msg = e.to_string();
                 self.error = Some(PipelineError::Stage(e));
                 Err(naedoko_ostree::OstreeError::VisitDir {
                     path: p.clone(),
-                    source: Box::new(naedoko_ostree::OstreeError::Io(std::io::Error::new(
-                        std::io::ErrorKind::Other,
+                    source: Box::new(naedoko_ostree::OstreeError::Io(std::io::Error::other(
                         msg,
                     ))),
                 })
@@ -127,26 +147,56 @@ impl naedoko_ostree::Visitor for Visitor<'_> {
             Ok(v) => v,
             Err(e) => {
                 self.error = Some(e);
-                return Err(naedoko_ostree::OstreeError::VisitEntry { path: p.clone(), source: Box::new(naedoko_ostree::OstreeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "xattrs cache error"))) });
+                return Err(naedoko_ostree::OstreeError::VisitEntry {
+                    path: p.clone(),
+                    source: Box::new(naedoko_ostree::OstreeError::Io(std::io::Error::other(
+                        "xattrs cache error",
+                    ))),
+                });
             }
         };
         let xa = xa_opt.unwrap_or_default();
         if let Some(target) = &entry.link_target {
             // Symlink entry: data is None
-            match self.tree.add_symlink(&p, target, entry.uid, entry.gid, xa, Some(entry.object_hash.clone())) {
+            match self.tree.add_symlink(
+                &p,
+                target,
+                entry.uid,
+                entry.gid,
+                xa,
+                Some(entry.object_hash.clone()),
+            ) {
                 Ok(()) => Ok(()),
                 Err(e) => {
                     self.error = Some(PipelineError::Stage(e));
-                    Err(naedoko_ostree::OstreeError::VisitEntry { path: p.clone(), source: Box::new(naedoko_ostree::OstreeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "stage error"))) })
+                    Err(naedoko_ostree::OstreeError::VisitEntry {
+                        path: p.clone(),
+                        source: Box::new(naedoko_ostree::OstreeError::Io(std::io::Error::other(
+                            "stage error",
+                        ))),
+                    })
                 }
             }
         } else {
             let data = entry.data.clone().unwrap_or_else(|| Arc::from(Vec::new()));
-            match self.tree.add_file(&p, data, entry.mode, entry.uid, entry.gid, xa, Some(entry.object_hash.clone())) {
+            match self.tree.add_file(
+                &p,
+                data,
+                entry.mode,
+                entry.uid,
+                entry.gid,
+                xa,
+                Some(entry.object_hash.clone()),
+            ) {
                 Ok(()) => Ok(()),
                 Err(e) => {
                     self.error = Some(PipelineError::Stage(e));
-                    Err(naedoko_ostree::OstreeError::VisitEntry { path: p.clone(), source: Box::new(naedoko_ostree::OstreeError::Io(std::io::Error::new(std::io::ErrorKind::Other, "stage error"))) })
+                    Err(naedoko_ostree::OstreeError::VisitEntry {
+                        path: p.clone(),
+                        source: Box::new(naedoko_ostree::OstreeError::Io(std::io::Error::other(
+                            "stage error",
+                        ))),
+                    })
                 }
             }
         }
@@ -181,10 +231,11 @@ pub fn build_from_commit(
         store,
         error: None,
     };
-    walk_commit(&source, &mut visitor, commit).map_err(PipelineError::Ostree)?;
+    let walk_result = walk_commit(&source, &mut visitor, commit);
     if let Some(e) = visitor.error.take() {
         return Err(e);
     }
+    walk_result.map_err(PipelineError::Ostree)?;
     // Move tree out
     // Visitor borrowed tree mutably; we need to extract it. We took &mut reference, so we need to replace trick.
     // Since visitor.tree is a mutable reference, we can't move out directly. Instead we created tree outside and visitor borrows it, so after walk we return the tree we created (still owned).

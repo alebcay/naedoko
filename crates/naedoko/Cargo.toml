@@ -15,6 +15,7 @@ libc.workspace = true
 naedoko-block = { path = "../naedoko-block" }
 naedoko-gpt = { path = "../naedoko-gpt" }
 naedoko-gvariant = { path = "../naedoko-gvariant" }
+naedoko-erofs = { path = "../naedoko-erofs" }
 naedoko-oci-image = { path = "../naedoko-oci-image" }
 naedoko-ostree = { path = "../naedoko-ostree" }
 naedoko-qcow2 = { path = "../naedoko-qcow2" }
