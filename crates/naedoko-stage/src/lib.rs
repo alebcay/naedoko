@@ -5,6 +5,8 @@
 //! as the OSTree commit walk, then is extended with repository objects,
 //! deployment bookkeeping and the sysroot skeleton. Everything downstream
 //! reads from the tree.
+//! Divergences from Go: `ensure_parents` does not leave spurious intermediate
+//! directories on error and `delete` guards the root.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -244,6 +246,8 @@ impl Tree {
     /// root ownership, outermost-first.
     ///
     /// Existing nodes are left alone. A non-directory ancestor is an error.
+    /// Divergence from Go: the Go anchor would leave spurious intermediate
+    /// directories on failure, Rust does not.
     fn ensure_parents(&mut self, path: &str) -> Result<(), StageError> {
         // Collect the chain of missing ancestors.
         let mut chain: Vec<String> = Vec::new();
@@ -598,6 +602,7 @@ impl Tree {
     ///
     /// It is an error to delete a non-directory node or a directory that
     /// still has children.
+    /// Divergence from Go: the Go anchor would delete the root, Rust guards it.
     pub fn delete(&mut self, path: &str) -> Result<(), StageError> {
         let p = normalize(path)?;
         if p == "/" {
@@ -2609,8 +2614,10 @@ mod tests {
 
     #[test]
     fn move_subtree_basic() {
+        let mut xa_root = BTreeMap::new();
+        xa_root.insert("security.selinux".to_string(), b"var_root_t\0".to_vec());
         let mut tree = Tree::new();
-        tree.add_directory("/deploy/var", 0o755, 0, 0, BTreeMap::new())
+        tree.add_directory("/deploy/var", 0o750, 1000, 1001, xa_root.clone())
             .unwrap();
         tree.add_directory("/deploy/var/lib", 0o755, 0, 0, {
             let mut m = BTreeMap::new();
@@ -2639,6 +2646,9 @@ mod tests {
         let d = tree.node("/stateroot/var/lib").expect("moved dir missing");
         assert_eq!(d.xattrs.get("security.selinux").unwrap(), b"var_t\\0");
         assert!(tree.has("/deploy/var"));
+        let moved_root = tree.node("/stateroot/var").expect("moved root missing");
+        assert_eq!(moved_root.mode, 0o750);
+        assert_eq!(moved_root.xattrs, xa_root);
     }
 
     #[test]
@@ -2716,10 +2726,7 @@ mod tests {
         )
         .unwrap();
         let err = tree.move_subtree("/a", "/a").unwrap_err();
-        assert!(matches!(
-            err,
-            StageError::Overlap { .. } | StageError::PathExists { .. } | StageError::BadPath { .. }
-        ));
+        assert!(matches!(err, StageError::Overlap { .. }));
     }
 
     #[test]
@@ -2730,10 +2737,7 @@ mod tests {
         tree.add_directory("/a/b", 0o755, 0, 0, BTreeMap::new())
             .unwrap();
         let err = tree.move_subtree("/a", "/a/b").unwrap_err();
-        assert!(matches!(
-            err,
-            StageError::Overlap { .. } | StageError::PathExists { .. } | StageError::BadPath { .. }
-        ));
+        assert!(matches!(err, StageError::Overlap { .. }));
     }
 
     #[test]
@@ -2744,10 +2748,14 @@ mod tests {
         tree.add_directory("/a/b", 0o755, 0, 0, BTreeMap::new())
             .unwrap();
         let err = tree.move_subtree("/a/b", "/a").unwrap_err();
-        assert!(matches!(
-            err,
-            StageError::Overlap { .. } | StageError::PathExists { .. } | StageError::BadPath { .. }
-        ));
+        assert!(matches!(err, StageError::Overlap { .. }));
+    }
+
+    #[test]
+    fn delete_root_is_bad_path() {
+        let mut tree = Tree::new();
+        let err = tree.delete("/").unwrap_err();
+        assert!(matches!(err, StageError::BadPath { .. }));
     }
 
     #[test]
