@@ -37,6 +37,7 @@ mod load;
 mod parse;
 mod select;
 mod store;
+pub mod synth;
 mod walk;
 
 pub use closure::collect_closure;
