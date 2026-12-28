@@ -66,6 +66,12 @@ jobs:
         # validation.
         run: cargo fuzz run extract -- -max_total_time=300 -max_len=1048576
 
+      - name: Fuzz parse_objects
+        working-directory: crates/naedoko-ostree
+        # The largest corpus seed is the 228-byte DirTreeRoot object;
+        # the default 4096 max_len already covers it, so no cap is set.
+        run: cargo fuzz run parse_objects -- -max_total_time=300
+
       - name: Upload the crash artifacts
         # Always upload, so a crash that fails the job above still
         # leaves its reproducer attached to the run. The directory
@@ -80,4 +86,5 @@ jobs:
             crates/naedoko-erofs/fuzz/artifacts
             crates/naedoko-xfs/fuzz/artifacts
             crates/naedoko-oci-image/fuzz/artifacts
+            crates/naedoko-ostree/fuzz/artifacts
           if-no-files-found: warn
