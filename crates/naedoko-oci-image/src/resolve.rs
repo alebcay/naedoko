@@ -400,3 +400,179 @@ fn link_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
     std::fs::copy(src, dst).map(|_| ())
 }
+
+/// Resolves an image reference into an [`Extraction`] following the
+/// frozen dispatch order from `internal/image/extract.go:137-169`.
+///
+/// The prefix `oci://` resolves as an OCI layout, `docker://` and a
+/// bare registry ref resolve through the container tool,
+/// `docker-archive:` resolves as a docker-save archive, and an
+/// existing local path wins over a registry ref. A local directory
+/// containing `index.json` is treated as an OCI layout; otherwise it
+/// is treated as a docker-save directory; a local file is treated as
+/// a docker-save archive.
+pub fn resolve_image(image_ref: &str) -> Result<Extraction, ImageError> {
+    resolve_image_inner(image_ref, find_container_tool)
+}
+
+/// Resolves an image reference with a custom container-tool lookup.
+///
+/// This entry point is the injectable variant used in tests to assert
+/// dispatch reaches the tool path without spawning a subprocess.
+/// Production code calls [`resolve_image`].
+pub fn resolve_image_with_tool_lookup<F>(
+    image_ref: &str,
+    find_tool: F,
+) -> Result<Extraction, ImageError>
+where
+    F: Fn() -> Option<PathBuf>,
+{
+    resolve_image_inner(image_ref, find_tool)
+}
+
+fn resolve_image_inner<F>(image_ref: &str, find_tool: F) -> Result<Extraction, ImageError>
+where
+    F: Fn() -> Option<PathBuf>,
+{
+    if let Some(path) = image_ref.strip_prefix("oci://") {
+        return resolve_oci_layout(Path::new(path));
+    }
+    if let Some(stripped) = image_ref.strip_prefix("docker://") {
+        return resolve_via_container_tool(stripped, find_tool);
+    }
+    if let Some(path) = image_ref.strip_prefix("docker-archive:") {
+        return resolve_archive(Path::new(path));
+    }
+    let p = Path::new(image_ref);
+    if let Ok(meta) = std::fs::metadata(p) {
+        if meta.is_dir() {
+            if p.join("index.json").exists() {
+                return resolve_oci_layout(p);
+            }
+            return resolve_docker_save_dir(p);
+        }
+        return resolve_archive(p);
+    }
+    resolve_via_container_tool(image_ref, find_tool)
+}
+
+/// Finds the container tool on `PATH`, preferring `podman` over `docker`.
+///
+/// Mirrors the Go `exec.LookPath` loop.
+fn find_container_tool() -> Option<PathBuf> {
+    find_in_path("podman").or_else(|| find_in_path("docker"))
+}
+
+/// Looks up `name` on `PATH` using the platform's split rule.
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+/// Saves an image through the container tool located by `find_tool`.
+///
+/// This function owns the single permitted `std::process::Command` call
+/// site in the crate. The lookup is injectable so dispatch tests can
+/// assert routing without spawning a process.
+fn resolve_via_container_tool<F>(image_ref: &str, find_tool: F) -> Result<Extraction, ImageError>
+where
+    F: Fn() -> Option<PathBuf>,
+{
+    let tool_path = find_tool().ok_or_else(|| ImageError::Tool {
+        tool: "podman".to_string(),
+        detail: format!(
+            "image {image_ref:?} not found locally and neither podman nor docker is available to fetch it"
+        ),
+    })?;
+    let tool_display = tool_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("podman")
+        .to_string();
+
+    let temp_path = create_temp_dir()?;
+    struct Guard {
+        path: Option<PathBuf>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(p) = self.path.take() {
+                let _ = std::fs::remove_dir_all(p);
+            }
+        }
+    }
+    let mut guard = Guard {
+        path: Some(temp_path.clone()),
+    };
+
+    let target = temp_path.join("image.tar");
+    let Some(target_str) = target.to_str() else {
+        return Err(ImageError::BadManifest {
+            detail: format!("temp path is not valid UTF-8: {}", target.display()),
+        });
+    };
+    // The single permitted subprocess in the crate.
+    let output = std::process::Command::new(&tool_path)
+        .args(["save", "-o", target_str, image_ref])
+        .output()
+        .map_err(|e| ImageError::Tool {
+            tool: tool_display.clone(),
+            detail: format!("spawn {tool_display} save: {e}"),
+        })?;
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let combined = format!("{stdout}{stderr}");
+        return Err(ImageError::Tool {
+            tool: tool_display.clone(),
+            detail: format!(
+                "{tool_display} save {image_ref} failed: {}\n{combined}",
+                output.status
+            ),
+        });
+    }
+
+    let extracted = temp_path.join("extracted");
+    std::fs::create_dir(&extracted)?;
+    let mut file = File::open(&target)?;
+    let reader = crate::maybe_gzip(&mut file).map_err(ImageError::Io)?;
+    crate::extract_tar(&extracted, reader)?;
+    let _ = std::fs::remove_file(&target);
+
+    let manifest_path = extracted.join("manifest.json");
+    let manifest = parse_manifest(&manifest_path)?;
+    // Go's container-tool path uses the input ref as the canonical ref,
+    // not the RepoTags, so the deployment origin tracks the requested ref.
+    let manifest_json = docker_save_manifest_json(&manifest.config, &manifest.layers)?;
+    let config_json = std::fs::read(&manifest.config)?;
+    let manifest_data = std::fs::read(&manifest_path)?;
+    let manifest_sha256 = hex::encode(Sha256::digest(&manifest_data));
+    let manifest_digest = format!("sha256:{}", hex::encode(Sha256::digest(&manifest_json)));
+
+    guard.path = None;
+    Ok(Extraction {
+        layer_paths: manifest.layers,
+        config_json,
+        manifest_json,
+        manifest_digest,
+        manifest_sha256,
+        canonical_ref: image_ref.to_string(),
+        temp_dir: Some(temp_path),
+    })
+}
