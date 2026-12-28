@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::collapsible_if,
+    unused_imports,
+    unused_variables
+)]
 #![deny(missing_docs)]
 
 //! Boot and sysroot tail tests, ported from `offline_build_test.go` boot-tail
@@ -702,7 +708,7 @@ fn apply_sysroot_labels_sets_static_and_shard_and_metadata() {
     .unwrap();
 
     let mut log = Vec::new();
-    apply_sysroot_labels(&mut tree, &commit, &mut log).unwrap();
+    apply_sysroot_labels(&mut tree, &commit, true, &mut log).unwrap();
     let log_str = String::from_utf8_lossy(&log);
     // No skipped paths because we created all; log should be empty or no skipped message
     // Check labels
@@ -752,7 +758,7 @@ fn apply_sysroot_labels_sets_static_and_shard_and_metadata() {
 }
 
 #[test]
-fn apply_sysroot_labels_skipped_logged() {
+fn apply_sysroot_labels_skipped_logged_when_verbose() {
     let commit = "bb".repeat(32);
     let mut tree = Tree::new();
     // Only create "/" and a couple others, leave many missing
@@ -760,13 +766,27 @@ fn apply_sysroot_labels_skipped_logged() {
     // Also need to handle that "/" already exists via Tree::new? It creates root automatically.
     // We'll not add most paths to force skipped
     let mut log = Vec::new();
-    apply_sysroot_labels(&mut tree, &commit, &mut log).unwrap();
+    apply_sysroot_labels(&mut tree, &commit, true, &mut log).unwrap();
     let log_str = String::from_utf8_lossy(&log);
     assert!(
         log_str.contains("sysroot labels:"),
-        "should log skipped count"
+        "should log skipped count when verbose"
     );
     assert!(log_str.contains("skipped"));
+}
+
+#[test]
+fn apply_sysroot_labels_skipped_suppressed_when_not_verbose() {
+    let commit = "bb".repeat(32);
+    let mut tree = Tree::new();
+    tree.add_directory("/", 0o755, 0, 0, BTreeMap::new()).ok();
+    let mut log = Vec::new();
+    apply_sysroot_labels(&mut tree, &commit, false, &mut log).unwrap();
+    assert!(
+        log.is_empty(),
+        "should not log skipped count when not verbose, got: {}",
+        String::from_utf8_lossy(&log)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1052,7 +1072,7 @@ fn label_application_over_labeled_tree_preserves_deployment_contexts() {
     }
     // Apply sysroot labels
     let mut log = Vec::new();
-    apply_sysroot_labels(&mut tree, &commit, &mut log).unwrap();
+    apply_sysroot_labels(&mut tree, &commit, true, &mut log).unwrap();
     // Deployment contexts preserved
     let bin_node = tree.node(&format!("{deploy_prefix}/usr/bin/app")).unwrap();
     assert_eq!(

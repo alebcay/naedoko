@@ -15,11 +15,12 @@ use crate::pipeline::PipelineError;
 /// Applies the static SELinux labels for the packed sysroot skeleton.
 ///
 /// Mirrors `applySysrootLabels` in Go. Skipped paths are counted and logged
-/// via `w` when any were missed: `sysroot labels: <N> paths did not exist
-/// in the tree (skipped)`.
+/// via `w` when verbose is set and any were missed: `sysroot labels: <N>
+/// paths did not exist in the tree (skipped)`.
 pub fn apply_sysroot_labels(
     tree: &mut naedoko_stage::Tree,
     commit: &str,
+    verbose: bool,
     w: &mut dyn Write,
 ) -> Result<(), PipelineError> {
     // Helper mirrors Go's inner `apply` closure: it writes the selinux xattr
@@ -229,7 +230,7 @@ pub fn apply_sysroot_labels(
         skipped += apply_paths(tree, &[path], container_ro);
     }
 
-    if skipped > 0 {
+    if verbose && skipped > 0 {
         let _ = writeln!(
             w,
             "sysroot labels: {skipped} paths did not exist in the tree (skipped)"
