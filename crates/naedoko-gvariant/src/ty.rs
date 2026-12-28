@@ -195,7 +195,7 @@ impl Type {
     /// Builds a tuple or dictionary entry from its member types.
     fn composite(kind: Kind, raw: &str, members: Vec<Type>) -> Type {
         let alignment = members.iter().map(|m| m.alignment).max().unwrap_or(1);
-        let fixed_size = tuple_size(&members, alignment);
+        let fixed_size = fixed_member_layout(&members, alignment).map(|(_, total)| total);
         Type {
             raw: raw.into(),
             kind,
@@ -315,34 +315,33 @@ pub(crate) fn align_up(n: u64, a: u64) -> Option<u64> {
     n.checked_add(a - 1).map(|v| v & !(a - 1))
 }
 
-/// Returns the byte offset and size of every member of a tuple whose
-/// members all have a fixed size, with the tuple's total size, or
-/// `None` when any member is variable-size.
+/// The position of one fixed-size member inside its tuple.
+pub(crate) struct Field {
+    /// The member's byte offset from the start of the tuple body.
+    pub(crate) offset: u64,
+    /// The member's fixed size in bytes.
+    pub(crate) size: u64,
+}
+
+/// Lays out a tuple whose members all have a fixed size: the position
+/// of every member, with the tuple's total size, or `None` when any
+/// member is variable-size.
 ///
 /// The empty tuple has no members and a total size of one byte, the
 /// size GLib gives it so that arrays of empty tuples stay
 /// well-defined.
-pub(crate) fn fixed_member_layout(
-    members: &[Type],
-    alignment: u64,
-) -> Option<(Vec<(u64, u64)>, u64)> {
+pub(crate) fn fixed_member_layout(members: &[Type], alignment: u64) -> Option<(Vec<Field>, u64)> {
     if members.is_empty() {
         return Some((Vec::new(), 1));
     }
     let mut layout = Vec::with_capacity(members.len());
     let mut offset = 0;
     for member in members {
-        let size = member.fixed_size?;
+        let size = member.fixed_size()?;
         offset = align_up(offset, member.alignment)?;
-        layout.push((offset, size));
+        layout.push(Field { offset, size });
         offset = offset.checked_add(size)?;
     }
     let total = align_up(offset, alignment)?;
     Some((layout, total))
-}
-
-/// Returns the size of a tuple whose members all have a fixed size,
-/// or `None` when any member is variable-size.
-fn tuple_size(members: &[Type], alignment: u64) -> Option<u64> {
-    fixed_member_layout(members, alignment).map(|(_, total)| total)
 }
