@@ -12,36 +12,11 @@
 //! projects: the test never removes pre-existing images and prefers
 //! leaving a pulled image in place over aggressive pruning.
 
+pub mod support;
+
 use std::path::{Path, PathBuf};
 
-// Serializes `naedoko-` temp-dir use with the sibling test binaries;
-// same file lock as lifecycle.rs and oci_layout.rs.
-static LEAK_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn lock_file_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("naedoko-oci-image-lifecycle.lock")
-}
-
-struct LeakLockGuard {
-    _mutex: std::sync::MutexGuard<'static, ()>,
-    _file: std::fs::File,
-}
-
-fn leak_lock() -> LeakLockGuard {
-    let mutex = LEAK_MUTEX.lock().unwrap();
-    let path = lock_file_path();
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path)
-        .unwrap();
-    file.lock().unwrap();
-    LeakLockGuard {
-        _mutex: mutex,
-        _file: file,
-    }
-}
+use support::leak_lock;
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;

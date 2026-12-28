@@ -1,84 +1,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Lifecycle tests for docker-save directory and archive resolution.
 
-use std::collections::BTreeSet;
+pub mod support;
+
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 use naedoko_oci_image::{docker_save_manifest_json, resolve_archive, resolve_docker_save_dir};
 use sha2::{Digest, Sha256};
 
-// Serializes the temp-dir leak checks. The system temp directory is
-// shared across test binaries, and `std::sync::Mutex` alone is process-local.
-// A file lock under the system temp dir provides cross-process serialization
-// for `cargo test --workspace` parallelism; future tool-oracle test binaries
-// that create `naedoko-` entries must honor the same lock file or the
-// snapshot assertion would need to diff for new entries only.
-static LEAK_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn lock_file_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("naedoko-oci-image-lifecycle.lock")
-}
-
-struct LeakLockGuard {
-    _mutex: std::sync::MutexGuard<'static, ()>,
-    _file: std::fs::File,
-}
-
-fn leak_lock() -> LeakLockGuard {
-    let mutex = LEAK_MUTEX.lock().unwrap();
-    let path = lock_file_path();
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path)
-        .unwrap();
-    file.lock().unwrap();
-    LeakLockGuard {
-        _mutex: mutex,
-        _file: file,
-    }
-}
-
-fn tar_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut builder = tar::Builder::new(Vec::new());
-    for (name, content) in entries {
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_size(content.len() as u64);
-        header.set_mode(0o644);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mtime(0);
-        header.set_path(name).unwrap();
-        header.set_cksum();
-        builder.append(&header, *content).unwrap();
-    }
-    builder.into_inner().unwrap()
-}
-
-fn gzip_bytes(data: &[u8]) -> Vec<u8> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder.write_all(data).unwrap();
-    encoder.finish().unwrap()
-}
-
-fn work_dirs_in_temp_dir() -> BTreeSet<String> {
-    let mut found = BTreeSet::new();
-    let entries = fs::read_dir(std::env::temp_dir()).unwrap();
-    for e in entries {
-        let e = e.unwrap();
-        if e.file_type().unwrap().is_dir() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with("naedoko-") {
-                found.insert(name);
-            }
-        }
-    }
-    found
-}
+use support::{gzip_bytes, leak_lock, tar_of, work_dirs_in_temp_dir};
 
 fn write_manifest(dir: &Path, config: &str, layers: &[&str], repo_tags: Option<&[&str]>) {
     let tags = repo_tags.map(|t| {

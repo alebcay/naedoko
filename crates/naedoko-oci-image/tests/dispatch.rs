@@ -6,37 +6,12 @@
 //! nonexistent bare ref routes to the container tool path without
 //! spawning a process.
 
+pub mod support;
+
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
-use sha2::{Digest, Sha256};
-
-// Helpers to synthesize docker-save and OCI inputs, matching
-// lifecycle.rs and oci_layout.rs.
-
-fn tar_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut builder = tar::Builder::new(Vec::new());
-    for (name, content) in entries {
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_size(content.len() as u64);
-        header.set_mode(0o644);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_mtime(0);
-        header.set_path(name).unwrap();
-        header.set_cksum();
-        builder.append(&header, *content).unwrap();
-    }
-    builder.into_inner().unwrap()
-}
-
-fn gzip_bytes(data: &[u8]) -> Vec<u8> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder.write_all(data).unwrap();
-    encoder.finish().unwrap()
-}
+use support::{gzip_bytes, leak_lock, tar_of};
 
 fn write_docker_save_dir(dir: &Path, layers: &[(&str, &[u8])], repo_tag: &str) {
     let mut layer_names = Vec::new();
@@ -55,48 +30,14 @@ fn write_docker_save_dir(dir: &Path, layers: &[(&str, &[u8])], repo_tag: &str) {
 }
 
 fn write_oci_layout(dir: &Path, layer_datas: &[&[u8]], annotation: &str) {
-    let config_data = br#"{"architecture":"amd64"}"#;
-    fs::write(dir.join("oci-layout"), r#"{"imageLayoutVersion":"1.0.0"}"#).unwrap();
-    fs::create_dir_all(dir.join("blobs").join("sha256")).unwrap();
-    let cfg_digest = hex::encode(Sha256::digest(config_data));
-    fs::write(
-        dir.join("blobs").join("sha256").join(&cfg_digest),
-        config_data,
-    )
-    .unwrap();
-    let mut layer_descriptors = Vec::new();
-    for data in layer_datas {
-        let h = hex::encode(Sha256::digest(data));
-        fs::write(dir.join("blobs").join("sha256").join(&h), data).unwrap();
-        layer_descriptors.push(serde_json::json!({
-            "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
-            "digest": format!("sha256:{h}"),
-            "size": data.len(),
-        }));
-    }
-    let manifest = serde_json::json!({
-        "schemaVersion": 2,
-        "mediaType": "application/vnd.oci.image.manifest.v1+json",
-        "config": {
-            "mediaType": "application/vnd.oci.image.config.v1+json",
-            "digest": format!("sha256:{cfg_digest}"),
-            "size": config_data.len(),
-        },
-        "layers": layer_descriptors,
-    });
-    let mbytes = serde_json::to_vec(&manifest).unwrap();
-    let mdigest = hex::encode(Sha256::digest(&mbytes));
-    fs::write(dir.join("blobs").join("sha256").join(&mdigest), &mbytes).unwrap();
-    let index = serde_json::json!({
-        "schemaVersion": 2,
-        "manifests": [{
-            "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "digest": format!("sha256:{mdigest}"),
-            "size": mbytes.len(),
-            "annotations": {"org.opencontainers.image.ref.name": annotation}
-        }]
-    });
-    fs::write(dir.join("index.json"), serde_json::to_vec(&index).unwrap()).unwrap();
+    // The dispatch fixtures use a minimal amd64 config blob.
+    support::write_oci_layout(
+        dir,
+        layer_datas,
+        br#"{"architecture":"amd64"}"#,
+        None,
+        Some(annotation),
+    );
 }
 
 fn write_archive(path: &Path, manifest_json: &[u8], config: &[u8], layers: &[(&str, &[u8])]) {
@@ -122,6 +63,7 @@ fn dispatch_dir_without_index_is_docker_save() {
 
 #[test]
 fn dispatch_dir_with_index_is_oci_layout() {
+    let _guard = leak_lock();
     let tmp = tempfile::tempdir().unwrap();
     let layout = tmp.path().join("layout");
     fs::create_dir(&layout).unwrap();
@@ -135,6 +77,7 @@ fn dispatch_dir_with_index_is_oci_layout() {
 
 #[test]
 fn dispatch_file_is_archive_plain() {
+    let _guard = leak_lock();
     let tmp = tempfile::tempdir().unwrap();
     let archive = tmp.path().join("image.tar");
     let manifest =
@@ -146,6 +89,7 @@ fn dispatch_file_is_archive_plain() {
 
 #[test]
 fn dispatch_file_is_archive_gzip() {
+    let _guard = leak_lock();
     let tmp = tempfile::tempdir().unwrap();
     let archive = tmp.path().join("image.tar.gz");
     let manifest = br#"[{"Config":"config.json","RepoTags":["file-gz:tag"],"Layers":["l.tar"]}]"#;
@@ -165,6 +109,7 @@ fn dispatch_file_is_archive_gzip() {
 
 #[test]
 fn dispatch_oci_prefix_routes_to_oci_layout() {
+    let _guard = leak_lock();
     let tmp = tempfile::tempdir().unwrap();
     let layout = tmp.path().join("layout");
     fs::create_dir(&layout).unwrap();
@@ -176,6 +121,7 @@ fn dispatch_oci_prefix_routes_to_oci_layout() {
 
 #[test]
 fn dispatch_docker_archive_prefix_routes_to_archive() {
+    let _guard = leak_lock();
     let tmp = tempfile::tempdir().unwrap();
     let archive = tmp.path().join("image.tar");
     let manifest =
@@ -214,6 +160,7 @@ fn dispatch_bare_ref_local_path_wins_over_registry() {
 
 #[test]
 fn dispatch_bare_ref_local_file_wins() {
+    let _guard = leak_lock();
     let tmp = tempfile::tempdir().unwrap();
     let archive = tmp.path().join("ghcr.io.example.image.tar");
     let manifest =
