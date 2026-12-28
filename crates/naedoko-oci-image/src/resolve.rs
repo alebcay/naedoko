@@ -420,7 +420,8 @@ pub fn resolve_image(image_ref: &str) -> Result<Extraction, ImageError> {
 /// This entry point is the injectable variant used in tests to assert
 /// dispatch reaches the tool path without spawning a subprocess.
 /// Production code calls [`resolve_image`].
-pub fn resolve_image_with_tool_lookup<F>(
+#[allow(dead_code)]
+fn resolve_image_with_tool_lookup<F>(
     image_ref: &str,
     find_tool: F,
 ) -> Result<Extraction, ImageError>
@@ -472,7 +473,16 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         }
         let candidate = dir.join(name);
         if candidate.is_file() {
-            return Some(candidate);
+            #[cfg(unix)]
+            {
+                if is_executable(&candidate) {
+                    return Some(candidate);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Some(candidate);
+            }
         }
         #[cfg(windows)]
         {
@@ -483,6 +493,16 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            m.permissions().mode() & 0o111 != 0
+        })
+        .unwrap_or(false)
 }
 
 /// Saves an image through the container tool located by `find_tool`.
@@ -575,4 +595,137 @@ where
         canonical_ref: image_ref.to_string(),
         temp_dir: Some(temp_path),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    // Guard serializes PATH manipulation across parallel test threads.
+    static PATH_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn dispatch_docker_prefix_routes_to_tool() {
+        let ref_str = "docker://ghcr.io/example/dispatch-docker-test:latest";
+        let err = resolve_image_with_tool_lookup(ref_str, || None::<PathBuf>).unwrap_err();
+        assert!(
+            matches!(err, crate::ImageError::Tool { .. }),
+            "docker:// must route to container tool, got {err:?}: {err}"
+        );
+    }
+
+    #[test]
+    fn dispatch_bare_ref_tool_path_without_spawn() {
+        let fake_ref = "ghcr.io/example/nonexistent-dispatch-test:latest";
+        let err = resolve_image_with_tool_lookup(fake_ref, || None::<PathBuf>).unwrap_err();
+        assert!(
+            matches!(err, crate::ImageError::Tool { .. }),
+            "nonexistent bare ref must route to container tool, got {err:?}: {err}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn find_in_path_skips_non_executable_candidates() {
+        let _guard = PATH_GUARD.lock().unwrap();
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+
+        // Non-executable podman placeholder in first PATH entry.
+        let podman_path = dir1.path().join("podman");
+        fs::write(&podman_path, b"placeholder").unwrap();
+        fs::set_permissions(&podman_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Non-executable docker placeholder in second PATH entry.
+        let docker_path = dir2.path().join("docker");
+        fs::write(&docker_path, b"placeholder").unwrap();
+        fs::set_permissions(&docker_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let original = std::env::var_os("PATH");
+        let new_path = std::env::join_paths([dir1.path(), dir2.path()]).unwrap();
+        // SAFETY: serialized by PATH_GUARD.
+        unsafe { std::env::set_var("PATH", &new_path) };
+
+        let podman_found = find_in_path("podman");
+        let docker_found = find_in_path("docker");
+        let tool_found = find_container_tool();
+
+        // Restore original PATH before assertions so cleanup happens even on failure.
+        unsafe {
+            match original {
+                Some(v) => std::env::set_var("PATH", v),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+
+        // Both candidates lack the execute bit, so they are skipped.
+        assert!(
+            podman_found.is_none(),
+            "non-executable podman candidate should be skipped, got {podman_found:?}"
+        );
+        assert!(
+            docker_found.is_none(),
+            "non-executable docker candidate should be skipped, got {docker_found:?}"
+        );
+        assert!(
+            tool_found.is_none(),
+            "lookup should return None when both candidates are non-executable, got {tool_found:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn find_in_path_selects_executable_docker_when_podman_not_executable() {
+        let _guard = PATH_GUARD.lock().unwrap();
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+
+        // Non-executable podman in first entry.
+        let podman_path = dir1.path().join("podman");
+        fs::write(&podman_path, b"placeholder").unwrap();
+        fs::set_permissions(&podman_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Executable docker in second entry.
+        let docker_path = dir2.path().join("docker");
+        fs::write(&docker_path, b"#!/bin/sh\necho hi").unwrap();
+        fs::set_permissions(&docker_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let original = std::env::var_os("PATH");
+        let new_path = std::env::join_paths([dir1.path(), dir2.path()]).unwrap();
+        unsafe { std::env::set_var("PATH", &new_path) };
+
+        let podman_found = find_in_path("podman");
+        let docker_found = find_in_path("docker");
+        let tool_found = find_container_tool();
+
+        unsafe {
+            match original {
+                Some(v) => std::env::set_var("PATH", v),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+
+        assert!(
+            podman_found.is_none(),
+            "non-executable podman should be skipped, got {podman_found:?}"
+        );
+        assert!(
+            docker_found.is_some(),
+            "executable docker should be selected, got {docker_found:?}"
+        );
+        assert_eq!(
+            docker_found.as_ref().unwrap(),
+            &docker_path,
+            "docker path should be the executable candidate"
+        );
+        assert_eq!(
+            tool_found.as_ref().unwrap(),
+            &docker_path,
+            "container tool should be docker when podman is not executable"
+        );
+    }
 }

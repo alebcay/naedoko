@@ -9,7 +9,6 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
 
@@ -185,33 +184,6 @@ fn dispatch_docker_archive_prefix_routes_to_archive() {
     let input = format!("docker-archive:{}", archive.display());
     let ext = naedoko_oci_image::resolve_image(&input).unwrap();
     assert_eq!(ext.canonical_ref, "arc-prefix:tag");
-}
-
-#[test]
-fn dispatch_docker_prefix_routes_to_tool() {
-    // A docker:// ref must route to the container tool. Use the
-    // injectable finder to assert routing without spawning.
-    let ref_str = "docker://ghcr.io/example/dispatch-docker-test:latest";
-    let err =
-        naedoko_oci_image::resolve_image_with_tool_lookup(ref_str, || None::<PathBuf>).unwrap_err();
-    assert!(
-        matches!(err, naedoko_oci_image::ImageError::Tool { .. }),
-        "docker:// must route to container tool, got {err:?}: {err}"
-    );
-}
-
-#[test]
-fn dispatch_bare_ref_tool_path_without_spawn() {
-    // A bare ref that names no local file must route to the tool
-    // path. Use the injectable helper to assert routing without
-    // spawning a subprocess.
-    let fake_ref = "ghcr.io/example/nonexistent-dispatch-test:latest";
-    let err = naedoko_oci_image::resolve_image_with_tool_lookup(fake_ref, || None::<PathBuf>)
-        .unwrap_err();
-    assert!(
-        matches!(err, naedoko_oci_image::ImageError::Tool { .. }),
-        "nonexistent bare ref must route to container tool, got {err:?}: {err}"
-    );
 }
 
 // --- Bare ref local-path wins ---
