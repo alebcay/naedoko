@@ -663,12 +663,12 @@ impl<'a> Synthesizer<'a> {
                     stack.push(self.enter_dir(child, node)?);
                 }
                 naedoko_stage::NodeKind::File => {
-                    let entry = self.file_entry(&child, &name, false)?;
+                    let entry = self.file_entry(child, &name, false)?;
                     frame.files.push(entry);
                     stack.push(frame);
                 }
                 naedoko_stage::NodeKind::Symlink => {
-                    let entry = self.file_entry(&child, &name, true)?;
+                    let entry = self.file_entry(child, &name, true)?;
                     frame.files.push(entry);
                     stack.push(frame);
                 }
@@ -713,7 +713,7 @@ impl ObjectStore {
                 ),
                 SynthBody::Metadata(d) => (Arc::clone(d), 0, 0, 0, None, false),
             };
-            let id = ObjectId::new(obj.kind.clone(), obj.hash.clone());
+            let id = ObjectId::new(obj.kind, obj.hash.clone());
             let object = Object {
                 data,
                 mode,
