@@ -1,0 +1,486 @@
+//! Stage-to-format adaptation and composed disk.
+//!
+//! Ports `offline_build.go:1384-1414` (`treeToFileEntries`) and
+//! `offline_disk.go` plus `esp.BuildESP`: the tree is adapted to the
+//! per-filesystem writer specs (directories, files, symlinks, xattrs
+//! and the hardlink groups that map to the `xfs` `hardlink_to` indices
+//! and the `ext4` hardlink API), the root image is written at the exact
+//! partition size, the ESP is built from the extracted payloads with the
+//! hidden-sectors offset, and the GPT and qcow2 steps are delegated to
+//! [`crate::pipeline::disk`].
+//!
+//! The `ext4` and `xfs` paths produce the pinned disk bytes their own
+//! crates already pin; this module pins the adaptation.
+
+#![deny(missing_docs)]
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::Path;
+
+use naedoko_block::{BlockDevice, SparseFile};
+use naedoko_stage::{NodeKind, Tree};
+
+/// Errors from emit operations.
+#[derive(Debug, thiserror::Error)]
+pub enum EmitError {
+    /// The tree is missing the root directory.
+    #[error("tree has no root directory")]
+    NoRoot,
+
+    /// The output path has no parent.
+    #[error("output path has no parent: {path}")]
+    NoParent {
+        /// The path that has no parent.
+        path: String,
+    },
+
+    /// UUID parse error.
+    #[error("parse UUID {input:?}: {source}")]
+    Uuid {
+        /// The input that failed to parse.
+        input: String,
+        /// The underlying error.
+        source: uuid::Error,
+    },
+
+    /// Size error.
+    #[error("size must be positive: {size}")]
+    BadSize {
+        /// The size that failed.
+        size: i64,
+    },
+
+    /// Ext4 writer error.
+    #[error(transparent)]
+    Ext4(#[from] naedoko_ext4::Ext4Error),
+
+    /// XFS writer error.
+    #[error(transparent)]
+    Xfs(#[from] naedoko_xfs::XfsError),
+
+    /// FAT writer error.
+    #[error(transparent)]
+    Fat(#[from] naedoko_fat::FatError),
+
+    /// Disk error.
+    #[error(transparent)]
+    Disk(#[from] crate::pipeline::disk::DiskError),
+
+    /// GPT error.
+    #[error(transparent)]
+    Gpt(#[from] naedoko_gpt::GptError),
+
+    /// QCOW2 error.
+    #[error(transparent)]
+    Qcow2(#[from] naedoko_qcow2::Qcow2Error),
+
+    /// I/O error.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+
+    /// ESP error.
+    #[error("{0}")]
+    Esp(String),
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: xattr conversion
+// ---------------------------------------------------------------------------
+
+fn xattrs_to_ext4_list(xattrs: &BTreeMap<String, Vec<u8>>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::with_capacity(xattrs.len());
+    for (k, v) in xattrs {
+        out.push((k.as_bytes().to_vec(), v.clone()));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// XFS adaptation: Tree -> XfsSpec
+// ---------------------------------------------------------------------------
+
+/// Builds an [`naedoko_xfs::spec::XfsSpec`] from the finished `tree`.
+///
+/// Mirrors `treeToFileEntries` plus the `hardlinkGroups` mapping: each
+/// hardlink group lists the members that share one inode, the first path
+/// is the representative and every later member aliases it via
+/// `hardlink_to`. The adaptation is bytewise-sorted, directories before
+/// files, identical to the Go order.
+///
+/// Public so integration tests can pin the adaptation without writing a
+/// full image.
+pub fn tree_to_xfs_spec(
+    tree: &Tree,
+    size: u64,
+    uuid: uuid::Uuid,
+) -> Result<naedoko_xfs::spec::XfsSpec, EmitError> {
+    let groups = tree.hardlink_groups();
+    // Map path -> representative index for hardlink_to.
+    // Build entries in sorted order first, then resolve hardlink_to.
+    let paths = tree.paths();
+    // Paths are already bytewise sorted from Tree::paths().
+    let mut entries: Vec<naedoko_xfs::spec::EntrySpec> = Vec::with_capacity(paths.len());
+    // Path -> index in entries vec, for hardlink_to resolution.
+    let mut path_index: BTreeMap<String, usize> = BTreeMap::new();
+
+    for p in &paths {
+        let node = tree.node(p).ok_or(EmitError::NoRoot)?;
+        let spec = match node.kind {
+            NodeKind::Directory => naedoko_xfs::spec::EntrySpec::Dir(naedoko_xfs::spec::DirSpec {
+                path: p.clone(),
+                mode: node.mode,
+                uid: node.uid as i32,
+                gid: node.gid as i32,
+                xattrs: node.xattrs.clone(),
+            }),
+            NodeKind::File => naedoko_xfs::spec::EntrySpec::File(naedoko_xfs::spec::FileSpec {
+                path: p.clone(),
+                mode: node.mode,
+                uid: node.uid as i32,
+                gid: node.gid as i32,
+                xattrs: node.xattrs.clone(),
+                content: naedoko_xfs::spec::FileContent::Bytes(node.content.to_vec()),
+                hardlink_to: None,
+            }),
+            NodeKind::Symlink => {
+                naedoko_xfs::spec::EntrySpec::Symlink(naedoko_xfs::spec::SymlinkSpec {
+                    path: p.clone(),
+                    mode: node.mode,
+                    uid: node.uid as i32,
+                    gid: node.gid as i32,
+                    xattrs: node.xattrs.clone(),
+                    target: node.target.clone(),
+                    hardlink_to: None,
+                })
+            }
+        };
+        let idx = entries.len();
+        path_index.insert(p.clone(), idx);
+        entries.push(spec);
+    }
+
+    // Apply hardlink_to: for each group, the first member is the
+    // representative (hardlink_to=None), later members point to it.
+    for group in &groups {
+        if group.len() < 2 {
+            continue;
+        }
+        let rep_path = &group[0];
+        let rep_idx = *path_index.get(rep_path).ok_or_else(|| {
+            EmitError::Esp(format!(
+                "hardlink group representative {rep_path:?} not in file map"
+            ))
+        })?;
+        for member in &group[1..] {
+            let member_idx = *path_index.get(member).ok_or_else(|| {
+                EmitError::Esp(format!("hardlink group member {member:?} not in file map"))
+            })?;
+            match &mut entries[member_idx] {
+                naedoko_xfs::spec::EntrySpec::File(f) => {
+                    f.hardlink_to = Some(rep_idx);
+                }
+                naedoko_xfs::spec::EntrySpec::Symlink(s) => {
+                    s.hardlink_to = Some(rep_idx);
+                }
+                naedoko_xfs::spec::EntrySpec::Dir(_) => {
+                    // hardlink_groups never includes directories, but
+                    // be defensive.
+                }
+            }
+        }
+    }
+
+    Ok(naedoko_xfs::spec::XfsSpec::new(size, uuid, entries))
+}
+
+// ---------------------------------------------------------------------------
+// Ext4 / XFS image writers (BlockDevice)
+// ---------------------------------------------------------------------------
+
+fn ext4_format_params(
+    size: u64,
+    uuid: uuid::Uuid,
+) -> Result<naedoko_ext4::write::FormatParams, EmitError> {
+    let block_size: u32 = 4096;
+    let blocks = size / u64::from(block_size);
+    if blocks == 0 {
+        return Err(EmitError::BadSize { size: size as i64 });
+    }
+    Ok(naedoko_ext4::write::FormatParams {
+        uuid: *uuid.as_bytes(),
+        blocks,
+        block_size,
+        inode_size: 512,
+        inodes: None,
+        volume_name: "root".to_string(),
+        ext64bit: true,
+        metadata_csum: true,
+        has_journal: true,
+    })
+}
+
+/// Writes a bare ext4 filesystem image onto `dev` from the `tree`.
+///
+/// The device must already be sized to `size` bytes (the exact
+/// partition size). Hardlink groups share one inode via
+/// [`naedoko_ext4::write::Writer::link`].
+pub fn write_ext4_image(
+    dev: &mut dyn BlockDevice,
+    tree: &Tree,
+    size: u64,
+    uuid: uuid::Uuid,
+) -> Result<(), EmitError> {
+    let params = ext4_format_params(size, uuid)?;
+
+    // Root from the tree, or default.
+    let root_node = tree.node("/").ok_or(EmitError::NoRoot)?;
+    let root_spec = naedoko_ext4::write::DirSpec {
+        mode: root_node.mode,
+        uid: root_node.uid,
+        gid: root_node.gid,
+        xattrs: xattrs_to_ext4_list(&root_node.xattrs),
+    };
+
+    let mut writer = naedoko_ext4::write::Writer::format(dev, &params, root_spec)?;
+
+    // Sorted paths: directories first (parents before children), then
+    // files and symlinks, mirroring Go's two-pass order.
+    let paths = tree.paths();
+    let groups = tree.hardlink_groups();
+    // Map member -> representative for hardlink handling.
+    let mut hardlink_rep: BTreeMap<String, String> = BTreeMap::new();
+    for group in &groups {
+        if group.len() < 2 {
+            continue;
+        }
+        let rep = group[0].clone();
+        for member in &group[1..] {
+            hardlink_rep.insert(member.clone(), rep.clone());
+        }
+    }
+
+    // Track inodes for hardlink representatives.
+    let mut path_to_inode: BTreeMap<String, naedoko_ext4::Inode> = BTreeMap::new();
+    path_to_inode.insert("/".to_string(), naedoko_ext4::Inode(2));
+
+    // First pass: directories.
+    for p in &paths {
+        if p == "/" {
+            continue;
+        }
+        let node = tree.node(p).ok_or(EmitError::NoRoot)?;
+        if node.kind != NodeKind::Directory {
+            continue;
+        }
+        let spec = naedoko_ext4::write::DirSpec {
+            mode: node.mode,
+            uid: node.uid,
+            gid: node.gid,
+            xattrs: xattrs_to_ext4_list(&node.xattrs),
+        };
+        let ino = writer.mkdir(p, spec)?;
+        path_to_inode.insert(p.clone(), ino);
+    }
+
+    // Second pass: files and symlinks, skipping hardlink members.
+    for p in &paths {
+        if p == "/" {
+            continue;
+        }
+        let node = tree.node(p).ok_or(EmitError::NoRoot)?;
+        if node.kind == NodeKind::Directory {
+            continue;
+        }
+        if hardlink_rep.contains_key(p) {
+            continue;
+        }
+        match node.kind {
+            NodeKind::File => {
+                let content = naedoko_ext4::write::FileContent {
+                    size: node.content.len() as u64,
+                    runs: vec![(0, node.content.to_vec())],
+                };
+                let spec = naedoko_ext4::write::FileSpec {
+                    mode: node.mode,
+                    uid: node.uid,
+                    gid: node.gid,
+                    xattrs: xattrs_to_ext4_list(&node.xattrs),
+                    content,
+                };
+                let ino = writer.write_file(p, spec)?;
+                path_to_inode.insert(p.clone(), ino);
+            }
+            NodeKind::Symlink => {
+                let spec = naedoko_ext4::write::SymlinkSpec {
+                    mode: node.mode,
+                    uid: node.uid,
+                    gid: node.gid,
+                    xattrs: xattrs_to_ext4_list(&node.xattrs),
+                    target: node.target.clone(),
+                };
+                let ino = writer.symlink(p, spec)?;
+                path_to_inode.insert(p.clone(), ino);
+            }
+            NodeKind::Directory => unreachable!(),
+        }
+    }
+
+    // Third pass: hardlink members.
+    for (member, rep) in &hardlink_rep {
+        let existing = *path_to_inode.get(rep).ok_or_else(|| {
+            EmitError::Esp(format!("hardlink representative {rep:?} not yet created"))
+        })?;
+        let ino = writer.link(existing, member)?;
+        path_to_inode.insert(member.clone(), ino);
+    }
+
+    writer.finish()?;
+    Ok(())
+}
+
+/// Writes a bare XFS filesystem image onto `dev` from the `tree`.
+pub fn write_xfs_image(
+    dev: &mut dyn BlockDevice,
+    tree: &Tree,
+    size: u64,
+    uuid: uuid::Uuid,
+) -> Result<(), EmitError> {
+    let spec = tree_to_xfs_spec(tree, size, uuid)?;
+    naedoko_xfs::write::write_image(dev, &spec)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// ESP: FAT32 image from tree
+// ---------------------------------------------------------------------------
+
+const ESP_SIZE: u64 = 512 * 1024 * 1024;
+
+/// Shim fallback GRUB config, byte-identical to `espGrubCfg` in
+/// `internal/esp/esp.go`.
+const ESP_GRUB_CFG: &str = "if [ -e (md/md-boot) ]; then\n  set prefix=md/md-boot\nelse\n  if [ -f ${config_directory}/bootuuid.cfg ]; then\n    source ${config_directory}/bootuuid.cfg\n  fi\n  if [ -n \"${BOOT_UUID}\" ]; then\n    search --fs-uuid \"${BOOT_UUID}\" --set prefix --no-floppy\n  else\n    search --label boot --set prefix --no-floppy\n  fi\nfi\nif [ -d ($prefix)/grub2 ]; then\n  set prefix=($prefix)/grub2\n  configfile $prefix/grub.cfg\nelse\n  set prefix=($prefix)/boot/grub2\n  configfile $prefix/grub.cfg\nfi\n\n";
+
+/// Returns whether `path` matches the `prefix/*` pattern used to
+/// sanity-check the ESP payloads.
+fn esp_has_prefix(files: &BTreeMap<String, Vec<u8>>, prefix: &str) -> bool {
+    files.keys().any(|k| k.starts_with(prefix))
+}
+
+/// Builds a [`naedoko_fat::Fat32Image`] for the ESP from the finished
+/// `tree`.
+///
+/// The payloads are collected via
+/// [`crate::pipeline::boot::esp_files_from_tree`]; the generated
+/// `grub.cfg` and `bootuuid.cfg` are added atop them. Hidden sectors
+/// are set to `ESP_START_LBA` (2048) so the BPB matches Go's
+/// `WriteFAT32Image` call.
+///
+/// Public so integration tests can pin the adaptation.
+pub fn build_esp_image(
+    tree: &Tree,
+    deploy_prefix: &str,
+    root_uuid: &str,
+) -> Result<naedoko_fat::Fat32Image, EmitError> {
+    let mut files = crate::pipeline::boot::esp_files_from_tree(tree, deploy_prefix);
+
+    if !esp_has_prefix(&files, "EFI/BOOT/BOOT") {
+        return Err(EmitError::Esp(
+            "image has no EFI/BOOT/BOOT*.EFI shim binary".to_string(),
+        ));
+    }
+    if !esp_has_prefix(&files, "EFI/fedora/grub") {
+        return Err(EmitError::Esp(
+            "image has no EFI/fedora/grub*.efi binary".to_string(),
+        ));
+    }
+
+    files.insert(
+        "EFI/fedora/grub.cfg".to_string(),
+        ESP_GRUB_CFG.as_bytes().to_vec(),
+    );
+    files.insert(
+        "EFI/fedora/bootuuid.cfg".to_string(),
+        format!("set BOOT_UUID=\"{root_uuid}\"\n").into_bytes(),
+    );
+
+    let mut img = naedoko_fat::Fat32Image::new(ESP_SIZE, naedoko_gpt::ESP_START_LBA as u32)?;
+    for (path, data) in &files {
+        img.add_file(path, data)?;
+    }
+    Ok(img)
+}
+
+/// Writes the ESP image at `esp_path` (a host file) from the `tree`.
+///
+/// The file is created sparsely at exactly 512 MiB, matching Go's
+/// `WriteFAT32Image` size and `espSectorsBytes`.
+pub fn write_esp_image(
+    esp_path: &Path,
+    tree: &Tree,
+    deploy_prefix: &str,
+    root_uuid: &str,
+) -> Result<(), EmitError> {
+    let img = build_esp_image(tree, deploy_prefix, root_uuid)?;
+    let mut dev = SparseFile::create(esp_path, ESP_SIZE)?;
+    img.write_into(&mut dev)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Root image dispatch
+// ---------------------------------------------------------------------------
+
+/// Writes the bare root filesystem image at `root_path` from the
+/// `tree` for the given `filesystem` (`"ext4"` or `"xfs"`).
+///
+/// The image is written at the exact partition size `size` bytes
+/// (already padded per `root_partition_sectors`); the file must not
+/// exist.
+pub fn write_root_image(
+    root_path: &Path,
+    tree: &Tree,
+    filesystem: &str,
+    size: u64,
+    root_uuid: &str,
+) -> Result<(), EmitError> {
+    let uuid = uuid::Uuid::parse_str(root_uuid).map_err(|e| EmitError::Uuid {
+        input: root_uuid.to_string(),
+        source: e,
+    })?;
+
+    match filesystem {
+        "xfs" => {
+            let mut dev = SparseFile::create(root_path, size)?;
+            write_xfs_image(&mut dev, tree, size, uuid)?;
+        }
+        _ => {
+            // ext4 (default)
+            let mut dev = SparseFile::create(root_path, size)?;
+            write_ext4_image(&mut dev, tree, size, uuid)?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes the bare root filesystem image into an in-memory device from
+/// the `tree` for the given `filesystem`.
+///
+/// Useful for tests that pin the adaptation without touching the host
+/// filesystem.
+pub fn write_root_image_to_device(
+    dev: &mut dyn BlockDevice,
+    tree: &Tree,
+    filesystem: &str,
+    size: u64,
+    root_uuid: &str,
+) -> Result<(), EmitError> {
+    let uuid = uuid::Uuid::parse_str(root_uuid).map_err(|e| EmitError::Uuid {
+        input: root_uuid.to_string(),
+        source: e,
+    })?;
+    match filesystem {
+        "xfs" => write_xfs_image(dev, tree, size, uuid),
+        _ => write_ext4_image(dev, tree, size, uuid),
+    }
+}
