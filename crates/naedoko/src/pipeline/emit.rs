@@ -116,6 +116,7 @@ pub fn tree_to_xfs_spec(
     uuid: uuid::Uuid,
 ) -> Result<naedoko_xfs::spec::XfsSpec, EmitError> {
     let groups = tree.hardlink_groups();
+    validate_hardlink_groups_xfs(tree, &groups)?;
     // Map path -> representative index for hardlink_to.
     // Build entries in sorted order first, then resolve hardlink_to.
     let paths = tree.paths();
@@ -195,6 +196,89 @@ pub fn tree_to_xfs_spec(
 }
 
 // ---------------------------------------------------------------------------
+// Hardlink group validation (matches Go's ext4_bare.go:72-84 and xfs.go:171-185)
+// ---------------------------------------------------------------------------
+
+/// Validates hardlink groups for the XFS path: no directories and no mixing
+/// of files and symlinks. Unreachable today (Tree groups by hash+mode+kind)
+/// but enforced to match Go's hard failure.
+fn validate_hardlink_groups_xfs(tree: &Tree, groups: &[Vec<String>]) -> Result<(), EmitError> {
+    for group in groups {
+        if group.len() < 2 {
+            continue;
+        }
+        for path in group {
+            if let Some(node) = tree.node(path)
+                && node.kind == NodeKind::Directory
+            {
+                return Err(EmitError::Esp(format!(
+                    "hardlink group contains a directory ({path:?})"
+                )));
+            }
+        }
+        // Check mixing of file vs symlink kinds.
+        let rep_path = &group[0];
+        let Some(rep_node) = tree.node(rep_path) else {
+            continue;
+        };
+        let rep_is_file = rep_node.kind == NodeKind::File;
+        let rep_is_symlink = rep_node.kind == NodeKind::Symlink;
+        for member in &group[1..] {
+            let Some(node) = tree.node(member) else {
+                continue;
+            };
+            let is_file = node.kind == NodeKind::File;
+            let is_symlink = node.kind == NodeKind::Symlink;
+            if (is_file != rep_is_file) || (is_symlink != rep_is_symlink) {
+                return Err(EmitError::Esp(format!(
+                    "hardlink group mixes regular files and symlinks ({rep_path:?} and {member:?})"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates hardlink groups for the ext4 path: no directories and no mixing.
+fn validate_hardlink_groups_ext4(tree: &Tree, groups: &[Vec<String>]) -> Result<(), EmitError> {
+    for group in groups {
+        if group.len() < 2 {
+            continue;
+        }
+        let rep_path = &group[0];
+        if let Some(node) = tree.node(rep_path)
+            && node.kind == NodeKind::Directory
+        {
+            return Err(EmitError::Esp(format!(
+                "hardlink group representative {rep_path:?} is a directory"
+            )));
+        }
+        let Some(rep_node) = tree.node(rep_path) else {
+            continue;
+        };
+        let rep_is_symlink = rep_node.kind == NodeKind::Symlink;
+        for member in &group[1..] {
+            if let Some(node) = tree.node(member)
+                && node.kind == NodeKind::Directory
+            {
+                return Err(EmitError::Esp(format!(
+                    "hardlink group member {member:?} is a directory"
+                )));
+            }
+            if let Some(node) = tree.node(member) {
+                let is_symlink = node.kind == NodeKind::Symlink;
+                if is_symlink != rep_is_symlink {
+                    return Err(EmitError::Esp(format!(
+                        "hardlink group mixes regular files and symlinks ({rep_path:?} and {member:?})"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Ext4 / XFS image writers (BlockDevice)
 // ---------------------------------------------------------------------------
 
@@ -248,6 +332,7 @@ pub fn write_ext4_image(
     // files and symlinks, mirroring Go's two-pass order.
     let paths = tree.paths();
     let groups = tree.hardlink_groups();
+    validate_hardlink_groups_ext4(tree, &groups)?;
     // Map member -> representative for hardlink handling.
     let mut hardlink_rep: BTreeMap<String, String> = BTreeMap::new();
     for group in &groups {
@@ -384,6 +469,7 @@ pub fn build_esp_image(
 ) -> Result<naedoko_fat::Fat32Image, EmitError> {
     let mut files = crate::pipeline::boot::esp_files_from_tree(tree, deploy_prefix);
 
+    // Case-sensitive like Go's; the shim shape is always upper-case BOOT*.EFI.
     if !esp_has_prefix(&files, "EFI/BOOT/BOOT") {
         return Err(EmitError::Esp(
             "image has no EFI/BOOT/BOOT*.EFI shim binary".to_string(),
@@ -431,6 +517,26 @@ pub fn write_esp_image(
 // Root image dispatch
 // ---------------------------------------------------------------------------
 
+fn parse_root_uuid(input: &str) -> Result<uuid::Uuid, EmitError> {
+    uuid::Uuid::parse_str(input).map_err(|e| EmitError::Uuid {
+        input: input.to_string(),
+        source: e,
+    })
+}
+
+fn write_to_device(
+    dev: &mut dyn BlockDevice,
+    tree: &Tree,
+    filesystem: &str,
+    size: u64,
+    uuid: uuid::Uuid,
+) -> Result<(), EmitError> {
+    match filesystem {
+        "xfs" => write_xfs_image(dev, tree, size, uuid),
+        _ => write_ext4_image(dev, tree, size, uuid),
+    }
+}
+
 /// Writes the bare root filesystem image at `root_path` from the
 /// `tree` for the given `filesystem` (`"ext4"` or `"xfs"`).
 ///
@@ -444,23 +550,9 @@ pub fn write_root_image(
     size: u64,
     root_uuid: &str,
 ) -> Result<(), EmitError> {
-    let uuid = uuid::Uuid::parse_str(root_uuid).map_err(|e| EmitError::Uuid {
-        input: root_uuid.to_string(),
-        source: e,
-    })?;
-
-    match filesystem {
-        "xfs" => {
-            let mut dev = SparseFile::create(root_path, size)?;
-            write_xfs_image(&mut dev, tree, size, uuid)?;
-        }
-        _ => {
-            // ext4 (default)
-            let mut dev = SparseFile::create(root_path, size)?;
-            write_ext4_image(&mut dev, tree, size, uuid)?;
-        }
-    }
-    Ok(())
+    let uuid = parse_root_uuid(root_uuid)?;
+    let mut dev = SparseFile::create(root_path, size)?;
+    write_to_device(&mut dev, tree, filesystem, size, uuid)
 }
 
 /// Writes the bare root filesystem image into an in-memory device from
@@ -475,12 +567,109 @@ pub fn write_root_image_to_device(
     size: u64,
     root_uuid: &str,
 ) -> Result<(), EmitError> {
-    let uuid = uuid::Uuid::parse_str(root_uuid).map_err(|e| EmitError::Uuid {
-        input: root_uuid.to_string(),
-        source: e,
-    })?;
-    match filesystem {
-        "xfs" => write_xfs_image(dev, tree, size, uuid),
-        _ => write_ext4_image(dev, tree, size, uuid),
+    let uuid = parse_root_uuid(root_uuid)?;
+    write_to_device(dev, tree, filesystem, size, uuid)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    #[test]
+    fn hardlink_guard_rejects_directory_ext4() {
+        let mut tree = Tree::new();
+        tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new()).unwrap();
+        tree.add_file(
+            "/b",
+            Arc::from(b"data".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some("hash".to_string()),
+        )
+        .unwrap();
+        let groups = vec![vec!["/a".to_string(), "/b".to_string()]];
+        let err = validate_hardlink_groups_ext4(&tree, &groups).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("hardlink group representative \"/a\" is a directory"),
+            "got {err}"
+        );
+    }
+
+    #[test]
+    fn hardlink_guard_rejects_mixing_ext4() {
+        let mut tree = Tree::new();
+        tree.add_file(
+            "/a",
+            Arc::from(b"data".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        tree.add_symlink("/b", "/a", 0, 0, BTreeMap::new(), None)
+            .unwrap();
+        let groups = vec![vec!["/a".to_string(), "/b".to_string()]];
+        let err = validate_hardlink_groups_ext4(&tree, &groups).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("hardlink group mixes regular files and symlinks"),
+            "got {err}"
+        );
+    }
+
+    #[test]
+    fn hardlink_guard_rejects_directory_xfs() {
+        let mut tree = Tree::new();
+        tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new()).unwrap();
+        tree.add_file(
+            "/b",
+            Arc::from(b"data".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let groups = vec![vec!["/a".to_string(), "/b".to_string()]];
+        let err = validate_hardlink_groups_xfs(&tree, &groups).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("hardlink group contains a directory"),
+            "got {err}"
+        );
+    }
+
+    #[test]
+    fn hardlink_guard_rejects_mixing_xfs() {
+        let mut tree = Tree::new();
+        tree.add_file(
+            "/a",
+            Arc::from(b"data".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        tree.add_symlink("/b", "/a", 0, 0, BTreeMap::new(), None)
+            .unwrap();
+        let groups = vec![vec!["/a".to_string(), "/b".to_string()]];
+        let err = validate_hardlink_groups_xfs(&tree, &groups).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("hardlink group mixes regular files and symlinks"),
+            "got {err}"
+        );
     }
 }

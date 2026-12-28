@@ -1,10 +1,4 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::collapsible_if,
-    unused_imports,
-    unused_variables
-)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 #![deny(missing_docs)]
 
 //! Boot and sysroot tail tests, ported from `offline_build_test.go` boot-tail
@@ -22,7 +16,6 @@ use naedoko::pipeline::boot::{
     write_loader_entries_tree, write_origin, write_repo_refs,
 };
 use naedoko::pipeline::label::apply_sysroot_labels;
-use naedoko_erofs::emit::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec, SymlinkSpec};
 use naedoko_stage::{NodeKind, Tree};
 
 // ---------------------------------------------------------------------------
@@ -485,13 +478,12 @@ fn write_repo_refs_creates_default_and_container_refs() {
     let image_path_prefix = "/ostree/repo/refs/heads/ostree/container/image/";
     let mut found_image = false;
     for p in tree.paths() {
-        if p.starts_with(image_path_prefix) {
-            if let Some(n) = tree.node(&p) {
-                if n.kind == NodeKind::File {
-                    assert_eq!(n.content.as_ref(), format!("{commit}\n").as_bytes());
-                    found_image = true;
-                }
-            }
+        if p.starts_with(image_path_prefix)
+            && let Some(n) = tree.node(&p)
+            && n.kind == NodeKind::File
+        {
+            assert_eq!(n.content.as_ref(), format!("{commit}\n").as_bytes());
+            found_image = true;
         }
     }
     assert!(found_image, "image ref missing");
@@ -1004,8 +996,6 @@ fn label_application_over_labeled_tree_preserves_deployment_contexts() {
     // Then after applying sysroot labels, deployment file contexts preserved, sysroot skeleton gets static labels
     let commit = "ff".repeat(32);
     let mut tree = Tree::new();
-    // Fake policy file (minimal)
-    let fc = b"/usr/bin/app system_u:object_r:bin_t:s0\n/etc/hostname system_u:object_r:etc_t:s0\n";
     // Build deployment with policy
     let deploy_prefix = format!("/ostree/deploy/default/deploy/{commit}.0");
     tree.add_directory(&deploy_prefix, 0o755, 0, 0, BTreeMap::new())

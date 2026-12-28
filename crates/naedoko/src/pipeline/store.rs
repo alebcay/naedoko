@@ -125,6 +125,7 @@ pub fn repoless_commit_info(
         timestamp: REPOPLESS_FALLBACK_TIMESTAMP,
         version: String::new(),
         manifest_digest: String::new(),
+        // Divergence: Go keeps raw bytes; Rust decodes via from_utf8_lossy (recorded in corrections).
         manifest_json: String::from_utf8_lossy(manifest_json).into_owned(),
         image_config: String::from_utf8_lossy(config_json).into_owned(),
     };
@@ -448,7 +449,8 @@ pub fn repo_backed_merge_commit(
         value: SynthMetaValue::Bool(bootable),
     });
 
-    // composefs digest if present.
+    // composefs digest if present. Permissive: Go's repoless.go:383 handles only the array form;
+    // Rust also accepts Bytes (needed to decode real ay metadata).
     if let Some(v) = ci.metadata.get("ostree.composefs.digest.v0")
         && let Value::Variant(inner) = v
     {

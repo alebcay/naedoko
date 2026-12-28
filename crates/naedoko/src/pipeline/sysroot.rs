@@ -196,7 +196,9 @@ fn repo_dst_from_archive(clean: &str, original: &str) -> Result<Option<String>, 
 /// Cleans a tar entry name like Go's `filepath.Clean` + `ToSlash`.
 ///
 /// Removes redundant slashes, resolves `.` and `..` segments without filesystem
-/// access. Leading `../` is preserved for unsafe-path detection.
+/// access. Leading `../` is preserved for unsafe-path detection. Divergence:
+/// Rust replaces `\` with `/` upfront where Go's `filepath.Clean` on Linux
+/// treats `\` as a valid byte then `ToSlash`, a hostile-input-only difference.
 fn clean_entry_name(name: &str) -> String {
     let slash = name.replace('\\', "/");
     let mut out: Vec<String> = Vec::new();
@@ -413,31 +415,14 @@ fn stage_chunk_layer_refs(
         .and_then(|l| l.as_array())
         .cloned()
         .unwrap_or_default();
-    // Input is always the synthesized OCI manifest's layers[].digest; array fallback is boundary leniency (Go anchor offline_build.go:830).
-    let digests: Vec<String> = if !layers.is_empty() {
-        layers
-            .iter()
-            .filter_map(|o| {
-                o.get("digest")
-                    .and_then(|d| d.as_str())
-                    .map(|s| s.to_string())
-            })
-            .collect()
-    } else {
-        // Try docker-save manifest outer array
-        if let Some(arr) = v.as_array().and_then(|a| a.first()) {
-            if let Some(layers2) = arr.get("Layers").and_then(|l| l.as_array()) {
-                layers2
-                    .iter()
-                    .filter_map(|s| s.as_str().map(|s| s.to_string()))
-                    .collect()
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        }
-    };
+    let digests: Vec<String> = layers
+        .iter()
+        .filter_map(|o| {
+            o.get("digest")
+                .and_then(|d| d.as_str())
+                .map(|s| s.to_string())
+        })
+        .collect();
 
     for (i, objects) in layer_objects.iter().enumerate() {
         let has_commit = layer_has_commit.get(i).copied().unwrap_or(false);
