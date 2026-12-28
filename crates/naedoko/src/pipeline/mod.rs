@@ -1,0 +1,290 @@
+//! Pipeline entry and disk assembly.
+
+#![deny(missing_docs)]
+
+/// Disk assembly.
+pub mod disk;
+
+use std::path::{Path, PathBuf};
+
+/// Seed specification for the pipeline.
+#[derive(Debug, Clone)]
+pub struct SeedSpec {
+    /// Machine to seed.
+    pub machine: naedoko_seed::Machine,
+}
+
+/// Metadata about the offline image.
+#[derive(Debug, Clone)]
+pub struct OfflineImageMeta {
+    /// Deployment commit hash.
+    pub commit: String,
+    /// Kernel version.
+    pub kernel: String,
+    /// Root filesystem UUID.
+    pub rootfs_uuid: String,
+    /// Manifest SHA256.
+    pub manifest_sha256: String,
+}
+
+/// Errors from the pipeline.
+#[derive(Debug, thiserror::Error)]
+pub enum PipelineError {
+    /// Disk size too small.
+    #[error("disk size must be at least 2 GiB")]
+    DiskTooSmall,
+
+    /// Unknown filesystem.
+    #[error("unknown filesystem {filesystem:?} (want ext4, xfs or btrfs)")]
+    UnknownFilesystem {
+        /// Filesystem name.
+        filesystem: String,
+    },
+
+    /// Btrfs not implemented.
+    #[error(
+        "btrfs is not implemented in this build (see docs/plan-portable-offline.md, Phase 6c); use --filesystem=ext4 or --filesystem=xfs"
+    )]
+    BtrfsNotImplemented,
+
+    /// Not implemented stub for tree build.
+    #[error("pipeline stub: not yet implemented")]
+    NotImplemented,
+
+    /// Image resolution error.
+    #[error(transparent)]
+    Image(#[from] naedoko_oci_image::ImageError),
+
+    /// Work directory creation error.
+    #[error(
+        "create work directory next to {path}: {source} (pick an output path in a writable directory)"
+    )]
+    WorkDir {
+        /// Output path.
+        path: String,
+        /// Source error.
+        source: std::io::Error,
+    },
+
+    /// UUID generation error.
+    #[error("generate UUID: {0}")]
+    Uuid(String),
+
+    /// Generic pipeline error.
+    #[error("{0}")]
+    Other(String),
+
+    /// Assemble error.
+    #[error("assemble disk: {0}")]
+    Assemble(String),
+
+    /// Convert error.
+    #[error("convert to qcow2: {0}")]
+    Convert(String),
+
+    /// I/O error.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// Work directory guard that removes the directory on drop unless kept.
+struct WorkDirGuard {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl WorkDirGuard {
+    /// Creates a guard for the given path.
+    fn new(path: PathBuf, keep: bool) -> Self {
+        Self { path, keep }
+    }
+}
+
+impl Drop for WorkDirGuard {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        let path_str = self.path.to_string_lossy().to_string();
+        let _ = std::fs::remove_dir_all(&self.path);
+        crate::cleanup::unregister(&path_str);
+    }
+}
+
+/// Returns the root partition sectors for a given disk size in GiB.
+fn root_partition_sectors(disk_gib: i64) -> u64 {
+    let total_sectors = disk_gib as u64 * 1024 * 1024 * 1024 / 512;
+    total_sectors
+        - naedoko_gpt::ESP_START_LBA
+        - naedoko_gpt::ESP_SIZE_SECTORS
+        - naedoko_gpt::BACKUP_SECTORS
+}
+
+/// Builds the offline tree from layers.
+///
+/// Stubbed until task 4 replaces it.
+fn build_offline_tree_stub(
+    _image_ref: &str,
+    _verbose: bool,
+    _w: &mut dyn std::io::Write,
+) -> Result<(naedoko_stage::Tree, OfflineImageMeta), PipelineError> {
+    Err(PipelineError::NotImplemented)
+}
+
+/// The pipeline entry: image ref → qcow2 at the output path.
+///
+/// Verbose log lines go to the writer; warnings always print. The offline
+/// (in-memory) tree build is the only mode.
+pub fn run_offline_bootable_fs(
+    image_ref: &str,
+    output_path: &Path,
+    disk_gib: i64,
+    filesystem: &str,
+    seed_spec: Option<&SeedSpec>,
+    verbose: bool,
+    w: &mut dyn std::io::Write,
+) -> Result<(), PipelineError> {
+    if disk_gib < 2 {
+        return Err(PipelineError::DiskTooSmall);
+    }
+    match filesystem {
+        "ext4" | "xfs" => {}
+        "btrfs" => return Err(PipelineError::BtrfsNotImplemented),
+        other => {
+            return Err(PipelineError::UnknownFilesystem {
+                filesystem: other.to_string(),
+            });
+        }
+    }
+
+    // 1. Resolve the image.
+    if verbose {
+        let _ = writeln!(w, "resolving image {image_ref}");
+    }
+    let hook = crate::cleanup::Hook;
+    let extraction = naedoko_oci_image::resolve_image_with_hook(
+        image_ref,
+        Some(&hook as &dyn naedoko_oci_image::ChildHook),
+    )?;
+
+    // 2. Create the work directory next to the output.
+    let out_dir = output_path.parent().unwrap_or_else(|| Path::new("."));
+    let work_path = {
+        let mut attempts = 0;
+        loop {
+            let suffix = uuid::Uuid::new_v4().to_string();
+            // Use first 8 chars like Go's random suffix, but full uuid also unique.
+            let candidate = out_dir.join(format!(".bootc-offline-{suffix}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    attempts += 1;
+                    if attempts > 100 {
+                        return Err(PipelineError::WorkDir {
+                            path: output_path.display().to_string(),
+                            source: e,
+                        });
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    return Err(PipelineError::WorkDir {
+                        path: output_path.display().to_string(),
+                        source: e,
+                    });
+                }
+            }
+        }
+    };
+    let keep_work = std::env::var("BCB_KEEP_WORK")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let work_path_str = work_path.to_string_lossy().to_string();
+    if keep_work {
+        let _ = writeln!(w, "keeping work dir {}", work_path.display());
+    } else {
+        crate::cleanup::register(&work_path_str);
+    }
+    let _guard = WorkDirGuard::new(work_path.clone(), keep_work);
+    run_inner(
+        image_ref,
+        output_path,
+        disk_gib,
+        filesystem,
+        seed_spec,
+        verbose,
+        w,
+        &extraction,
+        &work_path,
+    )
+}
+
+/// Inner pipeline after work dir setup.
+#[allow(clippy::too_many_arguments)]
+fn run_inner(
+    _image_ref: &str,
+    output_path: &Path,
+    disk_gib: i64,
+    filesystem: &str,
+    seed_spec: Option<&SeedSpec>,
+    verbose: bool,
+    w: &mut dyn std::io::Write,
+    extraction: &naedoko_oci_image::Extraction,
+    work_path: &Path,
+) -> Result<(), PipelineError> {
+    // Generate the root filesystem UUID up front.
+    let rootfs_uuid = uuid::Uuid::new_v4().to_string();
+    if verbose {
+        let _ = writeln!(w, "root filesystem UUID {rootfs_uuid}");
+    }
+
+    // 3. Build the sysroot tree entirely in memory (stubbed).
+    let (tree, meta) = build_offline_tree_stub(_image_ref, verbose, w)?;
+    if verbose {
+        let _ = writeln!(
+            w,
+            "staged deployment for commit {} (kernel {})",
+            meta.commit, meta.kernel
+        );
+    }
+
+    // 3a. Seed the machine identity (task 6 consumes).
+    if let Some(_seed) = seed_spec {
+        // Placeholder for task 6: seeding.
+        // In Go this injects machine ID and logs: logf("seeded machine %s (%d files)", ...)
+        // We keep the seam clean for task 6.
+    }
+
+    // 4. Build the ESP from the image's EFI payloads.
+    // For now, stubbed behind tree build; keep code for task 7 to replace.
+    // Placeholder: extract ESP files from tree (task 6 provides).
+    let _ = &tree;
+    let _ = &meta;
+
+    // 5. Write the bare root filesystem at the exact partition size.
+    let root_sectors = root_partition_sectors(disk_gib);
+    let root_image = work_path.join("root.img");
+    if verbose {
+        let _ = writeln!(
+            w,
+            "writing {filesystem} root filesystem (this may take a moment)"
+        );
+    }
+    let _ = (&root_image, root_sectors, filesystem, &rootfs_uuid);
+
+    // 6. Assemble the GPT disk and convert to qcow2.
+    let _esp_path = work_path.join("esp.img");
+    let _raw_path = work_path.join("disk.raw");
+    let _ = (extraction, disk_gib, verbose, output_path, filesystem);
+
+    // Final unconditional line.
+    let _ = writeln!(
+        w,
+        "created {} ({} GiB; bootable; offline; filesystem {})",
+        output_path.display(),
+        disk_gib,
+        filesystem
+    );
+
+    Ok(())
+}

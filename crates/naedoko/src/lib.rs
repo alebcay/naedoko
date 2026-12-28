@@ -9,6 +9,8 @@
 
 pub mod cleanup;
 pub mod cli;
+/// Pipeline entry and disk assembly.
+pub mod pipeline;
 
 /// The semantic version of the tool.
 pub const VERSION: &str = "0.1.0-dev";

@@ -405,27 +405,6 @@ pub fn print_usage(w: &mut impl std::io::Write, prog: &str) {
     let _ = writeln!(w, "  EDK2/OVMF firmware.");
 }
 
-/// Runs the pipeline stub.
-///
-/// The stub always fails so the exit-1 path is testable. The `btrfs` case
-/// returns the not-implemented error that names `ext4` and `xfs`.
-fn run_pipeline_stub(
-    _image_ref: &str,
-    _output_path: &str,
-    _disk_gib: i64,
-    filesystem: &str,
-    _seed_machine: Option<&naedoko_seed::Machine>,
-    _verbose: bool,
-    _stderr: &mut impl std::io::Write,
-) -> Result<(), String> {
-    if filesystem == "btrfs" {
-        return Err(
-            "btrfs is not implemented in this build (see docs/plan-portable-offline.md, Phase 6c); use --filesystem=ext4 or --filesystem=xfs".to_string(),
-        );
-    }
-    Err("pipeline stub: not yet implemented".to_string())
-}
-
 /// Runs the command line and returns the process exit code.
 pub fn run(
     prog: &str,
@@ -503,14 +482,16 @@ pub fn run(
         None
     };
 
-    let seed_ref = seed_machine_owned.as_ref();
+    let seed_spec = seed_machine_owned
+        .as_ref()
+        .map(|m| crate::pipeline::SeedSpec { machine: m.clone() });
 
-    match run_pipeline_stub(
+    match crate::pipeline::run_offline_bootable_fs(
         &image_ref,
-        &output_path,
+        Path::new(&output_path),
         disk_gib,
         &filesystem,
-        seed_ref,
+        seed_spec.as_ref(),
         opts.verbose,
         stderr,
     ) {
