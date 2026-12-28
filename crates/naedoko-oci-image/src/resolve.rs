@@ -6,7 +6,7 @@
 //! the layer tar paths in manifest order, the config JSON, the synthesized OCI
 //! manifest with its digest and SHA-256, and the canonical reference. The
 //! archive path creates a temporary directory under the system temp directory
-//! with the `.bootc-offline-` prefix; the directory is owned by the
+//! with the `naedoko-` prefix; the directory is owned by the
 //! [`Extraction`] and removed on every error path and on [`Drop`].
 
 use std::fs::File;
@@ -63,7 +63,7 @@ impl std::fmt::Debug for Extraction {
 }
 
 /// Creates a temporary directory under the system temp directory with the
-/// `.bootc-offline-` prefix.
+/// `naedoko-` prefix.
 ///
 /// The path is valid UTF-8, so `extract_tar`'s lossy round-trip of a
 /// non-UTF-8 `dst` never fires.
@@ -71,7 +71,7 @@ fn create_temp_dir() -> Result<PathBuf, ImageError> {
     let base = std::env::temp_dir();
     for _ in 0..100 {
         let suffix = uuid::Uuid::new_v4().to_string();
-        let path = base.join(format!(".bootc-offline-{suffix}"));
+        let path = base.join(format!("naedoko-{suffix}"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -130,7 +130,7 @@ pub fn resolve_docker_save_dir(dir: &Path) -> Result<Extraction, ImageError> {
 ///
 /// The archive is sniffed for the gzip magic `0x1f 0x8b` and decompressed
 /// through [`crate::maybe_gzip`] before extraction. The temporary directory
-/// is created under the system temp directory with the `.bootc-offline-`
+/// is created under the system temp directory with the `naedoko-`
 /// prefix and is owned by the returned [`Extraction`]; it is removed on every
 /// error path after creation.
 pub fn resolve_archive(archive_path: &Path) -> Result<Extraction, ImageError> {

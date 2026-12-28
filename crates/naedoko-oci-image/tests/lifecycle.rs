@@ -10,7 +10,7 @@ use naedoko_oci_image::{docker_save_manifest_json, resolve_archive, resolve_dock
 use sha2::{Digest, Sha256};
 
 // Serializes the temp-dir leak checks: the system temp directory is shared
-// across test binaries, so only one `.bootc-offline-*` inspection may run at
+// across test binaries, so only one `naedoko-*` inspection may run at
 // a time.
 static LEAK_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -44,7 +44,7 @@ fn work_dirs_in_temp_dir() -> BTreeSet<String> {
         let e = e.unwrap();
         if e.file_type().unwrap().is_dir() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with(".bootc-offline-") {
+            if name.starts_with("naedoko-") {
                 found.insert(name);
             }
         }
@@ -290,8 +290,8 @@ fn successful_extraction_drop_removes_temp_dir() {
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with(".bootc-offline-"),
-        "temp dir name should have .bootc-offline- prefix, got {}",
+            .starts_with("naedoko-"),
+        "temp dir name should have naedoko- prefix, got {}",
         temp_dir.display()
     );
     // Drop the extraction and verify removal.
