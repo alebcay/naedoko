@@ -485,6 +485,19 @@ fn member_infos(members: &[Type]) -> Vec<MemberInfo> {
     infos
 }
 
+/// Returns the payload before the final byte of a NUL-terminated
+/// value, or `None` when the buffer is empty or does not end in NUL.
+///
+/// The string decoder accepts a payload that holds more NUL bytes;
+/// the bytestring printer requires the final NUL to be the only one,
+/// so it filters on top of this rule.
+pub(crate) fn nul_payload(bytes: &[u8]) -> Option<&[u8]> {
+    match bytes.split_last() {
+        Some((&0, payload)) => Some(payload),
+        _ => None,
+    }
+}
+
 /// Decodes the payload of an `s`, `o` or `g` value: NUL-terminated
 /// UTF-8.
 ///
@@ -492,12 +505,7 @@ fn member_infos(members: &[Type]) -> Vec<MemberInfo> {
 /// grammar beyond the NUL and the UTF-8, like the Go decoder it
 /// mirrors.
 fn decode_string(bytes: &[u8]) -> Result<&str, DecodeError> {
-    let Some((&last, payload)) = bytes.split_last() else {
-        return Err(DecodeError::MissingNul);
-    };
-    if last != 0 {
-        return Err(DecodeError::MissingNul);
-    }
+    let payload = nul_payload(bytes).ok_or(DecodeError::MissingNul)?;
     str::from_utf8(payload).map_err(|_| DecodeError::InvalidUtf8)
 }
 

@@ -1,6 +1,7 @@
 //! The decoded GVariant value: `Value`.
 
 use crate::MAX_DEPTH;
+use crate::decode::nul_payload;
 use crate::ty::{Kind, Type};
 use std::fmt::Write as _;
 
@@ -412,10 +413,7 @@ fn write_quoted(out: &mut String, s: &str, annotate: bool, label: &str) {
 /// Appends an `ay` value: the `b'...'` bytestring form when the only
 /// NUL is the final byte, the `[0x..]` byte array otherwise.
 fn print_ay(bytes: &[u8], out: &mut String, annotate: bool) {
-    let bytestring = match bytes.split_last() {
-        Some((&0, head)) if !head.contains(&0) => Some(head),
-        _ => None,
-    };
+    let bytestring = nul_payload(bytes).filter(|head| !head.contains(&0));
     if let Some(content) = bytestring {
         let quote = if content.contains(&b'\'') { '"' } else { '\'' };
         out.push('b');
