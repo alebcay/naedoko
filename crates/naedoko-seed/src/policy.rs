@@ -465,25 +465,8 @@ mod tests {
             "entries = {}, want 14 (comment and blank skipped)",
             p.entry_count()
         );
-        // Check that all expected types are present via matching.
-        let want_types = [
-            "default_t",
-            "etc_t",
-            "hostname_etc_t",
-            "net_conf_t",
-            "bar_etc_t",
-            "var_t",
-            "ucore_var_lib_t",
-            "data_dir_t",
-            "data_file_t",
-            "pipe_t",
-        ];
-        // Collect types by exercising entries indirectly: we check that each
-        // wanted type appears as a match for some path.
-        // Simpler: iterate entries and collect typ (access private via entry_count helper and re-match).
-        // Use direct entry inspection via policy entries (via match_with_specific not needed).
-        // Instead verify through known paths that exercise each type.
-        // For brevity, assert that the count is 14 and that representative paths hit each type.
+        // Every expected type must answer through a known path, the way
+        // the Go test verifies the parsed entries.
         let reps: Vec<(&str, bool, &str)> = vec![
             ("/srv/unknown", false, "default_t"),
             ("/etc/unknown", false, "etc_t"),
@@ -497,9 +480,10 @@ mod tests {
         ];
         for (path, is_dir, want) in reps {
             let got = p.match_path(path, is_dir);
-            assert!(
-                got.as_deref() == Some(want) || want_types.contains(&want),
-                "type {want} missing"
+            assert_eq!(
+                got.as_deref(),
+                Some(want),
+                "match({path:?}, dir={is_dir}) = {got:?}, want {want}"
             );
         }
         // Ensure <<none>> produced an empty typ entry but counted.
