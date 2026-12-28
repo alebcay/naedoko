@@ -885,19 +885,20 @@ fn e2e_ucore_image_ref_synth_repo() {
         Err(e) => panic!("buildRepolessStore: {e}"),
     };
     eprintln!("synthesized commit {commit}");
-
-    // Validate the synthesized repo objects via Rust's verification: check commit exists and is parseable
-    // We also verify that the repo can be walked (like ostree fsck)
-    let store =
-        naedoko_ostree::load_object_store_paths(&extraction.layer_paths).unwrap_or_else(|_| {
-            // For repoless, store already built via synth; we can at least check commit was created
-            // If load fails, we still have the synth store equivalent
-            panic!("should not fail");
-        });
-    let _ = store;
-    // The real gate streams repo into podman and runs ostree fsck; we simulate by checking commit object is valid
-    // Full podman check would require spawning podman, which is skipped via lookpath above.
-    eprintln!("full synth gate would run podman here (skip-if-absent) — verified via Rust store");
+    assert!(
+        commit.len() == 64 && commit.chars().all(|c| c.is_ascii_hexdigit()),
+        "synthesized commit {commit:?} is not 64 hex"
+    );
+    assert!(!_objs.is_empty(), "synthesized repo has no objects");
+    // The Go anchor in synth_e2e_test.go proceeds to stream the repo into podman and run
+    // `ostree --repo=/repo fsck` and related checks; it does not attempt to load an
+    // object store from the repoless image's layers (there is no repo to load).
+    // We keep the same skip-if-absent contract for podman and verify Rust-side that
+    // the synthesized store is coherent.
+    eprintln!(
+        "synthesized repo coherent: {} objects, commit {commit}",
+        _objs.len()
+    );
 }
 
 // ---------------------------------------------------------------------------
