@@ -148,7 +148,7 @@ impl Type {
     }
 
     /// Builds a basic type from its single type character.
-    fn basic(c: char) -> Type {
+    fn for_basic(c: char) -> Type {
         let (alignment, fixed_size) = match c {
             'b' | 'y' => (1, Some(1)),
             'n' | 'q' => (2, Some(2)),
@@ -168,7 +168,7 @@ impl Type {
     }
 
     /// Builds the variant type.
-    fn variant() -> Type {
+    fn for_variant() -> Type {
         Type {
             raw: "v".into(),
             kind: Kind::Variant,
@@ -180,7 +180,7 @@ impl Type {
     }
 
     /// Builds a maybe or array type around its element type.
-    fn container(kind: Kind, raw: &str, element: Type) -> Type {
+    fn for_container(kind: Kind, raw: &str, element: Type) -> Type {
         let alignment = element.alignment;
         Type {
             raw: raw.into(),
@@ -193,7 +193,7 @@ impl Type {
     }
 
     /// Builds a tuple or dictionary entry from its member types.
-    fn composite(kind: Kind, raw: &str, members: Vec<Type>) -> Type {
+    fn for_composite(kind: Kind, raw: &str, members: Vec<Type>) -> Type {
         let alignment = members.iter().map(|m| m.alignment).max().unwrap_or(1);
         let fixed_size = fixed_member_layout(&members, alignment).map(|(_, total)| total);
         Type {
@@ -226,15 +226,15 @@ fn parse_at(s: &str, pos: usize, depth: usize) -> Result<(Type, usize), TypeErro
             let next = pos.checked_add(1).ok_or(TypeError::Trailing)?;
             let (element, end) = parse_at(s, next, depth + 1)?;
             let kind = if c == 'a' { Kind::Array } else { Kind::Maybe };
-            Ok((Type::container(kind, &s[pos..end], element), end))
+            Ok((Type::for_container(kind, &s[pos..end], element), end))
         }
         'v' => {
             let next = pos.checked_add(1).ok_or(TypeError::Trailing)?;
-            Ok((Type::variant(), next))
+            Ok((Type::for_variant(), next))
         }
         'b' | 'y' | 'n' | 'q' | 'i' | 'u' | 'h' | 'x' | 't' | 'd' | 's' | 'o' | 'g' => {
             let next = pos.checked_add(1).ok_or(TypeError::Trailing)?;
-            Ok((Type::basic(c), next))
+            Ok((Type::for_basic(c), next))
         }
         c => Err(TypeError::BadChar(c)),
     }
@@ -245,7 +245,10 @@ fn parse_tuple(s: &str, start: usize, depth: usize) -> Result<(Type, usize), Typ
     let open_end = start.checked_add(1).ok_or(TypeError::Unterminated)?;
     let (members, close) = parse_members_until(s, open_end, depth, ')')?;
     let end = close.checked_add(1).ok_or(TypeError::Trailing)?;
-    Ok((Type::composite(Kind::Tuple, &s[start..end], members), end))
+    Ok((
+        Type::for_composite(Kind::Tuple, &s[start..end], members),
+        end,
+    ))
 }
 
 /// Parses a dictionary entry that starts at `start`, which holds `{`.
@@ -275,9 +278,9 @@ fn parse_dict_entry(s: &str, start: usize, depth: usize) -> Result<(Type, usize)
         return Err(TypeError::BadChar('}'));
     };
     let end = close.checked_add(1).ok_or(TypeError::Trailing)?;
-    let members = vec![Type::basic(key), value];
+    let members = vec![Type::for_basic(key), value];
     Ok((
-        Type::composite(Kind::DictEntry, &s[start..end], members),
+        Type::for_composite(Kind::DictEntry, &s[start..end], members),
         end,
     ))
 }
