@@ -8,6 +8,7 @@
 //! dirtree seen twice through different branches keeps walking (diamond
 //! DAG). The cycle error names the dirtree hash and the path.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::parse::{DirMeta, TreeEntryChild, parse_commit, parse_dir_meta, parse_dir_tree};
@@ -43,10 +44,13 @@ pub struct FileContents {
 pub trait ObjectSource {
     /// Loads a metadata object (commit, dirtree, dirmeta, xattrs-link).
     ///
+    /// Raw objects come back borrowed from the store; compressed
+    /// objects are decompressed into owned bytes.
+    ///
     /// # Errors
     ///
     /// Returns an error if the object is missing or cannot be decompressed.
-    fn metadata(&self, id: &ObjectId) -> Result<Vec<u8>, OstreeError>;
+    fn metadata(&self, id: &ObjectId) -> Result<Cow<'_, [u8]>, OstreeError>;
 
     /// Resolves a file object by its hash.
     ///
@@ -116,7 +120,7 @@ impl<'a> StoreSource<'a> {
 }
 
 impl ObjectSource for StoreSource<'_> {
-    fn metadata(&self, id: &ObjectId) -> Result<Vec<u8>, OstreeError> {
+    fn metadata(&self, id: &ObjectId) -> Result<Cow<'_, [u8]>, OstreeError> {
         let obj = self
             .store
             .get(id)
@@ -130,7 +134,7 @@ impl ObjectSource for StoreSource<'_> {
         // unreachable for normal walks but kept for Go parity if a caller
         // mixes kinds.
         if id.kind == ObjectKind::File || self.store.repo_mode().is_bare() {
-            return Ok(obj.data.to_vec());
+            return Ok(Cow::Borrowed(&obj.data));
         }
         decompress_object(&obj.data)
     }
