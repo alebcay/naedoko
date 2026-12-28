@@ -468,13 +468,29 @@ fn write_repo_layer(tar_path: &Path, repo_objects: &[naedoko_ostree::synth::Synt
 #[test]
 fn build_offline_tree_selects_commit_and_logs() {
     // Build a repo with two commits: oldest and newest.
+    // Each commit must carry the minimal deployment shape the sysroot expects.
+    let kver = "6.12.0-1.fc45.x86_64";
     let mut tree1 = Tree::new();
     tree1.add_file("/a.txt", Arc::from(b"v1\n".as_slice()), 0o644, 0, 0, BTreeMap::new(), None).unwrap();
+    tree1.add_directory("/usr/etc", 0o755, 0, 0, BTreeMap::new()).unwrap();
+    tree1.add_file("/usr/etc/hostname", Arc::from(b"h1\n".as_slice()), 0o644, 0, 0, BTreeMap::new(), None).unwrap();
+    tree1.add_directory("/var/lib", 0o755, 0, 0, BTreeMap::new()).unwrap();
+    tree1.add_file("/var/lib/dummy", Arc::from(b"x\n".as_slice()), 0o644, 0, 0, BTreeMap::new(), None).unwrap();
+    tree1.add_directory(&format!("/usr/lib/modules/{kver}"), 0o755, 0, 0, BTreeMap::new()).unwrap();
+    tree1.add_file(&format!("/usr/lib/modules/{kver}/vmlinuz"), Arc::from(b"vmlinuz".as_slice()), 0o644, 0, 0, BTreeMap::new(), None).unwrap();
+    tree1.add_file(&format!("/usr/lib/modules/{kver}/initramfs.img"), Arc::from(b"initramfs".as_slice()), 0o644, 0, 0, BTreeMap::new(), None).unwrap();
     let opts1 = SynthOptions { subject: "v1".to_string(), body: "".to_string(), timestamp: 100, metadata: vec![] };
     let repo1 = synthesize_repo(&tree1, &opts1).unwrap();
 
     let mut tree2 = Tree::new();
     tree2.add_file("/a.txt", Arc::from(b"v2\n".as_slice()), 0o644, 0, 0, BTreeMap::new(), None).unwrap();
+    tree2.add_directory("/usr/etc", 0o755, 0, 0, BTreeMap::new()).unwrap();
+    tree2.add_file("/usr/etc/hostname", Arc::from(b"h2\n".as_slice()), 0o644, 0, 0, BTreeMap::new(), None).unwrap();
+    tree2.add_directory("/var/lib", 0o755, 0, 0, BTreeMap::new()).unwrap();
+    tree2.add_file("/var/lib/dummy", Arc::from(b"x\n".as_slice()), 0o644, 0, 0, BTreeMap::new(), None).unwrap();
+    tree2.add_directory(&format!("/usr/lib/modules/{kver}"), 0o755, 0, 0, BTreeMap::new()).unwrap();
+    tree2.add_file(&format!("/usr/lib/modules/{kver}/vmlinuz"), Arc::from(b"vmlinuz".as_slice()), 0o644, 0, 0, BTreeMap::new(), None).unwrap();
+    tree2.add_file(&format!("/usr/lib/modules/{kver}/initramfs.img"), Arc::from(b"initramfs".as_slice()), 0o644, 0, 0, BTreeMap::new(), None).unwrap();
     let opts2 = SynthOptions { subject: "v2".to_string(), body: "".to_string(), timestamp: 200, metadata: vec![] };
     let repo2 = synthesize_repo(&tree2, &opts2).unwrap();
 
@@ -560,7 +576,15 @@ fn repoless_dispatch_via_extraction() {
 
     let mut builder = tar::Builder::new(Vec::new());
     // Dirs
-    for d in ["etc", "etc/selinux/targeted/contexts/files", "usr/bin", "var/lib", "run", "tmp"] {
+    for d in [
+        "etc",
+        "etc/selinux/targeted/contexts/files",
+        "usr/bin",
+        "var/lib",
+        "run",
+        "tmp",
+        "usr/lib/modules/6.12.0-1.fc45.x86_64",
+    ] {
         let mut hdr = tar::Header::new_gnu();
         hdr.set_entry_type(tar::EntryType::Directory);
         hdr.set_size(0);
@@ -577,6 +601,8 @@ fn repoless_dispatch_via_extraction() {
     push_tar(&mut builder, "usr/bin/bash", b"bash", 0o755, tar::EntryType::Regular, None);
     push_tar(&mut builder, "var/lib/dummy", b"x\n", 0o644, tar::EntryType::Regular, None);
     push_tar(&mut builder, "run/child", b"drop\n", 0o644, tar::EntryType::Regular, None);
+    push_tar(&mut builder, "usr/lib/modules/6.12.0-1.fc45.x86_64/vmlinuz", b"vmlinuz", 0o644, tar::EntryType::Regular, None);
+    push_tar(&mut builder, "usr/lib/modules/6.12.0-1.fc45.x86_64/initramfs.img", b"initramfs", 0o644, tar::EntryType::Regular, None);
     let layer_bytes = builder.into_inner().unwrap();
     std::fs::write(img_dir.join("layer.tar"), &layer_bytes).unwrap();
     let config = br#"{"created":"2026-12-19T00:00:00Z","config":{"Labels":{"org.opencontainers.image.version":"1"}}}"#;
