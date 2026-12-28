@@ -99,6 +99,10 @@ impl naedoko_oci_image::ChildHook for Hook {
 }
 
 /// Kills every registered child process; errors swallowed. Drains the registry.
+///
+/// This does not `wait` for the child; the killed child becomes a zombie
+/// orphan that is reaped by `init` after the process exits with `128+signal`,
+/// matching Go's `process.Kill` which also does not wait.
 fn kill_registered_children() {
     let pids = {
         let mut guard = CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
