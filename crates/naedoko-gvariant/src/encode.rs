@@ -178,7 +178,7 @@ fn encode_dict_entry(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u
     };
     // Build owned items for composite helper.
     let owned_items = vec![(**key).clone(), (**val).clone()];
-    encode_composite(members, &owned_items, depth, ty.alignment())
+    encode_composite(ty, &owned_items, depth)
 }
 
 fn encode_tuple(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, EncodeError> {
@@ -199,20 +199,17 @@ fn encode_tuple(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, E
         // GLib serializes the empty tuple as one byte.
         return Ok(vec![0]);
     }
-    encode_composite(members, items, depth, ty.alignment())
+    encode_composite(ty, items, depth)
 }
 
-/// Encodes a tuple or dictionary entry from its members and items.
+/// Encodes a tuple or dictionary entry from its type and its items.
 ///
-/// The members are the type's member types, the items are the values
-/// in order, and `alignment` is the composite's own alignment for the
-/// all-fixed padding case.
-fn encode_composite(
-    members: &[Type],
-    items: &[Value<'_>],
-    depth: usize,
-    alignment: u64,
-) -> Result<Vec<u8>, EncodeError> {
+/// The type's members pair with the items in order. A composite whose
+/// members all have a fixed size ends at the type's cached total size,
+/// which covers the composite's own alignment padding; every other
+/// composite closes with its reverse-order offset table.
+fn encode_composite(ty: &Type, items: &[Value<'_>], depth: usize) -> Result<Vec<u8>, EncodeError> {
+    let members = ty.members();
     // Encode each member.
     let mut member_bytes: Vec<Vec<u8>> = Vec::with_capacity(members.len());
     for (member_ty, item) in members.iter().zip(items.iter()) {
@@ -233,12 +230,11 @@ fn encode_composite(
         }
     }
 
-    // For fully fixed composites, pad to the composite's own alignment.
-    let all_fixed = members.iter().all(|m| m.fixed_size().is_some());
-    if all_fixed {
-        let align = alignment as usize;
-        let pad = (align - (body.len() % align)) % align;
-        body.extend(std::iter::repeat_n(0, pad));
+    // A composite of only fixed-size members has the type's total
+    // size; pad the body up to it. The body cannot run past the total,
+    // so the resize only appends the closing padding.
+    if let Some(total) = ty.fixed_size() {
+        body.resize(total as usize, 0);
     }
 
     if slots.is_empty() {
