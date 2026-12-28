@@ -22,11 +22,12 @@
 # uuid v4 (seed machine-id) pulls in getrandom, which links libc for
 # OS RNG. That path is approved: libc -> getrandom -> uuid -> workspace.
 #
-# The tar crate (docker-save archive extraction) links libc three
-# ways: directly for its Unix platform code, through filetime (mtime
-# stamping), and through rustix via its default xattr feature, with
-# errno under rustix. tar brings no C code beyond what std already
-# links. Every path to libc through tar is approved only when it goes
+# The tar crate (docker-save archive extraction) is built with its
+# default features off: extraction never calls Entry::unpack, so the
+# xattr feature is dead weight. tar then links libc two ways:
+# directly for its Unix platform code and through filetime (mtime
+# stamping). tar brings no C code beyond what std already links.
+# Every path to libc through tar is approved only when it goes
 # through the tar chain into workspace members. Any other path to
 # libc still fails, and -sys crates are never allowed.
 #
@@ -120,50 +121,6 @@ if [ -n "$libc_line" ]; then
 				filetime_parents=$(cargo tree -i filetime -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
 				filetime_parent_count=$(printf '%s\n' "$filetime_parents" | grep -c . || true)
 				if [ "$filetime_parent_count" -ne 1 ] || ! printf '%s\n' "$filetime_parents" | grep -qE '^tar v'; then
-					libc_ok=false
-					break
-				fi
-				if ! tar_reaches_workspace; then
-					libc_ok=false
-					break
-				fi
-				;;
-			rustix)
-				# Approved: libc -> rustix -> xattr -> tar -> workspace.
-				rustix_parents=$(cargo tree -i rustix -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
-				rustix_parent_count=$(printf '%s\n' "$rustix_parents" | grep -c . || true)
-				if [ "$rustix_parent_count" -ne 1 ] || ! printf '%s\n' "$rustix_parents" | grep -qE '^xattr v'; then
-					libc_ok=false
-					break
-				fi
-				xattr_parents=$(cargo tree -i xattr -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
-				xattr_parent_count=$(printf '%s\n' "$xattr_parents" | grep -c . || true)
-				if [ "$xattr_parent_count" -ne 1 ] || ! printf '%s\n' "$xattr_parents" | grep -qE '^tar v'; then
-					libc_ok=false
-					break
-				fi
-				if ! tar_reaches_workspace; then
-					libc_ok=false
-					break
-				fi
-				;;
-			errno)
-				# Approved: libc -> errno -> rustix -> xattr -> tar -> workspace.
-				errno_parents=$(cargo tree -i errno -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
-				errno_parent_count=$(printf '%s\n' "$errno_parents" | grep -c . || true)
-				if [ "$errno_parent_count" -ne 1 ] || ! printf '%s\n' "$errno_parents" | grep -qE '^rustix v'; then
-					libc_ok=false
-					break
-				fi
-				rustix_parents=$(cargo tree -i rustix -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
-				rustix_parent_count=$(printf '%s\n' "$rustix_parents" | grep -c . || true)
-				if [ "$rustix_parent_count" -ne 1 ] || ! printf '%s\n' "$rustix_parents" | grep -qE '^xattr v'; then
-					libc_ok=false
-					break
-				fi
-				xattr_parents=$(cargo tree -i xattr -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
-				xattr_parent_count=$(printf '%s\n' "$xattr_parents" | grep -c . || true)
-				if [ "$xattr_parent_count" -ne 1 ] || ! printf '%s\n' "$xattr_parents" | grep -qE '^tar v'; then
 					libc_ok=false
 					break
 				fi
