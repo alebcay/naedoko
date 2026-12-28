@@ -327,21 +327,31 @@ fn rejects_zero_byte_variable_tuple() {
 
 #[test]
 fn hostile_offset_table_rejects() {
-    // A hostile offset table: 65k bytes with last_end=0, os=2,
-    // table_size=65535, n_offsets=32767 empty strings. Below
-    // MAX_ELEMENTS it would decode, but we check the element count
-    // bound and the framing.
+    // A hostile offset table: 65,535 zero bytes read as a 2-byte
+    // offset table with last_end=0, which leaves 65,535 table bytes,
+    // not a whole number of 2-byte offsets. The framing check must
+    // reject it: no panic, no unbounded allocation, a clean
+    // BadFraming.
     let ty = Type::parse("as").unwrap();
-    let mut bytes = vec![0u8; 65535];
-    // Make last_end=0 (bytes[65533..65535]=0,0)
-    bytes[65533] = 0;
-    bytes[65534] = 0;
-    // This payload has n_offsets=32767, which is within MAX_ELEMENTS
-    // but its framing is hostile; it must not panic and must not
-    // allocate unbounded. With our MAX_ELEMENTS=1M it will not be
-    // rejected as TooLarge, but must not OOM; we assert it either
-    // decodes or errors, but does not panic. With a larger hostile
-    // case above it does error as TooLarge.
-    let result = decode(&ty, &bytes);
-    assert!(result.is_ok() || result == Err(DecodeError::BadFraming));
+    let bytes = vec![0u8; 65535];
+    assert_eq!(decode(&ty, &bytes), Err(DecodeError::BadFraming));
+
+    // One byte less and the table holds a whole 32,767 offsets. Empty
+    // string elements are not normal form (a string needs its NUL), so
+    // the first zero-length element fails with MissingNul.
+    let bytes = vec![0u8; 65534];
+    assert_eq!(decode(&ty, &bytes), Err(DecodeError::MissingNul));
+
+    // The same table over a zero-byte-serializable element type does
+    // decode: 32,767 empty bytestrings, within MAX_ELEMENTS, borrowed
+    // from the buffer. The count is hostile but bounded, so the decode
+    // completes.
+    let ty = Type::parse("aay").unwrap();
+    let bytes = vec![0u8; 65534];
+    let value = decode(&ty, &bytes).unwrap();
+    let Value::Array { items, .. } = value else {
+        panic!("aay must decode to an array, got {value:?}")
+    };
+    assert_eq!(items.len(), 32_767);
+    assert!(items.iter().all(|item| *item == Value::Bytes(&[])));
 }
