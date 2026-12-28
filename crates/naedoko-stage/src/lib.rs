@@ -5,8 +5,16 @@
 //! as the OSTree commit walk, then is extended with repository objects,
 //! deployment bookkeeping and the sysroot skeleton. Everything downstream
 //! reads from the tree.
-//! Divergences from Go: `ensure_parents` does not leave spurious intermediate
-//! directories on error and `delete` guards the root.
+//! Divergences from Go:
+//! - `ensure_parents` rejects with `ParentNotDirectory` when an existing
+//!   ancestor above the immediate parent is not a directory; Go creates the
+//!   missing intermediates under it, succeeds, and produces a tree that only
+//!   `validate` catches.
+//! - `delete` guards the root (`"/"`); Go deletes it.
+//! - `move_subtree` rejects overlapping source and destination with `Overlap`;
+//!   Go has no overlap check and silently re-keys into itself or no-ops.
+//! - `validate` also rejects non-canonical paths as deliberate extra hardening
+//!   beyond the anchor.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -246,8 +254,10 @@ impl Tree {
     /// root ownership, outermost-first.
     ///
     /// Existing nodes are left alone. A non-directory ancestor is an error.
-    /// Divergence from Go: the Go anchor would leave spurious intermediate
-    /// directories on failure, Rust does not.
+    /// Divergence from Go: Rust rejects with `ParentNotDirectory` when an
+    /// existing ancestor above the immediate parent is not a directory; Go
+    /// creates the missing intermediates under it, succeeds, and produces a
+    /// tree that only `validate` catches.
     fn ensure_parents(&mut self, path: &str) -> Result<(), StageError> {
         // Collect the chain of missing ancestors.
         let mut chain: Vec<String> = Vec::new();
@@ -784,6 +794,9 @@ impl Tree {
 
     /// Checks tree invariants: the root exists and is a directory, every
     /// node's parent exists and is a directory, and paths are canonical.
+    ///
+    /// The canonical-path check is deliberate extra hardening beyond the Go
+    /// anchor, which only validates parent existence and type.
     pub fn validate(&self) -> Result<(), StageError> {
         match self.nodes.get("/") {
             Some(root) if root.kind == NodeKind::Directory => {}
@@ -894,6 +907,13 @@ impl Tree {
     /// destination parents are created with mode `0o755` and root
     /// ownership. It is an error for a destination path to already exist
     /// or for the prefixes to overlap.
+    ///
+    /// Divergence from Go: Go has no overlap check and silently re-keys into
+    /// itself or no-ops; Rust rejects with `Overlap`.
+    ///
+    /// If the destination root exists as a non-directory, children are still
+    /// re-keyed under it; the tree then fails `validate` — callers must run
+    /// `validate` afterwards. This matches the Go anchor.
     pub fn move_subtree(&mut self, src: &str, dst: &str) -> Result<(), StageError> {
         let src_prefix = normalize(src)?;
         let dst_prefix = normalize(dst)?;
@@ -979,6 +999,9 @@ impl Tree {
     }
 
     /// Clears the backing object hash of every node under `prefix`.
+    ///
+    /// `prefix` is a non-root directory prefix; `"/"` only clears the root
+    /// node's own hash, matching the Go anchor.
     pub fn strip_object_hash(&mut self, prefix: &str) -> Result<(), StageError> {
         let prefix_norm = normalize(prefix)?;
         let paths = self.paths();
