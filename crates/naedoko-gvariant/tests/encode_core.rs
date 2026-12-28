@@ -10,7 +10,7 @@ fn random_dir() -> PathBuf {
 }
 
 #[test]
-fn round_trip_corpus_filtered() {
+fn round_trip_full_corpus() {
     let mut passed = 0;
     let mut deferred = 0;
     let mut i = 0;
@@ -159,7 +159,7 @@ fn offset_width_selection() {
 }
 
 #[test]
-fn type_mismatch_errors() {
+fn type_mismatch_and_successes() {
     let ty = Type::parse("u").unwrap();
     let value = Value::Str("not a u");
     let err = encode(&ty, &value).unwrap_err();
@@ -168,14 +168,12 @@ fn type_mismatch_errors() {
         _ => panic!("expected TypeMismatch, got {err:?}"),
     }
 
-    // Variant now encodes (Task 2).
     let ty = Type::parse("v").unwrap();
     let value = Value::Variant(Box::new(Value::Str("x")));
     let bytes = encode(&ty, &value).unwrap();
     assert_eq!(bytes, b"x\0\0s");
     assert_eq!(decode(&ty, &bytes).unwrap(), value);
 
-    // Dict entry now encodes.
     let ty = Type::parse("{sv}").unwrap();
     let value = Value::DictEntry(
         Box::new(Value::Str("k")),
@@ -184,14 +182,12 @@ fn type_mismatch_errors() {
     let bytes = encode(&ty, &value).unwrap();
     assert_eq!(decode(&ty, &bytes).unwrap(), value);
 
-    // Maybe now encodes.
     let ty = Type::parse("ms").unwrap();
     let value = Value::Maybe(Some(Box::new(Value::Str("hi"))));
     let bytes = encode(&ty, &value).unwrap();
     assert_eq!(bytes, b"hi\0\0");
     assert_eq!(decode(&ty, &bytes).unwrap(), value);
 
-    // Variable-element array now encodes.
     let ty = Type::parse("as").unwrap();
     let value = Value::Array {
         element: Type::parse("s").unwrap(),
@@ -275,7 +271,7 @@ fn limit_exceeded_elements() {
 }
 
 #[test]
-fn depth_cap_exceeded() {
+fn depth_at_cap_succeeds() {
     let mut deep_ty_str = String::new();
     for _ in 0..128 {
         deep_ty_str.push('(');

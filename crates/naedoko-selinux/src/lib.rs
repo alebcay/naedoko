@@ -1,8 +1,9 @@
 //! SELinux `selabel_file` port — file_contexts parsing and entry model.
 //!
 //! Faithful port of libselinux's labeler as implemented in
-//! `internal/selinux/selinux.go`. Semantics freeze here; the matching
-//! pipeline is Task 7.
+//! `internal/selinux/selinux.go`.
+//! Divergence from Go: Go carries raw bytes, Rust fails loudly on invalid
+//! UTF-8 at strict parse boundaries.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -168,6 +169,14 @@ pub enum SelinuxError {
     /// Empty path lookup.
     #[error("empty path")]
     EmptyPath,
+    /// File content is not valid UTF-8.
+    #[error("{file}: line {line}: invalid UTF-8")]
+    InvalidUtf8 {
+        /// File name.
+        file: String,
+        /// Line number (1-indexed).
+        line: usize,
+    },
 }
 
 impl Labeler {
@@ -426,6 +435,10 @@ pub fn simplify_regex(pattern: &str) -> Option<String> {
     };
 
     let bytes = pattern.as_bytes();
+    // Literal fast path is ASCII-only; non-ASCII bytes fall through to regex.
+    if bytes.iter().any(|b| *b > 127) {
+        return None;
+    }
     let mut out = String::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -466,7 +479,15 @@ fn parse_file(
     input: usize,
     entries: &mut Vec<Entry>,
 ) -> Result<(), SelinuxError> {
-    let text = String::from_utf8_lossy(data);
+    let text = std::str::from_utf8(data).map_err(|e| {
+        // Map invalid byte offset to line number.
+        let valid = e.valid_up_to();
+        let line = data[..valid].iter().filter(|&&b| b == b'\n').count() + 1;
+        SelinuxError::InvalidUtf8 {
+            file: name.to_string(),
+            line,
+        }
+    })?;
     for (idx, raw) in text.split('\n').enumerate() {
         let line = idx + 1;
         // TrimLeft " \t\r" only, matching Go's strings.TrimLeft(raw, " \t\r").
@@ -560,7 +581,14 @@ fn parse_subs_data(file: &str, data: &[u8]) -> Result<Vec<Substitution>, Selinux
     if data.is_empty() {
         return Ok(Vec::new());
     }
-    let text = String::from_utf8_lossy(data);
+    let text = std::str::from_utf8(data).map_err(|e| {
+        let valid = e.valid_up_to();
+        let line = data[..valid].iter().filter(|&&b| b == b'\n').count() + 1;
+        SelinuxError::InvalidUtf8 {
+            file: file.to_string(),
+            line,
+        }
+    })?;
     let mut out: Vec<Substitution> = Vec::new();
     for (idx, raw) in text.split('\n').enumerate() {
         let line = idx + 1;
@@ -1177,5 +1205,29 @@ mod tests {
         let (got, ok) = lookup(&l, "/", Kind::Dir);
         assert!(ok);
         assert_eq!(got.as_deref(), Some("system_u:object_r:root_t:s0"));
+    }
+
+    #[test]
+    fn parse_file_rejects_invalid_utf8() {
+        let err = Labeler::new(&[0xff, 0xfe, b'\n'], &[], &[], &[], &[]).unwrap_err();
+        assert!(matches!(err, SelinuxError::InvalidUtf8 { .. }));
+    }
+
+    #[test]
+    fn parse_subs_rejects_invalid_utf8() {
+        let err = Labeler::new(
+            b"/a\tsystem_u:object_r:a_t:s0\n",
+            &[],
+            &[],
+            &[0xff, 0xfe],
+            &[],
+        )
+        .unwrap_err();
+        assert!(matches!(err, SelinuxError::InvalidUtf8 { .. }));
+    }
+
+    #[test]
+    fn simplify_regex_rejects_non_ascii() {
+        assert!(simplify_regex("/etc/café").is_none());
     }
 }

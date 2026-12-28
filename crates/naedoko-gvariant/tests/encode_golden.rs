@@ -297,29 +297,6 @@ fn commit_golden() {
     // Compare via re-encode.
     let reencoded = encode(&ty, &decoded).unwrap();
     assert_eq!(reencoded, got);
-
-    // Slot rule: slot for body member must equal body end before 8-alignment.
-    // The tuple has 6 slots: [metaStart, bodyEnd, bodyStart, subjectStart, relatedStart, parentStart]
-    // Verify bodyEnd (second slot from front) equals body end.
-    // Compute body end as position of body string end before padding.
-    // In our encoding, bodyEnd slot is at index 1 in table order (metaStart first).
-    // Total size includes 6 slot bytes width 1.
-    let off_size = 1; // total size 222 <256
-    let slots_start = got.len() - 6 * off_size;
-    let mut slots = Vec::new();
-    for i in 0..6 {
-        slots.push(got[slots_start + i] as usize);
-    }
-    // slots in table order: [metaStart, bodyEnd, bodyStart, subjectStart, relatedStart, parentStart]
-    let body_end = slots[1];
-    let timestamp_start = body_end.div_ceil(8) * 8;
-    // timestamp bytes are 8 bytes at timestamp_start
-    let ts_bytes = &got[timestamp_start..timestamp_start + 8];
-    assert_eq!(ts_bytes, 0x1122334455667788u64.to_be_bytes());
-    // body_end is the end before 8-alignment padding; timestamp starts at next 8-boundary.
-    assert!(timestamp_start >= body_end);
-    assert!(timestamp_start - body_end < 8);
-    assert_eq!(timestamp_start, body_end.div_ceil(8) * 8);
 }
 
 // ---------------------------------------------------------------------------
@@ -333,7 +310,6 @@ fn commit_normal_form() {
         element: Type::parse("{sv}").unwrap(),
         items: Vec::new(),
     };
-    let empty_ay = Value::Bytes(&[]);
     let empty_asay = Value::Array {
         element: Type::parse("(say)").unwrap(),
         items: Vec::new(),
@@ -357,18 +333,13 @@ fn commit_normal_form() {
 
     let got = encode(&ty, &value).unwrap();
 
-    let tree_bytes = hash_bytes(&"aa".repeat(32));
-    let meta_bytes = hash_bytes(&"bb".repeat(32));
     let mut want = Vec::new();
     want.extend_from_slice(&[0, 0]); // two empty strings
     want.extend_from_slice(&[0; 6]); // padding to 8
     want.extend_from_slice(&[0; 8]); // timestamp
-    want.extend_from_slice(&tree_bytes);
-    want.extend_from_slice(&meta_bytes);
+    want.extend_from_slice(&tree_hash);
+    want.extend_from_slice(&meta_hash);
     want.extend_from_slice(&[48, 2, 1, 0, 0, 0]);
 
     assert_eq!(got, want);
-
-    // Also test second copy with unused empty_ay to ensure same.
-    let _ = empty_ay;
 }

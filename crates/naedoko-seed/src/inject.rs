@@ -58,7 +58,11 @@ pub fn inject_machine_id_karg(
             path: bls_path.to_string(),
         });
     }
-    let content_str = String::from_utf8_lossy(&bls.content).to_string();
+    let content_str = std::str::from_utf8(&bls.content)
+        .map_err(|_| SeedError::BlsNotUtf8 {
+            path: bls_path.to_string(),
+        })?
+        .to_string();
     let mut lines: Vec<String> = content_str.split('\n').map(|s| s.to_string()).collect();
     let mut found = false;
     for line in &mut lines {
@@ -101,8 +105,11 @@ pub fn inject_machine_id_karg(
 /// Reports whether `conf` declares a transient `/etc`.
 ///
 /// Only the `transient` key under the `[etc]` section counts.
-pub fn etc_is_transient(conf: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(conf);
+/// Returns an error when `conf` is not valid UTF-8.
+pub fn etc_is_transient(conf: &[u8]) -> Result<bool, SeedError> {
+    let text = std::str::from_utf8(conf).map_err(|_| SeedError::PrepareRootNotUtf8 {
+        path: "prepare-root.conf".to_string(),
+    })?;
     let mut in_etc = false;
     for raw_line in text.split('\n') {
         let line = raw_line.trim();
@@ -126,10 +133,10 @@ pub fn etc_is_transient(conf: &[u8]) -> bool {
             continue;
         }
         if val.eq_ignore_ascii_case("true") || val == "1" {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Reports whether the deployment ships an SELinux policy.
@@ -198,7 +205,7 @@ pub fn seed(
             let conf_path = format!("{deploy_prefix}/usr/lib/ostree/prepare-root.conf");
             if let Some(node) = tree.node(&conf_path)
                 && node.kind == NodeKind::File
-                && etc_is_transient(&node.content)
+                && etc_is_transient(&node.content)?
             {
                 return Err(SeedError::TransientEtc {
                     path: f.path.clone(),
@@ -635,7 +642,7 @@ mod tests {
             ),
         ];
         for (name, conf, want) in cases {
-            let got = etc_is_transient(conf.as_bytes());
+            let got = etc_is_transient(conf.as_bytes()).expect("utf8");
             assert_eq!(
                 got, want,
                 "case {name:?}: etc_is_transient({conf:?}) = {got}, want {want}"
@@ -754,5 +761,33 @@ mod tests {
             logged2.is_empty(),
             "warning fired without a policy in the image: {logged2:?}"
         );
+    }
+
+    #[test]
+    fn inject_rejects_invalid_utf8_bls() {
+        let mut tree = Tree::new();
+        tree.add_file(
+            "/boot/loader.0/entries/ostree-0.conf",
+            Arc::from([0xff, 0xfe].as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let err = crate::inject::inject_machine_id_karg(
+            &mut tree,
+            "0123456789abcdef0123456789abcdef",
+            "/boot/loader.0/entries/ostree-0.conf",
+        )
+        .unwrap_err();
+        assert!(matches!(err, SeedError::BlsNotUtf8 { .. }));
+    }
+
+    #[test]
+    fn etc_is_transient_rejects_invalid_utf8() {
+        let err = etc_is_transient(&[0xff, 0xfe]).unwrap_err();
+        assert!(matches!(err, SeedError::PrepareRootNotUtf8 { .. }));
     }
 }

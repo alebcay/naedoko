@@ -298,9 +298,6 @@ fn encode_dict_entry(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u
             found: value_kind(value),
         });
     };
-    if members.len() > MAX_MEMBERS {
-        return Err(EncodeError::LimitExceeded { what: "members" });
-    }
     // Build owned items for composite helper.
     let owned_items = vec![(**key).clone(), (**val).clone()];
     encode_composite(members, &owned_items, depth, ty.alignment())
@@ -383,9 +380,6 @@ fn encode_composite(
 }
 
 fn encode_array(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, EncodeError> {
-    if depth > MAX_DEPTH {
-        return Err(EncodeError::DepthCapExceeded);
-    }
     // Special case 'ay' -> Bytes.
     if ty.as_str() == "ay" {
         let Value::Bytes(b) = value else {
@@ -453,6 +447,8 @@ fn encode_array(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, E
 }
 
 /// Returns the smallest offset width (1, 2, 4, 8) that fits the container.
+///
+/// Width 8 exists for decoder symmetry and is unreachable below 4 GiB (the Go anchor stops at 4).
 fn offset_width(body_len: usize, n_slots: usize) -> usize {
     for size in [1, 2, 4, 8] {
         let Some(slots_bytes) = n_slots.checked_mul(size) else {

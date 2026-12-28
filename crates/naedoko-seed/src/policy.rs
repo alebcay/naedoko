@@ -1,14 +1,11 @@
 //! Seed-side file-contexts matcher.
 //!
 //! This matcher is deliberately separate from the `naedoko-selinux` crate's
-//! `selabel_file` port. It is lighter, ranks matches by longest stem then
-//! rank then last order, and exists because the seed label-resolution
-//! cascade in the Go tree uses this simplified parser, not the
-//! `selabel_file` one. Do not unify them and do not share code between the
-//! crates. The divergence is intentional: `naedoko-seed` keeps its own
-//! file-contexts matcher. It is deliberately lighter than the `selabel_file`
-//! port in `naedoko-selinux` and ranks matches differently. Unifying the two
-//! would change behavior; the port keeps both, one per crate.
+//! `selabel_file` port. It ranks matches by longest stem then rank then last
+//! order.
+//! Divergence from Go: Go carries raw bytes, Rust fails loudly on invalid
+//! UTF-8 at strict boundaries; the seed matcher is per-line tolerant as the
+//! anchor skips unparsable lines.
 
 use regex::Regex;
 
@@ -92,9 +89,12 @@ fn parse_fc_flags(flag: &str) -> (bool, bool, bool) {
 /// Comment and blank lines are skipped; unparsable lines are skipped without
 /// error. Returns the next order value.
 fn parse_file_contexts_lines(data: &[u8], entries: &mut Vec<FcEntry>, start_order: usize) -> usize {
-    let text = String::from_utf8_lossy(data);
     let mut order = start_order;
-    for raw_line in text.split('\n') {
+    for raw_bytes in data.split(|b| *b == b'\n') {
+        // Anchor-faithful per-line tolerance: Go skips unparsable lines.
+        let Ok(raw_line) = std::str::from_utf8(raw_bytes) else {
+            continue;
+        };
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -167,8 +167,11 @@ fn parse_file_contexts_lines(data: &[u8], entries: &mut Vec<FcEntry>, start_orde
 
 /// Parses a substitution file: one `alias actual` pair per line.
 fn parse_subs(data: &[u8], subs: &mut Vec<SubRule>) {
-    let text = String::from_utf8_lossy(data);
-    for raw_line in text.split('\n') {
+    for raw_bytes in data.split(|b| *b == b'\n') {
+        // Anchor-faithful per-line tolerance: Go skips unparsable lines.
+        let Ok(raw_line) = std::str::from_utf8(raw_bytes) else {
+            continue;
+        };
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -204,10 +207,9 @@ impl Policy {
         }
         let mut entries = Vec::new();
         let mut subs = Vec::new();
-        let mut order = parse_file_contexts_lines(main, &mut entries, 0);
+        let order = parse_file_contexts_lines(main, &mut entries, 0);
         if !local.is_empty() {
-            order = parse_file_contexts_lines(local, &mut entries, order);
-            let _ = order;
+            parse_file_contexts_lines(local, &mut entries, order);
         }
         if !subs_dist.is_empty() {
             parse_subs(subs_dist, &mut subs);
@@ -327,10 +329,12 @@ pub fn load_policy(tree: &naedoko_stage::Tree, deploy_usr_etc: &str) -> Option<P
 
     let cfg = read(&format!("{deploy_usr_etc}/selinux/config"));
     if !cfg.is_empty() {
-        let text = String::from_utf8_lossy(&cfg);
-        for line in text.split('\n') {
-            let trimmed = line.trim();
-            if let Some(v) = trimmed.strip_prefix("SELINUXTYPE=") {
+        for raw_bytes in cfg.split(|b| *b == b'\n') {
+            // Anchor-faithful tolerance: skip lines that are not valid UTF-8.
+            let Ok(line) = std::str::from_utf8(raw_bytes) else {
+                continue;
+            };
+            if let Some(v) = line.trim().strip_prefix("SELINUXTYPE=") {
                 policy_dir = format!("{deploy_usr_etc}/selinux/{}", v.trim());
                 break;
             }
