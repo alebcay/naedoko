@@ -168,8 +168,13 @@ fn docker_save_dir_missing_repo_tag_fails() {
 
     let err = resolve_docker_save_dir(dir.path()).unwrap_err();
     assert!(
-        matches!(err, naedoko_oci_image::ImageError::MissingRefTag),
+        matches!(err, naedoko_oci_image::ImageError::MissingRefTag { .. }),
         "want MissingRefTag, got {err:?}"
+    );
+    // The error names the image, as in the Go anchor.
+    assert!(
+        err.to_string().contains(&dir.path().display().to_string()),
+        "error must name the image directory: {err}"
     );
 }
 
@@ -279,7 +284,7 @@ fn failing_resolve_leaves_no_temp_dir() {
     let err = resolve_archive(&bad_archive).unwrap_err();
     // The error should be an I/O or BadManifest variant, not MissingRefTag.
     assert!(
-        !matches!(err, naedoko_oci_image::ImageError::MissingRefTag),
+        !matches!(err, naedoko_oci_image::ImageError::MissingRefTag { .. }),
         "unexpected error variant {err:?}"
     );
     let after = work_dirs_in_temp_dir();

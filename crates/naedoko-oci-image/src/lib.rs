@@ -56,8 +56,14 @@ pub enum ImageError {
         digest: String,
     },
     /// The image carries no repository tag.
-    #[error("image has no repository tag")]
-    MissingRefTag,
+    #[error(
+        "image {image} carries no repository tag; pass the image by reference (e.g. \
+         localhost/ucore:latest) or tag it before saving"
+    )]
+    MissingRefTag {
+        /// The image reference or local path that carries no tag.
+        image: String,
+    },
     /// The docker-save manifest or the OCI manifest is malformed.
     #[error("bad manifest: {detail}")]
     BadManifest {
