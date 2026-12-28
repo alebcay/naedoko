@@ -18,11 +18,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use thiserror::Error;
 
 /// Key for hardlink grouping: object hash, mode, uid, gid, full xattr set.
 type HardlinkKey = (String, u32, u32, u32, BTreeMap<String, Vec<u8>>);
-
-use thiserror::Error;
 
 /// Kind of a tree node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,7 +165,6 @@ pub fn normalize(path: &str) -> Result<String, StageError> {
     if path == "/" {
         return Ok("/".to_string());
     }
-    // Split after the leading slash.
     let parts: Vec<&str> = path.split('/').skip(1).collect();
     let mut out: Vec<&str> = Vec::with_capacity(parts.len());
     for p in parts {
@@ -204,21 +202,10 @@ fn parent_of(path: &str) -> Option<String> {
 
 /// Returns whether `path` is `prefix` or is underneath it.
 fn is_under(path: &str, prefix: &str) -> bool {
-    path == prefix || path.starts_with(&format!("{prefix}/"))
-}
-
-/// Clones a node, sharing content via `Arc` and deep-copying xattrs.
-fn clone_node(node: &Node) -> Node {
-    Node {
-        kind: node.kind,
-        mode: node.mode,
-        uid: node.uid,
-        gid: node.gid,
-        xattrs: node.xattrs.clone(),
-        content: Arc::clone(&node.content),
-        target: node.target.clone(),
-        object_hash: node.object_hash.clone(),
-    }
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|r| r.starts_with('/'))
 }
 
 impl Tree {
@@ -259,7 +246,6 @@ impl Tree {
     /// creates the missing intermediates under it, succeeds, and produces a
     /// tree that only `validate` catches.
     fn ensure_parents(&mut self, path: &str) -> Result<(), StageError> {
-        // Collect the chain of missing ancestors.
         let mut chain: Vec<String> = Vec::new();
         let mut cur = path.to_string();
         while let Some(parent) = parent_of(&cur) {
@@ -276,18 +262,7 @@ impl Tree {
             chain.push(parent.clone());
             cur = parent;
         }
-        // Create outermost-first.
         for p in chain.iter().rev() {
-            // Check that the parent of this chain entry is a directory.
-            if let Some(par) = parent_of(p)
-                && let Some(node) = self.nodes.get(&par)
-                && node.kind != NodeKind::Directory
-            {
-                return Err(StageError::ParentNotDirectory {
-                    path: path.to_string(),
-                });
-            }
-            // addDirectoryEntry equivalent: check PathExists then insert.
             if self.nodes.contains_key(p) {
                 return Err(StageError::PathExists { path: p.clone() });
             }
@@ -306,6 +281,33 @@ impl Tree {
             );
         }
         Ok(())
+    }
+
+    fn ensure_parent_is_directory(&mut self, path: &str) -> Result<(), StageError> {
+        self.ensure_parents(path)?;
+        if let Some(parent) = parent_of(path)
+            && let Some(node) = self.nodes.get(&parent)
+            && node.kind != NodeKind::Directory
+        {
+            return Err(StageError::ParentNotDirectory {
+                path: path.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn keys_under(&self, prefix: &str, include_self: bool) -> Vec<String> {
+        self.nodes
+            .keys()
+            .filter(|k| {
+                if include_self {
+                    is_under(k, prefix)
+                } else {
+                    *k != prefix && is_under(k, prefix)
+                }
+            })
+            .cloned()
+            .collect()
     }
 
     /// Creates a directory at `path`.
@@ -327,13 +329,7 @@ impl Tree {
         if self.nodes.contains_key(&p) {
             return Err(StageError::PathExists { path: p });
         }
-        self.ensure_parents(&p)?;
-        if let Some(parent) = parent_of(&p)
-            && let Some(n) = self.nodes.get(&parent)
-            && n.kind != NodeKind::Directory
-        {
-            return Err(StageError::ParentNotDirectory { path: p });
-        }
+        self.ensure_parent_is_directory(&p)?;
         self.nodes.insert(
             p,
             Node {
@@ -375,13 +371,7 @@ impl Tree {
         if self.nodes.contains_key(&p) {
             return Err(StageError::PathExists { path: p });
         }
-        self.ensure_parents(&p)?;
-        if let Some(parent) = parent_of(&p)
-            && let Some(n) = self.nodes.get(&parent)
-            && n.kind != NodeKind::Directory
-        {
-            return Err(StageError::ParentNotDirectory { path: p });
-        }
+        self.ensure_parent_is_directory(&p)?;
         self.nodes.insert(
             p,
             Node {
@@ -419,13 +409,7 @@ impl Tree {
         if self.nodes.contains_key(&p) {
             return Err(StageError::PathExists { path: p });
         }
-        self.ensure_parents(&p)?;
-        if let Some(parent) = parent_of(&p)
-            && let Some(n) = self.nodes.get(&parent)
-            && n.kind != NodeKind::Directory
-        {
-            return Err(StageError::ParentNotDirectory { path: p });
-        }
+        self.ensure_parent_is_directory(&p)?;
         self.nodes.insert(
             p,
             Node {
@@ -473,13 +457,7 @@ impl Tree {
             existing.xattrs = xattrs;
             return Ok(());
         }
-        self.ensure_parents(&p)?;
-        if let Some(parent) = parent_of(&p)
-            && let Some(n) = self.nodes.get(&parent)
-            && n.kind != NodeKind::Directory
-        {
-            return Err(StageError::ParentNotDirectory { path: p });
-        }
+        self.ensure_parent_is_directory(&p)?;
         self.nodes.insert(
             p,
             Node {
@@ -530,13 +508,7 @@ impl Tree {
             existing.object_hash = object_hash;
             return Ok(());
         }
-        self.ensure_parents(&p)?;
-        if let Some(parent) = parent_of(&p)
-            && let Some(n) = self.nodes.get(&parent)
-            && n.kind != NodeKind::Directory
-        {
-            return Err(StageError::ParentNotDirectory { path: p });
-        }
+        self.ensure_parent_is_directory(&p)?;
         self.nodes.insert(
             p,
             Node {
@@ -585,13 +557,7 @@ impl Tree {
             existing.object_hash = object_hash;
             return Ok(());
         }
-        self.ensure_parents(&p)?;
-        if let Some(parent) = parent_of(&p)
-            && let Some(n) = self.nodes.get(&parent)
-            && n.kind != NodeKind::Directory
-        {
-            return Err(StageError::ParentNotDirectory { path: p });
-        }
+        self.ensure_parent_is_directory(&p)?;
         self.nodes.insert(
             p,
             Node {
@@ -628,9 +594,8 @@ impl Tree {
         if n.kind != NodeKind::Directory {
             return Err(StageError::NotDirectory { path: p });
         }
-        let prefix = format!("{p}/");
         for child in self.nodes.keys() {
-            if child.starts_with(&prefix) {
+            if is_under(child, &p) && child != &p {
                 return Err(StageError::DirNotEmpty { path: p });
             }
         }
@@ -653,13 +618,7 @@ impl Tree {
         if !self.nodes.contains_key(&p) {
             return false;
         }
-        let prefix = format!("{p}/");
-        let to_remove: Vec<String> = self
-            .nodes
-            .keys()
-            .filter(|k| *k == &p || k.starts_with(&prefix))
-            .cloned()
-            .collect();
+        let to_remove = self.keys_under(&p, true);
         for k in to_remove {
             self.nodes.remove(&k);
         }
@@ -681,13 +640,7 @@ impl Tree {
         if !self.nodes.contains_key(&p) {
             return 0;
         }
-        let prefix = format!("{p}/");
-        let to_remove: Vec<String> = self
-            .nodes
-            .keys()
-            .filter(|k| k.starts_with(&prefix))
-            .cloned()
-            .collect();
+        let to_remove = self.keys_under(&p, false);
         let n = to_remove.len();
         for k in to_remove {
             self.nodes.remove(&k);
@@ -876,7 +829,7 @@ impl Tree {
             if p != src_prefix && !is_under(&p, &src_prefix) {
                 continue;
             }
-            let rel = &p[src_prefix.len()..];
+            let rel = p.strip_prefix(&src_prefix).unwrap_or("");
             let dst_path = format!("{dst_prefix}{rel}");
             if let Some(existing) = self.nodes.get(&dst_path) {
                 let Some(node) = self.nodes.get(&p) else {
@@ -885,7 +838,7 @@ impl Tree {
                 if node.kind == NodeKind::Directory && existing.kind == NodeKind::Directory {
                     continue;
                 }
-                let cloned = clone_node(node);
+                let cloned = node.clone();
                 self.nodes.insert(dst_path, cloned);
                 continue;
             }
@@ -894,7 +847,7 @@ impl Tree {
             let Some(node) = self.nodes.get(&p) else {
                 continue;
             };
-            let cloned = clone_node(node);
+            let cloned = node.clone();
             self.nodes.insert(dst_norm, cloned);
         }
         Ok(())
@@ -992,8 +945,8 @@ impl Tree {
                 return Err(StageError::PathExists { path: p.clone() });
             }
             self.ensure_parents(&p)?;
-            let cloned = clone_node(other_node);
-            self.nodes.insert(p.clone(), cloned);
+            let cloned = other_node.clone();
+            self.nodes.insert(p, cloned);
         }
         Ok(())
     }
