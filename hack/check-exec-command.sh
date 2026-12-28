@@ -54,6 +54,7 @@ fi
 # with NAEDOKO_XFSPROGS/PATH/podman discovery; the crate itself stays pure.
 # crates/naedoko-oci-image/src/resolve.rs: podman/docker save for registry refs, the only permitted subprocess.
 # crates/naedoko-oci-image/tests/tool_oracle.rs: env-gated podman/docker pull+save oracle, skip-if-absent; the crate itself stays pure (one Command in resolve.rs).
+# crates/naedoko/tests/cleanup.rs: mock save child via self-exec (current_exe + NAEDOKO_CLEANUP_CHILD), the D1 seam test; gated, no new production subprocess.
 rust_bad=$(grep -rnE 'std::process::Command|process::Command' --include='*.rs' crates/ \
 	| grep -v -e '^crates/naedoko-ext4/tests/tools\.rs:' \
 	          -e '^crates/naedoko-qcow2/tests/oracle\.rs:' \
@@ -63,6 +64,7 @@ rust_bad=$(grep -rnE 'std::process::Command|process::Command' --include='*.rs' c
 	          -e '^crates/naedoko-xfs/tests/oracle\.rs:' \
 	          -e '^crates/naedoko-oci-image/src/resolve\.rs:' \
 	          -e '^crates/naedoko-oci-image/tests/tool_oracle\.rs:' \
+	          -e '^crates/naedoko/tests/cleanup\.rs:' \
 || true)
 
 if [ -n "$rust_bad" ]; then
