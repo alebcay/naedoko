@@ -166,32 +166,17 @@ impl Value<'_> {
                 annotate_prefix(out, annotate, "byte ");
                 let _ = write!(out, "0x{b:02x}");
             }
-            Value::Int16(raw) => {
-                annotate_prefix(out, annotate, "int16 ");
-                let _ = write!(out, "{}", i16::from_le_bytes(*raw));
-            }
-            Value::Uint16(raw) => {
-                annotate_prefix(out, annotate, "uint16 ");
-                let _ = write!(out, "{}", u16::from_le_bytes(*raw));
-            }
+            Value::Int16(raw) => print_int(out, annotate, "int16 ", i16::from_le_bytes(*raw)),
+            Value::Uint16(raw) => print_int(out, annotate, "uint16 ", u16::from_le_bytes(*raw)),
             // Int32 also holds an h. GLib never annotates an int32; a
             // handle it would annotate, which the decoded value cannot
             // tell apart.
             Value::Int32(raw) => {
                 let _ = write!(out, "{}", i32::from_le_bytes(*raw));
             }
-            Value::Uint32(raw) => {
-                annotate_prefix(out, annotate, "uint32 ");
-                let _ = write!(out, "{}", u32::from_le_bytes(*raw));
-            }
-            Value::Int64(raw) => {
-                annotate_prefix(out, annotate, "int64 ");
-                let _ = write!(out, "{}", i64::from_le_bytes(*raw));
-            }
-            Value::Uint64(raw) => {
-                annotate_prefix(out, annotate, "uint64 ");
-                let _ = write!(out, "{}", u64::from_le_bytes(*raw));
-            }
+            Value::Uint32(raw) => print_int(out, annotate, "uint32 ", u32::from_le_bytes(*raw)),
+            Value::Int64(raw) => print_int(out, annotate, "int64 ", i64::from_le_bytes(*raw)),
+            Value::Uint64(raw) => print_int(out, annotate, "uint64 ", u64::from_le_bytes(*raw)),
             Value::Double(d) => print_double(*d, out),
             Value::Str(s) => print_string_value(s, out),
             Value::ObjectPath(s) => write_quoted(out, s, annotate, "objectpath "),
@@ -328,21 +313,40 @@ fn print_maybe(value: &Value, out: &mut String, annotate: bool, depth: usize) {
         out.push_str(&ty);
         out.push(' ');
     }
+    let (justs, leaf) = just_chain_end(value);
+    print_maybe_chain(out, justs, leaf, depth + justs);
+}
+
+/// Returns how many `just` levels a maybe chain wraps around its
+/// endpoint, and the endpoint itself.
+fn just_chain_end<'v>(value: &'v Value<'v>) -> (usize, &'v Value<'v>) {
     let mut justs = 0;
     let mut cur = value;
     while let Value::Maybe(Some(inner)) = cur {
         justs += 1;
         cur = &**inner;
     }
-    match cur {
+    (justs, cur)
+}
+
+/// Appends the endpoint of a maybe chain wrapped in `justs` levels.
+fn print_maybe_chain(out: &mut String, justs: usize, leaf: &Value<'_>, depth: usize) {
+    match leaf {
         Value::Maybe(None) => {
             for _ in 0..justs {
                 out.push_str("just ");
             }
             out.push_str("nothing");
         }
-        other => other.print_into(out, false, depth + justs),
+        other => other.print_into(out, false, depth),
     }
+}
+
+/// Appends an annotated integer: the label under `annotate`, then the
+/// little-endian value.
+fn print_int<T: std::fmt::Display>(out: &mut String, annotate: bool, label: &str, value: T) {
+    annotate_prefix(out, annotate, label);
+    let _ = write!(out, "{value}");
 }
 
 /// Appends a string like `g_variant_print`: single quotes, double
