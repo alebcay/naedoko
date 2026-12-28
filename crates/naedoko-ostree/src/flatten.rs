@@ -106,12 +106,13 @@ fn pax_xattrs(
             if rest.is_empty() {
                 continue;
             }
-            // LIBARCHIVE base64 handling: optional b64: prefix, standard alphabet,
-            // fallback to raw record bytes when decoding fails.
+            // LIBARCHIVE base64 handling: optional b64: prefix, standard
+            // alphabet, fallback to the raw record bytes when decoding
+            // fails. Go's StdEncoding rejects whitespace, so the padded
+            // value falls back to the raw bytes; do not trim.
             let value_str = String::from_utf8_lossy(&value_bytes);
             let enc = value_str.strip_prefix("b64:").unwrap_or(&value_str);
-            let decoded =
-                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, enc.trim());
+            let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, enc);
             let val = match decoded {
                 Ok(d) => d,
                 Err(_) => value_bytes.clone(),
@@ -964,6 +965,10 @@ mod tests {
                     "LIBARCHIVE.xattr.user.invalid".to_string(),
                     invalid_b64.as_bytes().to_vec(),
                 ),
+                (
+                    "LIBARCHIVE.xattr.user.spaced".to_string(),
+                    format!(" {valid_b64} ").into_bytes(),
+                ),
                 ("LIBARCHIVE.xattr.".to_string(), b"skip".to_vec()),
                 ("SCHILY.xattr.".to_string(), b"skip2".to_vec()),
             ],
@@ -976,6 +981,12 @@ mod tests {
         assert_eq!(
             n.xattrs.get("user.invalid").unwrap(),
             invalid_b64.as_bytes()
+        );
+        // Go's StdEncoding rejects whitespace: a padded value falls back
+        // to the raw record bytes instead of decoding.
+        assert_eq!(
+            n.xattrs.get("user.spaced").unwrap(),
+            format!(" {valid_b64} ").as_bytes()
         );
         assert!(!n.xattrs.contains_key(""), "empty name should be skipped");
     }

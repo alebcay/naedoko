@@ -140,11 +140,18 @@ fn set_permissions(_path: &Path, _mode: u32) -> Result<(), OstreeError> {
 
 #[cfg(unix)]
 fn mkdir_all_with_mode(path: &Path, mode: u32) -> Result<(), OstreeError> {
-    std::fs::create_dir_all(path).map_err(|e| OstreeError::Mkdir {
-        path: path.display().to_string(),
-        source: Box::new(OstreeError::Io(e)),
-    })?;
-    set_permissions(path, mode)?;
+    use std::os::unix::fs::DirBuilderExt;
+    // DirBuilder applies the mode to every level it creates; Go's
+    // os.MkdirAll does the same. Under the cleared umask the
+    // intermediate directories must still read 0755, not 0777.
+    std::fs::DirBuilder::new()
+        .mode(mode)
+        .recursive(true)
+        .create(path)
+        .map_err(|e| OstreeError::Mkdir {
+            path: path.display().to_string(),
+            source: Box::new(OstreeError::Io(e)),
+        })?;
     Ok(())
 }
 
