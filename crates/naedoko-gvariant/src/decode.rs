@@ -253,12 +253,12 @@ fn decode_dict_entry<'a>(
 ) -> Result<Value<'a>, DecodeError> {
     let mut items = decode_tuple_members(ty, bytes, depth)?.into_iter();
     // The parser builds every dictionary entry with exactly two
-    // members, so the tuple machinery returns the key and then the
-    // value.
-    match (items.next(), items.next()) {
-        (Some(key), Some(value)) => Ok(Value::DictEntry(Box::new(key), Box::new(value))),
-        _ => Err(DecodeError::BadFraming),
-    }
+    // members, so the tuple machinery returns the key, then the
+    // value, then nothing.
+    let (Some(key), Some(value), None) = (items.next(), items.next(), items.next()) else {
+        return Err(DecodeError::BadFraming);
+    };
+    Ok(Value::DictEntry(Box::new(key), Box::new(value)))
 }
 
 /// Decodes an array value.

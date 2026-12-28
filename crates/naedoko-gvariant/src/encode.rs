@@ -169,16 +169,13 @@ fn encode_maybe(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, E
 }
 
 fn encode_dict_entry(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, EncodeError> {
-    let members = ty.members();
-    if members.len() != 2 {
+    if ty.members().len() != 2 {
         return Err(mismatch(ty.as_str(), value));
     }
     let Value::DictEntry(key, val) = value else {
         return Err(mismatch(ty.as_str(), value));
     };
-    // Build owned items for composite helper.
-    let owned_items = vec![(**key).clone(), (**val).clone()];
-    encode_composite(ty, &owned_items, depth)
+    encode_composite(ty, [&**key, &**val].into_iter(), depth)
 }
 
 fn encode_tuple(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, EncodeError> {
@@ -199,20 +196,25 @@ fn encode_tuple(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, E
         // GLib serializes the empty tuple as one byte.
         return Ok(vec![0]);
     }
-    encode_composite(ty, items, depth)
+    encode_composite(ty, items.iter(), depth)
 }
 
 /// Encodes a tuple or dictionary entry from its type and its items.
 ///
-/// The type's members pair with the items in order. A composite whose
-/// members all have a fixed size ends at the type's cached total size,
-/// which covers the composite's own alignment padding; every other
-/// composite closes with its reverse-order offset table.
-fn encode_composite(ty: &Type, items: &[Value<'_>], depth: usize) -> Result<Vec<u8>, EncodeError> {
+/// The type's members pair with the items in order, lent by reference
+/// from the caller. A composite whose members all have a fixed size
+/// ends at the type's cached total size, which covers the composite's
+/// own alignment padding; every other composite closes with its
+/// reverse-order offset table.
+fn encode_composite<'v>(
+    ty: &Type,
+    items: impl Iterator<Item = &'v Value<'v>>,
+    depth: usize,
+) -> Result<Vec<u8>, EncodeError> {
     let members = ty.members();
     // Encode each member.
     let mut member_bytes: Vec<Vec<u8>> = Vec::with_capacity(members.len());
-    for (member_ty, item) in members.iter().zip(items.iter()) {
+    for (member_ty, item) in members.iter().zip(items) {
         let bytes = encode_at(member_ty, item, depth + 1)?;
         member_bytes.push(bytes);
     }
