@@ -135,6 +135,10 @@ fn build_offline_tree_stub(
 ///
 /// Verbose log lines go to the writer; warnings always print. The offline
 /// (in-memory) tree build is the only mode.
+///
+/// Divergence from Go: Go's `os.MkdirTemp` appends a random numeric suffix; the Rust
+/// entry appends a uuid string. The `.bootc-offline-*` prefix and next-to-output
+/// placement are the consumed contract.
 pub fn run_offline_bootable_fs(
     image_ref: &str,
     output_path: &Path,
@@ -173,7 +177,6 @@ pub fn run_offline_bootable_fs(
         let mut attempts = 0;
         loop {
             let suffix = uuid::Uuid::new_v4().to_string();
-            // Use first 8 chars like Go's random suffix, but full uuid also unique.
             let candidate = out_dir.join(format!(".bootc-offline-{suffix}"));
             match std::fs::create_dir(&candidate) {
                 Ok(()) => break candidate,

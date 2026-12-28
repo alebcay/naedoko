@@ -75,6 +75,11 @@ impl FileDevice {
         let size = file.metadata()?.len();
         Ok(Self { file, size })
     }
+
+    /// Creates a device from an already-opened file and its logical size.
+    fn from_file(file: fs::File, size: u64) -> Self {
+        Self { file, size }
+    }
 }
 
 impl BlockDevice for FileDevice {
@@ -177,8 +182,12 @@ pub fn assemble_disk(
         });
     }
     if root_size < expected_root {
-        // Pad the image to the exact partition size with zeros.
-        let file = fs::OpenOptions::new().write(true).open(root_path)?;
+        // Pad the image to the exact partition size with zeros. Open with
+        // read+write to match Go's O_RDWR before Truncate.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root_path)?;
         file.set_len(expected_root)?;
     }
 
@@ -250,72 +259,29 @@ pub fn convert_to_qcow2(
     let tmp_str = tmp_path.to_string_lossy().to_string();
     crate::cleanup::register(&tmp_str);
 
-    // Ensure cleanup on failure via guard.
+    // Ensure cleanup on failure via guard. Clearing `path` prevents removal
+    // after a successful rename; unregistration is paired with the same guard
+    // so there is no leaked guard and no double-remove.
     struct TmpGuard {
-        path: PathBuf,
-        strat: String,
+        path: Option<PathBuf>,
+        strat: Option<String>,
     }
     impl Drop for TmpGuard {
         fn drop(&mut self) {
-            let _ = fs::remove_file(&self.path);
-            crate::cleanup::unregister(&self.strat);
+            if let Some(p) = self.path.take() {
+                let _ = fs::remove_file(&p);
+            }
+            if let Some(s) = self.strat.take() {
+                crate::cleanup::unregister(&s);
+            }
         }
     }
-    let guard = TmpGuard {
-        path: tmp_path.clone(),
-        strat: tmp_str.clone(),
+    let mut guard = TmpGuard {
+        path: Some(tmp_path.clone()),
+        strat: Some(tmp_str.clone()),
     };
 
-    // Wrap tmp file as SparseFile-like BlockDevice for qcow2 writer.
-    // We need a BlockDevice that writes to the temp file.
-    struct FileBlockDevice {
-        file: fs::File,
-        size: u64,
-    }
-    impl BlockDevice for FileBlockDevice {
-        fn size(&self) -> u64 {
-            self.size
-        }
-        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-            if buf.is_empty() {
-                return Ok(());
-            }
-            let end = offset
-                .checked_add(buf.len() as u64)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
-            if end > self.size {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "read past end",
-                ));
-            }
-            use std::io::{Read, Seek, SeekFrom};
-            let mut f = &self.file;
-            f.seek(SeekFrom::Start(offset))?;
-            f.read_exact(buf)
-        }
-        fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
-            if buf.is_empty() {
-                return Ok(());
-            }
-            let end = offset
-                .checked_add(buf.len() as u64)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
-            use std::io::{Seek, SeekFrom, Write};
-            self.file.seek(SeekFrom::Start(offset))?;
-            self.file.write_all(buf)?;
-            if end > self.size {
-                self.size = end;
-            }
-            Ok(())
-        }
-    }
-
-    // Truncate temp file to 0 and use as BlockDevice.
-    let mut dst = FileBlockDevice {
-        file: tmp_file,
-        size: 0,
-    };
+    let mut dst = FileDevice::from_file(tmp_file, 0);
 
     let convert_result = naedoko_qcow2::write::convert_raw(
         &mut dst,
@@ -338,14 +304,16 @@ pub fn convert_to_qcow2(
 
     // Close the file before rename (drop).
     drop(dst);
-    // Persist: rename temp to output.
-    // Cancel guard's Drop removal by forgetting it after successful rename.
     if let Err(e) = fs::rename(&tmp_path, output_path) {
         return Err(DiskError::Io(e));
     }
-    crate::cleanup::unregister(&tmp_str);
-    // Prevent guard from removing the now-renamed file.
-    std::mem::forget(guard);
+    // Rename succeeded: clear the guard's file path so Drop does not remove
+    // the destination, and unregister the staging path. Drop then no-ops.
+    guard.path = None;
+    if let Some(s) = guard.strat.take() {
+        crate::cleanup::unregister(&s);
+    }
+    drop(guard);
 
     Ok(())
 }

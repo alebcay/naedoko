@@ -14,9 +14,6 @@ naedoko-block = { path = "../naedoko-block" }
 naedoko-gpt = { path = "../naedoko-gpt" }
 naedoko-oci-image = { path = "../naedoko-oci-image" }
 naedoko-qcow2 = { path = "../naedoko-qcow2" }
-naedoko-fat = { path = "../naedoko-fat" }
-naedoko-ext4 = { path = "../naedoko-ext4" }
-naedoko-xfs = { path = "../naedoko-xfs" }
 naedoko-stage = { path = "../naedoko-stage" }
 naedoko-seed = { path = "../naedoko-seed" }
 signal-hook.workspace = true

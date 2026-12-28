@@ -5,7 +5,6 @@
 //! entry-validation cases from offline_build_test.go that do not need a real image.
 
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
 
