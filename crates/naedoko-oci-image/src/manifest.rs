@@ -136,6 +136,14 @@ pub fn hash_file(path: &Path) -> Result<(String, u64), ImageError> {
     Ok((hex, size))
 }
 
+/// Returns the hex SHA-256 of `data`.
+///
+/// In-memory bytes only; [`hash_file`] streams files that do not fit
+/// in memory.
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
 /// Returns the first repository tag, or [`ImageError::MissingRefTag`] when
 /// none is present.
 pub fn canonical_ref_from_repo_tags(tags: &[String], source: &str) -> Result<String, ImageError> {
@@ -175,7 +183,7 @@ pub fn docker_save_manifest_json(
     layers: &[PathBuf],
 ) -> Result<Vec<u8>, ImageError> {
     let config_data = fs::read(config_path)?;
-    let config_hex = hex::encode(Sha256::digest(&config_data));
+    let config_hex = sha256_hex(&config_data);
     let mut manifest = OciManifest {
         schema_version: 2,
         media_type: "application/vnd.docker.distribution.manifest.v2+json".to_string(),
