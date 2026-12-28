@@ -13,7 +13,10 @@ flate2.workspace = true
 hex.workspace = true
 libc.workspace = true
 naedoko-block = { path = "../naedoko-block" }
+naedoko-ext4 = { path = "../naedoko-ext4" }
+naedoko-fat = { path = "../naedoko-fat" }
 naedoko-gpt = { path = "../naedoko-gpt" }
+naedoko-xfs = { path = "../naedoko-xfs" }
 naedoko-gvariant = { path = "../naedoko-gvariant" }
 naedoko-erofs = { path = "../naedoko-erofs" }
 naedoko-oci-image = { path = "../naedoko-oci-image" }
@@ -30,6 +33,7 @@ thiserror.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+gptman.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 uuid.workspace = true

@@ -6,6 +6,8 @@
 pub mod boot;
 /// Disk assembly.
 pub mod disk;
+/// Stage-to-format adaptation and composed disk.
+pub mod emit;
 /// Sysroot SELinux labeling.
 pub mod label;
 /// Materialize helpers ported from `offline_materialize.go`.
@@ -317,12 +319,16 @@ fn run_inner(
 
     // 4. Build the ESP from the image's EFI payloads.
     let deploy_prefix = format!("/ostree/deploy/default/deploy/{}.0", meta.commit);
-    let _esp_files = crate::pipeline::boot::esp_files_from_tree(&tree, &deploy_prefix);
-    // For now, stubbed behind tree build; keep code for task 7 to replace.
-    let _ = &meta;
+    let esp_path = work_path.join("esp.img");
+    if verbose {
+        let _ = writeln!(w, "building EFI system partition");
+    }
+    crate::pipeline::emit::write_esp_image(&esp_path, &tree, &deploy_prefix, &rootfs_uuid)
+        .map_err(|e| PipelineError::Other(format!("build ESP: {e}")))?;
 
     // 5. Write the bare root filesystem at the exact partition size.
     let root_sectors = root_partition_sectors(disk_gib);
+    let root_size = root_sectors * 512;
     let root_image = work_path.join("root.img");
     if verbose {
         let _ = writeln!(
@@ -330,12 +336,43 @@ fn run_inner(
             "writing {filesystem} root filesystem (this may take a moment)"
         );
     }
-    let _ = (&root_image, root_sectors, filesystem, &rootfs_uuid);
+    crate::pipeline::emit::write_root_image(
+        &root_image,
+        &tree,
+        filesystem,
+        root_size,
+        &rootfs_uuid,
+    )
+    .map_err(|e| PipelineError::Other(format!("write root filesystem: {e}")))?;
 
     // 6. Assemble the GPT disk and convert to qcow2.
-    let _esp_path = work_path.join("esp.img");
-    let _raw_path = work_path.join("disk.raw");
-    let _ = (extraction, disk_gib, verbose, output_path, filesystem);
+    let raw_path = work_path.join("disk.raw");
+    if verbose {
+        let _ = writeln!(w, "assembling GPT disk");
+    }
+    let root_type = naedoko_gpt::root_partition_type(&meta.architecture, &meta.kernel);
+    crate::pipeline::disk::assemble_disk(
+        &raw_path,
+        &esp_path,
+        &root_image,
+        disk_gib,
+        root_type,
+        verbose,
+        w,
+    )
+    .map_err(|e| PipelineError::Other(format!("assemble disk: {e}")))?;
+
+    if verbose {
+        let _ = writeln!(w, "converting to qcow2");
+    }
+    crate::pipeline::disk::convert_to_qcow2(
+        &raw_path,
+        output_path,
+        disk_gib as u64 * 1024 * 1024 * 1024,
+        verbose,
+        w,
+    )
+    .map_err(|e| PipelineError::Other(format!("convert to qcow2: {e}")))?;
 
     // Final unconditional line.
     let _ = writeln!(
