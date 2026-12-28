@@ -900,7 +900,7 @@ fn finish_boot_tail(
         &meta.labels,
     )?;
     crate::pipeline::boot::write_bootc_storage_skeleton_tree(tree)?;
-    crate::pipeline::label::apply_sysroot_labels(tree, commit, w)?;
+    crate::pipeline::label::apply_sysroot_labels(tree, commit, verbose, w)?;
     crate::pipeline::boot::emit_composefs_image(tree, commit_prefix, verbose, w)?;
     crate::pipeline::boot::log_tree_summary(tree, verbose, w);
     Ok(())

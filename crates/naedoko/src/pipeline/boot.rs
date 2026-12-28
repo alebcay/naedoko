@@ -313,8 +313,8 @@ fn escape_for_ref(s: &str) -> Result<String, PipelineError> {
 /// - `/ostree/repo/refs/heads/default` → `<commit>\n`
 /// - `/ostree/repo/refs/heads/ostree/container/blob/<escaped>` → `<layer_commit>\n`
 /// - `/ostree/repo/refs/heads/ostree/container/image/<escaped>` → `<commit>\n`
-/// where `layer_commit` is `container_commit` when present, else `commit`.
-/// `manifest_json` is the reconstructed manifest with `layers[].digest`.
+///   where `layer_commit` is `container_commit` when present, else `commit`.
+///   `manifest_json` is the reconstructed manifest with `layers[].digest`.
 pub fn write_repo_refs(
     tree: &mut Tree,
     commit: &str,
@@ -340,22 +340,21 @@ pub fn write_repo_refs(
             .get("layers")
             .and_then(|l| l.as_array())
             .filter(|a| !a.is_empty())
+            && let Some(digest) = layers[0].get("digest").and_then(|d| d.as_str())
         {
-            if let Some(digest) = layers[0].get("digest").and_then(|d| d.as_str()) {
-                let escaped = escape_for_ref(digest)?;
-                let layer_commit = container_commit.unwrap_or(commit);
-                let path = format!("/ostree/repo/refs/heads/ostree/container/blob/{escaped}");
-                tree.add_file(
-                    &path,
-                    Arc::from(format!("{layer_commit}\n").into_bytes()),
-                    0o644,
-                    0,
-                    0,
-                    BTreeMap::new(),
-                    None,
-                )
-                .map_err(PipelineError::Stage)?;
-            }
+            let escaped = escape_for_ref(digest)?;
+            let layer_commit = container_commit.unwrap_or(commit);
+            let path = format!("/ostree/repo/refs/heads/ostree/container/blob/{escaped}");
+            tree.add_file(
+                &path,
+                Arc::from(format!("{layer_commit}\n").into_bytes()),
+                0o644,
+                0,
+                0,
+                BTreeMap::new(),
+                None,
+            )
+            .map_err(PipelineError::Stage)?;
         }
     }
 
@@ -696,16 +695,15 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
                     // Reject if content hash malformed when present?
                     // Already handled: invalid hash falls back to Bytes, but Go's synthesizeXattrs would error on malformed hash !=64 hex.
                     // We replicate Go's check: if objectHash != "" and not 64 hex lower, error.
-                    if let Some(h) = &child_node.object_hash {
-                        if !h.is_empty()
-                            && !(h.len() == 64
-                                && h.chars()
-                                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)))
-                        {
-                            return Err(PipelineError::Other(format!(
-                                "node {rel}: malformed object hash {h:?}"
-                            )));
-                        }
+                    if let Some(h) = &child_node.object_hash
+                        && !h.is_empty()
+                        && !(h.len() == 64
+                            && h.chars()
+                                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)))
+                    {
+                        return Err(PipelineError::Other(format!(
+                            "node {rel}: malformed object hash {h:?}"
+                        )));
                     }
                     children.push(EntrySpec::File(FileSpec::new(
                         name,
