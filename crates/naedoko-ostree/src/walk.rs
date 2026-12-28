@@ -9,9 +9,12 @@
 //! DAG). The cycle error names the dirtree hash and the path.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::parse::{DirMeta, TreeEntryChild, parse_commit, parse_dir_meta, parse_dir_tree};
+use crate::parse::{
+    DirMeta, TreeEntry, TreeEntryChild, parse_commit, parse_dir_meta, parse_dir_tree,
+};
 use crate::store::{ObjectId, ObjectKind, ObjectStore};
 use crate::{OstreeError, decompress_object};
 
@@ -159,6 +162,17 @@ impl ObjectSource for StoreSource<'_> {
     }
 }
 
+/// Caps the number of dirtree visits one walk may make.
+///
+/// Real images walk about 130,000 entries. A diamond-shaped DAG stays
+/// cycle-free on every root-to-leaf path while doubling the number of
+/// paths per level, so only a global visit budget bounds the work. Go
+/// has no cap, a divergence recorded in the roadmap corrections.
+/// 10,000,000 visits leaves two orders of magnitude of headroom over
+/// legitimate repositories and bounds a hostile diamond (2^33 paths
+/// from 33 dirtrees) to a named error.
+pub const MAX_WALK_VISITS: usize = 10_000_000;
+
 /// Walks a commit, delivering directory and file entries to the visitor.
 ///
 /// # Errors
@@ -168,6 +182,27 @@ pub fn walk_commit(
     source: &dyn ObjectSource,
     visitor: &mut dyn Visitor,
     commit: &str,
+) -> Result<(), OstreeError> {
+    walk_with_budget(source, visitor, commit, MAX_WALK_VISITS)
+}
+
+/// Walks a commit under an explicit visit budget; the test seam for
+/// the hostile-DAG pins.
+#[cfg(test)]
+pub(crate) fn walk_commit_with_visit_budget(
+    source: &dyn ObjectSource,
+    visitor: &mut dyn Visitor,
+    commit: &str,
+    budget: usize,
+) -> Result<(), OstreeError> {
+    walk_with_budget(source, visitor, commit, budget)
+}
+
+fn walk_with_budget(
+    source: &dyn ObjectSource,
+    visitor: &mut dyn Visitor,
+    commit: &str,
+    budget: usize,
 ) -> Result<(), OstreeError> {
     let commit_id = ObjectId::new(ObjectKind::Commit, commit.to_string());
     let commit_bytes = source
@@ -189,106 +224,248 @@ pub fn walk_commit(
         &tree_hash,
         &dir_meta_hash,
         "/",
-        &mut Vec::new(),
+        VisitBudget {
+            limit: budget,
+            remaining: budget,
+        },
     )
 }
 
+/// Visit budget for one walk: the configured limit and what remains.
+struct VisitBudget {
+    limit: usize,
+    remaining: usize,
+}
+
+/// One open directory on the walk stack.
+struct OpenDir {
+    /// Dirtree hash; removed from the ancestors when the frame closes.
+    tree_hash: String,
+    /// Absolute path of the directory.
+    dir_path: String,
+    /// Parsed entries, in dirtree order.
+    entries: Vec<TreeEntry>,
+    /// Index of the next entry to visit.
+    next: usize,
+}
+
+/// A directory to load and visit.
+struct EnterFrame {
+    /// Dirtree hash.
+    tree_hash: String,
+    /// Dirmeta hash.
+    meta_hash: String,
+    /// Absolute path of the directory.
+    path: String,
+}
+
+/// One step of the iterative walk.
+enum Step {
+    /// Load and visit a directory, then open its entries.
+    Enter(EnterFrame),
+    /// Visit the next entry of an open directory.
+    Next(OpenDir),
+}
+
+/// Depth-first walk over the dirtree DAG, driven by an explicit stack.
+///
+/// A hostile chain grows the stack on the heap where the recursive
+/// form exhausted the fixed thread stack, so the Rust walk completes
+/// the same deep input as Go's growable goroutine stacks. `on_dir`
+/// fires before a directory's children; entries keep dirtree order
+/// (files first, then subdirectories); cycle detection covers the
+/// current root-to-leaf path only, so diamond DAGs keep walking; each
+/// ancestor level wraps a child's failure as [`OstreeError::WalkDir`]
+/// exactly like the recursive form did.
 fn walk_dir_tree(
     source: &dyn ObjectSource,
     visitor: &mut dyn Visitor,
     tree_hash: &str,
     dir_meta_hash: &str,
     dir_path: &str,
-    ancestors: &mut Vec<String>,
+    mut budget: VisitBudget,
 ) -> Result<(), OstreeError> {
-    if ancestors.contains(&tree_hash.to_string()) {
-        return Err(OstreeError::Cycle {
-            hash: tree_hash.to_string(),
-            path: dir_path.to_string(),
+    let mut stack = vec![Step::Enter(EnterFrame {
+        tree_hash: tree_hash.to_string(),
+        meta_hash: dir_meta_hash.to_string(),
+        path: dir_path.to_string(),
+    })];
+    let mut ancestors: BTreeSet<String> = BTreeSet::new();
+
+    while let Some(step) = stack.pop() {
+        let (path, result) = match step {
+            Step::Enter(frame) => {
+                let p = frame.path.clone();
+                (
+                    p,
+                    enter_dir(
+                        source,
+                        visitor,
+                        &mut ancestors,
+                        &mut budget,
+                        &mut stack,
+                        frame,
+                    ),
+                )
+            }
+            Step::Next(open) => {
+                let p = open.dir_path.clone();
+                (
+                    p,
+                    visit_next(source, visitor, &mut ancestors, &mut stack, open),
+                )
+            }
+        };
+        if let Err(mut err) = result {
+            // Unwind through the open ancestors: each parent wraps the
+            // failure of the directory it entered, keeping the
+            // recursive form's error contexts.
+            let mut child_path = path;
+            while let Some(Step::Next(parent)) = stack.pop() {
+                err = OstreeError::WalkDir {
+                    path: child_path,
+                    source: Box::new(err),
+                };
+                child_path = parent.dir_path;
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Charges the budget, checks the current path for cycles, loads and
+/// parses the directory, fires `on_dir`, and opens the entry loop.
+fn enter_dir(
+    source: &dyn ObjectSource,
+    visitor: &mut dyn Visitor,
+    ancestors: &mut BTreeSet<String>,
+    budget: &mut VisitBudget,
+    stack: &mut Vec<Step>,
+    frame: EnterFrame,
+) -> Result<(), OstreeError> {
+    let EnterFrame {
+        tree_hash,
+        meta_hash,
+        path,
+    } = frame;
+    if budget.remaining == 0 {
+        return Err(OstreeError::WalkBudgetExceeded {
+            limit: budget.limit,
         });
     }
-    ancestors.push(tree_hash.to_string());
+    budget.remaining -= 1;
+    if ancestors.contains(&tree_hash) {
+        return Err(OstreeError::Cycle {
+            hash: tree_hash,
+            path,
+        });
+    }
+    ancestors.insert(tree_hash.clone());
 
-    let dir_meta_id = ObjectId::new(ObjectKind::DirMeta, dir_meta_hash.to_string());
+    let dir_meta_id = ObjectId::new(ObjectKind::DirMeta, meta_hash.clone());
     let meta_bytes = source
         .metadata(&dir_meta_id)
         .map_err(|e| OstreeError::LoadDirMeta {
-            hash: dir_meta_hash.to_string(),
+            hash: meta_hash.clone(),
             source: Box::new(e),
         })?;
     let dir_meta = parse_dir_meta(&meta_bytes).map_err(|e| OstreeError::LoadDirMeta {
-        hash: dir_meta_hash.to_string(),
+        hash: meta_hash,
         source: Box::new(e),
     })?;
 
-    // Load dirtree.
-    let tree_id = ObjectId::new(ObjectKind::DirTree, tree_hash.to_string());
+    let tree_id = ObjectId::new(ObjectKind::DirTree, tree_hash.clone());
+    let frame_tree_hash = tree_hash.clone();
+
     let tree_bytes = source
         .metadata(&tree_id)
         .map_err(|e| OstreeError::LoadDirTree {
-            hash: tree_hash.to_string(),
+            hash: tree_hash.clone(),
             source: Box::new(e),
         })?;
     let entries = parse_dir_tree(&tree_bytes).map_err(|e| OstreeError::ParseDirTree {
-        hash: tree_hash.to_string(),
+        hash: tree_hash,
         source: Box::new(e),
     })?;
 
     visitor
-        .on_dir(dir_path, &dir_meta)
+        .on_dir(&path, &dir_meta)
         .map_err(|e| OstreeError::Mkdir {
-            path: dir_path.to_string(),
+            path: path.clone(),
             source: Box::new(e),
         })?;
 
-    for entry in &entries {
-        let full_path = join_path(dir_path, &entry.name);
-        match &entry.child {
-            TreeEntryChild::Dir {
-                tree_hash: child_tree,
-                meta_hash: child_meta,
-            } => {
-                if let Err(e) = walk_dir_tree(
-                    source, visitor, child_tree, child_meta, &full_path, ancestors,
-                ) {
-                    return Err(OstreeError::WalkDir {
-                        path: full_path,
-                        source: Box::new(e),
-                    });
-                }
-            }
-            TreeEntryChild::File { hash } => {
-                let fc = source.file(hash).map_err(|e| OstreeError::File {
-                    path: full_path.clone(),
-                    hash: hash.clone(),
-                    source: Box::new(e),
-                })?;
-                let is_symlink = fc.is_symlink;
-                // Symlink entries carry no data, only the target.
-                let (data, link_target) = if is_symlink {
-                    (None, fc.symlink.clone())
-                } else {
-                    (Some(Arc::clone(&fc.data)), None)
-                };
-                let we = WalkEntry {
-                    path: full_path.clone(),
-                    data,
-                    mode: fc.mode,
-                    uid: fc.uid,
-                    gid: fc.gid,
-                    link_target,
-                    object_hash: hash.clone(),
-                };
-                visitor.on_entry(&we).map_err(|e| OstreeError::WriteEntry {
-                    path: full_path.clone(),
-                    source: Box::new(e),
-                })?;
-            }
+    stack.push(Step::Next(OpenDir {
+        tree_hash: frame_tree_hash,
+        dir_path: path,
+        entries,
+        next: 0,
+    }));
+    Ok(())
+}
+
+/// Visits the next entry of an open directory: file entries resolve
+/// and fire `on_entry` inline; directory entries stack the child and
+/// push the parent back; an exhausted frame leaves the current path.
+fn visit_next(
+    source: &dyn ObjectSource,
+    visitor: &mut dyn Visitor,
+    ancestors: &mut BTreeSet<String>,
+    stack: &mut Vec<Step>,
+    mut open: OpenDir,
+) -> Result<(), OstreeError> {
+    let Some(entry) = open.entries.get(open.next) else {
+        ancestors.remove(&open.tree_hash);
+        return Ok(());
+    };
+    open.next += 1;
+    let full_path = join_path(&open.dir_path, &entry.name);
+    // Copy the child before the frame moves back onto the stack.
+    let child = entry.child.clone();
+    match child {
+        TreeEntryChild::Dir {
+            tree_hash,
+            meta_hash,
+        } => {
+            stack.push(Step::Next(open));
+            stack.push(Step::Enter(EnterFrame {
+                tree_hash,
+                meta_hash,
+                path: full_path,
+            }));
+            Ok(())
+        }
+        TreeEntryChild::File { hash } => {
+            let fc = source.file(&hash).map_err(|e| OstreeError::File {
+                path: full_path.clone(),
+                hash: hash.clone(),
+                source: Box::new(e),
+            })?;
+            let is_symlink = fc.is_symlink;
+            // Symlink entries carry no data, only the target.
+            let (data, link_target) = if is_symlink {
+                (None, fc.symlink.clone())
+            } else {
+                (Some(Arc::clone(&fc.data)), None)
+            };
+            let we = WalkEntry {
+                path: full_path.clone(),
+                data,
+                mode: fc.mode,
+                uid: fc.uid,
+                gid: fc.gid,
+                link_target,
+                object_hash: hash.clone(),
+            };
+            let res = visitor.on_entry(&we).map_err(|e| OstreeError::WriteEntry {
+                path: full_path,
+                source: Box::new(e),
+            });
+            stack.push(Step::Next(open));
+            res
         }
     }
-
-    ancestors.pop();
-    Ok(())
 }
 
 fn join_path(dir_path: &str, name: &str) -> String {
@@ -1265,5 +1442,145 @@ mod tests {
             .expect("/link.txt entry");
         assert!(link.data.is_none(), "symlink entry must not carry data");
         assert!(link.link_target.is_none());
+    }
+
+    #[test]
+    fn walk_commit_deep_dirtree_chain_completes() {
+        // Go's growable goroutine stacks complete a chained-dirtree
+        // store of this depth; a fixed Rust thread stack cannot. The
+        // walk must complete the same input instead of aborting the
+        // process.
+        let depth = 8_000;
+        let chain_hash = |i: usize| format!("{i:064x}");
+        let meta_hash = cycle_test_hash("d0");
+        let commit_hash = cycle_test_hash("c0");
+
+        let mut store = ObjectStore::new();
+        store.set_repo_mode(RepoMode::new("bare"));
+        let mut insert = |hash: String, kind: ObjectKind, data: Vec<u8>| {
+            store.insert(
+                ObjectId::new(kind, hash),
+                Object {
+                    data: Arc::from(data.into_boxed_slice()),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    symlink: None,
+                    is_symlink: false,
+                },
+            );
+        };
+        insert(
+            meta_hash.clone(),
+            ObjectKind::DirMeta,
+            encode_dir_meta(0, 0, 0o40755),
+        );
+        for i in 0..depth {
+            let dirtree = encode_dir_tree(vec![], vec![("d", &chain_hash(i + 1), &meta_hash)]);
+            insert(chain_hash(i), ObjectKind::DirTree, dirtree);
+        }
+        insert(
+            chain_hash(depth),
+            ObjectKind::DirTree,
+            encode_dir_tree(vec![], vec![]),
+        );
+        insert(
+            commit_hash.clone(),
+            ObjectKind::Commit,
+            encode_commit(&chain_hash(0), &meta_hash, 0),
+        );
+
+        let source = StoreSource::new(&store);
+        let mut visitor = CollectingVisitor {
+            dirs: Vec::new(),
+            metas: BTreeMap::new(),
+            entries: Vec::new(),
+        };
+        walk_commit(&source, &mut visitor, &commit_hash).unwrap();
+        assert_eq!(visitor.dirs.len(), depth + 1);
+        let want_last = format!("/{}", vec!["d"; depth].join("/"));
+        assert_eq!(visitor.dirs.last(), Some(&want_last));
+        assert!(visitor.entries.is_empty());
+    }
+
+    #[test]
+    fn walk_budget_is_ten_million() {
+        // Justified in MAX_WALK_VISITS rustdoc: real images walk about
+        // 130k entries, so the cap leaves two orders of magnitude of
+        // headroom.
+        assert_eq!(MAX_WALK_VISITS, 10_000_000);
+    }
+
+    /// Unwraps the WalkDir context chain to the error that caused it.
+    fn deepest_error(err: &OstreeError) -> &OstreeError {
+        match err {
+            OstreeError::WalkDir { source, .. } => deepest_error(source),
+            other => other,
+        }
+    }
+
+    #[test]
+    fn walk_commit_diamond_fan_out_hits_visit_budget() {
+        // A diamond chain stays cycle-free on every root-to-leaf path
+        // while doubling the visits per level, so only the global visit
+        // budget bounds the work. The budget turns the exponential
+        // fan-out into a named error (Go has no cap; recorded
+        // divergence). The floor keeps the pin fast.
+        let levels = 40;
+        let tree_hash = |i: usize| format!("{i:064x}");
+        let meta_hash = cycle_test_hash("e0");
+        let commit_hash = cycle_test_hash("e1");
+
+        let mut store = ObjectStore::new();
+        store.set_repo_mode(RepoMode::new("bare"));
+        let mut insert = |hash: String, kind: ObjectKind, data: Vec<u8>| {
+            store.insert(
+                ObjectId::new(kind, hash),
+                Object {
+                    data: Arc::from(data.into_boxed_slice()),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    symlink: None,
+                    is_symlink: false,
+                },
+            );
+        };
+        insert(
+            meta_hash.clone(),
+            ObjectKind::DirMeta,
+            encode_dir_meta(0, 0, 0o40755),
+        );
+        for i in 0..levels {
+            let next = tree_hash(i + 1);
+            let dirtree = encode_dir_tree(
+                vec![],
+                vec![("a", &next, &meta_hash), ("b", &next, &meta_hash)],
+            );
+            insert(tree_hash(i), ObjectKind::DirTree, dirtree);
+        }
+        insert(
+            tree_hash(levels),
+            ObjectKind::DirTree,
+            encode_dir_tree(vec![], vec![]),
+        );
+        insert(
+            commit_hash.clone(),
+            ObjectKind::Commit,
+            encode_commit(&tree_hash(0), &meta_hash, 0),
+        );
+
+        let source = StoreSource::new(&store);
+        let mut visitor = CollectingVisitor {
+            dirs: Vec::new(),
+            metas: BTreeMap::new(),
+            entries: Vec::new(),
+        };
+        let err = walk_commit_with_visit_budget(&source, &mut visitor, &commit_hash, 1_000)
+            .expect_err("diamond fan-out must exhaust the visit budget");
+        assert!(
+            matches!(deepest_error(&err), OstreeError::WalkBudgetExceeded { limit } if *limit == 1_000),
+            "got {err:?}"
+        );
     }
 }

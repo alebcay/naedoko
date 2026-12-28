@@ -118,6 +118,12 @@ pub enum OstreeError {
         /// Path where the cycle was detected.
         path: String,
     },
+    /// The walk exceeded its dirtree visit budget.
+    #[error("walk exceeded {limit} dirtree visits")]
+    WalkBudgetExceeded {
+        /// The visit limit that was exceeded.
+        limit: usize,
+    },
     /// No commits in the object store.
     #[error("no commits in the object store")]
     NoCommits,
@@ -285,7 +291,9 @@ pub use parse::{
 };
 pub use select::select_commit;
 pub use store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};
-pub use walk::{FileContents, ObjectSource, StoreSource, Visitor, WalkEntry, walk_commit};
+pub use walk::{
+    FileContents, MAX_WALK_VISITS, ObjectSource, StoreSource, Visitor, WalkEntry, walk_commit,
+};
 #[cfg(unix)]
 #[doc(hidden)]
 pub use write::UmaskHoldGuard;
