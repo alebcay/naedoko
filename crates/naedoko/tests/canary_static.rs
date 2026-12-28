@@ -197,12 +197,27 @@ fn canary_gpt_layout_pins() {
     );
 }
 
-/// Label gpt is implicit in a successful GPT parse (protective MBR + GPT
-/// header with magic "EFI PART"). The Go oracle checks sfdisk JSON's
-/// `.partitiontable.label == "gpt"`; we assert the GPT is found.
+/// Label gpt is explicit: the protective MBR carries the 0xEE partition type
+/// and the GPT header carries the `EFI PART` signature. The Go oracle
+/// checks `sfdisk -J` `.partitiontable.label == "gpt"`; we pin the same
+/// bytes so drift fails with the same signal.
 #[test]
 fn canary_gpt_label_is_gpt() {
     let mut disk_dev = build_canonical_disk();
+    // Explicit GPT header signature and protective MBR byte
+    let mut mbr = [0u8; 512];
+    disk_dev.read_at(0, &mut mbr).unwrap();
+    assert_eq!(mbr[510], 0x55, "protective MBR boot signature 0x55");
+    assert_eq!(mbr[511], 0xAA, "protective MBR boot signature 0xAA");
+    // MBR partition entry at 446, type byte at +4 should be 0xEE (protective)
+    assert_eq!(mbr[450], 0xEE, "protective MBR partition type must be 0xEE");
+    let mut hdr = [0u8; 512];
+    disk_dev.read_at(512, &mut hdr).unwrap();
+    assert_eq!(
+        &hdr[0..8],
+        b"EFI PART",
+        "GPT header signature must be EFI PART"
+    );
     let mut cursor = BlockCursor::new(&mut disk_dev);
     let gpt = gptman::GPT::find_from(&mut cursor).unwrap();
     assert!(
