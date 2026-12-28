@@ -116,10 +116,10 @@ fn read_export_tar(path: &Path) -> HashMap<String, Desc> {
             }
             tar::EntryType::Symlink => {
                 d.kind = b'l';
-                let t = header
-                    .link_name_bytes()
-                    .map(|c| String::from_utf8_lossy(&c).into_owned())
-                    .unwrap_or_default();
+                let t = match entry.link_name().expect("link name") {
+                    Some(p) => p.to_string_lossy().into_owned(),
+                    None => String::new(),
+                };
                 d.target = t.clone();
                 syms.insert(abs.clone(), t);
             }
@@ -132,8 +132,10 @@ fn read_export_tar(path: &Path) -> HashMap<String, Desc> {
                 hashes.insert(abs.clone(), d.sha256.clone());
             }
             tar::EntryType::Link => {
-                let link_bytes = header.link_name_bytes().expect("link name");
-                let link_str = String::from_utf8_lossy(&link_bytes).into_owned();
+                let link_str = match entry.link_name().expect("link name") {
+                    Some(p) => p.to_string_lossy().into_owned(),
+                    None => String::new(),
+                };
                 let target = format!("/{}", normalize_entry_name(&link_str));
                 if let Some(h) = hashes.get(&target) {
                     d.kind = b'f';

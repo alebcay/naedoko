@@ -220,11 +220,11 @@ fn apply_entry(
         return apply_whiteout(tree, &name, &base, &parent_rel, stats);
     }
     if entry_type == tar::EntryType::Link {
-        let link_bytes = header
-            .link_name_bytes()
-            .map(|c| c.to_vec())
-            .unwrap_or_default();
-        let link_str = String::from_utf8_lossy(&link_bytes).into_owned();
+        let link_str = match entry.link_name() {
+            Ok(Some(p)) => p.to_string_lossy().into_owned(),
+            Ok(None) => String::new(),
+            Err(e) => return Err(OstreeError::Io(e)),
+        };
         let target = normalize_entry_name(&link_str);
         if !valid_rel_path(&target) {
             return Err(OstreeError::InvalidTree {
@@ -325,10 +325,11 @@ fn apply_entry(
             Ok(())
         }
         tar::EntryType::Symlink => {
-            let target = header
-                .link_name_bytes()
-                .map(|c| String::from_utf8_lossy(&c).into_owned())
-                .unwrap_or_default();
+            let target = match entry.link_name() {
+                Ok(Some(p)) => p.to_string_lossy().into_owned(),
+                Ok(None) => String::new(),
+                Err(e) => return Err(OstreeError::Io(e)),
+            };
             replace_if_type_differs(tree, &abs, naedoko_stage::NodeKind::Symlink);
             tree.upsert_symlink(&abs, &target, uid, gid, xattrs, None)
                 .map_err(|e| OstreeError::InvalidTree {
@@ -1493,5 +1494,167 @@ mod tests {
             stats.content_bytes
         );
         assert_eq!(stats.files, 3, "stats.Files = {}, want 3", stats.files);
+    }
+
+    fn long_target_path() -> String {
+        // 112-char path exceeding 100-byte ustar linkname field; triggers PAX
+        // linkpath or GNU K. Use a realistic deep path similar to the
+        // fedora-bootc evidence (108-char hardlink target in PAX).
+        format!("usr/share/doc/{}/COPYING", "a".repeat(80))
+    }
+
+    fn build_long_regular_and_hardlink_gnu(long_path: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut builder = tar::Builder::new(&mut out);
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Regular);
+        hdr.set_size(b"license-text".len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_uid(0);
+        hdr.set_gid(0);
+        hdr.set_mtime(0);
+        builder
+            .append_data(&mut hdr, long_path, b"license-text".as_slice())
+            .unwrap();
+        let mut hdr2 = tar::Header::new_gnu();
+        hdr2.set_entry_type(tar::EntryType::Link);
+        hdr2.set_size(0);
+        hdr2.set_mode(0o644);
+        hdr2.set_uid(0);
+        hdr2.set_gid(0);
+        hdr2.set_mtime(0);
+        builder
+            .append_link(&mut hdr2, "short/link", long_path)
+            .unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+        out
+    }
+
+    fn build_long_regular_and_hardlink_pax(long_path: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut builder = tar::Builder::new(&mut out);
+        // Regular file via GNU long-name handling (path >100 handled by builder).
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Regular);
+        hdr.set_size(b"license-text".len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_uid(0);
+        hdr.set_gid(0);
+        hdr.set_mtime(0);
+        builder
+            .append_data(&mut hdr, long_path, b"license-text".as_slice())
+            .unwrap();
+        // Hardlink with explicit PAX linkpath record.
+        builder
+            .append_pax_extensions([("linkpath", long_path.as_bytes())])
+            .unwrap();
+        let mut hdr2 = tar::Header::new_gnu();
+        hdr2.set_entry_type(tar::EntryType::Link);
+        hdr2.set_size(0);
+        hdr2.set_mode(0o644);
+        hdr2.set_uid(0);
+        hdr2.set_gid(0);
+        hdr2.set_mtime(0);
+        hdr2.set_path("short/link-pax").unwrap();
+        hdr2.set_cksum();
+        builder.append(&hdr2, std::io::empty()).unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+        out
+    }
+
+    fn build_long_symlink_gnu(long_target: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut builder = tar::Builder::new(&mut out);
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Symlink);
+        hdr.set_size(0);
+        hdr.set_mode(0o777);
+        hdr.set_uid(0);
+        hdr.set_gid(0);
+        hdr.set_mtime(0);
+        builder
+            .append_link(&mut hdr, "short/sym", long_target)
+            .unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+        out
+    }
+
+    fn build_long_symlink_pax(long_target: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut builder = tar::Builder::new(&mut out);
+        builder
+            .append_pax_extensions([("linkpath", long_target.as_bytes())])
+            .unwrap();
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Symlink);
+        hdr.set_size(0);
+        hdr.set_mode(0o777);
+        hdr.set_uid(0);
+        hdr.set_gid(0);
+        hdr.set_mtime(0);
+        hdr.set_path("short/sym-pax").unwrap();
+        hdr.set_cksum();
+        builder.append(&hdr, std::io::empty()).unwrap();
+        builder.finish().unwrap();
+        drop(builder);
+        out
+    }
+
+    #[test]
+    fn flatten_hardlink_long_target_gnu() {
+        let long = long_target_path();
+        assert!(long.len() > 100, "long target must exceed 100 chars");
+        let tar_bytes = build_long_regular_and_hardlink_gnu(&long);
+        let (tree, stats) = flatten(vec![layer_source("l.tar", tar_bytes)]).unwrap();
+        let a = tree.node(&format!("/{long}")).expect("long file missing");
+        let b = tree.node("/short/link").expect("hardlink missing");
+        assert_eq!(
+            a.content.as_ref(),
+            b.content.as_ref(),
+            "hardlink content differs"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&a.content, &b.content),
+            "hardlink content not shared"
+        );
+        assert_eq!(stats.hardlinks, 1);
+    }
+
+    #[test]
+    fn flatten_hardlink_long_target_pax() {
+        let long = long_target_path();
+        assert!(long.len() > 100);
+        let tar_bytes = build_long_regular_and_hardlink_pax(&long);
+        let (tree, stats) = flatten(vec![layer_source("l.tar", tar_bytes)]).unwrap();
+        let a = tree.node(&format!("/{long}")).unwrap();
+        let b = tree.node("/short/link-pax").expect("pax hardlink missing");
+        assert_eq!(a.content.as_ref(), b.content.as_ref());
+        assert!(std::sync::Arc::ptr_eq(&a.content, &b.content));
+        assert_eq!(stats.hardlinks, 1);
+    }
+
+    #[test]
+    fn flatten_symlink_long_target_gnu() {
+        let long = long_target_path();
+        assert!(long.len() > 100);
+        let tar_bytes = build_long_symlink_gnu(&long);
+        let (tree, _) = flatten(vec![layer_source("l.tar", tar_bytes)]).unwrap();
+        let n = tree.node("/short/sym").expect("symlink missing");
+        assert_eq!(n.kind, naedoko_stage::NodeKind::Symlink);
+        assert_eq!(n.target, long, "symlink target truncated");
+    }
+
+    #[test]
+    fn flatten_symlink_long_target_pax() {
+        let long = long_target_path();
+        assert!(long.len() > 100);
+        let tar_bytes = build_long_symlink_pax(&long);
+        let (tree, _) = flatten(vec![layer_source("l.tar", tar_bytes)]).unwrap();
+        let n = tree.node("/short/sym-pax").expect("pax symlink missing");
+        assert_eq!(n.kind, naedoko_stage::NodeKind::Symlink);
+        assert_eq!(n.target, long, "pax symlink target truncated");
     }
 }
