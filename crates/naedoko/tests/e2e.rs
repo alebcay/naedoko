@@ -863,10 +863,7 @@ fn e2e_ucore_image_ref_synth_repo() {
 
     let extraction = match naedoko_oci_image::resolve_image(&img_path) {
         Ok(e) => e,
-        Err(e) => {
-            skip_with(&format!("ResolveImage: {e}"));
-            return;
-        }
+        Err(e) => panic!("ResolveImage: {e}"),
     };
     let labels = naedoko::pipeline::store::config_labels(&extraction.config_json);
     let cm = naedoko::pipeline::store::repoless_commit_info(
@@ -875,7 +872,7 @@ fn e2e_ucore_image_ref_synth_repo() {
         &labels,
     );
     let mut log = Vec::new();
-    let (_objs, commit, _store) = match naedoko::pipeline::store::build_repoless_store(
+    let (objs, commit, _store) = match naedoko::pipeline::store::build_repoless_store(
         &extraction.layer_paths,
         cm,
         false,
@@ -884,21 +881,139 @@ fn e2e_ucore_image_ref_synth_repo() {
         Ok(v) => v,
         Err(e) => panic!("buildRepolessStore: {e}"),
     };
-    eprintln!("synthesized commit {commit}");
-    assert!(
-        commit.len() == 64 && commit.chars().all(|c| c.is_ascii_hexdigit()),
-        "synthesized commit {commit:?} is not 64 hex"
-    );
-    assert!(!_objs.is_empty(), "synthesized repo has no objects");
-    // The Go anchor in synth_e2e_test.go proceeds to stream the repo into podman and run
-    // `ostree --repo=/repo fsck` and related checks; it does not attempt to load an
-    // object store from the repoless image's layers (there is no repo to load).
-    // We keep the same skip-if-absent contract for podman and verify Rust-side that
-    // the synthesized store is coherent.
-    eprintln!(
-        "synthesized repo coherent: {} objects, commit {commit}",
-        _objs.len()
-    );
+    eprintln!("synthesized commit {commit} ({} objects)", objs.len());
+
+    // Build the container-consumable repository tar exactly as the Go
+    // tarRepoForContainer helper does: repo object files with their real
+    // modes (including 0000 files and 0777 symlinks), the repo config with
+    // bare-split-xattrs, and refs/heads/default pointing at the commit.
+    let repo_tar = tar_repo_for_container(&objs, &commit);
+
+    // The image's own ostree validates the repository.
+    let checks = [
+        "ostree --repo=/repo fsck".to_string(),
+        "ostree --repo=/repo log default".to_string(),
+        format!("ostree --repo=/repo ls {commit}"),
+        format!("ostree --repo=/repo ls {commit} /usr"),
+        format!("ostree --repo=/repo ls {commit} /usr/etc"),
+    ];
+    for check in &checks {
+        let sh_c = format!("rm -rf /repo && mkdir /repo && tar -C /repo -xf - && {check}");
+        let mut child = std::process::Command::new("podman")
+            .args(["run", "--rm", "-i", &image_ref, "sh", "-c", &sh_c])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn podman for {check}: {e}"));
+        {
+            let stdin = child.stdin.as_mut().expect("podman stdin");
+            std::io::Write::write_all(stdin, &repo_tar)
+                .unwrap_or_else(|e| panic!("write tar for {check}: {e}"));
+        }
+        let output = child
+            .wait_with_output()
+            .unwrap_or_else(|e| panic!("wait podman for {check}: {e}"));
+        let mut combined = output.stdout;
+        combined.extend_from_slice(&output.stderr);
+        if !output.status.success() {
+            panic!(
+                "{} failed: {:?}\n{}",
+                check,
+                output.status,
+                String::from_utf8_lossy(&combined)
+            );
+        }
+        eprintln!("{}: ok ({} bytes output)", check, combined.len());
+    }
+}
+
+fn tar_repo_for_container(objs: &[naedoko_ostree::synth::SynthObject], commit: &str) -> Vec<u8> {
+    use naedoko_ostree::synth::SynthBody;
+    let mut buf = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut buf);
+        for name in [
+            "objects",
+            "refs",
+            "refs/heads",
+            "refs/remotes",
+            "tmp",
+            "extensions",
+        ] {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Directory);
+            hdr.set_mode(0o755);
+            hdr.set_uid(0);
+            hdr.set_gid(0);
+            hdr.set_size(0);
+            hdr.set_path(name).unwrap();
+            hdr.set_cksum();
+            builder.append(&hdr, &[][..]).unwrap();
+        }
+        let config = b"[core]\nrepo_version=1\nmode=bare-split-xattrs\n";
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Regular);
+        hdr.set_mode(0o644);
+        hdr.set_uid(0);
+        hdr.set_gid(0);
+        hdr.set_size(config.len() as u64);
+        hdr.set_path("config").unwrap();
+        hdr.set_cksum();
+        builder.append(&hdr, config.as_slice()).unwrap();
+        let ref_content = format!("{commit}\n");
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Regular);
+        hdr.set_mode(0o644);
+        hdr.set_uid(0);
+        hdr.set_gid(0);
+        hdr.set_size(ref_content.len() as u64);
+        hdr.set_path("refs/heads/default").unwrap();
+        hdr.set_cksum();
+        builder.append(&hdr, ref_content.as_bytes()).unwrap();
+        for o in objs {
+            let ext = o.kind.extension();
+            let name = format!("objects/{}/{}{}", &o.hash[..2], &o.hash[2..], ext);
+            match &o.body {
+                SynthBody::Symlink { target } => {
+                    let mut hdr = tar::Header::new_gnu();
+                    hdr.set_entry_type(tar::EntryType::Symlink);
+                    hdr.set_mode(0o777);
+                    hdr.set_uid(u64::from(o.uid));
+                    hdr.set_gid(u64::from(o.gid));
+                    hdr.set_size(0);
+                    hdr.set_link_name(target).unwrap();
+                    hdr.set_path(&name).unwrap();
+                    hdr.set_cksum();
+                    builder.append(&hdr, &[][..]).unwrap();
+                }
+                SynthBody::File { data, mode } => {
+                    let mut hdr = tar::Header::new_gnu();
+                    hdr.set_entry_type(tar::EntryType::Regular);
+                    hdr.set_mode(*mode & 0o7777);
+                    hdr.set_uid(u64::from(o.uid));
+                    hdr.set_gid(u64::from(o.gid));
+                    hdr.set_size(data.len() as u64);
+                    hdr.set_path(&name).unwrap();
+                    hdr.set_cksum();
+                    builder.append(&hdr, data.as_ref()).unwrap();
+                }
+                SynthBody::Metadata(data) => {
+                    let mut hdr = tar::Header::new_gnu();
+                    hdr.set_entry_type(tar::EntryType::Regular);
+                    hdr.set_mode(0o644);
+                    hdr.set_uid(u64::from(o.uid));
+                    hdr.set_gid(u64::from(o.gid));
+                    hdr.set_size(data.len() as u64);
+                    hdr.set_path(&name).unwrap();
+                    hdr.set_cksum();
+                    builder.append(&hdr, data.as_ref()).unwrap();
+                }
+            }
+        }
+        builder.finish().unwrap();
+    }
+    buf
 }
 
 // ---------------------------------------------------------------------------
