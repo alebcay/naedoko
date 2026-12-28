@@ -28,21 +28,15 @@ static LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
 ///
 /// The value has the form `system_u:object_r:<type>:<level>` with a
 /// trailing NUL, as libselinux writes it. The level may carry MLS
-/// categories like `s0:c0.c1023`.
+/// categories like `s0:c0.c1023`. The value is parsed byte-wise like
+/// the anchor (`label.go:23-43`): only the type segment must be valid
+/// UTF-8 and match the label regex, so a non-UTF-8 MLS level leaves
+/// the node labeled instead of cascading to a weaker answer.
 pub fn selinux_type_from_xattr(value: &[u8]) -> Option<String> {
-    let s = std::str::from_utf8(value).ok()?;
-    let prefix = "system_u:object_r:";
-    if !s.starts_with(prefix) {
-        return None;
-    }
-    if !s.ends_with('\0') {
-        return None;
-    }
-    // Strip trailing NUL.
-    let s = &s[..s.len() - 1];
-    let rest = &s[prefix.len()..];
-    let idx = rest.find(':')?;
-    let typ = &rest[..idx];
+    const PREFIX: &[u8] = b"system_u:object_r:";
+    let rest = value.strip_suffix(b"\0")?.strip_prefix(PREFIX)?;
+    let idx = rest.iter().position(|&b| b == b':')?;
+    let typ = std::str::from_utf8(&rest[..idx]).ok()?;
     if !LABEL_RE.is_match(typ) {
         return None;
     }
@@ -229,6 +223,26 @@ mod tests {
                 "case {name:?}: selinux_type_from_xattr({value:?}) = {got:?}, want {want:?}"
             );
         }
+    }
+
+    #[test]
+    fn selinux_type_from_xattr_non_utf8_bytes() {
+        // The anchor works byte-wise and only the type segment is
+        // validated, so a non-UTF-8 MLS level must not unlabeled the
+        // node.
+        let mut level = b"system_u:object_r:etc_t:s0:c".to_vec();
+        level.push(0xff);
+        level.push(b'\0');
+        assert_eq!(
+            selinux_type_from_xattr(&level).as_deref(),
+            Some("etc_t"),
+            "a non-UTF-8 level byte must not fail the whole value"
+        );
+        // A non-UTF-8 type segment fails the LABEL_RE check, as in Go.
+        let mut typ = b"system_u:object_r:etc".to_vec();
+        typ.push(0xff);
+        typ.extend_from_slice(b":s0\0");
+        assert_eq!(selinux_type_from_xattr(&typ), None);
     }
 
     #[test]
