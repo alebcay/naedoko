@@ -224,6 +224,36 @@ pub enum SeedError {
         /// Reason.
         reason: String,
     },
+
+    /// Manifest file is not valid UTF-8.
+    #[error("seed manifest {} is not valid UTF-8", path.display())]
+    ManifestNotUtf8 {
+        /// Manifest path.
+        path: PathBuf,
+    },
+
+    /// Source file is not valid UTF-8.
+    #[error("source file for stanza {path:?} is not valid UTF-8: {}", source_path.display())]
+    SourceNotUtf8 {
+        /// Stanza path.
+        path: String,
+        /// Source file path.
+        source_path: PathBuf,
+    },
+
+    /// BLS entry is not valid UTF-8.
+    #[error("seed: {path} is not valid UTF-8")]
+    BlsNotUtf8 {
+        /// BLS entry path.
+        path: String,
+    },
+
+    /// prepare-root.conf is not valid UTF-8.
+    #[error("seed: {path} is not valid UTF-8")]
+    PrepareRootNotUtf8 {
+        /// Config path.
+        path: String,
+    },
 }
 
 /// One file of a machine.
@@ -357,7 +387,9 @@ impl Manifest {
             source,
         })?;
 
-        let text = String::from_utf8_lossy(&data);
+        let text = String::from_utf8(data).map_err(|_| SeedError::ManifestNotUtf8 {
+            path: path.to_path_buf(),
+        })?;
 
         let raw: RawManifest = toml::from_str(&text).map_err(|err| {
             let msg = err.to_string();
@@ -545,10 +577,19 @@ fn build_file_stanza(manifest_dir: &Path, rf: RawFileStanza) -> Result<FileStanz
         } else {
             manifest_dir.join(src_path)
         };
-        std::fs::read(&full_path).map_err(|source| SeedError::ReadSource {
+        let data = std::fs::read(&full_path).map_err(|source| SeedError::ReadSource {
             path: p.clone(),
             source,
-        })?
+        })?;
+        // Strict UTF-8 boundary: Go carried raw bytes, Rust fails loudly.
+        // See crate rustdoc for the divergence note.
+        if std::str::from_utf8(&data).is_err() {
+            return Err(SeedError::SourceNotUtf8 {
+                path: p.clone(),
+                source_path: full_path.clone(),
+            });
+        }
+        data
     };
 
     if let Some(ref label) = rf.label
@@ -1038,5 +1079,32 @@ name = "hci-02"
             "SchemaVersion = {}, want 1",
             m.schema_version
         );
+    }
+
+    #[test]
+    fn load_rejects_invalid_utf8_manifest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("seed.toml");
+        std::fs::write(&path, [0xff, 0xfe, b'\n']).expect("write");
+        let err = Manifest::load(&path).unwrap_err();
+        assert!(matches!(err, SeedError::ManifestNotUtf8 { .. }));
+    }
+
+    #[test]
+    fn load_rejects_invalid_utf8_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("bad"), [0xff, 0xfe]).expect("write bad");
+        let content = r#"
+[[machines]]
+name = "hci-01"
+  [[machines.files]]
+  path = "/var/lib/ucore/hostname"
+  source = "bad"
+"#;
+        let path = dir.path().join("seed.toml");
+        std::fs::write(&path, content).expect("write manifest");
+        let err = Manifest::load(&path).unwrap_err();
+        let s = err.to_string();
+        assert!(s.contains("not valid UTF-8") || matches!(err, SeedError::SourceNotUtf8 { .. }));
     }
 }

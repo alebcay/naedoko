@@ -4,6 +4,8 @@
 //! machine ID and file stanzas. The booted-machine path of a stanza picks
 //! the tree destination: `/var/...` lands in the stateroot var, `/etc/...`
 //! lands in the deployment etc.
+//! Divergence from Go: Go carries raw bytes, Rust fails loudly on invalid UTF-8
+//! at strict parse boundaries.
 
 #![deny(missing_docs)]
 #![deny(clippy::unwrap_used)]
