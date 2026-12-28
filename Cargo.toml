@@ -19,6 +19,7 @@ crc = "3"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
 lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std"] }
 gptman = { version = "3", default-features = false }
 oci-spec = { version = "0.10", default-features = false, features = ["image"] }
 regex = "1"
