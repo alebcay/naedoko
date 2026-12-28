@@ -74,8 +74,12 @@ fn clean_path(path: &str) -> String {
     if path.is_empty() {
         return ".".to_string();
     }
-    // Normalize separators.
+    // Normalize separators. On Windows `filepath.ToSlash` converts `\` to `/`;
+    // on Unix it is an identity and `\` remains literal.
+    #[cfg(windows)]
     let normalized = path.replace('\\', "/");
+    #[cfg(not(windows))]
+    let normalized = path.to_string();
     let is_abs = normalized.starts_with('/');
     let mut stack: Vec<&str> = Vec::new();
     for part in normalized.split('/') {
@@ -111,7 +115,12 @@ fn clean_path(path: &str) -> String {
     }
 }
 
-fn maybe_wrap_gzip(mut reader: Box<dyn Read>) -> Result<Box<dyn Read>, OstreeError> {
+/// Sniffs the gzip magic (`1f 8b`) and wraps the reader with a decoder if present.
+///
+/// The helper reads a two-byte prefix and chains it back in front of the
+/// reader. It is `pub(crate)` so the flattener can reuse the same sniff
+/// logic without duplication.
+pub(crate) fn maybe_wrap_gzip(mut reader: Box<dyn Read>) -> Result<Box<dyn Read>, OstreeError> {
     let mut prefix = [0u8; 2];
     let mut n = 0;
     while n < 2 {
@@ -141,6 +150,11 @@ fn load_layer_into(store: &mut ObjectStore, source: LayerSource) -> Result<(), O
     for entry_res in entries {
         let mut entry = entry_res.map_err(OstreeError::Io)?;
         let raw_path = entry.path_bytes();
+        // Non-UTF-8 names are skipped here. The loader skips junk names
+        // including non-UTF-8 (Go parity): Go's loader skips non-UTF-8 junk
+        // names because they fail hex validation, and a non-UTF-8 name can
+        // never form a valid object hash. The loud-failure rule for non-UTF-8
+        // applies to the object parsers (gvariant, task 3), not to the loader.
         let path_str = match std::str::from_utf8(&raw_path) {
             Ok(s) => s.to_string(),
             Err(_) => continue,
@@ -171,16 +185,14 @@ fn load_layer_into(store: &mut ObjectStore, source: LayerSource) -> Result<(), O
             u32::try_from(uid_raw).map_err(|_| OstreeError::UidOverflow { value: uid_raw })?;
         let gid =
             u32::try_from(gid_raw).map_err(|_| OstreeError::GidOverflow { value: gid_raw })?;
-        let entry_type = header.entry_type();
-        let is_symlink = entry_type == tar::EntryType::Symlink;
-        let symlink_target = if is_symlink {
-            match entry.link_name() {
-                Ok(Some(p)) => Some(p.to_string_lossy().into_owned()),
-                Ok(None) => None,
-                Err(e) => return Err(OstreeError::Io(e)),
-            }
-        } else {
-            None
+        // Go always records `hdr.Linkname` for every entry, regardless of
+        // entry type. Capture the tar link name unconditionally; `None`
+        // corresponds to Go's empty string. This narrowing from Go's `string`
+        // to `Option<String>` is documented on [`crate::store::Object::symlink`].
+        let symlink_target = match entry.link_name() {
+            Ok(Some(p)) => Some(p.to_string_lossy().into_owned()),
+            Ok(None) => None,
+            Err(e) => return Err(OstreeError::Io(e)),
         };
         let mut data = Vec::new();
         io::copy(&mut entry, &mut data).map_err(OstreeError::Io)?;
@@ -210,7 +222,6 @@ where
         let name = layer.name.clone();
         if let Err(e) = load_layer_into(&mut store, layer) {
             match e {
-                OstreeError::UidOverflow { .. } | OstreeError::GidOverflow { .. } => return Err(e),
                 OstreeError::OpenLayer { .. } | OstreeError::Layer { .. } => return Err(e),
                 other => {
                     return Err(OstreeError::Layer {
@@ -251,7 +262,6 @@ where
         };
         if let Err(e) = load_layer_into(&mut store, source) {
             match e {
-                OstreeError::UidOverflow { .. } | OstreeError::GidOverflow { .. } => return Err(e),
                 OstreeError::OpenLayer { .. } | OstreeError::Layer { .. } => return Err(e),
                 other => {
                     return Err(OstreeError::Layer {
@@ -669,8 +679,16 @@ mod tests {
         let tar_bytes = build_tar(&[entry]);
         let err = load_object_store(vec![layer_source_from_tar("layer0", tar_bytes)]).unwrap_err();
         match err {
-            OstreeError::UidOverflow { value } => assert_eq!(value, u64::from(u32::MAX) + 1),
-            other => panic!("expected UidOverflow, got {other:?}"),
+            OstreeError::Layer { name, source } => {
+                assert_eq!(name, "layer0");
+                match *source {
+                    OstreeError::UidOverflow { value } => {
+                        assert_eq!(value, u64::from(u32::MAX) + 1);
+                    }
+                    ref other => panic!("expected UidOverflow inside Layer, got {other:?}"),
+                }
+            }
+            other => panic!("expected Layer wrapping UidOverflow, got {other:?}"),
         }
     }
 
@@ -689,8 +707,16 @@ mod tests {
         let tar_bytes = build_tar(&[entry]);
         let err = load_object_store(vec![layer_source_from_tar("layer0", tar_bytes)]).unwrap_err();
         match err {
-            OstreeError::GidOverflow { value } => assert_eq!(value, u64::from(u32::MAX) + 10),
-            other => panic!("expected GidOverflow, got {other:?}"),
+            OstreeError::Layer { name, source } => {
+                assert_eq!(name, "layer0");
+                match *source {
+                    OstreeError::GidOverflow { value } => {
+                        assert_eq!(value, u64::from(u32::MAX) + 10);
+                    }
+                    ref other => panic!("expected GidOverflow inside Layer, got {other:?}"),
+                }
+            }
+            other => panic!("expected Layer wrapping GidOverflow, got {other:?}"),
         }
     }
 
@@ -746,5 +772,55 @@ mod tests {
         let got = store.get(&id).unwrap();
         assert_eq!(got.data.len(), large.len());
         assert_eq!(got.data.as_ref(), large.as_slice());
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn parse_object_path_backslash_not_separator_on_unix() {
+        // On Unix `filepath.ToSlash` is an identity and `\` remains literal,
+        // so a backslash-separated name is not an object path and is skipped
+        // as junk. This pins the `#[cfg(windows)]` gating of `\` handling.
+        let sha = "021d63530a7236054137532f05de2880b612e354a4c976565b89bcbda33a4495";
+        let backslash_path = format!("objects\\{0}\\{1}.commit", &sha[..2], &sha[2..]);
+        assert!(parse_object_path(&backslash_path).is_none());
+        // Also via the loader: the entry is skipped, not stored.
+        let tar_bytes = tar_of_regular(&[(backslash_path.as_str(), b"should be junk")]);
+        let store = load_object_store(vec![layer_source_from_tar("layer0", tar_bytes)]).unwrap();
+        assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn parse_object_path_backslash_is_separator_on_windows() {
+        // On Windows `filepath.ToSlash` converts `\` to `/`, so
+        // backslash-separated names are treated as object paths.
+        let sha = "021d63530a7236054137532f05de2880b612e354a4c976565b89bcbda33a4495";
+        let backslash_path = format!("objects\\{0}\\{1}.commit", &sha[..2], &sha[2..]);
+        let id = parse_object_path(&backslash_path).expect("should parse on Windows");
+        assert_eq!(id.hash, sha);
+        assert_eq!(id.kind, ObjectKind::Commit);
+    }
+
+    #[test]
+    fn load_symlink_target_always_captured() {
+        // Go always records `hdr.Linkname` for every entry, not just symlinks.
+        // The Rust store narrows Go's `string` to `Option<String>` with `None`
+        // for empty, but must capture the link name for any type. Pin that
+        // a regular file entry with a link name stores it.
+        let sha = "021d63530a7236054137532f05de2880b612e354a4c976565b89bcbda33a4495";
+        let entry = TestEntry {
+            name: object_path(sha, ".file"),
+            data: b"content".to_vec(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            entry_type: tar::EntryType::Regular,
+            linkname: Some("/target/from/regular".to_string()),
+        };
+        let tar_bytes = build_tar(&[entry]);
+        let store = load_object_store(vec![layer_source_from_tar("layer0", tar_bytes)]).unwrap();
+        let id = ObjectId::new(ObjectKind::File, sha.to_string());
+        let got = store.get(&id).unwrap();
+        assert_eq!(got.symlink.as_deref(), Some("/target/from/regular"));
     }
 }
