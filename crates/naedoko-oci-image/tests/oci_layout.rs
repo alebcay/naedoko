@@ -1,133 +1,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! OCI layout resolution tests — ports of the Go OCI cases.
 
-use std::collections::BTreeSet;
+pub mod support;
+
 use std::fs;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-// Serializes temp-dir leak checks; same file lock as lifecycle.rs.
-static LEAK_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+use support::{leak_lock, work_dirs_in_temp_dir, write_oci_layout};
 
-fn lock_file_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("naedoko-oci-image-lifecycle.lock")
-}
-
-struct LeakLockGuard {
-    _mutex: std::sync::MutexGuard<'static, ()>,
-    _file: std::fs::File,
-}
-
-fn leak_lock() -> LeakLockGuard {
-    let mutex = LEAK_MUTEX.lock().unwrap();
-    let path = lock_file_path();
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path)
-        .unwrap();
-    file.lock().unwrap();
-    LeakLockGuard {
-        _mutex: mutex,
-        _file: file,
-    }
-}
-
-fn work_dirs_in_temp_dir() -> BTreeSet<String> {
-    let mut found = BTreeSet::new();
-    let entries = fs::read_dir(std::env::temp_dir()).unwrap();
-    for e in entries {
-        let e = e.unwrap();
-        if e.file_type().unwrap().is_dir() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with("naedoko-") {
-                found.insert(name);
-            }
-        }
-    }
-    found
-}
-
-/// Writes a synthetic OCI layout directory.
-///
-/// `layer_datas` are the raw bytes for each layer blob (already compressed
-/// if desired). `config_data` is the raw config JSON. The manifest layers
-/// use `media_type` for each entry (e.g. `application/vnd.oci.image.layer.v1.tar+gzip`);
-/// when `None`, the standard gzip type is used. `annotation` is the value
-/// for `org.opencontainers.image.ref.name` in `index.json`; when `None` the
-/// annotation is omitted.
-fn write_oci_layout(
-    dir: &Path,
-    layer_datas: &[&[u8]],
-    config_data: &[u8],
-    media_type: Option<&str>,
-    annotation: Option<&str>,
-) {
-    let oci_layout = r#"{"imageLayoutVersion":"1.0.0"}"#;
-    fs::write(dir.join("oci-layout"), oci_layout).unwrap();
-
-    fs::create_dir_all(dir.join("blobs").join("sha256")).unwrap();
-
-    // Write config blob.
-    let config_digest = hex::encode(Sha256::digest(config_data));
-    fs::write(
-        dir.join("blobs").join("sha256").join(&config_digest),
-        config_data,
-    )
-    .unwrap();
-
-    // Write layer blobs.
-    let mut layer_descriptors = Vec::new();
-    for data in layer_datas {
-        let digest = hex::encode(Sha256::digest(data));
-        fs::write(dir.join("blobs").join("sha256").join(&digest), data).unwrap();
-        let mt = media_type.unwrap_or("application/vnd.oci.image.layer.v1.tar+gzip");
-        layer_descriptors.push(serde_json::json!({
-            "mediaType": mt,
-            "digest": format!("sha256:{digest}"),
-            "size": data.len(),
-        }));
-    }
-
-    // Write manifest blob.
-    let manifest = serde_json::json!({
-        "schemaVersion": 2,
-        "mediaType": "application/vnd.oci.image.manifest.v1+json",
-        "config": {
-            "mediaType": "application/vnd.oci.image.config.v1+json",
-            "digest": format!("sha256:{config_digest}"),
-            "size": config_data.len(),
-        },
-        "layers": layer_descriptors,
-    });
-    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
-    let manifest_digest = hex::encode(Sha256::digest(&manifest_bytes));
-    fs::write(
-        dir.join("blobs").join("sha256").join(&manifest_digest),
-        &manifest_bytes,
-    )
-    .unwrap();
-
-    // Write index.json.
-    let mut manifest_desc = serde_json::json!({
-        "mediaType": "application/vnd.oci.image.manifest.v1+json",
-        "digest": format!("sha256:{manifest_digest}"),
-        "size": manifest_bytes.len(),
-    });
-    if let Some(ann) = annotation {
-        manifest_desc["annotations"] =
-            serde_json::json!({"org.opencontainers.image.ref.name": ann});
-    }
-    let index = serde_json::json!({
-        "schemaVersion": 2,
-        "manifests": [manifest_desc],
-    });
-    fs::write(dir.join("index.json"), serde_json::to_vec(&index).unwrap()).unwrap();
-}
-
-/// Helper that writes an OCI layout with the given manifest digest string
+/// Writes a synthetic OCI layout directory with the given manifest digest string
 /// override, bypassing normal hex computation. Used for hostile digests.
 fn write_oci_layout_with_manifest_digest(
     dir: &Path,
