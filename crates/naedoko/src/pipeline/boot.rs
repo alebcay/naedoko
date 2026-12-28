@@ -193,8 +193,7 @@ pub fn write_loader_entries_tree(
         )));
     };
     // Divergence: Go's string() preserves non-UTF-8 bytes; Rust uses from_utf8_lossy, replacing invalid bytes with U+FFFD (hostile-only difference).
-    let pretty =
-        pretty_name_from_os_release(&String::from_utf8_lossy(&os_release.content));
+    let pretty = pretty_name_from_os_release(&String::from_utf8_lossy(&os_release.content));
 
     let k_vmlinuz = format!("/boot/ostree/default-{commit}/vmlinuz-{kver}");
     if !tree.has(&k_vmlinuz) {
