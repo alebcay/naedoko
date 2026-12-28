@@ -432,8 +432,8 @@ fn xattr_entry(value: &Value<'_>) -> Option<(String, Vec<u8>)> {
     }
 }
 
-/// Renders one basic value for `metadata_string`, or `None` for
-/// composite values.
+/// Renders one basic value (including `ay` via lossy UTF-8) for
+/// `metadata_string`, or `None` for composite values.
 fn basic_to_string(v: &Value<'_>) -> Option<String> {
     match v {
         Value::Str(s) => Some((*s).to_string()),
@@ -482,7 +482,20 @@ pub fn metadata_string<'a>(metadata: &BTreeMap<&'a str, Value<'a>>, key: &str) -
     if let Value::Variant(inner) = entry {
         return match inner.as_ref() {
             Value::Array { items, .. } => {
-                let parts: Vec<String> = items.iter().filter_map(basic_to_string).collect();
+                // Go joins only `Kind == "basic"` children; an `aay` item is
+                // `Kind == "array"` there and `Value::Bytes` here, so it must
+                // be skipped to keep `aay == ""`. Direct `ay` still renders
+                // lossily through `basic_to_string` (recorded divergence).
+                let parts: Vec<String> = items
+                    .iter()
+                    .filter_map(|v| {
+                        if matches!(v, Value::Bytes(_)) {
+                            None
+                        } else {
+                            basic_to_string(v)
+                        }
+                    })
+                    .collect();
                 parts.join(" ")
             }
             other => basic_to_string(other).unwrap_or_else(|| format!("<{}>", value_kind(other))),
@@ -753,6 +766,48 @@ mod tests {
         let encoded = encode(&ty, &value).unwrap();
         let info = parse_commit(&encoded).unwrap();
         assert_eq!(metadata_string(&info.metadata, "key"), "a b");
+    }
+
+    #[test]
+    fn metadata_string_aay_renders_empty_like_go() {
+        // Pin: variant wrapping `aay` must render as "" matching Go's
+        // `Kind == "basic"` filter (array of `ay` items are `Kind == "array"`,
+        // not basic, so Go joins zero parts). Rust previously skipped
+        // `Bytes` in the array arm and matched Go; the wave's `Bytes` arm
+        // broke that, rendering lossy bytes. The array path must skip `Bytes`
+        // while the direct-`ay` arm keeps its lossy rendering.
+        let ty = Type::parse("(a{sv}aya(say)sstayay)").unwrap();
+        let inner_array = Value::Array {
+            element: Type::parse("ay").unwrap(),
+            items: vec![Value::Bytes(b"hello"), Value::Bytes(b"world")],
+        };
+        let entries = Value::Array {
+            element: Type::parse("{sv}").unwrap(),
+            items: vec![Value::DictEntry(
+                Box::new(Value::Str("key")),
+                Box::new(Value::Variant(Box::new(inner_array))),
+            )],
+        };
+        let value = Value::Tuple(vec![
+            entries,
+            Value::Bytes(&[]),
+            Value::Array {
+                element: Type::parse("(say)").unwrap(),
+                items: Vec::new(),
+            },
+            Value::Str(""),
+            Value::Str(""),
+            Value::Uint64(0u64.to_be_bytes()),
+            Value::Bytes(&[]),
+            Value::Bytes(&[]),
+        ]);
+        let encoded = encode(&ty, &value).unwrap();
+        let info = parse_commit(&encoded).unwrap();
+        assert_eq!(
+            metadata_string(&info.metadata, "key"),
+            "",
+            "aay must render as empty (Go skips non-basic array children)"
+        );
     }
 
     #[test]

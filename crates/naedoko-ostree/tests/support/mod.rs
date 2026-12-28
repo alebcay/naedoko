@@ -199,7 +199,6 @@ pub fn wht(name: &str) -> TestEntry {
 
 /// Builds a one-entry tar whose name field carries raw bytes, for
 /// fixtures the `tar` builder refuses (non-UTF-8 names).
-/// Builds a one-entry tar whose name field carries raw bytes, for fixtures the `tar` builder refuses (non-UTF-8 names).
 pub fn build_tar_raw_name(entry: &TestEntry, raw_name: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut builder = tar::Builder::new(&mut out);
