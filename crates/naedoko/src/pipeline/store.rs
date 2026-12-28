@@ -130,10 +130,11 @@ pub fn repoless_commit_info(
     };
     if !config_json.is_empty()
         && let Ok(v) = serde_json::from_slice::<serde_json::Value>(config_json)
-            && let Some(created) = v.get("created").and_then(|c| c.as_str())
-                && let Some(ts) = rfc3339_to_unix(created) {
-                    meta.timestamp = ts;
-                }
+        && let Some(created) = v.get("created").and_then(|c| c.as_str())
+        && let Some(ts) = rfc3339_to_unix(created)
+    {
+        meta.timestamp = ts;
+    }
     if let Some(ver) = labels.get("org.opencontainers.image.version") {
         meta.version = ver.clone();
     }
@@ -418,13 +419,15 @@ pub fn repo_backed_merge_commit(
         let v = ci.metadata.get(key)?;
         if let Value::Variant(inner) = v {
             if let Value::Str(s) = inner.as_ref()
-                && !s.is_empty() {
-                    return Some((*s).to_string());
-                }
-        } else if let Value::Str(s) = v
-            && !s.is_empty() {
-                return Some(s.to_string());
+                && !s.is_empty()
+            {
+                return Some((*s).to_string());
             }
+        } else if let Value::Str(s) = v
+            && !s.is_empty()
+        {
+            return Some(s.to_string());
+        }
         None
     };
 
@@ -445,9 +448,10 @@ pub fn repo_backed_merge_commit(
     let mut bootable = true;
     if let Some(v) = ci.metadata.get("ostree.bootable")
         && let Value::Variant(inner) = v
-            && let Value::Bool(b) = inner.as_ref() {
-                bootable = *b;
-            }
+        && let Value::Bool(b) = inner.as_ref()
+    {
+        bootable = *b;
+    }
     meta.push(SynthMetaEntry {
         key: "ostree.bootable".to_string(),
         value: SynthMetaValue::Bool(bootable),
@@ -455,36 +459,37 @@ pub fn repo_backed_merge_commit(
 
     // composefs digest if present.
     if let Some(v) = ci.metadata.get("ostree.composefs.digest.v0")
-        && let Value::Variant(inner) = v {
-            match inner.as_ref() {
-                Value::Bytes(b) => {
-                    if !b.is_empty() {
-                        meta.push(SynthMetaEntry {
-                            key: "ostree.composefs.digest.v0".to_string(),
-                            value: SynthMetaValue::Bytes(b.to_vec()),
-                        });
-                    }
+        && let Value::Variant(inner) = v
+    {
+        match inner.as_ref() {
+            Value::Bytes(b) => {
+                if !b.is_empty() {
+                    meta.push(SynthMetaEntry {
+                        key: "ostree.composefs.digest.v0".to_string(),
+                        value: SynthMetaValue::Bytes(b.to_vec()),
+                    });
                 }
-                Value::Array { items, .. } => {
-                    // Go joins array of bytes; collect as bytes.
-                    let mut digest = Vec::new();
-                    for it in items {
-                        if let Value::Byte(bb) = it {
-                            digest.push(*bb);
-                        } else if let Value::Bytes(bb) = it {
-                            digest.extend_from_slice(bb);
-                        }
-                    }
-                    if !digest.is_empty() {
-                        meta.push(SynthMetaEntry {
-                            key: "ostree.composefs.digest.v0".to_string(),
-                            value: SynthMetaValue::Bytes(digest),
-                        });
-                    }
-                }
-                _ => {}
             }
+            Value::Array { items, .. } => {
+                // Go joins array of bytes; collect as bytes.
+                let mut digest = Vec::new();
+                for it in items {
+                    if let Value::Byte(bb) = it {
+                        digest.push(*bb);
+                    } else if let Value::Bytes(bb) = it {
+                        digest.extend_from_slice(bb);
+                    }
+                }
+                if !digest.is_empty() {
+                    meta.push(SynthMetaEntry {
+                        key: "ostree.composefs.digest.v0".to_string(),
+                        value: SynthMetaValue::Bytes(digest),
+                    });
+                }
+            }
+            _ => {}
         }
+    }
 
     if let Some(v) = str_meta("ostree.linux") {
         meta.push(SynthMetaEntry {
@@ -636,9 +641,10 @@ pub fn label_repoless_tree(
     let policy = |name: &str| -> Vec<u8> {
         let path = format!("/etc/selinux/targeted/contexts/files/{name}");
         if let Some(node) = tree.node(&path)
-            && node.kind == NodeKind::File {
-                return node.content.to_vec();
-            }
+            && node.kind == NodeKind::File
+        {
+            return node.content.to_vec();
+        }
         Vec::new()
     };
 
@@ -889,6 +895,7 @@ fn assemble_sysroot_tree(
     layer_paths: &[std::path::PathBuf],
     manifest_json: &[u8],
     backend: Backend,
+    container_commit: Option<&str>,
 ) -> Result<Tree, PipelineError> {
     crate::pipeline::sysroot::assemble_sysroot_tree(
         store,
@@ -900,6 +907,7 @@ fn assemble_sysroot_tree(
         layer_paths,
         manifest_json,
         backend,
+        container_commit,
     )
 }
 
@@ -983,6 +991,7 @@ pub fn build_offline_tree_from_layers(
     }
 
     // 2. Select the commit.
+    let mut container_commit_opt: Option<String> = None;
     let (final_commit, merge_data) = if is_synth {
         if verbose {
             let _ = writeln!(w, "using synthesized commit {commit}");
@@ -1024,6 +1033,7 @@ pub fn build_offline_tree_from_layers(
 
         // Merge commit synthesis.
         let container_commit = selected.clone();
+        container_commit_opt = Some(container_commit.clone());
         let (merge_hash, merge_bytes) = repo_backed_merge_commit(&store, &container_commit, &cm)?;
         // Insert merge commit into store.
         let oid =
@@ -1074,6 +1084,7 @@ pub fn build_offline_tree_from_layers(
         layer_paths,
         &extraction.manifest_json,
         backend,
+        container_commit_opt.as_deref(),
     )?;
 
     Ok((tree, meta))

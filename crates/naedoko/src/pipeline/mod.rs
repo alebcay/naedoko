@@ -2,8 +2,12 @@
 
 #![deny(missing_docs)]
 
+/// Boot configuration and composefs emission.
+pub mod boot;
 /// Disk assembly.
 pub mod disk;
+/// Sysroot SELinux labeling.
+pub mod label;
 /// Materialize helpers ported from `offline_materialize.go`.
 pub mod materialize;
 /// Store assembly.
@@ -271,7 +275,8 @@ fn run_inner(
     let meta_inputs = MetaInputs {
         rootfs_uuid: rootfs_uuid.clone(),
     };
-    let (tree, meta) = store::build_offline_tree_from_layers(extraction, &meta_inputs, verbose, w)?;
+    let (mut tree, meta) =
+        store::build_offline_tree_from_layers(extraction, &meta_inputs, verbose, w)?;
     if verbose {
         let _ = writeln!(
             w,
@@ -280,17 +285,40 @@ fn run_inner(
         );
     }
 
-    // 3a. Seed the machine identity (task 6 consumes).
-    if let Some(_seed) = seed_spec {
-        // Placeholder for task 6: seeding.
-        // In Go this injects machine ID and logs: logf("seeded machine %s (%d files)", ...)
-        // We keep the seam clean for task 6.
+    // 3a. Seed the machine identity.
+    if let Some(seed) = seed_spec {
+        let deploy_prefix = format!("/ostree/deploy/default/deploy/{}.0", meta.commit);
+        // Warnings print unconditionally; verbose controls the seeded summary.
+        let machine_id = naedoko_seed::seed(
+            &mut tree,
+            &seed.machine,
+            &deploy_prefix,
+            &mut |msg: String| {
+                let _ = writeln!(w, "warning: {msg}");
+            },
+        )
+        .map_err(|e| PipelineError::Other(e.to_string()))?;
+        if let Err(e) = naedoko_seed::inject_machine_id_karg(
+            &mut tree,
+            &machine_id,
+            "/boot/loader.0/entries/ostree-0.conf",
+        ) {
+            return Err(PipelineError::Other(e.to_string()));
+        }
+        if verbose {
+            let _ = writeln!(
+                w,
+                "seeded machine {} ({} files)",
+                seed.machine.name,
+                seed.machine.files.len()
+            );
+        }
     }
 
     // 4. Build the ESP from the image's EFI payloads.
+    let deploy_prefix = format!("/ostree/deploy/default/deploy/{}.0", meta.commit);
+    let _esp_files = crate::pipeline::boot::esp_files_from_tree(&tree, &deploy_prefix);
     // For now, stubbed behind tree build; keep code for task 7 to replace.
-    // Placeholder: extract ESP files from tree (task 6 provides).
-    let _ = &tree;
     let _ = &meta;
 
     // 5. Write the bare root filesystem at the exact partition size.

@@ -386,13 +386,14 @@ fn sysroot_etc_seeded_and_var_populated() {
     for p in out_tree.paths() {
         if p.starts_with(&format!("{deploy_prefix}/etc/"))
             && let Some(n) = out_tree.node(&p)
-                && n.kind == NodeKind::File {
-                    assert!(
-                        n.object_hash.is_none(),
-                        "{p} still carries ObjectHash {:?}: must not share inodes with repo",
-                        n.object_hash
-                    );
-                }
+            && n.kind == NodeKind::File
+        {
+            assert!(
+                n.object_hash.is_none(),
+                "{p} still carries ObjectHash {:?}: must not share inodes with repo",
+                n.object_hash
+            );
+        }
     }
     // xattrs preserved on seeded etc
     let hosts = out_tree
@@ -868,9 +869,10 @@ fn sysroot_composefs_deployment_via_erofs() {
     for p in out_tree.paths() {
         if p.starts_with(&format!("{deploy_prefix}/etc/"))
             && let Some(n) = out_tree.node(&p)
-                && n.kind == NodeKind::File {
-                    assert!(n.object_hash.is_none(), "{p} still carries hash");
-                }
+            && n.kind == NodeKind::File
+        {
+            assert!(n.object_hash.is_none(), "{p} still carries hash");
+        }
     }
     // var populated
     assert!(out_tree.has("/ostree/deploy/default/var/lib/dummy"));
