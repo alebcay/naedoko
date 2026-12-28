@@ -102,46 +102,63 @@ pub struct SynthDirEntry {
 /// Serializes a `.dirtree` object: `(a(say)a(sayay))`.
 ///
 /// Entries are written in the order given.
-#[must_use]
-pub fn synth_dir_tree(files: &[SynthFileEntry], dirs: &[SynthDirEntry]) -> Vec<u8> {
+///
+/// # Errors
+///
+/// Returns [`OstreeError::InvalidChecksum`] when any entry checksum is
+/// not 64 hex characters. Go's encoder silently wrote an empty `ay`
+/// member for the same input; rejecting it is a recorded divergence.
+pub fn synth_dir_tree(
+    files: &[SynthFileEntry],
+    dirs: &[SynthDirEntry],
+) -> Result<Vec<u8>, OstreeError> {
     let ty = pinned_type("(a(say)a(sayay))");
-    // Files: a(say)
-    let mut file_items = Vec::with_capacity(files.len());
-    let mut file_hash_buffers: Vec<Vec<u8>> = Vec::with_capacity(files.len());
+    // The decoded hash buffers must outlive the Values, so they are
+    // collected before the items are built.
+    let mut file_hash_buffers = Vec::with_capacity(files.len());
     for f in files {
-        let hb = decode_checksum(&f.checksum).unwrap_or_default();
-        file_hash_buffers.push(hb);
+        file_hash_buffers.push(validated_checksum(&f.checksum, "dirtree file checksum")?);
     }
+    let mut file_items = Vec::with_capacity(files.len());
     for (f, hb) in files.iter().zip(file_hash_buffers.iter()) {
-        let entry = Value::Tuple(vec![Value::Str(&f.name), Value::Bytes(hb.as_slice())]);
-        file_items.push(entry);
+        file_items.push(Value::Tuple(vec![
+            Value::Str(&f.name),
+            Value::Bytes(hb.as_slice()),
+        ]));
     }
     let files_array = Value::Array {
         element: pinned_type("(say)"),
         items: file_items,
     };
-    // Dirs: a(sayay)
-    let mut dir_items = Vec::with_capacity(dirs.len());
-    let mut dir_tree_buffers: Vec<Vec<u8>> = Vec::with_capacity(dirs.len());
-    let mut dir_meta_buffers: Vec<Vec<u8>> = Vec::with_capacity(dirs.len());
+    let mut dir_tree_buffers = Vec::with_capacity(dirs.len());
+    let mut dir_meta_buffers = Vec::with_capacity(dirs.len());
     for d in dirs {
-        dir_tree_buffers.push(decode_checksum(&d.tree_checksum).unwrap_or_default());
-        dir_meta_buffers.push(decode_checksum(&d.meta_checksum).unwrap_or_default());
+        dir_tree_buffers.push(validated_checksum(
+            &d.tree_checksum,
+            "dirtree dir tree checksum",
+        )?);
+        dir_meta_buffers.push(validated_checksum(
+            &d.meta_checksum,
+            "dirtree dir meta checksum",
+        )?);
     }
-    for (i, d) in dirs.iter().enumerate() {
-        let entry = Value::Tuple(vec![
+    let mut dir_items = Vec::with_capacity(dirs.len());
+    for (d, (tb, mb)) in dirs
+        .iter()
+        .zip(dir_tree_buffers.iter().zip(dir_meta_buffers.iter()))
+    {
+        dir_items.push(Value::Tuple(vec![
             Value::Str(&d.name),
-            Value::Bytes(dir_tree_buffers[i].as_slice()),
-            Value::Bytes(dir_meta_buffers[i].as_slice()),
-        ]);
-        dir_items.push(entry);
+            Value::Bytes(tb.as_slice()),
+            Value::Bytes(mb.as_slice()),
+        ]));
     }
     let dirs_array = Value::Array {
         element: pinned_type("(sayay)"),
         items: dir_items,
     };
     let value = Value::Tuple(vec![files_array, dirs_array]);
-    encode(&ty, &value).unwrap_or_else(|e| panic!("encode dirtree failed: {e}"))
+    Ok(encode(&ty, &value).unwrap_or_else(|e| panic!("encode dirtree failed: {e}")))
 }
 
 /// Commit metadata value.
@@ -218,6 +235,15 @@ fn decode_checksum(s: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// Decodes a checksum that must be 64 hex characters.
+///
+/// Go's `checksumBytes` returned nil for other spellings and the
+/// encoders silently wrote empty `ay` members; this crate fails loudly
+/// instead, a recorded divergence from `synth.go`.
+fn validated_checksum(s: &str, what: &'static str) -> Result<Vec<u8>, OstreeError> {
+    decode_checksum(s).ok_or(OstreeError::InvalidChecksum { what })
+}
+
 /// Serializes a `.commit` object: `(a{sv}aya(say)sstayay)`.
 ///
 /// # Errors
@@ -269,19 +295,20 @@ pub fn synth_commit(input: &SynthCommitInput) -> Result<Vec<u8>, OstreeError> {
         items: meta_items,
     };
 
-    // Related array.
-    let mut related_items = Vec::with_capacity(input.related.len());
-    let mut related_buffers: Vec<Vec<u8>> = Vec::with_capacity(input.related.len());
+    // Related array. The decoded buffers must outlive the Values.
+    let mut related_buffers = Vec::with_capacity(input.related.len());
     for rel in &input.related {
-        let buf = decode_checksum(&rel.checksum).unwrap_or_default();
-        related_buffers.push(buf);
+        related_buffers.push(validated_checksum(
+            &rel.checksum,
+            "commit related checksum",
+        )?);
     }
+    let mut related_items = Vec::with_capacity(input.related.len());
     for (rel, buf) in input.related.iter().zip(related_buffers.iter()) {
-        let entry = Value::Tuple(vec![
+        related_items.push(Value::Tuple(vec![
             Value::Str(rel.key.as_str()),
             Value::Bytes(buf.as_slice()),
-        ]);
-        related_items.push(entry);
+        ]));
     }
     let related_array = Value::Array {
         element: pinned_type("(say)"),
@@ -557,7 +584,7 @@ pub fn synthesize_repo(
             }
         }
 
-        let dt_bytes = synth_dir_tree(&files, &dirs);
+        let dt_bytes = synth_dir_tree(&files, &dirs)?;
         let tree_hash = sha256_hex(&dt_bytes);
         let tree_obj = SynthObject {
             hash: tree_hash.clone(),

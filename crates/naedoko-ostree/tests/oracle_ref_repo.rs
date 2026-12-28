@@ -60,7 +60,7 @@ fn synth_matches_reference_repo() {
                 }
             }
         }
-        let got = naedoko_ostree::synth::synth_dir_tree(&files, &dirs);
+        let got = naedoko_ostree::synth::synth_dir_tree(&files, &dirs).unwrap();
         if got != obj.data.as_ref() {
             eprintln!("dirtree {}: re-encode differs", &id.hash[..12]);
             dirtree_bad += 1;

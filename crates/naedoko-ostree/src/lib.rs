@@ -220,6 +220,12 @@ pub enum OstreeError {
     /// Commit parent checksum invalid.
     #[error("commit parent must be 64 hex chars or empty")]
     InvalidCommitParent,
+    /// A synth encoder checksum is not 64 hex characters.
+    #[error("{what} must be 64 hex chars")]
+    InvalidChecksum {
+        /// Which checksum was malformed.
+        what: &'static str,
+    },
     /// Tree validation failed.
     #[error("tree: {reason}")]
     InvalidTree {
