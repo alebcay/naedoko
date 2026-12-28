@@ -1,5 +1,6 @@
 //! The GVariant decoder: `DecodeError` and `decode`.
 
+use crate::framing::{read_offset, read_slot, table_start, takes_tail_slot, width_for_total};
 use crate::ty::{Kind, Type, TypeError, align_up};
 use crate::value::Value;
 use crate::{MAX_DEPTH, MAX_ELEMENTS, MAX_TYPE_LEN};
@@ -188,15 +189,15 @@ fn decode_table_tuple<'a>(
     let members = ty.members();
     ensure_not_too_large(members.len())?;
     let size = bytes.len();
-    let os = offset_size(size);
+    let os = width_for_total(size);
     let infos = member_infos(members);
 
     // One tail slot for every variable-size member that is not the
     // last member.
     let nslots = members
         .iter()
-        .take(members.len().saturating_sub(1))
-        .filter(|m| m.fixed_size().is_none())
+        .enumerate()
+        .filter(|(i, m)| takes_tail_slot(m, i + 1 == members.len()))
         .count();
     // A zero-byte value stores no offsets; any variable member would
     // need a slot, so reject cleanly rather than synthesising bounds
@@ -205,7 +206,7 @@ fn decode_table_tuple<'a>(
         return Err(DecodeError::BadFraming);
     }
     // The table cannot claim more slots than the buffer holds.
-    let head_end = slot_pos(size, os, nslots)?;
+    let head_end = table_start(size, os, nslots)?;
 
     let mut items = Vec::with_capacity(members.len());
     for (idx, (member, info)) in members.iter().zip(&infos).enumerate() {
@@ -213,7 +214,7 @@ fn decode_table_tuple<'a>(
         // end of the variable member before it.
         let mut start: u64 = 0;
         if info.nvar > 0 {
-            start = read_offset(bytes, slot_pos(size, os, info.nvar)?, os)?;
+            start = read_slot(bytes, size, os, info.nvar)?;
         }
         // Wrapping math mirrors Go's uint64 decoder; the parser caps
         // type width far below the u64 edge, so no real OSTree type
@@ -227,7 +228,7 @@ fn decode_table_tuple<'a>(
         } else if let Some(fixed) = member.fixed_size() {
             start.wrapping_add(fixed)
         } else {
-            read_offset(bytes, slot_pos(size, os, info.nvar + 1)?, os)?
+            read_slot(bytes, size, os, info.nvar + 1)?
         };
 
         // An empty member (end == start) is valid: an empty string or
@@ -312,12 +313,11 @@ fn decode_array<'a>(ty: &Type, bytes: &'a [u8], depth: usize) -> Result<Value<'a
         });
     }
     let size = bytes.len();
-    let os = offset_size(size);
+    let os = width_for_total(size);
     // A zero-byte variable array is empty (handled above), so size>0
-    // guarantees os>0 and size>=os; checked_sub maps the theoretical
-    // overflow to BadFraming.
-    let last_pos = size.checked_sub(os).ok_or(DecodeError::BadFraming)?;
-    let last_end = read_offset(bytes, last_pos, os)?;
+    // guarantees os>0 and size>=os; the slot read maps the theoretical
+    // underflow to BadFraming.
+    let last_end = read_slot(bytes, size, os, 1)?;
     if last_end > size as u64 {
         // The Go decoder returns an empty array here; this decoder
         // rejects the offset.
@@ -485,55 +485,6 @@ fn member_infos(members: &[Type]) -> Vec<MemberInfo> {
     infos
 }
 
-/// Returns the width in bytes of the offsets a value of `size` bytes
-/// stores in its tail table.
-///
-/// GVariant picks the smallest width that can hold the value's own
-/// size. A zero-byte value stores no offsets.
-fn offset_size(size: usize) -> usize {
-    if size > u32::MAX as usize {
-        8
-    } else if size > u16::MAX as usize {
-        4
-    } else if size > u8::MAX as usize {
-        2
-    } else if size > 0 {
-        1
-    } else {
-        0
-    }
-}
-
-/// Returns the position where tail slot `slot` begins, where slot 1
-/// is the last `offset_size` bytes of the buffer, slot 2 the
-/// `offset_size` bytes before them, and so on. Slot 0 names no
-/// field: it is the empty position at the very end of the buffer.
-///
-/// Returns [`DecodeError::BadFraming`] when the slot does not fit,
-/// which is the Go decoder's check that the table cannot claim more
-/// slots than the buffer holds.
-fn slot_pos(size: usize, offset_size: usize, slot: usize) -> Result<usize, DecodeError> {
-    let before_end = offset_size
-        .checked_mul(slot)
-        .ok_or(DecodeError::BadFraming)?;
-    size.checked_sub(before_end).ok_or(DecodeError::BadFraming)
-}
-
-/// Reads a little-endian offset `width` bytes wide at `pos`.
-///
-/// Returns [`DecodeError::BadFraming`] when the full width does not
-/// sit inside the buffer.
-fn read_offset(bytes: &[u8], pos: usize, width: usize) -> Result<u64, DecodeError> {
-    let end = pos.checked_add(width).ok_or(DecodeError::BadFraming)?;
-    let Some(field) = bytes.get(pos..end) else {
-        return Err(DecodeError::BadFraming);
-    };
-    // The width comes from offset_size, so it is 0, 1, 2, 4 or 8.
-    let mut raw = [0u8; 8];
-    raw[..width].copy_from_slice(field);
-    Ok(u64::from_le_bytes(raw))
-}
-
 /// Decodes the payload of an `s`, `o` or `g` value: NUL-terminated
 /// UTF-8.
 ///
@@ -572,4 +523,46 @@ fn raw_bytes<const N: usize>(bytes: &[u8]) -> Result<[u8; N], DecodeError> {
     let mut raw = [0u8; N];
     raw.copy_from_slice(bytes);
     Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn member_infos_pinned() {
+        // The (a, b, c) constants of the reverse-order tail table, as
+        // GLib's tuple_generate_table computes them: a member starts at
+        // (slot + a) & b | c. The four tuples cover a run of same-size
+        // strings, mixed alignments and a fixed tail.
+        type Constants = (usize, u64, u64, u64);
+        let expected: &[(&str, &[Constants])] = &[
+            ("(sss)", &[(0, 0, !0, 0), (1, 0, !0, 0), (2, 0, !0, 0)]),
+            (
+                "(syus)",
+                &[
+                    (0, 0, !0, 0),
+                    (1, 0, !0, 0),
+                    // The u and the final s align to 4: mask !3.
+                    (1, 4, !3, 0),
+                    (1, 8, !3, 0),
+                ],
+            ),
+            (
+                "(siy)",
+                // The i and the y align to 4: mask !3.
+                &[(0, 0, !0, 0), (1, 3, !3, 0), (1, 7, !3, 0)],
+            ),
+            ("(ssy)", &[(0, 0, !0, 0), (1, 0, !0, 0), (2, 0, !0, 0)]),
+        ];
+        for (type_str, want) in expected {
+            let ty = Type::parse(type_str).unwrap();
+            let infos = member_infos(ty.members());
+            let got: Vec<(usize, u64, u64, u64)> =
+                infos.iter().map(|i| (i.nvar, i.a, i.b, i.c)).collect();
+            assert_eq!(&got, want, "constants for {type_str}");
+        }
+    }
 }
