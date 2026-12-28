@@ -32,8 +32,8 @@ pub enum DecodeError {
     /// outside the buffer, an offset table is not a normal table, or
     /// a variant carries no type string after a NUL.
     ///
-    /// Non-UTF-8 variant type strings also map here; see
-    /// [`decode_variant`] (internal anchor: variant-utf8-is-framing).
+    /// Non-UTF-8 variant type strings also map here (internal anchor:
+    /// variant-utf8-is-framing).
     #[error("the bytes do not frame a value of the type")]
     BadFraming,
     /// The value would need more than [`MAX_ELEMENTS`](crate::MAX_ELEMENTS) elements.
