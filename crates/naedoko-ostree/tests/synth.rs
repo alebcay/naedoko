@@ -5,9 +5,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use naedoko_ostree::OstreeError;
 use naedoko_ostree::synth::{
-    SynthFileEntry, SynthOptions, synth_dir_tree, synth_file_checksum, synth_xattrs_link,
-    synthesize_repo,
+    SynthCommitInput, SynthDirEntry, SynthFileEntry, SynthOptions, SynthRelatedEntry, synth_commit,
+    synth_dir_tree, synth_file_checksum, synth_xattrs_link, synthesize_repo,
 };
 use naedoko_stage::Tree;
 
@@ -71,7 +72,8 @@ fn synth_dir_tree_preserves_entry_order() {
             },
         ],
         &[],
-    );
+    )
+    .unwrap();
     let entries = naedoko_ostree::parse_dir_tree(&got).unwrap();
     assert_eq!(entries[0].name, "z");
     assert_eq!(entries[1].name, "a");
@@ -269,5 +271,73 @@ fn synthesize_repo_objects() {
         kinds.get(&format!("{:?}", naedoko_ostree::ObjectKind::FileXattrsLink)),
         Some(&3),
         ".file-xattrs-link count"
+    );
+}
+
+#[test]
+fn synth_dir_tree_rejects_malformed_checksums() {
+    // Go's checksumBytes returned nil and the encoder silently wrote an
+    // empty ay member; Rust fails loudly (recorded divergence).
+    let err = synth_dir_tree(
+        &[SynthFileEntry {
+            name: "a".to_string(),
+            checksum: "zz".to_string(),
+        }],
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, OstreeError::InvalidChecksum { what } if *what == "dirtree file checksum"),
+        "got {err:?}"
+    );
+
+    let err = synth_dir_tree(
+        &[],
+        &[SynthDirEntry {
+            name: "d".to_string(),
+            tree_checksum: String::new(),
+            meta_checksum: FILE_HASH_EMPTY.to_string(),
+        }],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, OstreeError::InvalidChecksum { what } if *what == "dirtree dir tree checksum"),
+        "got {err:?}"
+    );
+
+    let err = synth_dir_tree(
+        &[],
+        &[SynthDirEntry {
+            name: "d".to_string(),
+            tree_checksum: FILE_HASH_EMPTY.to_string(),
+            meta_checksum: "not-hex!".to_string(),
+        }],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, OstreeError::InvalidChecksum { what } if *what == "dirtree dir meta checksum"),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn synth_commit_rejects_malformed_related_checksum() {
+    let err = synth_commit(&SynthCommitInput {
+        metadata: Vec::new(),
+        parent: None,
+        related: vec![SynthRelatedEntry {
+            key: "ref".to_string(),
+            checksum: String::new(),
+        }],
+        subject: String::new(),
+        body: String::new(),
+        timestamp: 0,
+        tree_checksum: FILE_HASH_EMPTY.to_string(),
+        meta_checksum: FILE_HASH_EMPTY.to_string(),
+    })
+    .unwrap_err();
+    assert!(
+        matches!(&err, OstreeError::InvalidChecksum { what } if *what == "commit related checksum"),
+        "got {err:?}"
     );
 }
