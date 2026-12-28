@@ -16,6 +16,11 @@ use naedoko_selinux::{Kind, Labeler};
 /// in `SELINUX_PATHS` against the recorded `matchpathcon` output in
 /// `SELINUX_ORACLE`.
 ///
+/// The gate matches the Go test exactly: a lookup that answers nothing
+/// is a mismatch, and an empty or malformed oracle or paths line is
+/// fatal. The oracle must therefore carry a context for every path of
+/// the paths file; `matchpathcon` output does.
+///
 /// Optional files `SELINUX_HOMEDIRS`, `SELINUX_LOCAL`,
 /// `SELINUX_SUBS` and `SELINUX_SUBS_DIST` are read when set and
 /// non-empty, mirroring the Go test.
@@ -62,15 +67,12 @@ fn labeler_matches_matchpathcon() {
     )
     .unwrap_or_else(|e| panic!("Labeler::new: {e}"));
 
-    // Oracle: path -> expected context
+    // Oracle: path -> expected context. An empty or tab-less line is
+    // fatal, matching the Go gate.
     let oracle_raw = fs::read_to_string(&oracle_path)
         .unwrap_or_else(|e| panic!("read SELINUX_ORACLE ({}): {e}", oracle_path));
     let mut want: BTreeMap<String, String> = BTreeMap::new();
     for (lineno, line) in oracle_raw.lines().enumerate() {
-        // Allow empty lines? Go does not; we skip them to be tolerant.
-        if line.is_empty() {
-            continue;
-        }
         let (path, ctx) = line
             .split_once('\t')
             .unwrap_or_else(|| panic!("oracle line {} without a tab: {:?}", lineno + 1, line));
@@ -85,9 +87,6 @@ fn labeler_matches_matchpathcon() {
     let mut n = 0usize;
 
     for (lineno, line) in paths_raw.lines().enumerate() {
-        if line.is_empty() {
-            continue;
-        }
         let (kind_ch, path) = line
             .split_once('\t')
             .unwrap_or_else(|| panic!("paths line {} malformed: {:?}", lineno + 1, line));
@@ -117,17 +116,12 @@ fn labeler_matches_matchpathcon() {
             .lookup(path, kind)
             .unwrap_or_else(|e| panic!("lookup({path:?}, {kind:?}): {e}"));
 
+        // The Go gate counts a no-match row as a mismatch
+        // unconditionally; there is no <<none>> special case.
         match got {
-            None => {
-                // Treat <<none>> in oracle as expecting no match.
-                if expected != "<<none>>" {
-                    mismatches.push(format!("{path} ({kind:?}): got <none>, want {expected}"));
-                }
-            }
+            None => mismatches.push(format!("{path} ({kind:?}): got <none>, want {expected}")),
             Some(ctx) => {
-                if expected == "<<none>>" {
-                    mismatches.push(format!("{path} ({kind:?}): got {ctx}, want <<none>>"));
-                } else if ctx != *expected {
+                if ctx != *expected {
                     mismatches.push(format!("{path} ({kind:?}): got {ctx}, want {expected}"));
                 }
             }
