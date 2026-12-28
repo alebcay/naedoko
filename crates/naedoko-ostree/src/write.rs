@@ -17,16 +17,39 @@ use crate::synth::{SynthBody, SynthRepo};
 /// and `write_repo` clears it to 0 for the duration of the write. If
 /// the two used separate mutexes, a concurrent `write_repo` in another
 /// test thread could interleave with the test's manual umask manipulation
-/// and corrupt the global state. Sharing this one guard serializes all
-/// umask windows process-wide. Reentrancy is handled via a thread-local
-/// flag so the test can hold the mutex while calling `write_repo` without
-/// deadlocking (one-direction nesting: outer test hold, inner write guard).
+/// and corrupt the global state.
 #[cfg(unix)]
 static UMASK_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
 
+// Both guards run one protocol against this counter: acquire raises
+// the depth and locks the mutex only on the zero-to-one transition,
+// drop lowers the depth and thereby releases the mutex at zero. Depth
+// above zero means this thread already holds the mutex, so every
+// nesting order (hold-hold, hold-write, write-hold) is deadlock-free.
 #[cfg(unix)]
 thread_local! {
     static UMASK_LOCK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Raises the thread-local nesting depth and takes the process-wide
+/// mutex when this thread did not already hold it.
+#[cfg(unix)]
+fn umask_lock_enter() -> Option<std::sync::MutexGuard<'static, ()>> {
+    let depth = UMASK_LOCK_DEPTH.with(|c| c.get());
+    let guard = (depth == 0).then(|| {
+        UMASK_MUTEX
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    });
+    UMASK_LOCK_DEPTH.with(|c| c.set(depth + 1));
+    guard
+}
+
+/// Lowers the thread-local nesting depth.
+#[cfg(unix)]
+fn umask_lock_leave() {
+    UMASK_LOCK_DEPTH.with(|c| c.set(c.get() - 1));
 }
 
 /// Guard that clears the process umask for the duration of the write and
@@ -44,38 +67,22 @@ struct UmaskGuard {
 #[cfg(unix)]
 impl UmaskGuard {
     fn new() -> Self {
-        let depth = UMASK_LOCK_DEPTH.with(|c| c.get());
-        if depth > 0 {
-            // Already holding UMASK_MUTEX on this thread (outer test guard);
-            // do not lock again to avoid deadlock, just clear umask.
-            // SAFETY: umask is process-wide; outer mutex ensures exclusive access.
-            let old = unsafe { libc::umask(0) };
-            Self { old, _guard: None }
-        } else {
-            let guard = UMASK_MUTEX
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            UMASK_LOCK_DEPTH.with(|c| c.set(1));
-            // SAFETY: umask is process-wide; the mutex ensures exclusive access.
-            let old = unsafe { libc::umask(0) };
-            Self {
-                old,
-                _guard: Some(guard),
-            }
-        }
+        let _guard = umask_lock_enter();
+        // SAFETY: umask is process-wide; this thread holds the mutex
+        // (directly or through an outer guard) for the guard's life.
+        let old = unsafe { libc::umask(0) };
+        Self { old, _guard }
     }
 }
 
 #[cfg(unix)]
 impl Drop for UmaskGuard {
     fn drop(&mut self) {
+        // SAFETY: see `new`.
         unsafe {
             libc::umask(self.old);
         }
-        if self._guard.is_some() {
-            UMASK_LOCK_DEPTH.with(|c| c.set(0));
-        }
+        umask_lock_leave();
     }
 }
 
@@ -84,13 +91,12 @@ impl Drop for UmaskGuard {
 ///
 /// Holding this guard keeps the global umask window under the same
 /// `UMASK_MUTEX` that `write_repo` uses, preventing a concurrent
-/// `write_repo` from interleaving. The inner `UmaskGuard` in
-/// `write_repo` detects the nesting via a thread-local flag and avoids
-/// deadlocking.
+/// `write_repo` from interleaving. Both guards share one nesting
+/// protocol, so any acquisition order is safe.
 #[cfg(unix)]
 #[doc(hidden)]
 pub struct UmaskHoldGuard {
-    _guard: std::sync::MutexGuard<'static, ()>,
+    _guard: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
 #[cfg(unix)]
@@ -99,19 +105,16 @@ impl UmaskHoldGuard {
     /// manipulation in tests.
     #[doc(hidden)]
     pub fn acquire() -> Self {
-        let guard = UMASK_MUTEX
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        UMASK_LOCK_DEPTH.with(|c| c.set(c.get() + 1));
-        Self { _guard: guard }
+        Self {
+            _guard: umask_lock_enter(),
+        }
     }
 }
 
 #[cfg(unix)]
 impl Drop for UmaskHoldGuard {
     fn drop(&mut self) {
-        UMASK_LOCK_DEPTH.with(|c| c.set(c.get() - 1));
+        umask_lock_leave();
     }
 }
 

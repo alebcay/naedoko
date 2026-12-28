@@ -452,6 +452,28 @@ mod roundtrip {
     }
 
     #[test]
+    fn umask_guards_nest_in_any_order() {
+        // Both guards run one increment/decrement protocol against the
+        // thread-local depth and lock only on the zero-to-one
+        // transition, so nested acquisitions complete instead of
+        // deadlocking the std mutex. The old hold guard locked
+        // unconditionally and hung on the second acquire.
+        let _outer = UmaskHoldGuard::acquire();
+        let _inner = UmaskHoldGuard::acquire();
+        let tree = build_synth_tree();
+        let opts = SynthOptions {
+            subject: "nested".to_string(),
+            body: String::new(),
+            timestamp: 0,
+            metadata: Vec::new(),
+        };
+        let repo = synthesize_repo(&tree, &opts).expect("synthesize_repo");
+        let dir = tempfile::tempdir().expect("tempdir");
+        repo.write_repo(dir.path())
+            .expect("write_repo under nested guards");
+    }
+
+    #[test]
     fn write_repo_multibyte_hash_slices_by_byte() {
         // A hand-built SynthRepo can carry a hash that splits at a
         // non-char boundary; Go slices o.Name[:2] by bytes and never
