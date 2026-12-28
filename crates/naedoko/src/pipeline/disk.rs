@@ -47,7 +47,7 @@ pub enum DiskError {
 }
 
 /// Converts a UUID to GPT GUID bytes (mixed-endian).
-fn uuid_to_guid_bytes(uuid: uuid::Uuid) -> [u8; 16] {
+pub fn uuid_to_guid_bytes(uuid: uuid::Uuid) -> [u8; 16] {
     let bytes = uuid.as_bytes();
     let mut out = [0u8; 16];
     out[0] = bytes[3];

@@ -280,33 +280,6 @@ pub fn write_boot_symlinks_tree(tree: &mut Tree, commit: &str) -> Result<(), Pip
 
 /// Escapes a string for an OSTree ref name.
 ///
-/// Mirrors `escapeForRef` in Go.
-fn escape_for_ref(s: &str) -> Result<String, PipelineError> {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = String::new();
-    let mut prev_alnum = false;
-    for (i, c) in chars.iter().enumerate() {
-        if c.is_ascii_alphanumeric() {
-            out.push(*c);
-            prev_alnum = true;
-            continue;
-        }
-        if (*c == '/' && prev_alnum && i + 1 < chars.len()) || *c == '-' {
-            out.push(*c);
-        } else if *c == '_' {
-            out.push_str("__");
-        } else if *c == '\0' {
-            return Err(PipelineError::Other(
-                "invalid NUL in string for ostree ref".to_string(),
-            ));
-        } else {
-            out.push_str(&format!("_{:02X}_", *c as u32));
-        }
-        prev_alnum = false;
-    }
-    Ok(out)
-}
-
 /// Writes the repository refs for the deployment.
 ///
 /// Mirrors the container-store ref section in `offline_build.go` steps 10
@@ -345,7 +318,7 @@ pub fn write_repo_refs(
             .filter(|a| !a.is_empty())
             && let Some(digest) = layers[0].get("digest").and_then(|d| d.as_str())
         {
-            let escaped = escape_for_ref(digest)?;
+            let escaped = crate::pipeline::escape_for_ref(digest)?;
             let layer_commit = container_commit.unwrap_or(commit);
             let path = format!("/ostree/repo/refs/heads/ostree/container/blob/{escaped}");
             tree.add_file(
@@ -361,7 +334,7 @@ pub fn write_repo_refs(
         }
     }
 
-    let escaped = escape_for_ref(&format!("docker://{canonical_ref}"))?;
+    let escaped = crate::pipeline::escape_for_ref(&format!("docker://{canonical_ref}"))?;
     let path = format!("/ostree/repo/refs/heads/ostree/container/image/{escaped}");
     tree.add_file(
         &path,

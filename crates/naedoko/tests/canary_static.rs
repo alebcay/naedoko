@@ -10,9 +10,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use naedoko::pipeline::disk::uuid_to_guid_bytes;
 use naedoko::pipeline::emit::{build_esp_image, write_ext4_image};
 use naedoko_block::{BlockCursor, BlockDevice, InMemory};
 use naedoko_stage::Tree;
+use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -63,22 +65,25 @@ fn tree_with_efi_payload() -> (Tree, String) {
     (tree, deploy_prefix)
 }
 
-fn uuid_to_guid_bytes(uuid: uuid::Uuid) -> [u8; 16] {
-    let bytes = uuid.as_bytes();
-    let mut out = [0u8; 16];
-    out[0] = bytes[3];
-    out[1] = bytes[2];
-    out[2] = bytes[1];
-    out[3] = bytes[0];
-    out[4] = bytes[5];
-    out[5] = bytes[4];
-    out[6] = bytes[7];
-    out[7] = bytes[6];
-    out[8..16].copy_from_slice(&bytes[8..16]);
-    out
+static CANONICAL_DISK_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn canonical_disk() -> InMemory {
+    let bytes = CANONICAL_DISK_BYTES
+        .get_or_init(|| {
+            let dev = build_canonical_disk_inner();
+            let mut buf = vec![0u8; dev.size() as usize];
+            dev.read_at(0, &mut buf).unwrap();
+            buf
+        })
+        .clone();
+    InMemory::with_data(bytes)
 }
 
 fn build_canonical_disk() -> InMemory {
+    canonical_disk()
+}
+
+fn build_canonical_disk_inner() -> InMemory {
     let (mut tree, deploy_prefix) = tree_with_efi_payload();
     // Minimal root content so the ext4 writer has work to do.
     tree.add_directory("/etc", 0o755, 0, 0, BTreeMap::new())
