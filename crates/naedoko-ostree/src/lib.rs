@@ -51,3 +51,6 @@ pub use parse::{
 pub use select::select_commit;
 pub use store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};
 pub use walk::{FileContents, ObjectSource, StoreSource, Visitor, WalkEntry, walk_commit};
+#[cfg(unix)]
+#[doc(hidden)]
+pub use write::UmaskHoldGuard;
