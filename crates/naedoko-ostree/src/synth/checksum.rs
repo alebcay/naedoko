@@ -1,11 +1,13 @@
 //! File-header checksum.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use std::collections::BTreeMap;
 
 use naedoko_gvariant::{Type, Value, encode};
 use sha2::{Digest, Sha256};
+
+fn pinned_type(s: &'static str) -> Type {
+    Type::parse(s).unwrap_or_else(|e| panic!("invalid pinned type string {s}: {e}"))
+}
 
 /// Computes the `.file` object hash.
 ///
@@ -35,7 +37,7 @@ fn synth_file_header(
     symlink_target: Option<&str>,
     xattrs: &BTreeMap<String, Vec<u8>>,
 ) -> Vec<u8> {
-    let ty = Type::parse("(uuuusa(ayay))").unwrap();
+    let ty = pinned_type("(uuuusa(ayay))");
     // Build xattrs items with owned name buffers.
     let mut name_buffers: Vec<Vec<u8>> = Vec::with_capacity(xattrs.len());
     for k in xattrs.keys() {
@@ -50,7 +52,7 @@ fn synth_file_header(
         xattrs_items.push(entry);
     }
     let xattrs_array = Value::Array {
-        element: Type::parse("(ayay)").unwrap(),
+        element: pinned_type("(ayay)"),
         items: xattrs_items,
     };
     let value = Value::Tuple(vec![
