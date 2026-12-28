@@ -31,6 +31,13 @@
 # through the tar chain into workspace members. Any other path to
 # libc still fails, and -sys crates are never allowed.
 #
+# naedoko-ostree uses libc for the umask guard (symlink 0777 on
+# BSD/macOS). The crate links libc for umask on Unix only and brings
+# no C code beyond what std already links. The gate allows libc only
+# when it is reached through naedoko-ostree into workspace members.
+# Any other path to libc still fails, and -sys crates are never
+# allowed.
+#
 # Exits non-zero and prints every offending dependency line.
 set -eu
 
@@ -125,6 +132,16 @@ if [ -n "$libc_line" ]; then
 					break
 				fi
 				if ! tar_reaches_workspace; then
+					libc_ok=false
+					break
+				fi
+				;;
+			naedoko-ostree)
+				# Approved: libc -> naedoko-ostree -> workspace (umask).
+				# naedoko-ostree links libc for umask on Unix only and
+				# brings no C code beyond what std already links.
+				workspace_pkgs=$(cargo tree --workspace -e normal --depth 0 --prefix none 2>/dev/null | cut -d' ' -f1 | grep -v '^$' || true)
+				if ! printf '%s\n' "$workspace_pkgs" | grep -qx "naedoko-ostree"; then
 					libc_ok=false
 					break
 				fi

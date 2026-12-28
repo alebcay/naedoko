@@ -17,7 +17,11 @@ sha2.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 hex.workspace = true
 naedoko-oci-image = { path = "../naedoko-oci-image" }
 sha2.workspace = true
+tempfile.workspace = true
