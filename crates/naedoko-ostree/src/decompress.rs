@@ -42,6 +42,34 @@ pub enum OstreeError {
     /// I/O error.
     #[error(transparent)]
     Io(#[from] io::Error),
+    /// UID value does not fit in `u32`.
+    #[error("uid {value} too large for u32")]
+    UidOverflow {
+        /// The out-of-range value.
+        value: u64,
+    },
+    /// GID value does not fit in `u32`.
+    #[error("gid {value} too large for u32")]
+    GidOverflow {
+        /// The out-of-range value.
+        value: u64,
+    },
+    /// Failed to open a layer file.
+    #[error("open layer {path}: {source}")]
+    OpenLayer {
+        /// Layer path.
+        path: String,
+        /// Underlying error.
+        source: io::Error,
+    },
+    /// Error while processing a layer.
+    #[error("layer {name}: {source}")]
+    Layer {
+        /// Layer name.
+        name: String,
+        /// Underlying error.
+        source: Box<OstreeError>,
+    },
 }
 
 /// Magic-sniffed OSTree object decompression. Empty input passes

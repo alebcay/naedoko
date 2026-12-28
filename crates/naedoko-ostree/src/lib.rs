@@ -32,5 +32,9 @@
 //! same library the Go tree uses, generated 2026-12-28.
 
 mod decompress;
+mod load;
+mod store;
 
 pub use decompress::{MAX_METADATA_BYTES, OstreeError, decompress_object};
+pub use load::{LayerSource, load_object_store, load_object_store_paths, parse_object_path};
+pub use store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};
