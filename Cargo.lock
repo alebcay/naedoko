@@ -358,6 +358,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]

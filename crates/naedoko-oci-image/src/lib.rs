@@ -11,6 +11,7 @@
 
 mod extract;
 mod manifest;
+mod resolve;
 mod safe_entry;
 
 use thiserror::Error;
@@ -20,6 +21,7 @@ pub use manifest::{
     DockerSaveManifest, canonical_ref_from_repo_tags, docker_save_manifest_json, hash_file,
     parse_manifest, resolve_in_dir,
 };
+pub use resolve::{Extraction, resolve_archive, resolve_docker_save_dir};
 pub use safe_entry::{SafeEntry, SafeEntryKind};
 
 /// Errors from image resolution and extraction.
