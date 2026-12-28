@@ -72,6 +72,7 @@ pub const MAX_ELEMENTS: usize = 1_000_000;
 
 mod decode;
 mod encode;
+mod framing;
 mod ty;
 mod value;
 

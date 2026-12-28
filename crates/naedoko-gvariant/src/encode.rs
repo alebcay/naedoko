@@ -1,5 +1,6 @@
 //! The GVariant encoder: [`EncodeError`] and [`encode`].
 
+use crate::framing::{takes_tail_slot, width_for_body, write_slot};
 use crate::ty::{Kind, Type};
 use crate::value::{TypeStringError, Value};
 use crate::{MAX_DEPTH, MAX_ELEMENTS, MAX_MEMBERS, MAX_TYPE_LEN};
@@ -227,7 +228,7 @@ fn encode_composite(
         let pad = (align - (body.len() % align)) % align;
         body.extend(std::iter::repeat_n(0, pad));
         body.extend_from_slice(mb);
-        if member_ty.fixed_size().is_none() && i + 1 != members.len() {
+        if takes_tail_slot(member_ty, i + 1 == members.len()) {
             slots.push(body.len() as u64);
         }
     }
@@ -244,11 +245,11 @@ fn encode_composite(
         return Ok(body);
     }
 
-    let width = offset_width(body.len(), slots.len());
+    let width = width_for_body(body.len(), slots.len());
     let mut out = body;
     // Reverse table order: slot for framing index 0 last.
     for slot in slots.iter().rev() {
-        append_offset(&mut out, *slot, width);
+        write_slot(&mut out, *slot, width);
     }
     Ok(out)
 }
@@ -303,53 +304,11 @@ fn encode_array(ty: &Type, value: &Value<'_>, depth: usize) -> Result<Vec<u8>, E
             data.extend_from_slice(&elem_bytes);
             elem_ends.push(data.len() as u64);
         }
-        let width = offset_width(data.len(), elem_ends.len());
+        let width = width_for_body(data.len(), elem_ends.len());
         for end in elem_ends {
-            append_offset(&mut data, end, width);
+            write_slot(&mut data, end, width);
         }
         Ok(data)
-    }
-}
-
-/// Returns the smallest offset width (1, 2, 4, 8) that fits the container.
-///
-/// Width 8 exists for decoder symmetry and is unreachable below 4 GiB (the Go anchor stops at 4).
-fn offset_width(body_len: usize, n_slots: usize) -> usize {
-    for size in [1, 2, 4, 8] {
-        let Some(slots_bytes) = n_slots.checked_mul(size) else {
-            continue;
-        };
-        let Some(total) = body_len.checked_add(slots_bytes) else {
-            continue;
-        };
-        // 1 << (8*size) may overflow for size 8 (64 bits), handle.
-        let limit: u64 = if size == 8 {
-            u64::MAX
-        } else {
-            1u64 << (8 * size as u32)
-        };
-        if (total as u64) < limit {
-            return size;
-        }
-    }
-    8
-}
-
-fn append_offset(buf: &mut Vec<u8>, value: u64, width: usize) {
-    match width {
-        1 => buf.push(value as u8),
-        2 => {
-            let v = value as u16;
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        4 => {
-            let v = value as u32;
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        8 => {
-            buf.extend_from_slice(&value.to_le_bytes());
-        }
-        _ => unreachable!("offset width must be 1,2,4,8"),
     }
 }
 
