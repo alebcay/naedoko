@@ -14,7 +14,7 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.dependencies]
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4" }
 libc = "0.2"
 signal-hook = "0.3"
 base64 = "0.22"

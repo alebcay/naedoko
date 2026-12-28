@@ -41,7 +41,9 @@ pub struct CliOptions {
 /// Parses a disk size string into GiB.
 ///
 /// The minimum is 2 and the maximum is 4096. Suffixes `gib` and `g` are
-/// accepted case-insensitively and with surrounding whitespace.
+/// accepted case-insensitively and with surrounding whitespace. Suffix
+/// parsing is ASCII-only (`to_ascii_lowercase`) unlike Go's
+/// `strings.ToLower`; only ASCII `G`/`GiB` variants occur in practice.
 pub fn parse_disk_size(s: &str) -> Result<i64, String> {
     let lower = s.trim().to_ascii_lowercase();
     let without_gib = if let Some(stripped) = lower.strip_suffix("gib") {
@@ -65,8 +67,8 @@ pub fn parse_disk_size(s: &str) -> Result<i64, String> {
 }
 
 /// Builds the clap command for the given program name.
-fn build_command(_prog: &str) -> Command {
-    Command::new("naedoko")
+fn build_command(prog: &str) -> Command {
+    Command::new(prog)
         .disable_version_flag(true)
         .disable_help_flag(true)
         .arg(
