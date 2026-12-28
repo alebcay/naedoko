@@ -151,7 +151,11 @@ fn is_composefs_artifact(name: &str) -> bool {
     if !base.ends_with(".cfs") && !base.ends_with(".composefs") {
         return false;
     }
-    dir.is_empty() || dir.starts_with("ostree/") || dir.starts_with("sysroot/")
+    dir.is_empty()
+        || dir == "ostree"
+        || dir.starts_with("ostree/")
+        || dir == "sysroot"
+        || dir.starts_with("sysroot/")
 }
 
 fn is_repo_config(name: &str) -> bool {
@@ -470,5 +474,85 @@ mod tests {
         );
         let got = detect(&[layer1, layer2]).unwrap();
         assert_eq!(got, Backend::Ostree);
+    }
+
+    // Regression: one-level composefs artifacts under ostree/ or sysroot/
+    // must be recognised. The rsplit_once('/') refactoring dropped the
+    // trailing '/' that Go's slicing keeps (detect.go:60 dir includes the
+    // slash for "ostree/rootfs.composefs"), so "ostree" failed the
+    // "ostree/" prefix check.
+    #[test]
+    fn is_composefs_artifact_one_level_shapes() {
+        assert!(
+            is_composefs_artifact("ostree/rootfs.composefs"),
+            "ostree/rootfs.composefs should be an artifact"
+        );
+        assert!(
+            is_composefs_artifact("sysroot/x.cfs"),
+            "sysroot/x.cfs should be an artifact"
+        );
+        assert!(
+            is_composefs_artifact("ostree/x.cfs"),
+            "ostree/x.cfs should be an artifact"
+        );
+        assert!(
+            is_composefs_artifact("sysroot/rootfs.composefs"),
+            "sysroot/rootfs.composefs should be an artifact"
+        );
+    }
+
+    #[test]
+    fn is_composefs_artifact_deeper_paths_are_artifacts() {
+        assert!(is_composefs_artifact("ostree/deploy/x/rootfs.composefs"));
+        assert!(is_composefs_artifact("sysroot/ostree/deploy/x/x.cfs"));
+        assert!(is_composefs_artifact("ostree/a/b.cfs"));
+        assert!(is_composefs_artifact("rootfs.composefs"));
+        assert!(is_composefs_artifact(".ostree.cfs"));
+    }
+
+    #[test]
+    fn is_composefs_artifact_rejects_non_artifact_prefixes() {
+        assert!(!is_composefs_artifact("usr/bin/mount.composefs"));
+        assert!(!is_composefs_artifact("ostree-bogus/x.cfs"));
+        assert!(!is_composefs_artifact("sysroot-bogus/x.composefs"));
+        assert!(!is_composefs_artifact("other/x.cfs"));
+        assert!(!is_composefs_artifact("ostree/x.txt"));
+    }
+
+    #[test]
+    fn detect_one_level_composefs_with_repo_is_composefs() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[
+                (
+                    "sysroot/ostree/repo/config",
+                    b"[core]\nrepo_version=1\nmode=bare\n",
+                ),
+                ("ostree/rootfs.composefs", b"fake-erofs-image"),
+            ]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got, Backend::Composefs);
+    }
+
+    #[test]
+    fn detect_one_level_composefs_without_repo_is_composefs_without_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[("sysroot/x.cfs", b"fake-erofs-image")]),
+            false,
+        );
+        let err = detect(&[layer]).unwrap_err();
+        match &err {
+            ImageError::NotBootcImage { reason } => {
+                assert_eq!(*reason, NotBootcReason::ComposefsWithoutRepo)
+            }
+            other => panic!("want ComposefsWithoutRepo, got {other:?}"),
+        }
     }
 }

@@ -497,7 +497,10 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 /// empty `PATH` still searches it; candidates are probed through the
 /// PATHEXT extension list; an extensionless candidate is never
 /// accepted. Go's `NoDefaultCurrentDirectoryInExePath` opt-out is not
-/// mirrored; the CWD probe stays unconditional.
+/// mirrored; the CWD probe stays unconditional. Under the default
+/// `GODEBUG=execerrdot=1` Go returns `ErrDot` (treated as tool-not-found
+/// by the anchor) when the CWD probe is the only hit, while the Rust
+/// lookup returns the hit; an availability-only, Windows-only divergence.
 #[cfg(not(unix))]
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let exts = path_exts();
