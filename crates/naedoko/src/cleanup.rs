@@ -53,12 +53,26 @@ pub fn unregister(path: &str) {
 
 /// Removes every registered path; errors swallowed. Drains the registry.
 pub fn run() {
-    let dirs = {
+    let paths = {
         let mut guard = lock_poisoned(&PATHS);
         std::mem::take(&mut *guard)
     };
-    for d in dirs {
-        let _ = std::fs::remove_dir_all(&d);
+    for p in paths {
+        // Distinguish files from directories so the qcow2 staging file
+        // (registered by convert_to_qcow2) is removed correctly.
+        if let Ok(md) = std::fs::symlink_metadata(&p) {
+            if md.is_file() || md.is_symlink() {
+                let _ = std::fs::remove_file(&p);
+                continue;
+            }
+            if md.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+                continue;
+            }
+        }
+        // Fallback: try both, errors swallowed per existing handling.
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_dir_all(&p);
     }
 }
 
@@ -181,4 +195,36 @@ pub fn install_signal_handlers(exit: fn(i32)) {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn cleanup_removes_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path = tmp.path().join("temp.qcow2");
+        fs::write(&file_path, b"data").unwrap();
+        assert!(file_path.exists());
+        register(file_path.to_str().unwrap());
+        run();
+        assert!(!file_path.exists(), "file should be removed");
+        // Ensure registry drained
+        assert!(lock_poisoned(&PATHS).is_empty());
+    }
+
+    #[test]
+    fn cleanup_removes_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_path = tmp.path().join("workdir");
+        fs::create_dir(&dir_path).unwrap();
+        fs::write(dir_path.join("file"), b"data").unwrap();
+        assert!(dir_path.exists());
+        register(dir_path.to_str().unwrap());
+        run();
+        assert!(!dir_path.exists(), "dir should be removed");
+    }
 }
