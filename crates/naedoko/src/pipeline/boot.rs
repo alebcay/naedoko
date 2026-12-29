@@ -610,11 +610,25 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
             .push((rel.as_str(), *node));
     }
 
+    /// Maximum composefs tree depth; far above any real image (hundreds of
+    /// levels) and far below the ~16k frames that exhaust the stack.
+    ///
+    /// Divergence: Go relies on growable goroutine stacks; Rust's fixed
+    /// stack would abort on hostile deep trees, so recursion is capped.
+    const MAX_COMPOSEFS_TREE_DEPTH: usize = 1024;
+
     fn build_dir(
         path: &str,
         rel_map: &BTreeMap<String, &naedoko_stage::Node>,
         children_map: &BTreeMap<String, Vec<(&str, &naedoko_stage::Node)>>,
+        depth: usize,
     ) -> Result<DirSpec, PipelineError> {
+        if depth > MAX_COMPOSEFS_TREE_DEPTH {
+            return Err(PipelineError::ComposeFsDepthExceeded {
+                depth,
+                max: MAX_COMPOSEFS_TREE_DEPTH,
+            });
+        }
         let node = rel_map
             .get(path)
             .ok_or_else(|| PipelineError::Other(format!("missing directory {path:?}")))?;
@@ -647,7 +661,7 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
             }
             match child_node.kind {
                 NodeKind::Directory => {
-                    let dir_spec = build_dir(rel, rel_map, children_map)?;
+                    let dir_spec = build_dir(rel, rel_map, children_map, depth + 1)?;
                     children.push(EntrySpec::Dir(dir_spec));
                 }
                 NodeKind::File => {
@@ -730,7 +744,7 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
         ))
     }
 
-    let root_spec = build_dir("/", &rel_map, &children_map)?;
+    let root_spec = build_dir("/", &rel_map, &children_map, 0)?;
     let spec = ImageSpec {
         prefix: "/".to_string(),
         root: root_spec,
@@ -941,5 +955,41 @@ mod tests {
         let node = tree.node("/boot/loader.0/entries/ostree-0.conf").unwrap();
         let content = String::from_utf8_lossy(&node.content);
         assert!(content.contains("vmlinuz-6.12.9-200.fc41.x86_64"), "pinned path missing: {content:?}");
+    }
+
+    #[test]
+    fn composefs_deep_tree_fails() {
+        let mut tree = Tree::new();
+        tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new()).unwrap();
+        let mut cur = "/a".to_string();
+        // Build depth > 1024
+        for i in 0..1025 {
+            let next = format!("{cur}/d{i}");
+            tree.add_directory(&next, 0o755, 0, 0, BTreeMap::new()).unwrap();
+            cur = next;
+        }
+        let err = emit_image_for_prefix(&tree, "/a").unwrap_err();
+        match err {
+            PipelineError::ComposeFsDepthExceeded { depth, max } => {
+                assert_eq!(max, 1024);
+                assert!(depth > 1024, "depth {depth} should exceed cap");
+            }
+            other => panic!("want ComposeFsDepthExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn composefs_shallow_tree_builds() {
+        let mut tree = Tree::new();
+        tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new()).unwrap();
+        let mut cur = "/a".to_string();
+        for i in 0..1023 {
+            let next = format!("{cur}/d{i}");
+            tree.add_directory(&next, 0o755, 0, 0, BTreeMap::new()).unwrap();
+            cur = next;
+        }
+        // Should succeed under cap
+        let img = emit_image_for_prefix(&tree, "/a").unwrap();
+        assert!(!img.is_empty(), "image should not be empty");
     }
 }
