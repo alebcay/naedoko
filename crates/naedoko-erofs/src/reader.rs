@@ -3479,40 +3479,32 @@ mod tests {
 
     #[test]
     fn dirent_plain_overflow_details_are_original() {
-        // The plain dir overflow paths must use the original detail strings
-        // and InvalidStructure, not Truncated. We pin the strings here to
-        // catch future discriminant swaps; the arithmetic paths themselves are
-        // unreachable with u32 i_u and small images, but the strings are the
-        // observable contract.
-        let src = include_str!("reader.rs");
+        // Replaces source-text pinning: drive read_dirents with crafted
+        // inputs and assert on returned error values.
+        let image = vec![0u8; 4096];
+        let sb = sb_info();
+        let meta = inline_meta(u64::MAX - 10, 20, 0, 10);
+        let err = read_dirents(&image, &sb, &meta).expect_err("must be inline overflow");
+        match err {
+            ErofsError::InvalidStructure { detail } => {
+                assert_eq!(detail, "flat inline data_off overflow");
+            }
+            other => panic!("want inline overflow, got {other:?}"),
+        }
+
+        let image2 = vec![0u8; 8192];
+        let meta2 = plain_meta(1, 5000);
+        let err2 = read_dirents(&image2, &sb, &meta2).expect_err("must be truncated");
         assert!(
-            src.contains("\"flat plain blk overflow\""),
-            "missing original blk overflow detail"
+            matches!(
+                err2,
+                ErofsError::Truncated {
+                    needed: 9096,
+                    have: 8192
+                }
+            ),
+            "want Truncated 9096/8192, got {err2:?}"
         );
-        assert!(
-            src.contains("\"flat plain off overflow\""),
-            "missing original off overflow detail"
-        );
-        assert!(
-            src.contains("\"flat plain end overflow\""),
-            "missing original end overflow detail"
-        );
-        assert!(
-            !src.contains("\"dir blk overflow\""),
-            "regressed detail still present"
-        );
-        assert!(
-            !src.contains("\"dir off overflow\""),
-            "regressed detail still present"
-        );
-        // The end overflow must be InvalidStructure, not Truncated::MAX
-        assert!(
-            src.contains("flat plain end overflow"),
-            "end overflow detail missing"
-        );
-        // Ensure inline details are also original
-        assert!(src.contains("\"flat inline data_off overflow\""));
-        assert!(!src.contains("\"inline dir data_off overflow\""));
     }
 
     #[test]

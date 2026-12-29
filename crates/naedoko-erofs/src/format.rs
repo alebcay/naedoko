@@ -7,7 +7,6 @@
 //! refer to torvalds/linux commit
 //! `e87827da8c351db0de504534e6aa17be3014bc25` (2026-06-21); the block
 //! drifts across kernel versions (see docs/erofs.md).
-#![allow(dead_code)] // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
 
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
@@ -125,6 +124,8 @@ impl Nid {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockNo(pub u32);
 
+// demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
+#[allow(dead_code)]
 impl BlockNo {
     /// Creates a new block number.
     #[must_use]
@@ -165,8 +166,12 @@ impl BlockNo {
 
 /// Chunk index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+// demoted item retained for documentation; unused after demotion but kept for invariant
+#[allow(dead_code)]
 pub struct ChunkIndex(pub u32);
 
+// demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
+#[allow(dead_code)]
 impl ChunkIndex {
     /// Creates a new chunk index.
     #[must_use]

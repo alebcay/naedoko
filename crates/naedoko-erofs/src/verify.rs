@@ -3,7 +3,6 @@
 //! Ports `Parse`/`Validate`/`parseWalk`/`parseDirentBlock` (`erofs.go:49-412`)
 //! and `parseSuperblock`/`readInodeXattrs` (`xattr.go:63-196`), with the budget
 //! formula and depth cap from `composefs.go:167-194`.
-#![allow(dead_code)] // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
 
 use std::collections::BTreeMap;
 

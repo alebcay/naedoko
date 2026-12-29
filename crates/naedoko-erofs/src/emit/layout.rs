@@ -5,7 +5,6 @@
 //! collected node list and the ibody sizes from `xattrs::encode_ibody` (its size
 //! computation is reused, not re-derived). All arithmetic is checked; no
 //! panics on data-dependent paths.
-#![allow(dead_code)] // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
 
 use std::collections::{BTreeMap, VecDeque};
 
