@@ -515,6 +515,7 @@ dependencies = [
  "naedoko-seed",
  "naedoko-selinux",
  "naedoko-stage",
+ "naedoko-util",
  "naedoko-xfs",
  "serde_json",
  "sha2",
@@ -551,6 +552,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "lz4_flex",
+ "naedoko-util",
  "sha2",
  "thiserror",
  "zerocopy",
@@ -603,6 +605,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "hex",
+ "naedoko-util",
  "oci-spec",
  "serde",
  "serde_json",
@@ -626,6 +629,7 @@ dependencies = [
  "naedoko-oci-image",
  "naedoko-selinux",
  "naedoko-stage",
+ "naedoko-util",
  "sha2",
  "tar",
  "tempfile",
@@ -648,6 +652,7 @@ name = "naedoko-seed"
 version = "0.1.0"
 dependencies = [
  "naedoko-stage",
+ "naedoko-util",
  "regex",
  "serde",
  "tempfile",
@@ -668,7 +673,16 @@ dependencies = [
 name = "naedoko-stage"
 version = "0.1.0"
 dependencies = [
+ "naedoko-util",
  "thiserror",
+]
+
+[[package]]
+name = "naedoko-util"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "sha2",
 ]
 
 [[package]]

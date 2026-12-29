@@ -97,24 +97,13 @@ pub struct Layout {
 /// Returns the parent path for an absolute path, or `None` for root.
 #[must_use]
 pub fn parent_rel_of(path: &str) -> Option<String> {
-    if path == "/" {
-        return None;
-    }
-    let idx = path.rfind('/')?;
-    if idx == 0 {
-        Some("/".to_string())
-    } else {
-        Some(path[..idx].to_string())
-    }
+    naedoko_util::parent_of(path)
 }
 
 /// Returns the base name (final component) of an absolute path.
 #[must_use]
 pub fn base_name_of(path: &str) -> &str {
-    match path.rfind('/') {
-        Some(idx) => &path[idx + 1..],
-        None => path,
-    }
+    naedoko_util::basename(path)
 }
 
 /// Returns the file type for a collected kind.

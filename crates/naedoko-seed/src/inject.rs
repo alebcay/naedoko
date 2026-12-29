@@ -17,7 +17,7 @@ pub fn selinux_xattr(label: &str) -> BTreeMap<String, Vec<u8>> {
     let mut m = BTreeMap::new();
     m.insert(
         "security.selinux".to_string(),
-        format!("system_u:object_r:{label}:s0\0").into_bytes(),
+        naedoko_util::selinux_xattr_value(&format!("system_u:object_r:{label}:s0")),
     );
     m
 }

@@ -9,6 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use naedoko_util::sha256_hex;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -129,14 +130,6 @@ pub fn hash_file(path: &Path) -> Result<(String, u64), ImageError> {
     let mut hasher = Sha256::new();
     let size = std::io::copy(&mut file, &mut hasher)?;
     Ok((hex::encode(hasher.finalize()), size))
-}
-
-/// Returns the hex SHA-256 of `data`.
-///
-/// In-memory bytes only; [`hash_file`] streams files that do not fit
-/// in memory.
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
-    hex::encode(Sha256::digest(data))
 }
 
 /// Returns the first repository tag, or [`ImageError::MissingRefTag`] when

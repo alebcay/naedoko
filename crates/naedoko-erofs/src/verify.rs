@@ -795,10 +795,7 @@ pub(crate) fn parse_superblock(image: &[u8]) -> Result<SuperblockInfo, ErofsErro
 /// cross-referenced here because a hash string must be lowercase to match
 /// the digest in the EROFS overlay redirect at mount time.
 pub(crate) fn is_hex_n(s: &str, n: usize) -> bool {
-    if s.len() != n {
-        return false;
-    }
-    s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    naedoko_util::is_hex_n_lower(s, n)
 }
 
 pub(crate) fn split_last(p: &str) -> Option<(String, String)> {

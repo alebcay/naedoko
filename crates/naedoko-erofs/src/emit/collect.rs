@@ -82,10 +82,7 @@ pub struct SynthesizedXattr {
 /// boot time, so the two policies are cross-referenced here.
 #[must_use]
 pub fn is_hex_n(s: &str, n: usize) -> bool {
-    if s.len() != n {
-        return false;
-    }
-    s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    naedoko_util::is_hex_n_lower(s, n)
 }
 
 /// Validates a single path component.

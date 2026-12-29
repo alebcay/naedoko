@@ -410,8 +410,8 @@ fn stage_chunk_layer_refs(
         let dirmeta = naedoko_ostree::synth::synth_dir_meta(0, 0, 0o40755, &BTreeMap::new());
         let dirtree =
             naedoko_ostree::synth::synth_dir_tree(&files, &[]).map_err(PipelineError::Ostree)?;
-        let dirmeta_hash = crate::pipeline::sha256_hex(&dirmeta);
-        let dirtree_hash = crate::pipeline::sha256_hex(&dirtree);
+        let dirmeta_hash = naedoko_util::sha256_hex(&dirmeta);
+        let dirtree_hash = naedoko_util::sha256_hex(&dirtree);
         let commit =
             naedoko_ostree::synth::synth_commit(&naedoko_ostree::synth::SynthCommitInput {
                 timestamp: 0,
@@ -424,7 +424,7 @@ fn stage_chunk_layer_refs(
                 body: String::new(),
             })
             .map_err(PipelineError::Ostree)?;
-        let commit_hash = crate::pipeline::sha256_hex(&commit);
+        let commit_hash = naedoko_util::sha256_hex(&commit);
         for (ext, data, hash) in [
             (".dirmeta", dirmeta, dirmeta_hash),
             (".dirtree", dirtree, dirtree_hash),

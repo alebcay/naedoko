@@ -17,6 +17,7 @@ naedoko-fat = { path = "../naedoko-fat" }
 naedoko-gpt = { path = "../naedoko-gpt" }
 naedoko-xfs = { path = "../naedoko-xfs" }
 naedoko-gvariant = { path = "../naedoko-gvariant" }
+naedoko-util = { path = "../naedoko-util" }
 naedoko-erofs = { path = "../naedoko-erofs" }
 naedoko-oci-image = { path = "../naedoko-oci-image" }
 naedoko-ostree = { path = "../naedoko-ostree" }

@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 flate2.workspace = true
+naedoko-util = { path = "../naedoko-util" }
 lz4_flex.workspace = true
 sha2.workspace = true
 thiserror.workspace = true

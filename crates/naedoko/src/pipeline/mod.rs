@@ -148,14 +148,6 @@ fn root_partition_sectors(disk_gib: i64) -> u64 {
     crate::pipeline::disk::root_partition_bytes(disk_gib) / 512
 }
 
-/// Returns the hex SHA-256 of `data`.
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(data);
-    hex::encode(h.finalize())
-}
-
 /// Mirrors `escapeForRef` in Go.
 pub(crate) fn escape_for_ref(s: &str) -> Result<String, PipelineError> {
     let chars: Vec<char> = s.chars().collect();

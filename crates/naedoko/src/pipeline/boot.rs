@@ -594,21 +594,10 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
 
     // Recursive helper to build DirSpec from rel_map
     fn parent_of(path: &str) -> Option<String> {
-        if path == "/" {
-            return None;
-        }
-        let idx = path.rfind('/')?;
-        if idx == 0 {
-            Some("/".to_string())
-        } else {
-            Some(path[..idx].to_string())
-        }
+        naedoko_util::parent_of(path)
     }
     fn base_name_of(path: &str) -> &str {
-        match path.rfind('/') {
-            Some(idx) => &path[idx + 1..],
-            None => path,
-        }
+        naedoko_util::basename(path)
     }
 
     fn build_dir(

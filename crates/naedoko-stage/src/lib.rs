@@ -199,14 +199,7 @@ pub fn normalize(path: &str) -> Result<String, StageError> {
 
 /// Returns the parent of a canonical path, or `None` for the root.
 fn parent_of(path: &str) -> Option<String> {
-    if path == "/" {
-        return None;
-    }
-    match path.rfind('/') {
-        None => None,
-        Some(0) => Some("/".to_string()),
-        Some(idx) => Some(path[..idx].to_string()),
-    }
+    naedoko_util::parent_of(path)
 }
 
 /// Returns whether `path` is `prefix` or is underneath it.

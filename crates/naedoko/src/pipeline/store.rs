@@ -139,7 +139,7 @@ pub fn repoless_commit_info(
         meta.version = ver.clone();
     }
     if !manifest_json.is_empty() {
-        meta.manifest_digest = format!("sha256:{}", crate::pipeline::sha256_hex(manifest_json));
+        meta.manifest_digest = format!("sha256:{}", naedoko_util::sha256_hex(manifest_json));
     }
     meta
 }
@@ -528,7 +528,7 @@ pub fn repo_backed_merge_commit(
     };
 
     let data = synth_commit(&input).map_err(PipelineError::Ostree)?;
-    let hash = crate::pipeline::sha256_hex(&data);
+    let hash = naedoko_util::sha256_hex(&data);
     Ok((hash, data))
 }
 
