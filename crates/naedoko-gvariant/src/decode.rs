@@ -181,6 +181,33 @@ fn decode_tuple_members<'a>(
 /// fixed members before it into the slot arithmetic, the walk in
 /// `tuple_generate_table` of GLib's `gvarianttypeinfo.c`: the member
 /// starts at `(slot + a) & b | c`.
+fn member_bounds(
+    member: &Type,
+    info: &MemberInfo,
+    is_last: bool,
+    bytes: &[u8],
+    size: usize,
+    os: usize,
+    head_end: usize,
+) -> Result<(u64, u64), DecodeError> {
+    let mut start: u64 = 0;
+    if info.nvar > 0 {
+        start = read_slot(bytes, size, os, info.nvar)?;
+    }
+    start = start.wrapping_add(info.a) & info.b | info.c;
+    let end: u64 = if is_last {
+        head_end as u64
+    } else if let Some(fixed) = member.fixed_size() {
+        start.wrapping_add(fixed)
+    } else {
+        read_slot(bytes, size, os, info.nvar + 1)?
+    };
+    if end < start || end > head_end as u64 {
+        return Err(DecodeError::BadFraming);
+    }
+    Ok((start, end))
+}
+
 fn decode_table_tuple<'a>(
     ty: &Type,
     bytes: &'a [u8],
@@ -210,32 +237,8 @@ fn decode_table_tuple<'a>(
 
     let mut items = Vec::with_capacity(members.len());
     for (idx, (member, info)) in members.iter().zip(&infos).enumerate() {
-        // The member's start comes from the tail slot that holds the
-        // end of the variable member before it.
-        let mut start: u64 = 0;
-        if info.nvar > 0 {
-            start = read_slot(bytes, size, os, info.nvar)?;
-        }
-        // Wrapping math mirrors Go's uint64 decoder; the parser caps
-        // type width far below the u64 edge, so no real OSTree type
-        // wraps — this keeps Go parity on absurd types.
-        start = start.wrapping_add(info.a) & info.b | info.c;
-
         let is_last = idx + 1 == members.len();
-        let end: u64 = if is_last {
-            // The last member ends where the table begins.
-            head_end as u64
-        } else if let Some(fixed) = member.fixed_size() {
-            start.wrapping_add(fixed)
-        } else {
-            read_slot(bytes, size, os, info.nvar + 1)?
-        };
-
-        // An empty member (end == start) is valid: an empty string or
-        // array still frames.
-        if end < start || end > head_end as u64 {
-            return Err(DecodeError::BadFraming);
-        }
+        let (start, end) = member_bounds(member, info, is_last, bytes, size, os, head_end)?;
         let Some(member_bytes) = bytes.get(start as usize..end as usize) else {
             return Err(DecodeError::BadFraming);
         };

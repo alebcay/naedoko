@@ -264,12 +264,9 @@ impl Tree {
             chain.push(parent.clone());
             cur = parent;
         }
-        for p in chain.iter().rev() {
-            if self.nodes.contains_key(p) {
-                return Err(StageError::PathExists { path: p.clone() });
-            }
+        for p in chain.into_iter().rev() {
             self.nodes.insert(
-                p.clone(),
+                p,
                 Node {
                     kind: NodeKind::Directory,
                     mode: 0o755,
@@ -299,17 +296,19 @@ impl Tree {
     }
 
     fn keys_under(&self, prefix: &str, include_self: bool) -> Vec<String> {
-        self.nodes
-            .keys()
-            .filter(|k| {
-                if include_self {
-                    is_under(k, prefix)
-                } else {
-                    *k != prefix && is_under(k, prefix)
-                }
-            })
-            .cloned()
-            .collect()
+        if include_self {
+            self.nodes
+                .keys()
+                .filter(|k| is_under(k, prefix))
+                .cloned()
+                .collect()
+        } else {
+            self.nodes
+                .keys()
+                .filter(|k| *k != prefix && is_under(k, prefix))
+                .cloned()
+                .collect()
+        }
     }
 
     /// Creates a directory at `path`.

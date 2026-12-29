@@ -123,21 +123,29 @@ fn bad_path(path: &str) -> FatError {
     }
 }
 
+fn contains_padded<'a>(
+    names: impl Iterator<Item = &'a String>,
+    padded: &[u8; 11],
+    exclude: Option<&str>,
+) -> bool {
+    names.any(|k| exclude != Some(k.as_str()) && crate::names::padded_11(k) == *padded)
+}
+
 fn has_file_collision(dir: &Dir, padded: &[u8; 11]) -> bool {
-    dir.files
-        .keys()
-        .any(|k| crate::names::padded_11(k) == *padded)
+    contains_padded(dir.files.keys(), padded, None)
 }
 
 fn has_child_collision(dir: &Dir, padded: &[u8; 11], exclude: Option<&str>) -> bool {
-    dir.children.keys().any(|k| {
-        if let Some(name) = exclude
-            && k == name
-        {
-            return false;
+    contains_padded(dir.children.keys(), padded, exclude)
+}
+
+fn ensure_no_dot_segments(parts: &[&str], path: &str) -> Result<(), FatError> {
+    for part in parts {
+        if part.is_empty() || *part == "." || *part == ".." {
+            return Err(bad_path(path));
         }
-        crate::names::padded_11(k) == *padded
-    })
+    }
+    Ok(())
 }
 
 impl Fat32Image {
@@ -218,11 +226,7 @@ impl Fat32Image {
         if parts.len() > MAX_DEPTH {
             return Err(bad_path(path));
         }
-        for part in &parts {
-            if part.is_empty() || *part == "." || *part == ".." {
-                return Err(bad_path(path));
-            }
-        }
+        ensure_no_dot_segments(&parts, path)?;
 
         let mut dir = &mut self.root;
         for (i, part) in parts.iter().enumerate() {

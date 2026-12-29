@@ -15,18 +15,14 @@ fn alloc_zeroed(len: usize, label: &str) -> Result<Vec<u8>, Qcow2Error> {
 }
 
 fn be_range(index: usize, entry_bytes: usize, label: &str) -> Result<(usize, usize), Qcow2Error> {
-    let start = index.checked_mul(entry_bytes).ok_or_else(|| {
+    let oom_err = || {
         Qcow2Error::Io(io::Error::new(
             io::ErrorKind::OutOfMemory,
             format!("{label} index overflow"),
         ))
-    })?;
-    let end = start.checked_add(entry_bytes).ok_or_else(|| {
-        Qcow2Error::Io(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            format!("{label} index overflow"),
-        ))
-    })?;
+    };
+    let start = index.checked_mul(entry_bytes).ok_or_else(&oom_err)?;
+    let end = start.checked_add(entry_bytes).ok_or_else(oom_err)?;
     Ok((start, end))
 }
 
