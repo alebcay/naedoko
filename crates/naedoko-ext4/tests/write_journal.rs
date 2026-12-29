@@ -71,3 +71,66 @@ fn journal_spans_groups_when_no_run_holds_it() {
     // The last journal block maps too: the tree covers the whole run.
     assert!(map.block_at(4095).unwrap().is_some());
 }
+
+#[test]
+fn journal_i_blocks_counts_index_nodes() {
+    // A 1024-byte block size with a large filesystem forces the journal
+    // to chunk into more than 4 extents, so the extent tree needs
+    // index nodes. The old code counted data blocks alone
+    // (`j_bytes / 512`); the fixed code counts data plus nodes via
+    // `extent::blocks_512`. This diverges from the Go anchor at
+    // `internal/ext4/ext4.go:2783` which omits the nodes, and is
+    // documented at the divergence site in `write/mod.rs`.
+    //
+    // Geometry: 606208 blocks of 1024 bytes = 592 MiB (74 groups of
+    // 8192). The journal for this size is 18944 blocks (blocks/32)
+    // within the 4 MiB–128 MiB clamp, and with 8192 inodes per group
+    // the usable run per group is ~4094 blocks, so the journal splits
+    // into 5 extents and needs one index node. At 4096-byte blocks the
+    // journal never exceeds 2 extents, so the golden digest is
+    // unchanged. Blocks is a multiple of blocks_per_group to avoid a
+    // short last group whose inode table would not fit.
+    let blocks: u64 = 606_208;
+    let block_size: u32 = 1024;
+    let groups = blocks.div_ceil(u64::from(block_size * 8));
+    let inodes = u32::try_from(groups * u64::from(block_size * 8)).unwrap();
+    let params = FormatParams {
+        uuid: [0u8; 16],
+        blocks,
+        block_size,
+        inode_size: 512,
+        inodes: Some(inodes),
+        volume_name: String::new(),
+        ext64bit: true,
+        metadata_csum: true,
+        has_journal: true,
+    };
+    let total = blocks * u64::from(block_size);
+    let mut dev = InMemory::new(total).unwrap();
+    let writer = naedoko_ext4::write::Writer::format(
+        &mut dev,
+        &params,
+        DirSpec {
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            xattrs: Vec::new(),
+        },
+    )
+    .unwrap();
+    writer.finish().unwrap();
+
+    let fs = FileSystem::open(&dev).unwrap();
+    let journal = fs.read_inode(Inode(8)).unwrap();
+    let j_blocks = journal.size / u64::from(block_size);
+    assert_eq!(j_blocks, 18944, "journal blocks for this geometry");
+    // The extent tree for 5 extents needs one index node: 5 > 4 root
+    // capacity, and node_max for 1024 bytes is 84.
+    let sectors_per_block = u64::from(block_size / 512);
+    let expected_nodes = 1;
+    let expected_blocks_512 = (j_blocks + expected_nodes as u64) * sectors_per_block;
+    assert_eq!(
+        journal.block_count, expected_blocks_512,
+        "journal i_blocks must count data plus index nodes"
+    );
+}
