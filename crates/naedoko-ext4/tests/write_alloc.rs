@@ -508,7 +508,7 @@ fn chunked_allocation_retry_succeeds() {
     let map = naedoko_ext4::ExtentMap::from_inode(&fs, ino, &inode).unwrap();
     let mut count = 0;
     let mut logical = 0;
-    while let Some(_) = map.block_at(logical).unwrap() {
+    while map.block_at(logical).unwrap().is_some() {
         count += 1;
         logical += 1;
         if logical > 5000 {
