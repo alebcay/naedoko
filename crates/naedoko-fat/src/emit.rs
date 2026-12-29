@@ -205,18 +205,18 @@ impl Fat32Image {
 
     fn write_directories(&self, dst: &mut (dyn BlockDevice + '_)) -> Result<(), FatError> {
         // BFS queue mirrors Go's writeDirectories: root first, then each level.
-        // Note: Go writes 0 for the ".." entry of first-level subdirectories
-        // (treating the FAT32 root as virtual). This Rust port follows the
-        // FAT32 spec and writes the root cluster (2) instead, so that
-        // chkdsk/fsck and UEFI firmware see a conformant chain. The emitted
-        // bytes intentionally diverge from the Go anchor here.
+        // First-level subdirectories carry 0 in their ".." entry: the FAT32
+        // spec's root-directory special case, what fsck.fat 4.2 requires, and
+        // Go parity. A 5d-era divergence wrote the root cluster (2) instead;
+        // the first Rust oracle CI run rejected it ("Invalid '..' entry in
+        // the second slot") and the divergence is reversed.
         let mut queue: VecDeque<(&Dir, u32, bool)> = VecDeque::new();
         // (dir, parent_cluster, is_root)
         queue.push_back((&self.root, 0, true));
         while let Some((dir, parent_cluster, is_root)) = queue.pop_front() {
             self.write_dir(dst, dir, parent_cluster, is_root)?;
             for child in dir.children.values() {
-                let p = dir.cluster;
+                let p = if is_root { 0 } else { dir.cluster };
                 queue.push_back((child, p, false));
             }
         }
