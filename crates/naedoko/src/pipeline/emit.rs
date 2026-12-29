@@ -79,6 +79,13 @@ pub enum EmitError {
     #[error(transparent)]
     Io(#[from] io::Error),
 
+    /// Unknown filesystem.
+    #[error("unknown filesystem {filesystem:?} (want ext4 or xfs)")]
+    UnknownFilesystem {
+        /// Filesystem name.
+        filesystem: String,
+    },
+
     /// ESP error.
     #[error("{0}")]
     Esp(String),
@@ -535,7 +542,12 @@ fn write_to_device(
 ) -> Result<(), EmitError> {
     match filesystem {
         "xfs" => write_xfs_image(dev, tree, size, uuid),
-        _ => write_ext4_image(dev, tree, size, uuid),
+        "ext4" => write_ext4_image(dev, tree, size, uuid),
+        other => {
+            return Err(EmitError::UnknownFilesystem {
+                filesystem: other.to_string(),
+            });
+        }
     }
 }
 
@@ -675,5 +687,29 @@ mod tests {
                 .contains("hardlink group mixes regular files and symlinks"),
             "got {err}"
         );
+    }
+
+    #[test]
+    fn unknown_filesystem_fails() {
+        let tree = Tree::new();
+        let id = uuid::Uuid::new_v4();
+        let mut dev = naedoko_block::InMemory::new(10 * 1024 * 1024);
+        let err = write_root_image_to_device(&mut dev, &tree, "btrfs", 10 * 1024 * 1024, &id.to_string()).unwrap_err();
+        match err {
+            EmitError::UnknownFilesystem { filesystem } => assert_eq!(filesystem, "btrfs"),
+            other => panic!("want UnknownFilesystem, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn known_filesystems_emit() {
+        let mut tree = Tree::new();
+        tree.add_directory("/etc", 0o755, 0, 0, BTreeMap::new()).unwrap();
+        let id = uuid::Uuid::new_v4();
+        let mut dev = naedoko_block::InMemory::new(10 * 1024 * 1024);
+        // ext4 should succeed (empty tree still has root)
+        write_root_image_to_device(&mut dev, &tree, "ext4", 10 * 1024 * 1024, &id.to_string()).unwrap();
+        let mut dev2 = naedoko_block::InMemory::new(10 * 1024 * 1024);
+        write_root_image_to_device(&mut dev2, &tree, "xfs", 10 * 1024 * 1024, &id.to_string()).unwrap();
     }
 }
