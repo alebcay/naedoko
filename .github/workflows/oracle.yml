@@ -1,16 +1,18 @@
 name: Oracle
 
 # Tier 2 verification: the oracle job. Every external format verifier
-# runs against disks that the pushed HEAD emits, built from a
-# digest-pinned subject image, and the env-gated in-process oracles
-# draw their fixtures from the same image.
+# runs against disks that the pushed HEAD emits, built from the
+# subject image, and the env-gated in-process oracles draw their
+# fixtures from the same image.
 #
 # Schedule: nightly at 02:00 UTC. The boot gate and the monthly canary
 # keep their own hours, so no two scheduled workflows share one.
 #
-# The digest pin makes every run verify the same bytes. The moving
-# `latest` tag belongs to the monthly canary alone; a green canary run
-# against a newer image is the signal to bump this pin.
+# The subject resolves from its tag to a digest at run start, so a
+# registry garbage-collecting a digest cannot redden the gate; each
+# run records the digest it tested, and a red run is triaged by
+# comparing the logged digests. The monthly canary keeps the first
+# exposure to the wider `latest` moves.
 
 on:
   push:
@@ -23,9 +25,8 @@ permissions:
   contents: read
 
 env:
-  # linux/amd64 manifest digest of quay.io/fedora/fedora-bootc:45.
-  # The arm64 cells of the boot workflow pin their own arch digest.
-  SUBJECT_IMAGE: quay.io/fedora/fedora-bootc@sha256:11584f372406daf19fd2bcd64099abeb3bbcae1e8ef437abe5b9b3f4b4242f1e
+  # The subject resolves to a digest at run start; the arm64 cells of
+  # the boot workflow resolve their own arch digest.
   # The deployment origin records a registry tag, so the saved image
   # must carry one: pull by digest, restore the tag, save by tag.
   SUBJECT_TAG: quay.io/fedora/fedora-bootc:45
@@ -81,6 +82,12 @@ jobs:
             echo "WORK=$PWD/work" >> "$GITHUB_ENV"
           fi
           df -h
+
+      - name: Resolve the subject to a digest
+        uses: ./.github/actions/resolve-subject # zizmor: ignore[self-repository]
+        with:
+          tag: ${{ env.SUBJECT_TAG }}
+          env-name: SUBJECT_IMAGE
 
       - name: Pull the subject image
         shell: bash
@@ -367,6 +374,12 @@ jobs:
             echo "WORK=$PWD/work" >> "$GITHUB_ENV"
           fi
           df -h
+
+      - name: Resolve the subject to a digest
+        uses: ./.github/actions/resolve-subject # zizmor: ignore[self-repository]
+        with:
+          tag: ${{ env.SUBJECT_TAG }}
+          env-name: SUBJECT_IMAGE
 
       - name: Pull the subject image
         shell: bash

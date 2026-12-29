@@ -319,8 +319,10 @@ Concrete instances:
 
 One workflow detail changes: the log-parsing steps that extract the
 root filesystem UUID, the commit hash and the kernel version adapt to
-the Rust CLI's output in phase 5. The gates, matrix cells and digest
-pinning do not change.
+the Rust CLI's output in phase 5. The gates, matrix cells and the
+run-scoped digest resolution do not change: each workflow resolves
+the subject tag to a digest once per run and pulls by that digest, so
+a run tests one set of bytes and records which.
 
 The canary interop contracts get their own tests so they are pinned
 independently of either implementation. Three are static checks on the
@@ -394,7 +396,8 @@ hold:
 
 - `cargo test --workspace` green on Linux and macOS, and green on
   Windows with the existing pipeline skip
-- the oracle workflow green on the pinned Fedora subject digest
+- the oracle workflow green against the Fedora subject, resolved from
+  its tag and pinned to a digest at run start
 - the boot workflow green on every matrix cell, including the Sunday
   variety cells
 - one canary run green against the moving `latest` tag

@@ -96,18 +96,10 @@ jobs:
           df -h
 
       - name: Resolve the moving subject to a digest
-        shell: bash
-        run: |
-          # `latest` is a manifest list; resolve its linux/amd64 child
-          # once and pin the rest of the run to that digest. If the
-          # registry ever stops exposing a list here, this step fails
-          # and the filed issue records it.
-          digest=$(podman manifest inspect "$SUBJECT_TAG" | jq -r '.manifests[] | select(.platform.architecture=="amd64") | .digest' | head -1)
-          test -n "$digest"
-          echo "SUBJECT_IMAGE=quay.io/fedora/fedora-bootc@$digest" >> "$GITHUB_ENV"
-          echo "moving subject resolved: $SUBJECT_TAG is quay.io/fedora/fedora-bootc@$digest (linux/amd64)"
-          echo "moving subject: \`$SUBJECT_TAG\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "linux/amd64 manifest digest: \`quay.io/fedora/fedora-bootc@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+        uses: ./.github/actions/resolve-subject # zizmor: ignore[self-repository]
+        with:
+          tag: ${{ env.SUBJECT_TAG }}
+          env-name: SUBJECT_IMAGE
 
       - name: Pull the subject image
         shell: bash
@@ -401,17 +393,10 @@ jobs:
           df -h
 
       - name: Resolve the moving subject to a digest
-        shell: bash
-        run: |
-          # Same resolution as the oracles job: the digest is fixed
-          # before the first pull, so the registry cannot move the tag
-          # under this job while it runs.
-          digest=$(podman manifest inspect "$SUBJECT_TAG" | jq -r '.manifests[] | select(.platform.architecture=="amd64") | .digest' | head -1)
-          test -n "$digest"
-          echo "SUBJECT_IMAGE=quay.io/fedora/fedora-bootc@$digest" >> "$GITHUB_ENV"
-          echo "moving subject resolved: $SUBJECT_TAG is quay.io/fedora/fedora-bootc@$digest (linux/amd64)"
-          echo "moving subject: \`$SUBJECT_TAG\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "linux/amd64 manifest digest: \`quay.io/fedora/fedora-bootc@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+        uses: ./.github/actions/resolve-subject # zizmor: ignore[self-repository]
+        with:
+          tag: ${{ env.SUBJECT_TAG }}
+          env-name: SUBJECT_IMAGE
 
       - name: Pull and extract the subject image
         shell: bash
@@ -653,14 +638,10 @@ jobs:
           df -h
 
       - name: Resolve the moving subject to a digest
-        shell: bash
-        run: |
-          digest=$(podman manifest inspect "$SUBJECT_TAG" | jq -r '.manifests[] | select(.platform.architecture=="amd64") | .digest' | head -1)
-          test -n "$digest"
-          echo "SUBJECT_IMAGE=quay.io/fedora/fedora-bootc@$digest" >> "$GITHUB_ENV"
-          echo "moving subject resolved: $SUBJECT_TAG is quay.io/fedora/fedora-bootc@$digest (linux/amd64)"
-          echo "moving subject: \`$SUBJECT_TAG\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "linux/amd64 manifest digest: \`quay.io/fedora/fedora-bootc@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+        uses: ./.github/actions/resolve-subject # zizmor: ignore[self-repository]
+        with:
+          tag: ${{ env.SUBJECT_TAG }}
+          env-name: SUBJECT_IMAGE
 
       - name: Pull the subject image
         shell: bash
@@ -966,14 +947,10 @@ jobs:
           df -h
 
       - name: Resolve the moving subject to a digest
-        shell: bash
-        run: |
-          digest=$(podman manifest inspect "$SUBJECT_TAG" | jq -r '.manifests[] | select(.platform.architecture=="amd64") | .digest' | head -1)
-          test -n "$digest"
-          echo "SUBJECT_IMAGE=quay.io/fedora/fedora-bootc@$digest" >> "$GITHUB_ENV"
-          echo "moving subject resolved: $SUBJECT_TAG is quay.io/fedora/fedora-bootc@$digest (linux/amd64)"
-          echo "moving subject: \`$SUBJECT_TAG\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "linux/amd64 manifest digest: \`quay.io/fedora/fedora-bootc@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+        uses: ./.github/actions/resolve-subject # zizmor: ignore[self-repository]
+        with:
+          tag: ${{ env.SUBJECT_TAG }}
+          env-name: SUBJECT_IMAGE
 
       - name: Pull and extract the subject image
         shell: bash
