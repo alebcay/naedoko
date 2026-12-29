@@ -21,7 +21,7 @@ fn be_range(index: usize, entry_bytes: usize, label: &str) -> Result<(usize, usi
             format!("{label} index overflow"),
         ))
     };
-    let start = index.checked_mul(entry_bytes).ok_or_else(&oom_err)?;
+    let start = index.checked_mul(entry_bytes).ok_or_else(oom_err)?;
     let end = start.checked_add(entry_bytes).ok_or_else(oom_err)?;
     Ok((start, end))
 }

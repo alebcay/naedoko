@@ -185,10 +185,13 @@ fn apply_whiteout(
     Ok(())
 }
 
+// Alias to keep the header-metadata return type below the complexity threshold.
+pub(crate) type EntryMeta = (u32, u32, u32, BTreeMap<String, Vec<u8>>);
+
 fn header_meta(
     header: &tar::Header,
     entry: &mut tar::Entry<'_, Box<dyn Read>>,
-) -> Result<(u32, u32, u32, std::collections::BTreeMap<String, Vec<u8>>), OstreeError> {
+) -> Result<EntryMeta, OstreeError> {
     let mode = header.mode().map_err(OstreeError::Io)?;
     let uid_raw = header.uid().map_err(OstreeError::Io)?;
     let gid_raw = header.gid().map_err(OstreeError::Io)?;
