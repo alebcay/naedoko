@@ -272,9 +272,8 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
     // path separators, even when the strict oci-spec parser rejects them
     // first. The heuristic is narrowed to digest-specific substrings so
     // unrelated JSON errors (e.g. "invalid type") surface as BadManifest.
-    let index: oci_spec::image::ImageIndex =
-        serde_json::from_str(&index_text)
-            .map_err(|err| map_oci_parse_error(err, "parse index.json"))?;
+    let index: oci_spec::image::ImageIndex = serde_json::from_str(&index_text)
+        .map_err(|err| map_oci_parse_error(err, "parse index.json"))?;
     if index.manifests().is_empty() {
         return Err(ImageError::BadManifest {
             detail: "index.json has no manifests".to_string(),
@@ -319,9 +318,8 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
     // Same oci-spec strictness as the index parse: schemaVersion and
     // descriptor mediaType/digest/size are required here, a recorded
     // divergence from the Go anchor (see resolve_oci_layout).
-    let manifest: oci_spec::image::ImageManifest =
-        serde_json::from_str(manifest_text)
-            .map_err(|err| map_oci_parse_error(err, "parse manifest blob"))?;
+    let manifest: oci_spec::image::ImageManifest = serde_json::from_str(manifest_text)
+        .map_err(|err| map_oci_parse_error(err, "parse manifest blob"))?;
     if manifest.layers().is_empty() {
         return Err(ImageError::BadManifest {
             detail: "manifest blob has no layers".to_string(),
