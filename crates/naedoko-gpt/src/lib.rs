@@ -63,16 +63,11 @@ pub mod type_guid {
 /// a fallback. Architectures without a dedicated root GUID receive the
 /// generic Linux filesystem type.
 pub fn root_partition_type(arch: &str, kernel_version: &str) -> [u8; 16] {
-    let effective = if arch.is_empty() {
-        if kernel_version.ends_with(".x86_64") {
-            "amd64"
-        } else if kernel_version.ends_with(".aarch64") {
-            "arm64"
-        } else {
-            arch
-        }
-    } else {
-        arch
+    let effective = match arch {
+        "" if kernel_version.ends_with(".x86_64") => "amd64",
+        "" if kernel_version.ends_with(".aarch64") => "arm64",
+        "" => "",
+        other => other,
     };
     match effective {
         "amd64" => type_guid::LINUX_ROOT_X86_64,

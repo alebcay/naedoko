@@ -6,7 +6,6 @@
 //! UTF-8 at strict parse boundaries.
 
 use std::collections::BTreeMap;
-use std::str::FromStr;
 
 use thiserror::Error;
 
@@ -32,18 +31,6 @@ pub enum Kind {
     Soc,
     /// FIFO (`-p`).
     Fifo,
-}
-
-impl FromStr for Kind {
-    type Err = String;
-
-    /// Parses the file_contexts type column per `stringToKind`.
-    ///
-    /// Accepts exactly two characters `-X` where `X` is one of
-    /// `b,c,d,p,l,s,-` in the libselinux sense. Anything else is an error.
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parse_kind(s).ok_or_else(|| format!("invalid file type {s:?}"))
-    }
 }
 
 /// Parses a file_contexts type column into a [`Kind`].
@@ -826,11 +813,11 @@ mod tests {
             ("-s", Kind::Soc),
             ("-p", Kind::Fifo),
         ] {
-            let got = s.parse::<Kind>().unwrap();
+            let got = parse_kind(s).unwrap();
             assert_eq!(got, want, "parse {s:?}");
         }
         for s in ["", "-", "-x", "---", "d", "all", "--x", " -", "-D"] {
-            assert!(s.parse::<Kind>().is_err(), "should reject {s:?}");
+            assert!(parse_kind(s).is_none(), "should reject {s:?}");
         }
     }
 
