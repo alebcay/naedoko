@@ -89,18 +89,6 @@ pub(crate) struct Layout {
     pub total_blocks: u64,
 }
 
-/// Returns the parent path for an absolute path, or `None` for root.
-#[must_use]
-pub(crate) fn parent_rel_of(path: &str) -> Option<String> {
-    naedoko_util::parent_of(path)
-}
-
-/// Returns the base name (final component) of an absolute path.
-#[must_use]
-pub(crate) fn base_name_of(path: &str) -> &str {
-    naedoko_util::basename(path)
-}
-
 /// Returns the file type for a collected kind.
 #[must_use]
 pub(crate) fn ftype_of_kind(kind: &CollectedKind) -> u8 {
@@ -144,7 +132,7 @@ pub(crate) fn build_dirents(
         entries.push(DirentEntry {
             nid: c.nid.get() as u64,
             ftype: ftype_of_kind(&c.kind),
-            name: base_name_of(&c.path).to_string(),
+            name: naedoko_util::basename(&c.path).to_string(),
         });
     }
     entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
@@ -322,7 +310,7 @@ pub(crate) fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError
         if n.path == "/" {
             continue;
         }
-        let pr = parent_rel_of(&n.path).ok_or_else(|| ErofsError::InvalidStructure {
+        let pr = naedoko_util::parent_of(&n.path).ok_or_else(|| ErofsError::InvalidStructure {
             detail: format!("node {} has no parent", n.path),
         })?;
         let p_idx = *by_rel
@@ -341,8 +329,8 @@ pub(crate) fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError
     // Sort children by base name bytewise.
     for kids in children_map.values_mut() {
         kids.sort_by(|a, b| {
-            let an = base_name_of(&nodes[*a].path);
-            let bn = base_name_of(&nodes[*b].path);
+            let an = naedoko_util::basename(&nodes[*a].path);
+            let bn = naedoko_util::basename(&nodes[*b].path);
             an.as_bytes().cmp(bn.as_bytes())
         });
     }
@@ -603,7 +591,7 @@ pub(crate) fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError
             continue;
         }
         let self_nid = lnodes[idx].nid.get() as u64;
-        let parent_nid = match parent_rel_of(&lnodes[idx].path) {
+        let parent_nid = match naedoko_util::parent_of(&lnodes[idx].path) {
             None => self_nid,
             Some(pr) => {
                 let p_nid = path_to_nid
