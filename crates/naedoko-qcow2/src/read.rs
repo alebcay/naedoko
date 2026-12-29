@@ -1,23 +1,12 @@
 //! The qcow2 reader.
 
-use crate::{HEADER_SIZE, MAGIC, Qcow2Error, VERSION, layout};
+use crate::{HEADER_SIZE, MAGIC, Qcow2Error, VERSION, layout, oom, to_usize};
 use naedoko_block::BlockDevice;
-use std::io::{self, Read};
+use std::io::Read;
 
 const COMPRESSED_FLAG: u64 = 1u64 << 62;
 const OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
 const SECTOR_SIZE: u64 = 512;
-
-fn oom(label: &str, err: impl std::fmt::Display) -> Qcow2Error {
-    Qcow2Error::Io(io::Error::new(
-        io::ErrorKind::OutOfMemory,
-        format!("{label} allocation failed: {err}"),
-    ))
-}
-
-fn to_usize(value: u64, label: &str) -> Result<usize, Qcow2Error> {
-    usize::try_from(value).map_err(|e| oom(label, e))
-}
 
 /// Reads a qcow2 v2 image through a [`BlockDevice`].
 ///

@@ -200,29 +200,11 @@ mod tests {
     use super::*;
     use crate::emit::collect::collect;
     use crate::emit::model::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec};
+    use crate::emit::test_helpers::{selinux_root, selinux_val};
     use std::collections::BTreeMap;
-
-    fn selinux_root() -> BTreeMap<String, Vec<u8>> {
-        let mut m = BTreeMap::new();
-        m.insert(
-            "security.selinux".to_string(),
-            b"system_u:object_r:root_t:s0\x00".to_vec(),
-        );
-        m
-    }
 
     fn empty_root() -> DirSpec {
         DirSpec::new("/", 0o755, 0, 0, selinux_root(), Vec::new())
-    }
-
-    fn selinux_val(context: &str) -> Vec<u8> {
-        if context.ends_with('\0') {
-            context.as_bytes().to_vec()
-        } else {
-            let mut v = context.as_bytes().to_vec();
-            v.push(0);
-            v
-        }
     }
 
     fn decode_ibody(data: &[u8]) -> BTreeMap<String, Vec<u8>> {
