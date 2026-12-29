@@ -581,11 +581,13 @@ fn build_expected_from_tree_dir(tree_dir: &Path) -> BTreeMap<String, ExpectedEnt
                 );
                 recurse(base, &p, out);
             } else if ft.is_symlink() {
+                // Windows checkouts carry the target with backslashes;
+                // the image stores it with forward slashes.
                 let target = std::fs::read_link(&p)
                     .unwrap()
                     .to_str()
                     .unwrap()
-                    .to_string();
+                    .replace('\\', "/");
                 out.insert(
                     abs,
                     ExpectedEntry {

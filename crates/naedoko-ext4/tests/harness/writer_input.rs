@@ -226,7 +226,8 @@ fn stage_tree(dir: &Path, path: &str, drafts: &mut BTreeMap<String, Draft>) {
                 .unwrap_or_else(|e| panic!("read {}: {e}", full.display()));
             let bytes = target.as_os_str().as_encoded_bytes().to_vec();
             let target = String::from_utf8(bytes)
-                .unwrap_or_else(|_| panic!("the symlink target of {child} is not UTF-8"));
+                .unwrap_or_else(|_| panic!("the symlink target of {child} is not UTF-8"))
+                .replace('\\', "/");
             stage(drafts, child, Draft::symlink(target));
         } else if meta.is_dir() {
             stage(drafts, child.clone(), Draft::directory());
