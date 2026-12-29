@@ -2,7 +2,7 @@
 
 use crate::{HEADER_SIZE, MAGIC, Qcow2Error, VERSION, layout, oom, to_usize};
 use naedoko_block::BlockDevice;
-use std::io::Read;
+use std::io::{self, Read};
 
 const COMPRESSED_FLAG: u64 = 1u64 << 62;
 const OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
