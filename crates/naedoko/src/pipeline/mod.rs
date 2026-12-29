@@ -518,6 +518,9 @@ mod tests {
 
     #[test]
     fn disk_gib_bounds() {
+        use std::sync::Mutex;
+        static TEST_MUTEX: Mutex<()> = Mutex::new(());
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let out = tmp.path().join("out.qcow2");
         // 0, 1, 4097 fail; 2 and 4096 pass the size check (they will fail later on image resolve, but not with DiskTooSmall/Large)
