@@ -2,8 +2,8 @@
 //!
 //! This module owns the spec shape (`model`) through collection
 //! (`collect`). Xattr encoding, layout and rendering are tasks 3-5.
-#![allow(dead_code)]
 // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
+#![allow(dead_code)]
 #![allow(unused_imports)] // demoted re-exports retained for internal use; unused after demotion but kept for documentation
 
 pub(crate) mod collect;

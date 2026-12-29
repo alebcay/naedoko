@@ -8,8 +8,8 @@
 //! payloads (the allocating pass lives in [`crate::plan::layout`]),
 //! and the reader-side name checks and shortform decoder that the
 //! verifier and the writer self-check share.
-#![allow(dead_code)]
 // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
+#![allow(dead_code)]
 #![allow(missing_docs)]
 
 use crate::XfsError;
