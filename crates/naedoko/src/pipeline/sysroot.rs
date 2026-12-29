@@ -530,6 +530,9 @@ fn attach_repo_object_xattrs(tree: &mut Tree, store: &ObjectStore) -> Result<(),
 /// Lists module versions under `path` in the tree.
 ///
 /// Mirrors `moduleVersionsFromTree` in Go.
+///
+/// Divergence: Go does not validate directory names; this rejects names
+/// outside `[A-Za-z0-9._+-]+` to prevent path injection via module dirs.
 fn module_versions_from_tree(tree: &Tree, path: &str) -> Result<Vec<String>, PipelineError> {
     let prefix = format!("{}/", path.trim_end_matches('/'));
     let mut mods: BTreeSet<String> = BTreeSet::new();
@@ -545,6 +548,7 @@ fn module_versions_from_tree(tree: &Tree, path: &str) -> Result<Vec<String>, Pip
         if node.kind != NodeKind::Directory {
             continue;
         }
+        crate::pipeline::validate_kver(rest)?;
         mods.insert(rest.to_string());
     }
     if mods.is_empty() {
@@ -943,9 +947,14 @@ pub fn assemble_sysroot_tree(
         if verbose {
             let _ = writeln!(w, "no ostree.linux label; using kernel {kver}");
         }
-    } else if verbose {
-        let _ = writeln!(w, "using kernel {kver} (from image label)");
+    } else {
+        crate::pipeline::validate_kver(&kver)?;
+        if verbose {
+            let _ = writeln!(w, "using kernel {kver} (from image label)");
+        }
     }
+    // Validate regardless of source (module path already validated, but keep single point).
+    crate::pipeline::validate_kver(&kver)?;
     meta.kernel = kver.clone();
 
     // Sync kernel into /boot
@@ -1254,5 +1263,44 @@ mod tests {
         // No chunk objects collected for these suffixes
         assert!(objs.is_empty());
         assert!(!has_commit);
+    }
+
+    #[test]
+    fn module_versions_rejects_bad_kver() {
+        let mut tree = Tree::new();
+        tree.add_directory("/modules", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_directory("/modules/6.12.9-200.fc41.x86_64", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_directory("/modules/bad/kver", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        let err = module_versions_from_tree(&tree, "/modules").unwrap_err();
+        match err {
+            PipelineError::InvalidKver { kver } => assert_eq!(kver, "bad/kver"),
+            other => panic!("want InvalidKver, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn module_versions_rejects_newline_kver() {
+        let mut tree = Tree::new();
+        tree.add_directory("/modules", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_directory("/modules/evil\nkver", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        let err = module_versions_from_tree(&tree, "/modules").unwrap_err();
+        match err {
+            PipelineError::InvalidKver { .. } => {}
+            other => panic!("want InvalidKver, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kver_label_validation() {
+        // direct helper: label source is validated via same helper
+        assert!(crate::pipeline::validate_kver("6.12.9-200.fc41.x86_64").is_ok());
+        assert!(crate::pipeline::validate_kver("5.14.0-427.el9.x86_64").is_ok());
+        assert!(crate::pipeline::validate_kver("bad/kver").is_err());
+        assert!(crate::pipeline::validate_kver("evil\nkver").is_err());
     }
 }

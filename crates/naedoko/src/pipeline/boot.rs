@@ -211,6 +211,7 @@ pub fn write_loader_entries_tree(
     // Divergence: Go's string() preserves non-UTF-8 bytes; Rust uses from_utf8_lossy, replacing invalid bytes with U+FFFD (hostile-only difference).
     let pretty = pretty_name_from_os_release(&String::from_utf8_lossy(&os_release.content));
     validate_pretty_name(&pretty)?;
+    crate::pipeline::validate_kver(kver)?;
 
     let k_vmlinuz = format!("/boot/ostree/default-{commit}/vmlinuz-{kver}");
     if !tree.has(&k_vmlinuz) {
@@ -874,5 +875,71 @@ mod tests {
         assert!(content.contains("initrd /boot/ostree/default-abc123/initramfs-6.12.9-200.fc41.x86_64.img\n"), "initrd wrong");
         // Ensure no extra injected directives
         assert_eq!(content.matches('\n').count(), 5, "unexpected extra lines: {content:?}");
+    }
+
+    #[test]
+    fn kver_with_newline_fails() {
+        let mut tree = minimal_tree_with_os_release("PRETTY_NAME=\"Fedora\"");
+        let err = write_loader_entries_tree(
+            &mut tree,
+            "/ostree/deploy/default/deploy/abc123.0",
+            "abc123",
+            "6.12.9\ninitrd injected",
+            "uuid-1",
+            "amd64",
+        )
+        .unwrap_err();
+        match err {
+            PipelineError::InvalidKver { kver } => {
+                assert!(kver.contains('\n'), "kver should contain newline: {kver:?}");
+            }
+            other => panic!("want InvalidKver, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kver_with_slash_fails() {
+        let mut tree = minimal_tree_with_os_release("PRETTY_NAME=\"Fedora\"");
+        let err = write_loader_entries_tree(
+            &mut tree,
+            "/ostree/deploy/default/deploy/abc123.0",
+            "abc123",
+            "6.12.9/evil",
+            "uuid-1",
+            "amd64",
+        )
+        .unwrap_err();
+        match err {
+            PipelineError::InvalidKver { kver } => assert_eq!(kver, "6.12.9/evil"),
+            other => panic!("want InvalidKver, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kver_realistic_passes_and_pins_paths() {
+        for kver in [
+            "6.12.9-200.fc41.x86_64",
+            "5.14.0-427.el9.x86_64",
+            "6.12.9+local",
+            "1.0_foo-bar+baz",
+        ] {
+            assert!(
+                crate::pipeline::validate_kver(kver).is_ok(),
+                "realistic kver {kver:?} should pass"
+            );
+        }
+        let mut tree = minimal_tree_with_os_release("PRETTY_NAME=\"Fedora\"");
+        write_loader_entries_tree(
+            &mut tree,
+            "/ostree/deploy/default/deploy/abc123.0",
+            "abc123",
+            "6.12.9-200.fc41.x86_64",
+            "uuid-1",
+            "amd64",
+        )
+        .unwrap();
+        let node = tree.node("/boot/loader.0/entries/ostree-0.conf").unwrap();
+        let content = String::from_utf8_lossy(&node.content);
+        assert!(content.contains("vmlinuz-6.12.9-200.fc41.x86_64"), "pinned path missing: {content:?}");
     }
 }
