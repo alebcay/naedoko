@@ -1,5 +1,8 @@
+//! Shared selinux test helpers.
+
 use std::collections::BTreeMap;
 
+/// Selinux root helper.
 pub fn selinux_root() -> BTreeMap<String, Vec<u8>> {
     let mut m = BTreeMap::new();
     m.insert(
@@ -9,6 +12,7 @@ pub fn selinux_root() -> BTreeMap<String, Vec<u8>> {
     m
 }
 
+/// Selinux value helper.
 pub fn selinux_val(s: &str) -> Vec<u8> {
     if s.ends_with('\0') {
         s.as_bytes().to_vec()
