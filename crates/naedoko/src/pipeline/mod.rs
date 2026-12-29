@@ -525,26 +525,47 @@ mod tests {
         let out = tmp.path().join("out.qcow2");
         // 0, 1, 4097 fail; 2 and 4096 pass the size check (they will fail later on image resolve, but not with DiskTooSmall/Large)
         for size in [0, 1] {
-            let err =
-                run_offline_bootable_fs("dummy", &out, size, "ext4", None, false, &mut Vec::new())
-                    .unwrap_err();
+            let err = run_offline_bootable_fs(
+                "oci:///nonexistent/naedoko-disk-gib-test",
+                &out,
+                size,
+                "ext4",
+                None,
+                false,
+                &mut Vec::new(),
+            )
+            .unwrap_err();
             match err {
                 PipelineError::DiskTooSmall => {}
                 other => panic!("size {size} want DiskTooSmall, got {other:?}"),
             }
         }
-        let err =
-            run_offline_bootable_fs("dummy", &out, 4097, "ext4", None, false, &mut Vec::new())
-                .unwrap_err();
+        let err = run_offline_bootable_fs(
+            "oci:///nonexistent/naedoko-disk-gib-test",
+            &out,
+            4097,
+            "ext4",
+            None,
+            false,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
         match err {
             PipelineError::DiskTooLarge { size } => assert_eq!(size, 4097),
             other => panic!("size 4097 want DiskTooLarge, got {other:?}"),
         }
         // 2 and 4096 pass bounds (they fail later, but not on size)
         for size in [2, 4096] {
-            let err =
-                run_offline_bootable_fs("dummy", &out, size, "ext4", None, false, &mut Vec::new())
-                    .unwrap_err();
+            let err = run_offline_bootable_fs(
+                "oci:///nonexistent/naedoko-disk-gib-test",
+                &out,
+                size,
+                "ext4",
+                None,
+                false,
+                &mut Vec::new(),
+            )
+            .unwrap_err();
             // Should not be DiskTooSmall/Large; could be Image error due to dummy ref
             assert!(
                 !matches!(
