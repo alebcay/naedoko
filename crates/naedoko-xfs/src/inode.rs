@@ -126,8 +126,7 @@ pub fn encode_inode(params: &InodeParams, uuid: uuid::Uuid) -> Result<[u8; 512],
     let mut forkoff: u8 = 0;
     let mut aformat: u8 = FMT_EXTENTS;
     if !params.xattrs.is_empty() {
-        let (a_aligned, attr_bytes) =
-            crate::plan::attr_fork_footprint_unchecked(&params.xattrs)?;
+        let (a_aligned, attr_bytes) = crate::plan::attr_fork_footprint_unchecked(&params.xattrs)?;
         let n = INODE_LITERAL_SIZE;
         let data_size = n - a_aligned;
         if data_size < 8 {
