@@ -273,6 +273,7 @@ fn convert_to_qcow2_success_lands_file_with_mode_0644() {
     let out = dir.path().join("out.qcow2");
     let mut log = Vec::new();
     naedoko::pipeline::disk::convert_to_qcow2(&raw, &out, 1024 * 1024, false, &mut log).unwrap();
+    #[cfg(unix)]
     let meta = fs::metadata(&out).unwrap();
     #[cfg(unix)]
     {

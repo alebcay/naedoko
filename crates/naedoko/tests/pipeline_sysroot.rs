@@ -594,6 +594,14 @@ fn sysroot_repo_objects_staged_with_pruning_and_xattrs() {
     // Meta commit is merge commit, not original; find deploy prefix via meta.commit
     // For now just ensure deployment exists
     assert!(out_tree.has("/ostree/deploy/default/var/lib/dummy"));
+
+    // The state directory must exist even though the image's repository
+    // tree never carried it: bootc's layer import writes commitpartial
+    // transaction files there (live bootc upgrade/switch gate finding).
+    assert!(
+        out_tree.has("/ostree/repo/state"),
+        "staged repository must carry the init-shape state directory"
+    );
 }
 
 // ---------------------------------------------------------------------------
