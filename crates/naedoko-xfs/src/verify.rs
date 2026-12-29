@@ -4300,11 +4300,13 @@ mod tests {
                 let abs = format!("/{}", rel.to_str().unwrap().replace('\\', "/"));
                 let md = std::fs::symlink_metadata(&p).unwrap();
                 if md.file_type().is_symlink() {
+                    // Windows checkouts carry the target with backslashes;
+                    // the image stores it with forward slashes.
                     let target = std::fs::read_link(&p)
                         .unwrap()
                         .to_str()
                         .unwrap()
-                        .to_string();
+                        .replace('\\', "/");
                     out.insert(abs, (StagedKind::Link, 0, Some(target)));
                 } else if md.is_dir() {
                     out.insert(abs, (StagedKind::Dir, 0, None));
