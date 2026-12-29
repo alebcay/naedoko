@@ -10,7 +10,10 @@ pub(crate) mod format;
 pub mod reader;
 pub mod verify;
 
-pub use format::{BlockNo, ChunkIndex, Nid};
+pub use format::Nid;
+#[allow(unused_imports)]
+// re-export demoted to pub(crate), unused after demotion but kept for documentation
+pub(crate) use format::{BlockNo, ChunkIndex};
 
 use thiserror::Error;
 

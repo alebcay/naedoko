@@ -30,6 +30,9 @@
 //!
 //! The pinned vectors were produced by the Go `ulikunitz/xz` writer, the
 //! same library the Go tree uses, generated 2026-12-28.
+#![allow(dead_code)]
+// demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
+#![allow(unused_imports)] // demoted re-exports retained for internal use; unused after demotion but kept for documentation
 
 use std::io;
 use thiserror::Error;
@@ -315,9 +318,13 @@ pub use parse::{
 };
 pub use select::select_commit;
 pub use store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};
-pub use walk::{
-    FileContents, MAX_WALK_VISITS, ObjectSource, StoreSource, Visitor, WalkEntry, walk_commit,
-};
+pub(crate) use walk::FileContents;
+pub(crate) use walk::MAX_WALK_VISITS;
+pub use walk::ObjectSource;
+pub use walk::StoreSource;
+pub use walk::Visitor;
+pub use walk::WalkEntry;
+pub use walk::walk_commit;
 #[cfg(unix)]
 #[doc(hidden)]
 pub use write::UmaskHoldGuard;

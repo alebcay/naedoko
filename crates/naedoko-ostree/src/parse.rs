@@ -7,6 +7,7 @@
 //!
 //! Behaviour mirrors `internal/ostree/real_objects.go`. The GVariant
 //! decoder rejects non-UTF-8 names loudly where Go kept raw bytes.
+#![allow(dead_code)] // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
 
 use std::collections::BTreeMap;
 

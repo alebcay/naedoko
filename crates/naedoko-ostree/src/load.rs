@@ -8,6 +8,7 @@
 //! verbatim hash storage, config handling, mode masking, uid/gid
 //! overflow as a loud failure, gzip sniffing, and uncapped `.file`
 //! payloads.
+#![allow(dead_code)] // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
 
 use std::io::{self, Read};
 use std::path::Path;

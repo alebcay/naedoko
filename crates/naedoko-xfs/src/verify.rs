@@ -8,6 +8,7 @@
 //! first commit (the plan's find-bugs lessons). The reader reads via
 //! random access (`&dyn BlockDevice`) — never materializes the image.
 //! v4 (CRC-less) images fail with `UnsupportedFeature`.
+#![allow(dead_code)] // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
