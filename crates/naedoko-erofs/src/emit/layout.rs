@@ -5,6 +5,7 @@
 //! collected node list and the ibody sizes from `xattrs::encode_ibody` (its size
 //! computation is reused, not re-derived). All arithmetic is checked; no
 //! panics on data-dependent paths.
+#![allow(dead_code)] // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -14,20 +15,20 @@ use crate::emit::xattrs::encode_ibody;
 use crate::format::{BLOCK_SIZE, BlockNo, COMPACT_INODE_SIZE, DIRENT_SIZE, Nid};
 
 /// On-disk layout type.
-pub const LAYOUT_FLAT_PLAIN: u8 = 0;
+pub(crate) const LAYOUT_FLAT_PLAIN: u8 = 0;
 /// On-disk layout type for inline directories, symlinks and empty files.
-pub const LAYOUT_FLAT_INLINE: u8 = 2;
+pub(crate) const LAYOUT_FLAT_INLINE: u8 = 2;
 /// On-disk layout type for chunk-based files.
-pub const LAYOUT_CHUNK_BASED: u8 = 4;
+pub(crate) const LAYOUT_CHUNK_BASED: u8 = 4;
 
 /// File type for dirents.
-pub const FT_REGULAR: u8 = 1;
+pub(crate) const FT_REGULAR: u8 = 1;
 /// File type for dirents: directory.
-pub const FT_DIR: u8 = 2;
+pub(crate) const FT_DIR: u8 = 2;
 /// File type for dirents: char device (whiteout).
-pub const FT_CHARDEV: u8 = 3;
+pub(crate) const FT_CHARDEV: u8 = 3;
 /// File type for dirents: symlink.
-pub const FT_SYMLINK: u8 = 7;
+pub(crate) const FT_SYMLINK: u8 = 7;
 
 /// One dirent entry as planned for a directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,12 +54,6 @@ pub(crate) struct LayoutNode {
     pub uid: u32,
     /// GID.
     pub gid: u32,
-    /// Symlink target if applicable.
-    #[allow(dead_code)]
-    pub symlink_target: Option<String>,
-    /// File content if applicable.
-    #[allow(dead_code)]
-    pub file_content: Option<crate::emit::model::FileContent>,
     /// NID assigned.
     pub nid: Nid,
     /// Byte offset in image.
@@ -90,28 +85,25 @@ pub(crate) struct LayoutNode {
 pub(crate) struct Layout {
     /// Nodes in NID order (BFS, parent-first).
     pub order: Vec<LayoutNode>,
-    #[allow(dead_code)]
-    /// First dir block number.
-    pub dir_base: BlockNo,
     /// Total blocks in image (inodes + dir blocks).
     pub total_blocks: u64,
 }
 
 /// Returns the parent path for an absolute path, or `None` for root.
 #[must_use]
-pub fn parent_rel_of(path: &str) -> Option<String> {
+pub(crate) fn parent_rel_of(path: &str) -> Option<String> {
     naedoko_util::parent_of(path)
 }
 
 /// Returns the base name (final component) of an absolute path.
 #[must_use]
-pub fn base_name_of(path: &str) -> &str {
+pub(crate) fn base_name_of(path: &str) -> &str {
     naedoko_util::basename(path)
 }
 
 /// Returns the file type for a collected kind.
 #[must_use]
-pub fn ftype_of_kind(kind: &CollectedKind) -> u8 {
+pub(crate) fn ftype_of_kind(kind: &CollectedKind) -> u8 {
     match kind {
         CollectedKind::Dir => FT_DIR,
         CollectedKind::File => FT_REGULAR,
@@ -124,7 +116,7 @@ pub fn ftype_of_kind(kind: &CollectedKind) -> u8 {
 ///
 /// Returns `None` on overflow.
 #[must_use]
-pub fn align32(n: u64) -> Option<u64> {
+pub(crate) fn align32(n: u64) -> Option<u64> {
     n.checked_add(31).map(|v| v & !31)
 }
 
@@ -309,8 +301,6 @@ pub(crate) fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError
             mode: n.mode,
             uid: n.uid,
             gid: n.gid,
-            symlink_target: n.symlink_target.clone(),
-            file_content: n.file_content.clone(),
             nid: Nid::new(0),
             pos: 0,
             layout: 0,
@@ -486,8 +476,6 @@ pub(crate) fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError
                     mode: nodes[kid].mode,
                     uid: nodes[kid].uid,
                     gid: nodes[kid].gid,
-                    symlink_target: nodes[kid].symlink_target.clone(),
-                    file_content: nodes[kid].file_content.clone(),
                     nid: Nid::new(0),
                     pos: 0,
                     layout: 0,
@@ -670,7 +658,6 @@ pub(crate) fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError
             detail: "dir_base too large".to_string(),
         });
     }
-    let dir_base = BlockNo::new(dir_base_val as u32);
     let mut cursor = dir_base_val;
     for &idx in &order {
         if lnodes[idx].kind == CollectedKind::Dir && lnodes[idx].layout == LAYOUT_FLAT_PLAIN {
@@ -698,7 +685,6 @@ pub(crate) fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError
 
     Ok(Layout {
         order: ordered_nodes,
-        dir_base,
         total_blocks,
     })
 }
