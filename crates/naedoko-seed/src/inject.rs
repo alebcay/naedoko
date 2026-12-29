@@ -387,7 +387,7 @@ pub fn seed(
 
     let mut entries = seed_entries(machine, &id);
 
-    let policy = load_policy(tree, &deploy_usr_etc);
+    let policy = load_policy(tree, &deploy_usr_etc)?;
     let selinux_enabled = tree_has_file_contexts(tree);
     let dir_labels = resolve_labels(
         tree,

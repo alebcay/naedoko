@@ -421,7 +421,8 @@ mod tests {
             b"",
             b"",
             b"",
-        );
+        )
+        .unwrap();
 
         // Exact node beats the policy.
         let mut tree = Tree::new();
@@ -487,7 +488,8 @@ mod tests {
             b"",
             b"",
             b"",
-        );
+        )
+        .unwrap();
 
         // A shorter-stem specific rule must not answer a <<none>> path.
         let tree = Tree::new();
@@ -534,7 +536,8 @@ mod tests {
             b"",
             b"",
             b"",
-        );
+        )
+        .unwrap();
         let (got, fell_back) = resolve_label(
             &Tree::new(),
             "/var/lib/excluded/x",
