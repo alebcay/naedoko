@@ -124,7 +124,7 @@ fn bad_path(path: &str) -> FatError {
 }
 
 fn contains_padded<'a>(
-    names: impl Iterator<Item = &'a String>,
+    mut names: impl Iterator<Item = &'a String>,
     padded: &[u8; 11],
     exclude: Option<&str>,
 ) -> bool {

@@ -443,7 +443,7 @@ pub fn flatten(
     tree.validate().map_err(|e| OstreeError::InvalidTree {
         reason: e.to_string(),
     })?;
-    populate_stats(&tree, stats);
+    populate_stats(&tree, &mut stats);
     Ok((tree, stats))
 }
 
@@ -479,7 +479,7 @@ where
     tree.validate().map_err(|e| OstreeError::InvalidTree {
         reason: e.to_string(),
     })?;
-    populate_stats(&tree, stats);
+    populate_stats(&tree, &mut stats);
     Ok((tree, stats))
 }
 
