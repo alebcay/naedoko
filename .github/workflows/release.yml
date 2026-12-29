@@ -1,0 +1,179 @@
+name: Release
+
+# Tag-only trigger; no branch or PR triggers so the workflow stays inert
+# until a version tag exists. The first tag push proves the workflow.
+on:
+  push:
+    tags: ['v*']
+
+# Default minimal; the release job elevates to write where gh creates it.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Build runs on all three native runners so prebuilt binaries match
+    # each host triple without cross-compilation. The version guard in
+    # this job fails before any artifact is packaged, so a tag/version
+    # drift never publishes a bad binary.
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        # rustup show installs the toolchain pinned by rust-toolchain.toml.
+        run: rustup show
+
+      - name: Build the release binary
+        run: cargo build --release --locked
+
+      - name: Verify binary version
+        # The version-drift guard: the binary prints "naedoko <version>"
+        # from crate::VERSION. It must equal the tag without the leading
+        # v; otherwise the tag and the code disagree and the job fails
+        # before packaging.
+        shell: bash
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            BIN="./target/release/naedoko.exe"
+          else
+            BIN="./target/release/naedoko"
+          fi
+          OUTPUT=$("$BIN" --ver)
+          echo "binary --ver output: $OUTPUT"
+          REPORTED="${OUTPUT#naedoko }"
+          if [ "$REPORTED" != "$TAG_VERSION" ]; then
+            echo "version mismatch: binary reports '$REPORTED', tag expects '$TAG_VERSION' ($GITHUB_REF_NAME)"
+            exit 1
+          fi
+
+      - name: Package archive (Unix)
+        # Package as naedoko-<tag>-<triple>.tar.gz on Unix. The triple
+        # is taken from rustc -vV so the filename tracks the actual host
+        # even if the runner image changes. Includes LICENSE and README
+        # from the repo root per the distribution requirement.
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          TARGET_TRIPLE=$(rustc -vV | sed -n 's/^host: //p')
+          echo "target triple: $TARGET_TRIPLE"
+          ARCHIVE="naedoko-${GITHUB_REF_NAME}-${TARGET_TRIPLE}.tar.gz"
+          STAGING=$(mktemp -d)
+          cp ./target/release/naedoko LICENSE README.md "$STAGING/"
+          tar czf "$ARCHIVE" -C "$STAGING" naedoko LICENSE README.md
+          ls -lh "$ARCHIVE"
+
+      - name: Package archive (Windows)
+        # Windows uses .zip and the binary is naedoko.exe. The triple
+        # comes from rustc -vV for the same reason as the Unix step.
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          TARGET_TRIPLE=$(rustc -vV | sed -n 's/^host: //p')
+          echo "target triple: $TARGET_TRIPLE"
+          ARCHIVE="naedoko-${GITHUB_REF_NAME}-${TARGET_TRIPLE}.zip"
+          STAGING=$(mktemp -d)
+          cp ./target/release/naedoko.exe LICENSE README.md "$STAGING/"
+          if command -v 7z >/dev/null 2>&1; then
+            7z a "$ARCHIVE" "$STAGING"/* >/dev/null
+          else
+            powershell.exe -Command "Compress-Archive -Path '$STAGING/*' -DestinationPath '$ARCHIVE' -Force"
+          fi
+          ls -lh "$ARCHIVE"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: naedoko-${{ matrix.os }}
+          path: |
+            naedoko-*.tar.gz
+            naedoko-*.zip
+          if-no-files-found: error
+
+  release:
+    # Release creates the GitHub release with all three artifacts. It
+    # runs after the build matrix succeeds so a failed build never
+    # creates a release. Uses the preinstalled gh CLI to avoid a
+    # third-party release action.
+    name: Create release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          # Full history so the tag annotation is available for notes.
+          fetch-depth: 0
+
+      - name: Download artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          pattern: naedoko-*
+          merge-multiple: true
+
+      - name: Create GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          ls -lh dist/
+          NOTES=$(git tag -l --format='%(contents)' "$GITHUB_REF_NAME" 2>/dev/null || true)
+          # Fall back to generated notes when the tag has no annotation.
+          if [ -n "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
+            printf '%s' "$NOTES" > release-notes.md
+            gh release create "$GITHUB_REF_NAME" dist/* --title "naedoko $TAG_VERSION" --notes-file release-notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --title "naedoko $TAG_VERSION" --generate-notes
+          fi
+
+  verify-install:
+    # Install-verify proves the cargo install --git path from the spec.
+    # It must run after the release is published because the tag must
+    # exist remotely for cargo install --git --tag to fetch it. A
+    # failure here reddens the run even though the release already
+    # exists, which is the loud failure mode the spec requires.
+    name: Verify cargo install
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: rustup show
+
+      - name: Install from git tag
+        shell: bash
+        run: |
+          cargo install --git "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" naedoko
+
+      - name: Verify installed version
+        # Same drift guard as the build job, applied to the installed
+        # binary to ensure the published tag builds the correct version.
+        shell: bash
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          OUTPUT=$(naedoko --ver)
+          echo "installed --ver output: $OUTPUT"
+          REPORTED="${OUTPUT#naedoko }"
+          if [ "$REPORTED" != "$TAG_VERSION" ]; then
+            echo "version mismatch: installed binary reports '$REPORTED', tag expects '$TAG_VERSION' ($GITHUB_REF_NAME)"
+            exit 1
+          fi
