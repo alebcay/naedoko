@@ -107,7 +107,7 @@ fn synth_matches_reference_repo() {
                 obj.uid,
                 obj.gid,
                 0o120000 | 0o777,
-                obj.symlink.as_deref().unwrap(),
+                obj.symlink.as_deref(),
                 &xattrs,
                 &[],
             )
