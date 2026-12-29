@@ -247,7 +247,7 @@ impl FileSystem<'_> {
                     let content = self.read_file(ino)?;
                     budget.charge_reads(content.len() as u64)?;
                     TreeKind::File { content }
-                },
+                }
                 _ => return Err(Ext4Error::BadInode),
             };
             out.push(TreeEntry {

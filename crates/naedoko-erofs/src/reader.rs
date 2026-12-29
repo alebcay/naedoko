@@ -1825,18 +1825,22 @@ fn walk_body(
                 0x8000 => {
                     // Regular file: memoize decoded content per nid so
                     // aliased dirents share one buffer via Arc.
-                    let (content, obj_hash) = if let Some((cached, cached_hash)) =
-                        content_memo.get(&e_nid)
-                    {
-                        (Arc::clone(cached), cached_hash.clone())
-                    } else {
-                        let (content, obj_hash) =
-                            read_file_content(image, sb, e_nid, &child_xattrs, &child_meta, resolve)?;
-                        let arc = Arc::new(content);
-                        content_memo
-                            .insert(e_nid, (Arc::clone(&arc), obj_hash.clone()));
-                        (arc, obj_hash)
-                    };
+                    let (content, obj_hash) =
+                        if let Some((cached, cached_hash)) = content_memo.get(&e_nid) {
+                            (Arc::clone(cached), cached_hash.clone())
+                        } else {
+                            let (content, obj_hash) = read_file_content(
+                                image,
+                                sb,
+                                e_nid,
+                                &child_xattrs,
+                                &child_meta,
+                                resolve,
+                            )?;
+                            let arc = Arc::new(content);
+                            content_memo.insert(e_nid, (Arc::clone(&arc), obj_hash.clone()));
+                            (arc, obj_hash)
+                        };
                     let filtered = without_composefs_xattrs(&child_xattrs);
                     if tree.entries.contains_key(&child_abs) {
                         return Err(ErofsError::InvalidStructure {
@@ -3612,7 +3616,8 @@ mod tests {
         let mut img = craft_compressed_image(original, 0, false, false);
         // Root inode's dir block is at i_u (offset 16) in the root inode.
         let root_off = (FIRST_NID * 32) as usize;
-        let dir_block = u32::from_le_bytes(img[root_off + 16..root_off + 20].try_into().unwrap()) as u64;
+        let dir_block =
+            u32::from_le_bytes(img[root_off + 16..root_off + 20].try_into().unwrap()) as u64;
         let dir_size = u32::from_le_bytes(img[root_off + 8..root_off + 12].try_into().unwrap());
         // The single-file image has 3 dirents: ".", "..", "file" with size 43.
         // We will replace it with 4 dirents: ".", "..", "a", "b" (size 53).
@@ -3651,7 +3656,10 @@ mod tests {
         let original = b"shared content for alias test ".repeat(20);
         let img = craft_two_alias_compressed(&original);
         let mut resolve = |_: &str| -> Result<Vec<u8>, std::io::Error> {
-            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no backing"))
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no backing",
+            ))
         };
         let tree = walk(&img, "/", &mut resolve).expect("walk with alias");
         let a = tree.entries.get("/a").expect("a missing");
