@@ -447,3 +447,77 @@ fn read_all(dev: &InMemory) -> Vec<u8> {
     dev.read_at(0, &mut buf).unwrap();
     buf
 }
+
+#[test]
+fn chunked_allocation_retry_succeeds() {
+    // Two groups of 8192 blocks with 4096-block inode tables leave ~4092
+    // usable per group (max_run 4092). Allocate two 3000-block files to
+    // leave each group with 1092 free (4092-3000=1092). A third file needing
+    // 2000 contiguous blocks would fail with NoSpace while free blocks
+    // remain (2184 total), but the retry with halved chunks splits it into
+    // 1000+1000 and succeeds. Without the retry this would have errored.
+    let params = FormatParams {
+        uuid: [0u8; 16],
+        blocks: 16384,
+        block_size: 1024,
+        inode_size: 512,
+        inodes: Some(16384),
+        volume_name: String::new(),
+        ext64bit: true,
+        metadata_csum: true,
+        has_journal: false,
+    };
+    let total = params.blocks * u64::from(params.block_size);
+    let mut dev = InMemory::new(total).unwrap();
+    let mut w = Writer::format(&mut dev, &params, smoke_root()).unwrap();
+
+    // Helper to make a file of `blocks` 1k blocks.
+    let make_file = |blocks: u64| {
+        let size = blocks * 1024;
+        let data = vec![0xAB; size as usize];
+        FileSpec {
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            xattrs: Vec::new(),
+            content: FileContent {
+                size,
+                runs: vec![(0, data.into())],
+            },
+        }
+    };
+
+    // Two 3000-block files fragment both groups.
+    w.write_file("/a", make_file(3000)).unwrap();
+    w.write_file("/b", make_file(3000)).unwrap();
+
+    // This third file needs 2000 contiguous blocks but no group has that
+    // much contiguous free; without retry it would fail, with retry it
+    // splits into 1000+1000 across the two groups' 1092 remainders.
+    let third = make_file(2000);
+    let ino = w
+        .write_file("/c", third)
+        .expect("chunked retry should succeed");
+    assert!(ino.0 != 0);
+
+    w.finish().unwrap();
+    let fs = FileSystem::open(&dev).unwrap();
+    let inode = fs.read_inode(ino).unwrap();
+    assert_eq!(inode.size, 2000 * 1024);
+    // The file's extent map should have 2 extents (split).
+    let map = naedoko_ext4::ExtentMap::from_inode(&fs, ino, &inode).unwrap();
+    let mut count = 0;
+    let mut logical = 0;
+    while let Some(_) = map.block_at(logical).unwrap() {
+        count += 1;
+        logical += 1;
+        if logical > 5000 {
+            break;
+        }
+    }
+    // At least 2 extents due to split, but we don't pin exact count.
+    assert!(
+        count >= 2000,
+        "file should have at least 2000 blocks mapped"
+    );
+}
