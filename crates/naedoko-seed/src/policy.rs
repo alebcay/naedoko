@@ -236,6 +236,7 @@ fn parse_subs(data: &[u8], subs: &mut Vec<SubRule>) {
         let actual = fields[1].to_string();
         let mut has_wild = false;
         let mut prefix = String::new();
+        let mut star_idx = None;
         if let Some(star) = alias_raw.find('*') {
             let bytes = alias_raw.as_bytes();
             // `*` must be a whole path component, mirroring libselinux's selabel_subs_init.
@@ -246,9 +247,12 @@ fn parse_subs(data: &[u8], subs: &mut Vec<SubRule>) {
             }
             has_wild = true;
             prefix = alias_raw[..star].to_string();
+            star_idx = Some(star);
         }
         let alias = if has_wild {
-            alias_raw[..alias_raw.find('*').unwrap()].to_string()
+            // star_idx is Some when has_wild is true.
+            let idx = star_idx.unwrap_or(alias_raw.len());
+            alias_raw[..idx].to_string()
         } else {
             alias_raw.clone()
         };
