@@ -61,6 +61,13 @@ pub enum PipelineError {
         pretty: String,
     },
 
+    /// Kernel version contains invalid characters.
+    #[error("invalid kernel version {kver:?}: must match [A-Za-z0-9._+-]+")]
+    InvalidKver {
+        /// The rejected value.
+        kver: String,
+    },
+
     /// Unknown filesystem.
     #[error("unknown filesystem {filesystem:?} (want ext4, xfs or btrfs)")]
     UnknownFilesystem {
@@ -180,6 +187,30 @@ pub(crate) fn escape_for_ref(s: &str) -> Result<String, PipelineError> {
         prev_alnum = false;
     }
     Ok(out)
+}
+
+/// Validates a kernel version string against `[A-Za-z0-9._+-]+`.
+///
+/// Divergence: Go interpolates `kver` unescaped into BLS and boot paths
+/// (`offline_build.go` and `boot.go`); a newline or `/` injects directives
+/// or rewrites paths. Real kernel versions (`6.12.9-200.fc41.x86_64`,
+/// `5.14.0-427.el9.x86_64`, local `+` versions) fit this charset, so the
+/// validation rejects everything outside it with a named error.
+pub(crate) fn validate_kver(kver: &str) -> Result<(), PipelineError> {
+    if kver.is_empty() {
+        return Err(PipelineError::InvalidKver {
+            kver: kver.to_string(),
+        });
+    }
+    if !kver
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '+' || c == '-')
+    {
+        return Err(PipelineError::InvalidKver {
+            kver: kver.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Inputs needed alongside the extraction to build the offline tree.
