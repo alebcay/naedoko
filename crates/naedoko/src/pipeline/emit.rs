@@ -201,10 +201,10 @@ pub fn tree_to_xfs_spec(
 // Hardlink group validation (matches Go's ext4_bare.go:72-84 and xfs.go:171-185)
 // ---------------------------------------------------------------------------
 
-/// Validates hardlink groups for the XFS path: no directories and no mixing
-/// of files and symlinks. Unreachable today (Tree groups by hash+mode+kind)
-/// but enforced to match Go's hard failure.
-fn validate_hardlink_groups_xfs(tree: &Tree, groups: &[Vec<String>]) -> Result<(), EmitError> {
+fn validate_hardlink_groups_common(
+    tree: &Tree,
+    groups: &[Vec<String>],
+) -> Result<(), EmitError> {
     for group in groups {
         if group.len() < 2 {
             continue;
@@ -218,20 +218,17 @@ fn validate_hardlink_groups_xfs(tree: &Tree, groups: &[Vec<String>]) -> Result<(
                 )));
             }
         }
-        // Check mixing of file vs symlink kinds.
         let rep_path = &group[0];
         let Some(rep_node) = tree.node(rep_path) else {
             continue;
         };
-        let rep_is_file = rep_node.kind == NodeKind::File;
         let rep_is_symlink = rep_node.kind == NodeKind::Symlink;
         for member in &group[1..] {
             let Some(node) = tree.node(member) else {
                 continue;
             };
-            let is_file = node.kind == NodeKind::File;
             let is_symlink = node.kind == NodeKind::Symlink;
-            if (is_file != rep_is_file) || (is_symlink != rep_is_symlink) {
+            if is_symlink != rep_is_symlink {
                 return Err(EmitError::Esp(format!(
                     "hardlink group mixes regular files and symlinks ({rep_path:?} and {member:?})"
                 )));
@@ -241,7 +238,12 @@ fn validate_hardlink_groups_xfs(tree: &Tree, groups: &[Vec<String>]) -> Result<(
     Ok(())
 }
 
-/// Validates hardlink groups for the ext4 path: no directories and no mixing.
+/// Validates hardlink groups for the XFS path.
+fn validate_hardlink_groups_xfs(tree: &Tree, groups: &[Vec<String>]) -> Result<(), EmitError> {
+    validate_hardlink_groups_common(tree, groups)
+}
+
+/// Validates hardlink groups for the ext4 path.
 fn validate_hardlink_groups_ext4(tree: &Tree, groups: &[Vec<String>]) -> Result<(), EmitError> {
     for group in groups {
         if group.len() < 2 {

@@ -16,7 +16,7 @@
 
 #![deny(missing_docs)]
 
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, MutexGuard, Once};
 
 /// Global staging path registry, protected by a mutex.
 static PATHS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -30,18 +30,22 @@ static EXIT_FUNC: Mutex<Option<fn(i32)>> = Mutex::new(None);
 /// Ensures handlers are installed once at process start.
 static INSTALL_ONCE: Once = Once::new();
 
+fn lock_poisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Registers a staging path for signal-time removal; empty paths ignored.
 pub fn register(path: &str) {
     if path.is_empty() {
         return;
     }
-    let mut guard = PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock_poisoned(&PATHS);
     guard.push(path.to_string());
 }
 
 /// Unregisters a path its normal-path cleanup already removed; unknown names ignored.
 pub fn unregister(path: &str) {
-    let mut guard = PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock_poisoned(&PATHS);
     if let Some(pos) = guard.iter().position(|p| p == path) {
         guard.remove(pos);
     }
@@ -50,7 +54,7 @@ pub fn unregister(path: &str) {
 /// Removes every registered path; errors swallowed. Drains the registry.
 pub fn run() {
     let dirs = {
-        let mut guard = PATHS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_poisoned(&PATHS);
         std::mem::take(&mut *guard)
     };
     for d in dirs {
@@ -67,13 +71,13 @@ pub fn register_child(pid: u32) {
     if pid == 0 {
         return;
     }
-    let mut guard = CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock_poisoned(&CHILDREN);
     guard.push(pid);
 }
 
 /// Unregisters a child process after it completes; unknown pids ignored.
 pub fn unregister_child(pid: u32) {
-    let mut guard = CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock_poisoned(&CHILDREN);
     if let Some(pos) = guard.iter().position(|&p| p == pid) {
         guard.remove(pos);
     }
@@ -106,7 +110,7 @@ impl naedoko_oci_image::ChildHook for Hook {
 #[cfg(unix)]
 fn kill_registered_children() {
     let pids = {
-        let mut guard = CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_poisoned(&CHILDREN);
         std::mem::take(&mut *guard)
     };
     for pid in pids {
@@ -138,7 +142,7 @@ fn kill_registered_children() {
 /// not diverge.
 pub fn install_signal_handlers(exit: fn(i32)) {
     {
-        let mut guard = EXIT_FUNC.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_poisoned(&EXIT_FUNC);
         *guard = Some(exit);
     }
     INSTALL_ONCE.call_once(|| {
@@ -158,7 +162,7 @@ pub fn install_signal_handlers(exit: fn(i32)) {
                     run();
                     let code = 128 + sig;
                     let exit_fn = {
-                        let guard = EXIT_FUNC.lock().unwrap_or_else(|e| e.into_inner());
+                        let guard = lock_poisoned(&EXIT_FUNC);
                         *guard
                     };
                     if let Some(f) = exit_fn {
