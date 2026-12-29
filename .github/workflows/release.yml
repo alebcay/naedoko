@@ -102,11 +102,11 @@ jobs:
 
   release:
     # Release creates the GitHub release with all three artifacts. It
-    # runs after the build matrix succeeds so a failed build never
-    # creates a release. Uses the preinstalled gh CLI to avoid a
-    # third-party release action.
+    # runs after the build matrix and the cargo install check succeed
+    # so a broken tag never publishes. Uses the preinstalled gh CLI to
+    # avoid a third-party release action.
     name: Create release
-    needs: build
+    needs: [build, verify-install]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -142,12 +142,12 @@ jobs:
 
   verify-install:
     # Install-verify proves the cargo install --git path from the spec.
-    # It must run after the release is published because the tag must
-    # exist remotely for cargo install --git --tag to fetch it. A
-    # failure here reddens the run even though the release already
-    # exists, which is the loud failure mode the spec requires.
+    # The tag already exists remotely from the push that triggered the
+    # workflow, so cargo install --git --tag can fetch it without a
+    # GitHub Release object. This job gates publication: release waits
+    # for both build and verify-install.
     name: Verify cargo install
-    needs: release
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: read
