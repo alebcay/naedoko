@@ -476,7 +476,11 @@ fn write_repo_multibyte_hash_slices_by_byte() {
         // pin is the clean error, never a panic on the boundary.
         // Since the hash validation now rejects non-hex before slicing,
         // InvalidChecksum is also an acceptable non-panic outcome.
-        Err(OstreeError::Mkdir { .. } | OstreeError::WriteEntry { .. } | OstreeError::InvalidChecksum { .. }) => {}
+        Err(
+            OstreeError::Mkdir { .. }
+            | OstreeError::WriteEntry { .. }
+            | OstreeError::InvalidChecksum { .. },
+        ) => {}
         Err(other) => panic!("unexpected error: {other:?}"),
     }
 }

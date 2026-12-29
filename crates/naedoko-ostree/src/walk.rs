@@ -384,10 +384,10 @@ impl LruCache {
             self.order.push_back(id);
             return;
         }
-        if self.map.len() >= self.capacity {
-            if let Some(lru) = self.order.pop_front() {
-                self.map.remove(&lru);
-            }
+        if self.map.len() >= self.capacity
+            && let Some(lru) = self.order.pop_front()
+        {
+            self.map.remove(&lru);
         }
         self.map.insert(id.clone(), data);
         self.order.push_back(id);
