@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use tempfile::tempdir;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
+static CLEANUP_LOCK: Mutex<()> = Mutex::new(());
 
 // Helper to create a minimal docker-save directory that resolves via oci-image.
 fn create_minimal_image_dir(dir: &Path) {
@@ -180,6 +181,7 @@ fn pipeline_bcb_keep_work_keeps_dir() {
         "exactly one staging dir should be kept, found {leftovers:?}"
     );
     // cleanup::run() must not delete it because it was never registered.
+    let _guard = CLEANUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     naedoko::cleanup::run();
     assert!(
         leftovers[0].path().exists(),
@@ -265,6 +267,7 @@ fn convert_to_qcow2_failure_does_not_create_output() {
 
 #[test]
 fn convert_to_qcow2_success_lands_file_with_mode_0644() {
+    let _guard = CLEANUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir().unwrap();
     let raw = dir.path().join("raw.img");
     let mut raw_data = vec![0u8; 1024 * 1024];
