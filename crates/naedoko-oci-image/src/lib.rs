@@ -27,7 +27,7 @@ pub use resolve::{
     ChildHook, Extraction, resolve_archive, resolve_docker_save_dir, resolve_image,
     resolve_image_with_hook, resolve_oci_layout,
 };
-pub use safe_entry::{SafeEntry, SafeEntryKind};
+pub(crate) use safe_entry::{SafeEntry, SafeEntryKind};
 
 /// Errors from image resolution and extraction.
 #[derive(Debug, Error)]

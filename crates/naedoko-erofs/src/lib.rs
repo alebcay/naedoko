@@ -6,7 +6,7 @@
 //! images are metadata-only buffers.
 
 pub mod emit;
-pub mod format;
+pub(crate) mod format;
 pub mod reader;
 pub mod verify;
 

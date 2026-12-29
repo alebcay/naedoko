@@ -6,7 +6,7 @@
 //! and backs the produced disk images.
 
 /// Seekable cursor over a [`BlockDevice`].
-pub mod cursor;
+pub(crate) mod cursor;
 
 pub use cursor::BlockCursor;
 

@@ -43,7 +43,7 @@ pub fn xfs_log_start_rel(dblocks: u64) -> i64 {
 
 /// Validates that the internal log fits after the reserved metadata
 /// blocks (`xfs_layout.go:36-43`).
-pub fn xfs_check_log_geometry(dblocks: u64) -> Result<(), XfsError> {
+pub(crate) fn xfs_check_log_geometry(dblocks: u64) -> Result<(), XfsError> {
     let rel = xfs_log_start_rel(dblocks);
     if rel < 16 {
         return Err(XfsError::InvalidGeometry {

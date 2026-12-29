@@ -11,7 +11,7 @@ use crate::FatError;
 /// Returns the 11-byte padded form for an 8.3 name.
 ///
 /// The caller must have validated `name` with [`to83`].
-pub fn padded_11(name: &str) -> [u8; 11] {
+pub(crate) fn padded_11(name: &str) -> [u8; 11] {
     // Implementation mirrors `pad83` in `internal/esp/fat32.go:340-350`
     // and `crates/naedoko-fat/src/emit.rs`.
     let mut out = [b' '; 11];
@@ -39,7 +39,7 @@ pub fn padded_11(name: &str) -> [u8; 11] {
 /// lengths, forbids spaces and characters outside `A-Z 0-9 . _ - $ ~`,
 /// rejects an empty filename, rejects names with extra dots or that
 /// would pad to `.` or `..`, and rejects degenerate bases.
-pub fn to83(name: &str) -> Result<String, FatError> {
+pub(crate) fn to83(name: &str) -> Result<String, FatError> {
     if name.is_empty() {
         return Err(FatError::InvalidName {
             name: name.to_owned(),

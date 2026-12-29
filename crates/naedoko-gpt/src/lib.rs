@@ -24,10 +24,10 @@ pub const ESP_SIZE_SECTORS: u64 = 1_048_576;
 pub const BACKUP_SECTORS: u64 = 33;
 
 /// Label for the ESP partition.
-pub const ESP_LABEL: &str = "EFI System Partition";
+pub(crate) const ESP_LABEL: &str = "EFI System Partition";
 
 /// Label for the root partition.
-pub const ROOT_LABEL: &str = "root";
+pub(crate) const ROOT_LABEL: &str = "root";
 
 /// GPT partition-type GUIDs on disk, in mixed-endian byte order.
 pub mod type_guid {

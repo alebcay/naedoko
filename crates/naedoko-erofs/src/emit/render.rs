@@ -13,7 +13,7 @@ use crate::format::{
 /// Renders the image for the given layout.
 ///
 /// Deterministic and pure: the output depends only on the layout.
-pub fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
+pub(crate) fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
     // total image size in bytes, checked
     let total_bytes = layout.total_blocks.checked_mul(BLOCK_SIZE).ok_or_else(|| {
         ErofsError::InvalidStructure {

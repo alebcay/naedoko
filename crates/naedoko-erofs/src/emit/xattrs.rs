@@ -17,7 +17,7 @@ use super::collect::SynthesizedXattr;
 
 /// Encoded ibody with header and inline entries.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EncodedIbody {
+pub(crate) struct EncodedIbody {
     /// Raw ibody bytes (header + 4-aligned entries).
     pub data: Vec<u8>,
     /// `i_xattr_icount` value (number of 4-byte words, header counts as 1).
@@ -117,7 +117,7 @@ fn aligned_entry_size(e: &SynthesizedXattr) -> Result<usize, ErofsError> {
 }
 
 /// 4-byte units, matching `12 + 4*(icount-1)` in the reader.
-pub fn encode_ibody(entries: &[SynthesizedXattr]) -> Result<EncodedIbody, ErofsError> {
+pub(crate) fn encode_ibody(entries: &[SynthesizedXattr]) -> Result<EncodedIbody, ErofsError> {
     // Deterministic order: by index then name (Go sorts by index then name).
     let mut sorted = entries.to_vec();
     sorted.sort_by(|a, b| {
