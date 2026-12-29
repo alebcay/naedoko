@@ -21,7 +21,7 @@ use crate::pipeline::PipelineError;
 /// Validates an absolute, segment-clean prefix path.
 ///
 /// Mirrors `normalizePrefix` in Go: must start with `/`, no empty
-/// segments, no `.` or `..`.
+/// segments, no `.` or `..`, no NUL, and every component at most 255 bytes.
 pub fn normalize_prefix(path: &str) -> Result<String, PipelineError> {
     if !path.starts_with('/') {
         return Err(PipelineError::Other(format!(
@@ -34,9 +34,20 @@ pub fn normalize_prefix(path: &str) -> Result<String, PipelineError> {
     let parts: Vec<&str> = path.split('/').skip(1).collect();
     let mut out: Vec<&str> = Vec::with_capacity(parts.len());
     for p in parts {
+        if p.contains('\0') {
+            return Err(PipelineError::Other(format!(
+                "invalid path {path:?}: segment {p:?} contains NUL"
+            )));
+        }
         if p.is_empty() || p == "." || p == ".." {
             return Err(PipelineError::Other(format!(
                 "invalid path {path:?}: bad segment {p:?}"
+            )));
+        }
+        if p.len() > 255 {
+            return Err(PipelineError::Other(format!(
+                "invalid path {path:?}: segment {p:?} is {} bytes; name components are limited to 255 bytes (NAME_MAX)",
+                p.len()
             )));
         }
         out.push(p);
@@ -250,6 +261,22 @@ mod tests {
         assert!(normalize_prefix("/a/../b").is_err());
         assert!(normalize_prefix("/a//b").is_err());
         assert!(normalize_prefix("/a/").is_err());
+    }
+
+    #[test]
+    fn normalize_prefix_rejects_nul() {
+        assert!(normalize_prefix("/\0a").is_err());
+        assert!(normalize_prefix("/a/\0b").is_err());
+        assert!(normalize_prefix("/a/b\0").is_err());
+        assert!(normalize_prefix("/a/b/c").is_ok());
+    }
+
+    #[test]
+    fn normalize_prefix_rejects_overlong() {
+        let too_long = "a".repeat(256);
+        assert!(normalize_prefix(&format!("/{too_long}")).is_err());
+        assert!(normalize_prefix(&format!("/a/{too_long}")).is_err());
+        assert!(normalize_prefix(&format!("/{}/b", "a".repeat(255))).is_ok());
     }
 
     #[test]
