@@ -88,14 +88,15 @@ fn synth_file_checksum_golden() {
         "security.selinux".to_string(),
         b"system_u:object_r:usr_t:s0\0".to_vec(),
     );
-    let got = synth_file_checksum(0, 0, 0o100644, None, &xattrs, b"hello from a.txt\n");
+    let got = synth_file_checksum(0, 0, 0o100644, None, &xattrs, b"hello from a.txt\n").unwrap();
     assert_eq!(
         got, FILE_HEADER_REG_CHECKSUM,
         "file checksum = {}, want {} (golden)",
         got, FILE_HEADER_REG_CHECKSUM
     );
 
-    let got2 = synth_file_checksum(0, 0, 0o120777, Some("etc/passwd"), &BTreeMap::new(), &[]);
+    let got2 =
+        synth_file_checksum(0, 0, 0o120777, Some("etc/passwd"), &BTreeMap::new(), &[]).unwrap();
     assert_eq!(
         got2, FILE_HEADER_SYMLINK_CHECKSUM,
         "symlink checksum = {}, want {} (golden)",
@@ -109,19 +110,19 @@ fn synth_file_checksum_matches_reference_repo_vector() {
     let link_hex = "73656375726974792e73656c696e75780073797374656d5f753a6f626a6563745f723a6d6f64756c65735f6f626a6563745f743a7330001138";
     let link_bytes = hex_bytes(link_hex);
     let xa = naedoko_ostree::parse_xattrs_link(&link_bytes).unwrap();
-    let a = synth_file_checksum(0, 0, 0o100644, None, &xa, b"payload");
-    let b = synth_file_checksum(0, 0, 0o100755, None, &xa, b"payload");
+    let a = synth_file_checksum(0, 0, 0o100644, None, &xa, b"payload").unwrap();
+    let b = synth_file_checksum(0, 0, 0o100755, None, &xa, b"payload").unwrap();
     assert_ne!(a, b, "checksum ignores the mode bits");
-    let c = synth_file_checksum(0, 0, 0o100644, None, &xa, b"payload2");
+    let c = synth_file_checksum(0, 0, 0o100644, None, &xa, b"payload2").unwrap();
     assert_ne!(a, c, "checksum ignores the content");
     let mut other_xa = BTreeMap::new();
     other_xa.insert(
         "security.selinux".to_string(),
         b"system_u:object_r:other_t:s0\0".to_vec(),
     );
-    let d = synth_file_checksum(0, 0, 0o100644, None, &other_xa, b"payload");
+    let d = synth_file_checksum(0, 0, 0o100644, None, &other_xa, b"payload").unwrap();
     assert_ne!(a, d, "checksum ignores the xattrs");
-    let e = synth_file_checksum(1000, 0, 0o100644, None, &xa, b"payload");
+    let e = synth_file_checksum(1000, 0, 0o100644, None, &xa, b"payload").unwrap();
     assert_ne!(a, e, "checksum ignores the uid");
 }
 
@@ -152,7 +153,7 @@ fn synthesize_repo_objects() {
         "security.selinux".to_string(),
         b"system_u:object_r:usr_t:s0\0".to_vec(),
     );
-    let a_checksum = synth_file_checksum(0, 0, 0o100644, None, &xa, b"hello from a.txt\n");
+    let a_checksum = synth_file_checksum(0, 0, 0o100644, None, &xa, b"hello from a.txt\n").unwrap();
     assert_eq!(
         a_checksum, FILE_HEADER_REG_CHECKSUM,
         "/a.txt checksum {} != golden {}",
@@ -191,7 +192,8 @@ fn synthesize_repo_objects() {
     }
 
     // Symlink object
-    let sym_checksum = synth_file_checksum(0, 0, 0o120777, Some("a.txt"), &BTreeMap::new(), &[]);
+    let sym_checksum =
+        synth_file_checksum(0, 0, 0o120777, Some("a.txt"), &BTreeMap::new(), &[]).unwrap();
     let sym_obj = find(&sym_checksum, naedoko_ostree::ObjectKind::File)
         .expect("symlink .file object missing");
     match &sym_obj.body {

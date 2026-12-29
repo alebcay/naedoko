@@ -567,7 +567,7 @@ impl<'a> Synthesizer<'a> {
                 Some(&node.target),
                 &node.xattrs,
                 &[],
-            )
+            )?
         } else {
             synth_file_checksum(
                 node.uid,
@@ -576,7 +576,7 @@ impl<'a> Synthesizer<'a> {
                 None,
                 &node.xattrs,
                 &node.content,
-            )
+            )?
         };
         let body = if symlink {
             SynthBody::Symlink {
