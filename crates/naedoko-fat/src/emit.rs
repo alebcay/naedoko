@@ -284,7 +284,12 @@ impl Fat32Image {
                 let chunk = &data[..chunk_len];
                 self.write_cluster(dst, cluster, chunk)?;
                 data = &data[chunk_len..];
-                let next = *self.fat.get(&cluster).unwrap_or(&FAT_EOC);
+                // allocate inserts every chain cluster, so a missing entry
+                // is an invariant violation, not a silent truncation.
+                let next = *self
+                    .fat
+                    .get(&cluster)
+                    .ok_or(FatError::MissingFatEntry { cluster })?;
                 if next == FAT_EOC || data.is_empty() {
                     break;
                 }
