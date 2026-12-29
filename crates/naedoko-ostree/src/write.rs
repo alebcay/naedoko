@@ -227,9 +227,8 @@ impl SynthRepo {
                     what: "object hash",
                 });
             }
-            // Slice the hash by bytes, like Go's o.Name[:2]: a hand-built
-            // SynthRepo may carry a hash with multi-byte UTF-8, and str
-            // slicing would panic on the character boundary.
+            // Hash is validated as 64-char ASCII hex above, so byte slicing
+            // is safe and matches Go's o.Name[:2].
             let hash_bytes = obj.hash.as_bytes();
             let shard = dir.join("objects").join(os_bytes(&hash_bytes[..2]));
             mkdir_all_with_mode(&shard, 0o755)?;
