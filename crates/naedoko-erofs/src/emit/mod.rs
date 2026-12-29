@@ -8,7 +8,7 @@ pub mod layout;
 pub mod model;
 pub mod render;
 #[cfg(test)]
-pub mod test_helpers;
+pub(crate) mod test_helpers;
 pub mod xattrs;
 
 pub use collect::{CollectedKind, CollectedNode, SynthesizedXattr, collect};
