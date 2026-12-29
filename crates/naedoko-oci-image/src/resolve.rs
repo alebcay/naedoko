@@ -455,7 +455,7 @@ pub fn resolve_image_with_hook(
 /// This entry point is the injectable variant used in tests to assert
 /// dispatch reaches the tool path without spawning a subprocess.
 /// Production code calls [`resolve_image`].
-#[allow(dead_code)]
+#[allow(dead_code)] // test-only injectable helper
 fn resolve_image_with_tool_lookup<F>(
     image_ref: &str,
     find_tool: F,

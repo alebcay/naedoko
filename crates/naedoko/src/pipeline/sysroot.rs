@@ -97,7 +97,7 @@ fn map_archive_path(clean: &str) -> Option<String> {
 /// `sysroot/ostree/repo/`). This helper is `#[cfg(test)]` so the leniency
 /// never ships.
 #[cfg(test)]
-#[allow(dead_code)]
+#[allow(dead_code)] // test-only helper
 fn map_archive_path_for_test(clean: &str) -> Option<String> {
     if let Some(dst) = map_archive_path(clean) {
         return Some(dst);
