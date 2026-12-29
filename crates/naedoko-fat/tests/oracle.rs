@@ -266,19 +266,14 @@ fn oracle_fsck() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
-        // macOS fsck_msdos warns about spec-correct `..` == root cluster
-        // (2) while the crate's image is now spec-correct; Linux
-        // fsck.vfat is the authority and accepts either 0 or 2. Treat
-        // that warning as non-fatal so the suite stays green on both
-        // platforms. Any other failure (orphans, size mismatch) still
-        // fails.
-        let is_expected_macos_warning = stdout.contains("`..' entry");
-        if !is_expected_macos_warning {
-            panic!(
-                "fsck {} -n failed {} stdout: {stdout} stderr: {stderr}",
-                fsck.display(),
-                out.status
-            );
-        }
+        // The 5d-era writer emitted the root cluster (2) in first-level
+        // ".." entries and blamed fsck_msdos for rejecting it; the first
+        // Rust oracle CI run showed Linux fsck.fat 4.2 rejects it too, so
+        // the writer now emits 0 and any fsck failure is fatal.
+        panic!(
+            "fsck {} -n failed {} stdout: {stdout} stderr: {stderr}",
+            fsck.display(),
+            out.status
+        );
     }
 }
