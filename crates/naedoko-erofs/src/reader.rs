@@ -18,7 +18,7 @@
 //! features the reader does not decode fail with
 //! `UnsupportedCompressedLayout` (no silent mis-decode).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -1569,7 +1569,7 @@ fn walk_body(
     // retained memory approaches ~40x image². The memo bounds it to one
     // decode per unique nid (each decode is S1-capped and dirent count
     // is budget-charged).
-    let mut content_memo: HashMap<u64, (Arc<[u8]>, Option<String>)> = HashMap::new();
+    let mut content_memo: BTreeMap<u64, (Arc<[u8]>, Option<String>)> = BTreeMap::new();
 
     while let Some(task) = stack.pop() {
         let Task {
