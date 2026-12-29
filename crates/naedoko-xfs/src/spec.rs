@@ -251,11 +251,6 @@ pub fn validate_path(path: &str) -> Result<(), crate::XfsError> {
             detail: format!("path {path:?} must be absolute"),
         });
     }
-    if path.contains('\0') {
-        return Err(crate::XfsError::InvalidGeometry {
-            detail: format!("path {path:?} contains a NUL byte"),
-        });
-    }
     if path != "/" && path.ends_with('/') {
         return Err(crate::XfsError::InvalidGeometry {
             detail: format!("path {path:?} must not have a trailing slash"),

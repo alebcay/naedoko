@@ -126,15 +126,10 @@ pub fn encode_inode(params: &InodeParams, uuid: uuid::Uuid) -> Result<[u8; 512],
     let mut forkoff: u8 = 0;
     let mut aformat: u8 = FMT_EXTENTS;
     if !params.xattrs.is_empty() {
-        let attrs = crate::plan::build_xattr_list(&params.xattrs)?;
-        let attr_bytes = crate::plan::serialize_sfattr(&attrs);
-        let a_aligned = (attr_bytes.len() + 7) & !7;
+        let (a_aligned, attr_bytes) =
+            crate::plan::attr_fork_footprint_unchecked(&params.xattrs)?;
         let n = INODE_LITERAL_SIZE;
-        let data_size = n.checked_sub(a_aligned).ok_or_else(|| XfsError::NoSpace {
-            detail: format!(
-                "shortform attribute fork of {a_aligned} bytes leaves no data fork space in the {n}-byte inode literal area"
-            ),
-        })?;
+        let data_size = n - a_aligned;
         if data_size < 8 {
             return Err(XfsError::NoSpace {
                 detail: format!(

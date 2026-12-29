@@ -419,6 +419,11 @@ fn dir_dblock_error(path: &str) -> XfsError {
     }
 }
 
+/// Narrows a directory dblock to the u32 pointer field.
+fn dir_dblock_u32(dblk: u64, path: &str) -> Result<u32, XfsError> {
+    u32::try_from(blocks_add(DIR_LEAF_DBLK, dblk)?).map_err(|_| dir_dblock_error(path))
+}
+
 /// Converts a block number to the 8-byte-sector `blkno` field.
 fn blkno_bytes(block: u64) -> Result<u64, XfsError> {
     block
@@ -597,14 +602,12 @@ fn layout_dir_entry(
     let mut befores = Vec::with_capacity(nleaf);
     for (i, chunk) in chunks.iter().enumerate() {
         let forw = if i + 1 < chunks.len() {
-            u32::try_from(blocks_add(DIR_LEAF_DBLK, 2 + i as u64)?)
-                .map_err(|_| dir_dblock_error(entry.path.as_str()))?
+            dir_dblock_u32(2 + i as u64, entry.path.as_str())?
         } else {
             0
         };
         let back = if i > 0 {
-            u32::try_from(blocks_add(DIR_LEAF_DBLK, i as u64)?)
-                .map_err(|_| dir_dblock_error(entry.path.as_str()))?
+            dir_dblock_u32(i as u64, entry.path.as_str())?
         } else {
             0
         };
@@ -624,10 +627,7 @@ fn layout_dir_entry(
             detail: format!("directory {:?} leaf {i} is empty", entry.path),
         })?;
         keys.push(*last);
-        befores.push(
-            u32::try_from(blocks_add(DIR_LEAF_DBLK, 1 + i as u64)?)
-                .map_err(|_| dir_dblock_error(entry.path.as_str()))?,
-        );
+        befores.push(dir_dblock_u32(1 + i as u64, entry.path.as_str())?);
     }
     let node_bytes = encode_dir_node_block(
         &keys,
@@ -810,6 +810,45 @@ pub(crate) fn serialize_sfattr(attrs: &[XfsAttr]) -> Vec<u8> {
     buf
 }
 
+/// Returns the attr fork's 8-byte-aligned size and its serialized bytes.
+pub(crate) fn attr_fork_footprint(
+    xattrs: &BTreeMap<String, Vec<u8>>,
+) -> Result<(usize, Vec<u8>), XfsError> {
+    let attrs = build_xattr_list(xattrs)?;
+    let attr_bytes = serialize_sfattr(&attrs);
+    let a_aligned = (attr_bytes.len() + 7) & !7;
+    let n = INODE_LITERAL_SIZE;
+    let fork = n.checked_sub(a_aligned).ok_or_else(|| XfsError::NoSpace {
+        detail: format!(
+            "shortform attribute fork of {a_aligned} bytes leaves no data fork space in the {n}-byte inode literal area"
+        ),
+    })?;
+    if fork < 8 {
+        return Err(XfsError::NoSpace {
+            detail: format!(
+                "shortform attribute fork of {a_aligned} bytes leaves no data fork space in the {n}-byte inode literal area"
+            ),
+        });
+    }
+    Ok((a_aligned, attr_bytes))
+}
+
+/// Returns the attr fork's aligned size without validating the data fork.
+pub(crate) fn attr_fork_footprint_unchecked(
+    xattrs: &BTreeMap<String, Vec<u8>>,
+) -> Result<(usize, Vec<u8>), XfsError> {
+    let attrs = build_xattr_list(xattrs)?;
+    let attr_bytes = serialize_sfattr(&attrs);
+    let a_aligned = (attr_bytes.len() + 7) & !7;
+    let n = INODE_LITERAL_SIZE;
+    n.checked_sub(a_aligned).ok_or_else(|| XfsError::NoSpace {
+        detail: format!(
+            "shortform attribute fork of {a_aligned} bytes leaves no data fork space in the {n}-byte inode literal area"
+        ),
+    })?;
+    Ok((a_aligned, attr_bytes))
+}
+
 /// Computes how many bytes the data fork has with these xattrs
 /// (`xfs_layout.go:173-192`). Returns an error when the attr fork
 /// leaves less than 8 bytes for the data fork.
@@ -818,21 +857,8 @@ pub fn data_fork_bytes(xattrs: &BTreeMap<String, Vec<u8>>) -> Result<usize, XfsE
     if xattrs.is_empty() {
         return Ok(n);
     }
-    let attrs = build_xattr_list(xattrs)?;
-    let total = serialize_sfattr_len(&attrs);
-    let aligned = (total + 7) & !7;
-    let fork = n.checked_sub(aligned).ok_or_else(|| XfsError::NoSpace {
-        detail: format!(
-            "shortform attribute fork of {aligned} bytes leaves no data fork space in the {n}-byte inode literal area"
-        ),
-    })?;
-    if fork < 8 {
-        return Err(XfsError::NoSpace {
-            detail: format!(
-                "shortform attribute fork of {aligned} bytes leaves no data fork space in the {n}-byte inode literal area"
-            ),
-        });
-    }
+    let (a_aligned, _) = attr_fork_footprint(xattrs)?;
+    let fork = n - a_aligned;
     Ok(fork)
 }
 
