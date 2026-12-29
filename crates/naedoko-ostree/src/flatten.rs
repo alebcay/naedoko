@@ -185,6 +185,34 @@ fn apply_whiteout(
     Ok(())
 }
 
+fn header_meta(
+    header: &tar::Header,
+    entry: &mut tar::Entry<'_, Box<dyn Read>>,
+) -> Result<(u32, u32, u32, std::collections::BTreeMap<String, Vec<u8>>), OstreeError> {
+    let mode = header.mode().map_err(OstreeError::Io)?;
+    let uid_raw = header.uid().map_err(OstreeError::Io)?;
+    let gid_raw = header.gid().map_err(OstreeError::Io)?;
+    let uid = u32::try_from(uid_raw).map_err(|_| OstreeError::UidOverflow { value: uid_raw })?;
+    let gid = u32::try_from(gid_raw).map_err(|_| OstreeError::GidOverflow { value: gid_raw })?;
+    let xattrs = pax_xattrs(entry)?;
+    Ok((mode, uid, gid, xattrs))
+}
+
+fn populate_stats(tree: &naedoko_stage::Tree, stats: &mut FlattenStats) {
+    let ts = tree.stats();
+    stats.directories = ts.directories;
+    stats.files = ts.files;
+    stats.symlinks = ts.symlinks;
+    stats.xattrs = ts.xattrs;
+    for p in tree.paths() {
+        if let Some(node) = tree.node(&p)
+            && node.kind == naedoko_stage::NodeKind::File
+        {
+            stats.content_bytes += node.content.len() as u64;
+        }
+    }
+}
+
 fn apply_entry(
     tree: &mut naedoko_stage::Tree,
     header: &tar::Header,
@@ -244,14 +272,7 @@ fn apply_entry(
                 });
             }
         };
-        let mode = header.mode().map_err(OstreeError::Io)?;
-        let uid_raw = header.uid().map_err(OstreeError::Io)?;
-        let gid_raw = header.gid().map_err(OstreeError::Io)?;
-        let uid =
-            u32::try_from(uid_raw).map_err(|_| OstreeError::UidOverflow { value: uid_raw })?;
-        let gid =
-            u32::try_from(gid_raw).map_err(|_| OstreeError::GidOverflow { value: gid_raw })?;
-        let xattrs = pax_xattrs(entry)?;
+        let (mode, uid, gid, xattrs) = header_meta(header, entry)?;
         let abs = format!("/{name}");
         match target_node.kind {
             naedoko_stage::NodeKind::File => {
@@ -289,12 +310,7 @@ fn apply_entry(
         return Ok(());
     }
 
-    let mode = header.mode().map_err(OstreeError::Io)?;
-    let uid_raw = header.uid().map_err(OstreeError::Io)?;
-    let gid_raw = header.gid().map_err(OstreeError::Io)?;
-    let uid = u32::try_from(uid_raw).map_err(|_| OstreeError::UidOverflow { value: uid_raw })?;
-    let gid = u32::try_from(gid_raw).map_err(|_| OstreeError::GidOverflow { value: gid_raw })?;
-    let xattrs = pax_xattrs(entry)?;
+    let (mode, uid, gid, xattrs) = header_meta(header, entry)?;
 
     let abs = format!("/{name}");
 
@@ -424,22 +440,10 @@ pub fn flatten(
             return Err(wrap_layer_err(e, name));
         }
     }
-    // Validate tree
     tree.validate().map_err(|e| OstreeError::InvalidTree {
         reason: e.to_string(),
     })?;
-    let ts = tree.stats();
-    stats.directories = ts.directories;
-    stats.files = ts.files;
-    stats.symlinks = ts.symlinks;
-    stats.xattrs = ts.xattrs;
-    for p in tree.paths() {
-        if let Some(node) = tree.node(&p)
-            && node.kind == naedoko_stage::NodeKind::File
-        {
-            stats.content_bytes += node.content.len() as u64;
-        }
-    }
+    populate_stats(&tree, stats);
     Ok((tree, stats))
 }
 
@@ -475,18 +479,7 @@ where
     tree.validate().map_err(|e| OstreeError::InvalidTree {
         reason: e.to_string(),
     })?;
-    let ts = tree.stats();
-    stats.directories = ts.directories;
-    stats.files = ts.files;
-    stats.symlinks = ts.symlinks;
-    stats.xattrs = ts.xattrs;
-    for p in tree.paths() {
-        if let Some(node) = tree.node(&p)
-            && node.kind == naedoko_stage::NodeKind::File
-        {
-            stats.content_bytes += node.content.len() as u64;
-        }
-    }
+    populate_stats(&tree, stats);
     Ok((tree, stats))
 }
 
