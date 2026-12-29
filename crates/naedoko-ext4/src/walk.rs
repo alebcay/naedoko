@@ -528,4 +528,56 @@ mod tests {
             "deepest nested dir {deepest:?} must be present"
         );
     }
+
+    fn reads_amplified_image(names: usize, content_len: usize) -> InMemory {
+        // Reuse deep-chain params: 2 MiB image, 512 inodes gives 2048 entry budget
+        // and 4 MiB reads budget, so entries and bytes stay safe while reads amplify.
+        let p = deep_chain_params();
+        let total = p.blocks * u64::from(p.block_size);
+        let mut dev = InMemory::new(total).unwrap();
+        let mut w = Writer::format(&mut dev, &p, root()).unwrap();
+        let content = vec![b'a'; content_len];
+        let ino = w
+            .write_file(
+                "/name-0",
+                FileSpec {
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    xattrs: Vec::new(),
+                    content: FileContent {
+                        size: content.len() as u64,
+                        runs: vec![(0, content.clone().into())],
+                    },
+                },
+            )
+            .unwrap();
+        for i in 1..names {
+            w.link(ino, &format!("/name-{i}")).unwrap();
+        }
+        w.finish().unwrap();
+        dev
+    }
+
+    #[test]
+    fn reads_leg_budget_exceeded() {
+        // Reads amplify via shared extents: one 30 KiB file under 200 names
+        // charges ~6 MiB of reads (200 * 30 KiB plus inode headers) against a
+        // 2 MiB image with 4 MiB reads ceiling. Entries (202 < 2048) and path
+        // bytes (~1.5 KiB < 2 MiB) stay well below their legs, so BudgetExceeded
+        // must come from the reads leg.
+        let dev = reads_amplified_image(200, 30 * 1024);
+        let fs = crate::FileSystem::open(&dev).unwrap();
+        let err = fs.extract_tree_with_floor(64).unwrap_err();
+        assert!(
+            matches!(err, crate::Ext4Error::BudgetExceeded),
+            "amplified reads must hit BudgetExceeded via reads leg, got {err:?}"
+        );
+        // Default floor must also be budget-limited.
+        let err2 = fs.extract_tree().unwrap_err();
+        assert!(
+            matches!(err2, crate::Ext4Error::BudgetExceeded),
+            "amplified reads with default floor must also be BudgetExceeded, got {err2:?}"
+        );
+    }
 }
