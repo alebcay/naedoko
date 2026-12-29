@@ -173,8 +173,10 @@ pub struct PlannedEntry {
     pub gid: i32,
     /// Extended attributes, ordered for determinism.
     pub xattrs: BTreeMap<String, Vec<u8>>,
-    /// File bytes, if this entry is a regular file.
-    pub file_content: Option<Vec<u8>>,
+    /// File bytes, if this entry is a regular file. Shared with the
+    /// spec and every hardlink member: one allocation per distinct
+    /// content, matching Go's slice sharing.
+    pub file_content: Option<std::sync::Arc<[u8]>>,
     /// Symlink target, if this entry is a symlink.
     pub symlink_target: Option<String>,
 }
@@ -372,7 +374,7 @@ pub fn layout(spec: &XfsSpec, plan: &mut Plan) -> Result<Layout, XfsError> {
         let len = plan.entries[ei]
             .file_content
             .as_ref()
-            .map_or(0, |b: &Vec<u8>| b.len()) as u64;
+            .map_or(0, |b| b.len()) as u64;
         let n = len.div_ceil(BLOCK_SIZE as u64);
         let (extents, nblocks) = if n == 0 {
             (Vec::new(), 0)
@@ -900,7 +902,7 @@ struct InternalEntry {
     uid: i32,
     gid: i32,
     xattrs: BTreeMap<String, Vec<u8>>,
-    content: Option<Vec<u8>>,
+    content: Option<std::sync::Arc<[u8]>>,
     target: Option<String>,
     hl_group: Option<usize>,
     ino: u64,
@@ -1084,7 +1086,7 @@ pub fn plan(spec: &XfsSpec) -> Result<Plan, XfsError> {
                 f.gid,
                 f.xattrs.clone(),
                 Some(match &f.content {
-                    crate::spec::FileContent::Bytes(b) => b.clone(),
+                    crate::spec::FileContent::Bytes(b) => std::sync::Arc::clone(b),
                 }),
                 None,
             ),
@@ -1872,7 +1874,7 @@ mod tests {
             uid: 0,
             gid: 0,
             xattrs: BTreeMap::new(),
-            file_content: Some(vec![0u8; len]),
+            file_content: Some(vec![0u8; len].into()),
             symlink_target: None,
         };
         let dblocks = MAX_BMBT_EXTLEN + 1024 + 64;

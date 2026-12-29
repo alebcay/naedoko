@@ -24,8 +24,10 @@ use std::collections::BTreeMap;
 /// sparse runs to port.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileContent {
-    /// Inline file bytes (`FileEntry.Data`).
-    Bytes(Vec<u8>),
+    /// Inline file bytes (`FileEntry.Data`). Shared: the spec, the plan,
+    /// and the writer hold clones of one allocation, so a tree with many
+    /// large files or hardlink members does not multiply the content.
+    Bytes(std::sync::Arc<[u8]>),
 }
 
 /// A regular file.
@@ -190,7 +192,7 @@ impl FileSpec {
             uid,
             gid,
             xattrs: BTreeMap::new(),
-            content: FileContent::Bytes(content),
+            content: FileContent::Bytes(content.into()),
             hardlink_to: None,
         }
     }
@@ -335,9 +337,9 @@ mod tests {
 
     #[test]
     fn file_content_is_bytes_only_no_sparse() {
-        let fc = FileContent::Bytes(b"hello".to_vec());
+        let fc = FileContent::Bytes(b"hello".to_vec().into());
         match fc {
-            FileContent::Bytes(b) => assert_eq!(b, b"hello"),
+            FileContent::Bytes(b) => assert_eq!(b.as_ref(), b"hello"),
         }
         // fileentry.go has no sparse runs; spec must not invent them.
     }

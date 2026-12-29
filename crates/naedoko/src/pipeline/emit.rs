@@ -141,7 +141,9 @@ pub fn tree_to_xfs_spec(
                 uid: node.uid as i32,
                 gid: node.gid as i32,
                 xattrs: node.xattrs.clone(),
-                content: naedoko_xfs::spec::FileContent::Bytes(node.content.to_vec()),
+                content: naedoko_xfs::spec::FileContent::Bytes(std::sync::Arc::clone(
+                    &node.content,
+                )),
                 hardlink_to: None,
             }),
             NodeKind::Symlink => {
