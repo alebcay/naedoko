@@ -201,30 +201,44 @@ pub fn install_signal_handlers(exit: fn(i32)) {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use std::fs;
+    use std::sync::Mutex;
+
+    static CLEANUP_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn cleanup_removes_file() {
+        let _guard = CLEANUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Drain any leftover from previous test in this process.
+        super::run();
         let tmp = tempfile::tempdir().unwrap();
         let file_path = tmp.path().join("temp.qcow2");
         fs::write(&file_path, b"data").unwrap();
         assert!(file_path.exists());
-        // Verify file-vs-dir handling without touching global registry
-        let md = fs::symlink_metadata(&file_path).unwrap();
-        assert!(md.is_file());
-        fs::remove_file(&file_path).unwrap();
-        assert!(!file_path.exists(), "file should be removed");
+        // Exercise the qcow2 temp-file leak fix: register the file path and
+        // drain via run(); the old remove_dir_all-only path failed with
+        // ENOTDIR and leaked the file.
+        super::register(file_path.to_str().unwrap());
+        super::run();
+        assert!(
+            !file_path.exists(),
+            "registered file should be removed via remove_file dispatch"
+        );
     }
 
     #[test]
     fn cleanup_removes_dir() {
+        let _guard = CLEANUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::run();
         let tmp = tempfile::tempdir().unwrap();
         let dir_path = tmp.path().join("workdir");
         fs::create_dir(&dir_path).unwrap();
         fs::write(dir_path.join("file"), b"data").unwrap();
         assert!(dir_path.exists());
-        let md = fs::symlink_metadata(&dir_path).unwrap();
-        assert!(md.is_dir());
-        fs::remove_dir_all(&dir_path).unwrap();
-        assert!(!dir_path.exists(), "dir should be removed");
+        super::register(dir_path.to_str().unwrap());
+        super::run();
+        assert!(
+            !dir_path.exists(),
+            "registered dir should be removed via remove_dir_all dispatch"
+        );
     }
 }
