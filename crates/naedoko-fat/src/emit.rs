@@ -693,7 +693,10 @@ mod tests {
 
         let data = read_device(&dev);
         let reader = Fat32Reader::new(data);
-        assert_eq!(reader.bpb.hidden, 2048, "hidden must equal ESP_START_LBA 2048");
+        assert_eq!(
+            reader.bpb.hidden, 2048,
+            "hidden must equal ESP_START_LBA 2048"
+        );
         assert_eq!(
             reader.bpb.total_sectors,
             (size / 512) as u32,
