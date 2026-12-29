@@ -233,23 +233,12 @@ fn stage_repository_from_layers(
     Ok((layer_objects, layer_has_commit))
 }
 
-/// Stages one layer's repository subtree, respecting the closure.
-///
-/// Mirrors `stageRepoFromLayer` in Go: streams the tar, validates paths,
-/// prunes unreachable objects, tracks shard dirs and chunk objects.
-fn stage_repo_from_layer(
-    tree: &mut Tree,
-    path: &Path,
-    keep: &BTreeSet<String>,
-    shard_dirs: &mut BTreeSet<String>,
-) -> Result<(Vec<String>, bool), PipelineError> {
+fn open_maybe_gzipped(path: &Path) -> Result<Box<dyn Read>, PipelineError> {
     let file = std::fs::File::open(path).map_err(PipelineError::Io)?;
     let mut magic = [0u8; 2];
     let reader: Box<dyn Read> = {
         let mut f = file;
         let n = {
-            use std::io::Read as _;
-            // Try to read magic; if EOF, no data.
             let mut buf = [0u8; 2];
             match f.read(&mut buf) {
                 Ok(2) => {
@@ -260,13 +249,11 @@ fn stage_repo_from_layer(
                 Err(_) => 0,
             }
         };
-        // Check gzip magic 0x1f 0x8b
         if n == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
             use std::io::Seek;
             f.seek(std::io::SeekFrom::Start(0))
                 .map_err(PipelineError::Io)?;
-            let gz = flate2::read::GzDecoder::new(f);
-            Box::new(gz)
+            Box::new(flate2::read::GzDecoder::new(f))
         } else {
             use std::io::Seek;
             if n > 0 {
@@ -276,6 +263,20 @@ fn stage_repo_from_layer(
             Box::new(f)
         }
     };
+    Ok(reader)
+}
+
+/// Stages one layer's repository subtree, respecting the closure.
+///
+/// Mirrors `stageRepoFromLayer` in Go: streams the tar, validates paths,
+/// prunes unreachable objects, tracks shard dirs and chunk objects.
+fn stage_repo_from_layer(
+    tree: &mut Tree,
+    path: &Path,
+    keep: &BTreeSet<String>,
+    shard_dirs: &mut BTreeSet<String>,
+) -> Result<(Vec<String>, bool), PipelineError> {
+    let reader = open_maybe_gzipped(path)?;
 
     let mut objects = Vec::new();
     let mut has_commit = false;
@@ -681,35 +682,7 @@ fn stage_synth_repo(
 fn find_composefs_artifact(layer_paths: &[PathBuf]) -> Result<Vec<u8>, PipelineError> {
     const MAX_BYTES: i64 = 1 << 30;
     for path in layer_paths {
-        let file = std::fs::File::open(path).map_err(PipelineError::Io)?;
-        let mut magic = [0u8; 2];
-        let reader: Box<dyn Read> = {
-            let mut f = file;
-            let n = {
-                let mut buf = [0u8; 2];
-                match f.read(&mut buf) {
-                    Ok(2) => {
-                        magic = buf;
-                        2
-                    }
-                    Ok(n) => n,
-                    Err(_) => 0,
-                }
-            };
-            if n == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
-                use std::io::Seek;
-                f.seek(std::io::SeekFrom::Start(0))
-                    .map_err(PipelineError::Io)?;
-                Box::new(flate2::read::GzDecoder::new(f))
-            } else {
-                use std::io::Seek;
-                if n > 0 {
-                    f.seek(std::io::SeekFrom::Start(0))
-                        .map_err(PipelineError::Io)?;
-                }
-                Box::new(f)
-            }
-        };
+        let reader = open_maybe_gzipped(path)?;
         let mut archive = tar::Archive::new(reader);
         let entries = archive.entries().map_err(PipelineError::Io)?;
         for entry in entries {

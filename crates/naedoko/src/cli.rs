@@ -138,31 +138,29 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let full: Vec<String> = std::iter::once("prog".to_string())
         .chain(args.iter().cloned())
         .collect();
+    fn invalid_arg(e: &clap::Error) -> String {
+        e.get(ContextKind::InvalidArg)
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    }
+
     let m = match cmd.try_get_matches_from(full) {
         Ok(m) => m,
         Err(e) => {
             let kind = e.kind();
             match kind {
                 ErrorKind::UnknownArgument => {
-                    let arg = e
-                        .get(ContextKind::InvalidArg)
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "unknown".to_string());
+                    let arg = invalid_arg(&e);
+                    let arg = if arg.is_empty() { "unknown".to_string() } else { arg };
                     return Err(format!("unknown option: {arg}"));
                 }
                 ErrorKind::NoEquals => {
-                    let raw = e
-                        .get(ContextKind::InvalidArg)
-                        .map(|v| v.to_string())
-                        .unwrap_or_default();
+                    let raw = invalid_arg(&e);
                     let flag = raw.split('=').next().unwrap_or(&raw);
                     return Err(format!("unknown option: {flag}"));
                 }
                 ErrorKind::InvalidValue => {
-                    let raw = e
-                        .get(ContextKind::InvalidArg)
-                        .map(|v| v.to_string())
-                        .unwrap_or_default();
+                    let raw = invalid_arg(&e);
                     let flag = raw
                         .split(' ')
                         .next()

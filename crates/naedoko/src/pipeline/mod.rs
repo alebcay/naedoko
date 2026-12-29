@@ -150,25 +150,26 @@ fn root_partition_sectors(disk_gib: i64) -> u64 {
 
 /// Mirrors `escapeForRef` in Go.
 pub(crate) fn escape_for_ref(s: &str) -> Result<String, PipelineError> {
-    let chars: Vec<char> = s.chars().collect();
+    let bytes = s.as_bytes();
     let mut out = String::new();
     let mut prev_alnum = false;
-    for (i, c) in chars.iter().enumerate() {
+    for (i, &b) in bytes.iter().enumerate() {
+        let c = b as char;
         if c.is_ascii_alphanumeric() {
-            out.push(*c);
+            out.push(c);
             prev_alnum = true;
             continue;
         }
-        if (*c == '/' && prev_alnum && i + 1 < chars.len()) || *c == '-' {
-            out.push(*c);
-        } else if *c == '_' {
+        if (c == '/' && prev_alnum && i + 1 < bytes.len()) || c == '-' {
+            out.push(c);
+        } else if c == '_' {
             out.push_str("__");
-        } else if *c == '\0' {
+        } else if c == '\0' {
             return Err(PipelineError::Other(
                 "invalid NUL in string for ostree ref".to_string(),
             ));
         } else {
-            out.push_str(&format!("_{:02X}_", *c as u32));
+            out.push_str(&format!("_{:02X}_", b as u32));
         }
         prev_alnum = false;
     }

@@ -583,21 +583,13 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
     // parent string for every entry once per directory.
     let mut children_map: BTreeMap<String, Vec<(&str, &naedoko_stage::Node)>> = BTreeMap::new();
     for (rel, node) in &rel_map {
-        let Some(parent) = parent_of(rel) else {
+        let Some(parent) = naedoko_util::parent_of(rel) else {
             continue;
         };
         children_map
             .entry(parent)
             .or_default()
             .push((rel.as_str(), *node));
-    }
-
-    // Recursive helper to build DirSpec from rel_map
-    fn parent_of(path: &str) -> Option<String> {
-        naedoko_util::parent_of(path)
-    }
-    fn base_name_of(path: &str) -> &str {
-        naedoko_util::basename(path)
     }
 
     fn build_dir(
@@ -621,7 +613,7 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
             .map(Vec::as_slice)
             .unwrap_or_default()
         {
-            let name = base_name_of(rel).to_string();
+            let name = naedoko_util::basename(rel).to_string();
             if child_node.uid > 65535 || child_node.gid > 65535 {
                 return Err(PipelineError::Other(format!(
                     "node {rel}: uid/gid {} exceeds 65535 (compact inodes)",
@@ -708,7 +700,7 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
         let dir_name = if path == "/" {
             "/".to_string()
         } else {
-            base_name_of(path).to_string()
+            naedoko_util::basename(path).to_string()
         };
         Ok(DirSpec::new(
             dir_name,
