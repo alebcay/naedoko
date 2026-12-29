@@ -127,6 +127,12 @@ pub enum OstreeError {
         /// The visit limit that was exceeded.
         limit: usize,
     },
+    /// The walk exceeded its decompressed-bytes budget.
+    #[error("walk exceeded {limit} decompressed bytes")]
+    WalkDecompressedBudgetExceeded {
+        /// The decompressed-bytes limit that was exceeded.
+        limit: usize,
+    },
     /// No commits in the object store.
     #[error("no commits in the object store")]
     NoCommits,
@@ -319,12 +325,12 @@ pub use parse::{
 pub use select::select_commit;
 pub use store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};
 pub(crate) use walk::FileContents;
-pub(crate) use walk::MAX_WALK_VISITS;
 pub use walk::ObjectSource;
 pub use walk::StoreSource;
 pub use walk::Visitor;
 pub use walk::WalkEntry;
 pub use walk::walk_commit;
+pub(crate) use walk::{MAX_WALK_DECOMPRESSED_BYTES, MAX_WALK_VISITS};
 #[cfg(unix)]
 #[doc(hidden)]
 pub use write::UmaskHoldGuard;

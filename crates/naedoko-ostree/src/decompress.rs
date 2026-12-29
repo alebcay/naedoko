@@ -51,12 +51,13 @@ pub fn decompress_object(data: &[u8]) -> Result<Cow<'_, [u8]>, OstreeError> {
 }
 
 fn decompress_lzma(data: &[u8]) -> Result<Vec<u8>, OstreeError> {
-    let reader = lzma_rust2::LzmaReader::new_mem_limit(data, MAX_LZMA_MEM_KIB, None).map_err(|e| {
-        OstreeError::Decompress {
-            what: "LZMA",
-            source: e,
-        }
-    })?;
+    let reader =
+        lzma_rust2::LzmaReader::new_mem_limit(data, MAX_LZMA_MEM_KIB, None).map_err(|e| {
+            OstreeError::Decompress {
+                what: "LZMA",
+                source: e,
+            }
+        })?;
     read_capped(reader, "LZMA")
 }
 
