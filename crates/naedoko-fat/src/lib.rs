@@ -62,6 +62,13 @@ pub enum FatError {
         /// Bytes available in one cluster.
         available_bytes: u64,
     },
+    /// FAT chain missing entry.
+    #[error("fat chain missing entry for cluster {cluster}")]
+    MissingFatEntry {
+        /// The cluster whose FAT entry is missing.
+        cluster: u32,
+    },
+
     /// I/O error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
