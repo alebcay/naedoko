@@ -62,8 +62,8 @@ env:
   # Per-architecture manifest digests of quay.io/fedora/fedora-bootc:45.
   # The deployment origin records a registry tag, so the saved image
   # must carry one: pull by digest, restore the tag, save by tag.
-  SUBJECT_IMAGE_AMD64: quay.io/fedora/fedora-bootc@sha256:44b5c3f848198bb17c2a1f779a2cd9af6a53af906cde31b6b086dee577afb515
-  SUBJECT_IMAGE_ARM64: quay.io/fedora/fedora-bootc@sha256:d4339449640034dee95421d311a3eaf8595be43c5f589990dc298654491d4a66
+  SUBJECT_IMAGE_AMD64: quay.io/fedora/fedora-bootc@sha256:9fedbd1d352d7b1444fc10a8514825f96b238314be7dd424cdec1e63ed0021a5
+  SUBJECT_IMAGE_ARM64: quay.io/fedora/fedora-bootc@sha256:768e1d34808f19957c5749403aa926eb7235e7765461034e88dc36620e993057
   SUBJECT_TAG: quay.io/fedora/fedora-bootc:45
   # The subject needs 2.4 GiB on the root partition. 2 GiB is the CLI
   # floor and the build fails there; 4 GiB holds the content at 65%.
