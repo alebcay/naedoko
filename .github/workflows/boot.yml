@@ -59,11 +59,10 @@ permissions:
   contents: read
 
 env:
-  # Per-architecture manifest digests of quay.io/fedora/fedora-bootc:45.
-  # The deployment origin records a registry tag, so the saved image
-  # must carry one: pull by digest, restore the tag, save by tag.
-  SUBJECT_IMAGE_AMD64: quay.io/fedora/fedora-bootc@sha256:11584f372406daf19fd2bcd64099abeb3bbcae1e8ef437abe5b9b3f4b4242f1e
-  SUBJECT_IMAGE_ARM64: quay.io/fedora/fedora-bootc@sha256:ecaf912a493a19982c98ee42a22a413465ebb0713da704bf894cbb82cc90ac08
+  # The per-architecture subject digests resolve at run start; a
+  # garbage-collected digest cannot redden the gate. The deployment
+  # origin records a registry tag, so the saved image must carry one:
+  # pull by digest, restore the tag, save by tag.
   SUBJECT_TAG: quay.io/fedora/fedora-bootc:45
   # The subject needs 2.4 GiB on the root partition. 2 GiB is the CLI
   # floor and the build fails there; 4 GiB holds the content at 65%.
@@ -114,6 +113,20 @@ jobs:
             echo "WORK=$PWD/work" >> "$GITHUB_ENV"
           fi
           df -h
+
+      - name: Resolve the subject digests
+        uses: ./.github/actions/resolve-subject # zizmor: ignore[self-repository]
+        with:
+          tag: ${{ env.SUBJECT_TAG }}
+          arch: amd64
+          env-name: SUBJECT_IMAGE_AMD64
+
+      - name: Resolve the subject digests (arm64)
+        uses: ./.github/actions/resolve-subject # zizmor: ignore[self-repository]
+        with:
+          tag: ${{ env.SUBJECT_TAG }}
+          arch: arm64
+          env-name: SUBJECT_IMAGE_ARM64
 
       - name: Pull and extract the subject image
         env:
@@ -514,6 +527,20 @@ jobs:
             echo "WORK=$PWD/work" >> "$GITHUB_ENV"
           fi
           df -h
+
+      - name: Resolve the subject digests
+        uses: ./.github/actions/resolve-subject # zizmor: ignore[self-repository]
+        with:
+          tag: ${{ env.SUBJECT_TAG }}
+          arch: amd64
+          env-name: SUBJECT_IMAGE_AMD64
+
+      - name: Resolve the subject digests (arm64)
+        uses: ./.github/actions/resolve-subject # zizmor: ignore[self-repository]
+        with:
+          tag: ${{ env.SUBJECT_TAG }}
+          arch: arm64
+          env-name: SUBJECT_IMAGE_ARM64
 
       - name: Pull and extract the subject image
         env:

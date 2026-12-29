@@ -85,6 +85,7 @@ fsck.erofs oracle would re-verify any swap. This wave does not touch
 **Steps:**
 - [ ] **Step 1:** oracle.yml: delete the `oracle` job; rename `oracle-rust` to `oracle`; drop its `Set up Go` step and the five `go test` steps and the now-unused `GOMEMLIMIT` env; keep every other step byte-identical.
 - [ ] **Step 2:** boot.yml: delete `build`, `gate`, `variety`; rename `build-rust`, `gate-rust`, `variety-rust` to `build`, `gate`, `variety`; keep the artifact names, matrices, and step bodies identical.
+- [ ] **Step 2b:** Extract the now-single Rust oracle body and the boot-gate body into reusable workflows shared by oracle.yml and canary.yml, so the two workflows stop carrying near-identical job bodies (deferred here because the Go/Rust split disappears only after the deletion).
 - [ ] **Step 3:** canary.yml: delete `oracles` and `boot`; rename `oracles-rust` and `boot-rust`; update `file-issue`'s `needs` and its result conditions to the surviving jobs; keep the alert text shape.
 - [ ] **Step 4:** dependabot.yml: drop the `gomod` block.
 - [ ] **Step 5:** Validate: YAML parses; zizmor clean; trace every renamed job's steps end to end; confirm the extraction steps survive unchanged.

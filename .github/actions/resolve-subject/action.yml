@@ -1,0 +1,44 @@
+name: Resolve the subject digest
+description: >-
+  Resolves a moving tag's per-architecture manifest digest once and
+  pins the rest of the run to it. Fixed digest pins died twice in one
+  day to registry garbage collection, so each run resolves the tag
+  itself and records the digest it tested in the log and the step
+  summary; a red run is triaged by comparing the logged digests.
+inputs:
+  tag:
+    description: The moving tag to resolve, e.g. quay.io/fedora/fedora-bootc:45.
+    required: true
+  arch:
+    description: The child architecture to select from the manifest list.
+    required: false
+    default: amd64
+  env-name:
+    description: The GITHUB_ENV variable that receives the digest reference.
+    required: true
+outputs:
+  ref:
+    description: The resolved digest reference.
+    value: ${{ steps.resolve.outputs.ref }}
+runs:
+  using: composite
+  steps:
+    - name: resolve
+      id: resolve
+      shell: bash
+      env:
+        TAG: ${{ inputs.tag }}
+        ARCH: ${{ inputs.arch }}
+        ENV_NAME: ${{ inputs.env-name }}
+      run: |
+        repo="${TAG%%:*}"
+        digest=$(podman manifest inspect "$TAG" \
+          | jq -r --arg a "$ARCH" '.manifests[] | select(.platform.architecture==$a) | .digest' \
+          | head -1)
+        test -n "$digest"
+        ref="$repo@$digest"
+        echo "$ENV_NAME=$ref" >> "$GITHUB_ENV"
+        echo "ref=$ref" >> "$GITHUB_OUTPUT"
+        echo "moving subject resolved: $TAG is $ref (linux/$ARCH)"
+        echo "moving subject: \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+        echo "linux/$ARCH manifest digest: \`$ref\`" >> "$GITHUB_STEP_SUMMARY"
