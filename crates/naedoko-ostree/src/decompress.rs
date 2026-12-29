@@ -22,6 +22,16 @@ use crate::OstreeError;
 /// dirtree, dirmeta, xattrs-link). Real objects are a few kilobytes.
 pub const MAX_METADATA_BYTES: usize = 64 << 20;
 
+/// Memory limit for the LZMA decoder in KiB.
+///
+/// Dict + probability model, mirroring the `lzma-rust2` `mem_limit_kb`
+/// parameter. Derived from [`MAX_METADATA_BYTES`] (64 MiB dict ceiling for an
+/// honest 64 MiB-output object) plus the worst-case model (lc=8, lp=4 needs
+/// ~6 MiB) and the 10 KiB fixed cost from `get_memory_usage`, rounded up to
+/// 80 MiB for margin. A 4 GiB hostile dict header (0xFFFFFFF0) needs ~4 GiB and
+/// fails at the header without allocating.
+const MAX_LZMA_MEM_KIB: u32 = 80 * 1024;
+
 /// Magic-sniffed OSTree object decompression. Empty input passes
 /// through; `0x5d` means LZMA1-alone; `0x78` means zlib; anything else is
 /// raw. Output is capped at `MAX_METADATA_BYTES` (64 MiB).
@@ -41,7 +51,7 @@ pub fn decompress_object(data: &[u8]) -> Result<Cow<'_, [u8]>, OstreeError> {
 }
 
 fn decompress_lzma(data: &[u8]) -> Result<Vec<u8>, OstreeError> {
-    let reader = lzma_rust2::LzmaReader::new_mem_limit(data, u32::MAX, None).map_err(|e| {
+    let reader = lzma_rust2::LzmaReader::new_mem_limit(data, MAX_LZMA_MEM_KIB, None).map_err(|e| {
         OstreeError::Decompress {
             what: "LZMA",
             source: e,
@@ -165,6 +175,22 @@ mod tests {
         let err = decompress_object(&input).unwrap_err();
         let msg = err.to_string();
         assert!(!msg.is_empty());
+    }
+
+    #[test]
+    fn decompress_lzma_rejects_hostile_dict_header() {
+        // Hostile LZMA header with maximal dict_size (0xFFFFFFF0 = ~4 GiB).
+        // Must fail at the header with Decompress, not allocate 4 GiB.
+        let mut hostile = vec![0x5d];
+        hostile.extend_from_slice(&0xFFFFFFF0u32.to_le_bytes());
+        hostile.extend_from_slice(&u64::MAX.to_le_bytes());
+        // Minimal payload to make decoding attempt read past header.
+        hostile.extend_from_slice(&[0u8; 4]);
+        let err = decompress_object(&hostile).unwrap_err();
+        assert!(
+            matches!(&err, OstreeError::Decompress { what, .. } if *what == "LZMA"),
+            "hostile dict header must fail with LZMA Decompress, got {err:?}"
+        );
     }
 
     #[test]
