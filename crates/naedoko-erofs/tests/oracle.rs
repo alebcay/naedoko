@@ -484,8 +484,8 @@ fn oracle_parse_walk_mkfs_fixtures() {
                         path.display()
                     );
                     assert_eq!(
-                        got.content,
-                        exp.content,
+                        got.content.as_slice(),
+                        exp.content.as_slice(),
                         "file content mismatch for {} in {}",
                         p,
                         path.display()
