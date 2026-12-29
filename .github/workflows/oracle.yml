@@ -25,7 +25,7 @@ permissions:
 env:
   # linux/amd64 manifest digest of quay.io/fedora/fedora-bootc:45.
   # The arm64 cells of the boot workflow pin their own arch digest.
-  SUBJECT_IMAGE: quay.io/fedora/fedora-bootc@sha256:9fedbd1d352d7b1444fc10a8514825f96b238314be7dd424cdec1e63ed0021a5
+  SUBJECT_IMAGE: quay.io/fedora/fedora-bootc@sha256:11584f372406daf19fd2bcd64099abeb3bbcae1e8ef437abe5b9b3f4b4242f1e
   # The deployment origin records a registry tag, so the saved image
   # must carry one: pull by digest, restore the tag, save by tag.
   SUBJECT_TAG: quay.io/fedora/fedora-bootc:45
