@@ -500,6 +500,14 @@ jobs:
           fsck.vfat -n "$WORK/xfs-esp.img"
           rm "$WORK/xfs-esp.img"
 
+      - name: "Gate: the in-process XFS reader over the carved root (Rust binary)"
+        shell: bash
+        run: |
+          # cargo before Go: $WORK/xfs-root.img is alive between the carve and the Go gate's rm.
+          # unanchored grep: libtest prefix leaves skip mid-line, so ^-anchor misses.
+          XFS_REAL_IMAGE="$WORK/xfs-root.img" cargo test --release -p naedoko-xfs --test real_image -- --nocapture --test-threads=1 2>&1 | tee xfs-realimage-rust.out
+          ! grep -q 'XFS_REAL_IMAGE not set' xfs-realimage-rust.out
+
       - name: "Gate: the in-process XFS reader over the carved root (Rust)"
         env:
           GOMEMLIMIT: 6GiB
@@ -526,6 +534,14 @@ jobs:
           podman export export-oracle-rust > "$WORK/export.tar"
           podman rm export-oracle-rust
 
+      - name: "Gate: the podman-export flatten oracle (Rust binary)"
+        shell: bash
+        run: |
+          # cargo before Go: $WORK/imgdir and $WORK/export.tar live from export until Go real-repo's rm.
+          # unanchored grep: skip lands mid-line after libtest prefix.
+          CONTAINERFS_IMAGE="$WORK/imgdir" CONTAINERFS_EXPORT="$WORK/export.tar" cargo test --release -p naedoko-ostree --test oracle_flatten -- --nocapture --test-threads=1 2>&1 | tee flatten-rust.out
+          ! grep -q 'set CONTAINERFS_IMAGE' flatten-rust.out
+
       - name: "Gate: the podman-export flatten oracle (Rust)"
         shell: bash
         run: |
@@ -534,6 +550,14 @@ jobs:
           CONTAINERFS_IMAGE="$WORK/imgdir" CONTAINERFS_EXPORT="$WORK/export.tar" \
             go test ./internal/containerfs/ -run TestFlattenMatchesPodmanExport -v -count=1 -timeout 1h | tee flatten.out
           ! grep -q '^--- SKIP' flatten.out
+
+      - name: "Gate: the real-repo oracle (Rust binary)"
+        shell: bash
+        run: |
+          # cargo before Go: $WORK/imgdir lives until Go real-repo's rm -rf.
+          # unanchored grep: skip lands mid-line after libtest prefix.
+          OSTREE_REF_TAR="$WORK/imgdir" cargo test --release -p naedoko-ostree --test oracle_ref_repo -- --nocapture --test-threads=1 2>&1 | tee realrepo-rust.out
+          ! grep -q 'OSTREE_REF_TAR not set' realrepo-rust.out
 
       - name: "Gate: the real-repo oracle (Rust)"
         shell: bash
@@ -565,6 +589,26 @@ jobs:
           test "$(wc -l < paths-kinds.txt)" -gt 100000
           rm -rf "$WORK/rootfs" "$WORK/export.tar"
           df -h .
+
+      - name: "Gate: the matchpathcon oracle (Rust binary)"
+        shell: bash
+        run: |
+          # cargo before Go: fixtures in $PWD live until job end; Go step owns no rm for them.
+          # unanchored grep: skip lands mid-line after libtest prefix.
+          podman run --rm -i --entrypoint /bin/sh "$SUBJECT_TAG" -c 'xargs -d "\n" /usr/sbin/matchpathcon' \
+            < paths.txt > labels.txt
+          test -s labels.txt
+          local_fc=""
+          if [ -f selinux/file_contexts.local ]; then local_fc="$PWD/selinux/file_contexts.local"; fi
+          SELINUX_FCONTEXTS="$PWD/selinux/file_contexts" \
+          SELINUX_HOMEDIRS="$([ -f selinux/file_contexts.homedirs ] && echo "$PWD/selinux/file_contexts.homedirs")" \
+          SELINUX_LOCAL="$local_fc" \
+          SELINUX_SUBS="$([ -f selinux/file_contexts.subs ] && echo "$PWD/selinux/file_contexts.subs")" \
+          SELINUX_SUBS_DIST="$([ -f selinux/file_contexts.subs_dist ] && echo "$PWD/selinux/file_contexts.subs_dist")" \
+          SELINUX_ORACLE="$PWD/labels.txt" \
+          SELINUX_PATHS="$PWD/paths-kinds.txt" \
+            cargo test --release -p naedoko-selinux --test oracle -- --nocapture --test-threads=1 2>&1 | tee selinux-rust.out
+          ! grep -q 'set SELINUX_FCONTEXTS' selinux-rust.out
 
       - name: "Gate: the matchpathcon oracle (Rust)"
         shell: bash
