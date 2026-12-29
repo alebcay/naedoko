@@ -188,7 +188,7 @@ fn adaptation_preserves_file_content_mode_xattrs() {
             assert_eq!(f.mode, 0o755);
             assert_eq!(f.xattrs, xattrs);
             assert!(
-                matches!(&f.content, naedoko_xfs::spec::FileContent::Bytes(b) if b == b"synthetic-bash")
+                matches!(&f.content, naedoko_xfs::spec::FileContent::Bytes(b) if b.as_ref() == b"synthetic-bash")
             );
         }
         other => panic!("expected file, got {other:?}"),

@@ -3300,7 +3300,7 @@ mod tests {
         }
         let rep = entries.iter().position(|e| e.path() == "/pad").unwrap();
         if let EntrySpec::File(f) = &mut entries[rep] {
-            f.content = crate::spec::FileContent::Bytes(pad);
+            f.content = crate::spec::FileContent::Bytes(pad.into());
         }
 
         let dev = build_image(entries, size);
