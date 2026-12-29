@@ -947,11 +947,8 @@ pub fn assemble_sysroot_tree(
         if verbose {
             let _ = writeln!(w, "no ostree.linux label; using kernel {kver}");
         }
-    } else {
-        crate::pipeline::validate_kver(&kver)?;
-        if verbose {
-            let _ = writeln!(w, "using kernel {kver} (from image label)");
-        }
+    } else if verbose {
+        let _ = writeln!(w, "using kernel {kver} (from image label)");
     }
     // Validate regardless of source (module path already validated, but keep single point).
     crate::pipeline::validate_kver(&kver)?;
