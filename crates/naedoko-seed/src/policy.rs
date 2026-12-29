@@ -82,6 +82,10 @@ struct SubRule {
     alias: String,
     /// Path as named in file_contexts.
     actual: String,
+    /// Whether `alias` contains a whole-component `*` wildcard.
+    has_wild: bool,
+    /// Literal prefix before the `*` when `has_wild` is true.
+    prefix: String,
 }
 
 /// Parsed SELinux labeling policy of the image.
@@ -228,9 +232,31 @@ fn parse_subs(data: &[u8], subs: &mut Vec<SubRule>) {
         if fields.len() != 2 {
             continue;
         }
+        let alias_raw = fields[0].to_string();
+        let actual = fields[1].to_string();
+        let mut has_wild = false;
+        let mut prefix = String::new();
+        if let Some(star) = alias_raw.find('*') {
+            let bytes = alias_raw.as_bytes();
+            // `*` must be a whole path component, mirroring libselinux's selabel_subs_init.
+            if (star > 0 && bytes[star - 1] != b'/')
+                || (star + 1 < bytes.len() && bytes[star + 1] != b'/')
+            {
+                continue;
+            }
+            has_wild = true;
+            prefix = alias_raw[..star].to_string();
+        }
+        let alias = if has_wild {
+            alias_raw[..alias_raw.find('*').unwrap()].to_string()
+        } else {
+            alias_raw.clone()
+        };
         subs.push(SubRule {
-            alias: fields[0].to_string(),
-            actual: fields[1].to_string(),
+            alias,
+            actual,
+            has_wild,
+            prefix,
         });
     }
 }
@@ -277,13 +303,57 @@ impl Policy {
     }
 
     /// Applies the longest matching alias.
+    ///
+    /// Divergence from Go (`internal/seed/policy.go:200-206`): Go uses a bare
+    /// `strings.HasPrefix` without a path-component boundary, so alias
+    /// `/var/roothome /root` also rewrites `/var/roothomework/x`. This
+    /// implementation enforces the component boundary (`rest.is_empty() ||
+    /// rest.starts_with('/')`) and supports the `*` wildcard-component form
+    /// that libselinux's `selabel_sub` has, matching `naedoko-selinux`
+    /// `apply_subs` (the workspace-internal fix for M7).
     fn substitute(&self, path: &str) -> String {
         for s in &self.subs {
-            if path.starts_with(&s.alias) {
-                return format!("{}{}", s.actual, &path[s.alias.len()..]);
-            }
+            let consumed = if !s.has_wild {
+                if !path.starts_with(s.alias.as_str()) {
+                    continue;
+                }
+                let rest = &path[s.alias.len()..];
+                if !rest.is_empty() && !rest.starts_with('/') {
+                    continue;
+                }
+                s.alias.len()
+            } else {
+                let Some(n) = Self::match_wild(s, path) else {
+                    continue;
+                };
+                n
+            };
+            let rest = &path[consumed..];
+            let rest = if !rest.is_empty() && rest.starts_with('/') && s.actual == "/" {
+                &rest[1..]
+            } else {
+                rest
+            };
+            return format!("{}{}", s.actual, rest);
         }
         path.to_string()
+    }
+
+    /// Matches a wildcard substitution source: a literal prefix plus a `*`
+    /// that consumes exactly one non-empty path component.
+    fn match_wild(s: &SubRule, path: &str) -> Option<usize> {
+        if !path.starts_with(s.prefix.as_str()) {
+            return None;
+        }
+        let after = &path[s.prefix.len()..];
+        if after.is_empty() || after.starts_with('/') {
+            return None;
+        }
+        if let Some(idx) = after.find('/') {
+            Some(s.prefix.len() + idx)
+        } else {
+            Some(path.len())
+        }
     }
 
     /// Returns the SELinux type for `path`, or `None` when no rule matches.
@@ -563,6 +633,78 @@ mod tests {
         );
         assert_eq!(
             p.match_path("/var/lib/other", false).as_deref(),
+            Some("var_t")
+        );
+    }
+
+    #[test]
+    fn subs_component_boundary() {
+        let p = Policy::new(
+            b"/root(/.*)?  system_u:object_r:root_t:s0\n/var/.*  system_u:object_r:var_t:s0\n",
+            b"",
+            b"/var/roothome /root\n",
+            b"",
+        )
+        .unwrap();
+        // Exact alias match still rewrites.
+        assert_eq!(
+            p.match_path("/var/roothome", false).as_deref(),
+            Some("root_t")
+        );
+        // Component-boundary match rewrites.
+        assert_eq!(
+            p.match_path("/var/roothome/test", false).as_deref(),
+            Some("root_t")
+        );
+        assert_eq!(
+            p.match_path("/var/roothome/sub/file", false).as_deref(),
+            Some("root_t")
+        );
+    }
+
+    #[test]
+    fn subs_no_false_prefix() {
+        let p = Policy::new(
+            b"/root/\\.ssh(/.*)?  system_u:object_r:ssh_home_t:s0\n/var/.*  system_u:object_r:var_t:s0\n",
+            b"",
+            b"/var/roothome /root\n",
+            b"",
+        )
+        .unwrap();
+        // Bare prefix without boundary must not rewrite.
+        assert_eq!(
+            p.match_path("/var/roothomework/x", false).as_deref(),
+            Some("var_t")
+        );
+        assert_eq!(
+            p.match_path("/var/roothomework", false).as_deref(),
+            Some("var_t")
+        );
+    }
+
+    #[test]
+    fn subs_wildcard() {
+        let p = Policy::new(
+            b"/export/home/\\.ssh(/.*)?  system_u:object_r:ssh_home_t:s0\n/.*  system_u:object_r:var_t:s0\n",
+            b"",
+            b"/home/* /export/home\n",
+            b"",
+        )
+        .unwrap();
+        // Wildcard consumes one component: /home/bob/.ssh -> /export/home/.ssh
+        assert_eq!(
+            p.match_path("/home/bob/.ssh/authorized_keys", false)
+                .as_deref(),
+            Some("ssh_home_t")
+        );
+        // Wildcard must consume a non-empty component: /home/ alone does not match.
+        assert_eq!(
+            p.match_path("/home/.ssh/authorized_keys", false).as_deref(),
+            Some("var_t")
+        );
+        // Wildcard stops before the next slash: only one component is consumed.
+        assert_eq!(
+            p.match_path("/home/bob/other/file", false).as_deref(),
             Some("var_t")
         );
     }
