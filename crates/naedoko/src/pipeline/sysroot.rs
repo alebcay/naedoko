@@ -1272,11 +1272,11 @@ mod tests {
             .unwrap();
         tree.add_directory("/modules/6.12.9-200.fc41.x86_64", 0o755, 0, 0, BTreeMap::new())
             .unwrap();
-        tree.add_directory("/modules/bad/kver", 0o755, 0, 0, BTreeMap::new())
+        tree.add_directory("/modules/bad*kver", 0o755, 0, 0, BTreeMap::new())
             .unwrap();
         let err = module_versions_from_tree(&tree, "/modules").unwrap_err();
         match err {
-            PipelineError::InvalidKver { kver } => assert_eq!(kver, "bad/kver"),
+            PipelineError::InvalidKver { kver } => assert_eq!(kver, "bad*kver"),
             other => panic!("want InvalidKver, got {other:?}"),
         }
     }

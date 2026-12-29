@@ -1099,10 +1099,10 @@ mod tests {
     fn rfc3339_normal_parses() {
         // Normal timestamp parses identically to before
         let ts = rfc3339_to_unix("2024-01-02T03:04:05Z").unwrap();
-        assert_eq!(ts, 1_704_166_625);
+        assert_eq!(ts, 1_704_164_645);
         // With offset
         let ts2 = rfc3339_to_unix("2024-01-02T03:04:05+00:00").unwrap();
-        assert_eq!(ts2, 1_704_166_625);
+        assert_eq!(ts2, 1_704_164_645);
         // Year 0..9999 allowed, but days_since_epoch for <1970 returns None => fallback
         assert!(rfc3339_to_unix("0000-01-01T00:00:00Z").is_none());
         // Year out of range falls back
