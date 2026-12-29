@@ -518,9 +518,7 @@ mod tests {
         sectors_per_cluster: u8,
         reserved: u16,
         num_fats: u8,
-        #[allow(dead_code)]
         hidden: u32,
-        #[allow(dead_code)]
         total_sectors: u32,
         fat_size: u32,
         root_cluster: u32,
@@ -695,6 +693,12 @@ mod tests {
 
         let data = read_device(&dev);
         let reader = Fat32Reader::new(data);
+        assert_eq!(reader.bpb.hidden, 2048, "hidden must equal ESP_START_LBA 2048");
+        assert_eq!(
+            reader.bpb.total_sectors,
+            (size / 512) as u32,
+            "total_sectors must equal image sector count"
+        );
         for (path, want) in &files {
             let got = reader
                 .read_file(path)

@@ -196,12 +196,14 @@ fn mode_from_raw(mode: u16) -> u32 {
 
 /// Reads inode metadata needed for the walk (mode, size, uid, gid, etc.).
 /// Handles both compact (32) and extended (64) inodes.
-#[allow(dead_code)]
 struct InodeMeta {
+    #[allow(dead_code)] // parsed for completeness; not needed beyond layout
     i_format: u16,
-    version: u8, // 0 compact, 1 extended
+    #[allow(dead_code)] // 0 compact, 1 extended; layout already encodes kind
+    version: u8,
     layout: u8,
     mode: u16,
+    #[allow(dead_code)] // link count not needed for walk
     nlink: u16,
     size: u64,
     i_u: u32,
