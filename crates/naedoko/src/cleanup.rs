@@ -203,6 +203,7 @@ mod tests {
     use std::fs;
     use std::sync::Mutex;
 
+    // Serializes registry-touching tests within this binary; PATHS mutex prevents data races.
     static CLEANUP_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
