@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use tempfile::tempdir;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
+// Serializes registry-touching tests within this binary; PATHS mutex prevents data races.
 static CLEANUP_LOCK: Mutex<()> = Mutex::new(());
 
 // Helper to create a minimal docker-save directory that resolves via oci-image.
