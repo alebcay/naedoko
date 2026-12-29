@@ -14,7 +14,7 @@
 
 - The Go jobs in `oracle.yml`, `boot.yml`, `canary.yml`, and all of `ci.yml` stay byte-identical. The five existing `go test` invocations inside the Rust cells (`oracle-rust`, `oracles-rust`) stay byte-identical: they are the cross-validation the repeated-green window depends on. Wave 6b deletes them; this wave only adds cargo steps beside them.
 - No crate under `crates/naedoko` (the pipeline, CLI, cleanup) changes at all. Emitted disk bytes and the three byte-pinned log lines are frozen. The only Rust code added lives in `crates/naedoko-xfs/tests/` and `crates/naedoko-ext4/tests/`.
-- Env-gated tests keep failure-as-skip for local runs: an unset gate variable skips with a printed message, a set variable that names an unreadable or missing fixture fails loudly (Go `t.Fatal` parity). CI asserts non-skip by grepping the captured output for the skip message; the step order and `tee`+grep pattern mirror the existing Go gate steps.
+- Env-gated tests keep failure-as-skip for local runs: an unset gate variable skips with a printed message, a set variable that names an unreadable or missing fixture fails loudly (Go `t.Fatal` parity). The house skip messages print to stderr (`eprintln!`), so the CI steps merge streams with `2>&1` before `tee` and grep the captured file for the skip message; the step order and `tee`+grep pattern mirror the existing Go gate steps.
 - Skip message spelling is pinned so the CI grep stays stable: new gates print `skip: <VAR> not set` at line start (matching `oracle_ref_repo.rs`). The existing `oracle_flatten.rs` (`skip: set CONTAINERFS_IMAGE=...`) and `oracle.rs` (`SKIP: set SELINUX_FCONTEXTS, ...`) messages are matched as-is by a grep that covers both spellings; do not rewrite them.
 - New test files carry `#![allow(clippy::unwrap_used, clippy::expect_used)]` like the sibling integration tests. No new workspace dependencies. No new `std::process::Command` call sites anywhere.
 - The release workflow triggers on tag pushes only, never on branches. Actions are pinned by full SHA with version comments, `persist-credentials: false`, minimal per-job permissions (`contents: write` only where the release is created). The workflow must pass the pinned zizmor (`1.33.1`, the version `zizmor.yml` installs) run locally with `uvx --from zizmor==1.33.1 zizmor .github/workflows/release.yml`.
@@ -46,7 +46,7 @@
 - Gate variable `XFS_REAL_IMAGE`. Unset or empty: print `skip: XFS_REAL_IMAGE not set` to stderr and return (early return, not `#[ignore]`, matching the house pattern in `oracle_ref_repo.rs`). Set: `std::fs::read` the path; a read error panics with the path and error (Go `t.Fatal` parity; CI always sets the variable).
 - `real_image_verifies`: verify the image with `verify_image`, then `walk_image`, then print `verified <N> nodes` where N is the walked node count (the map length). Any verify or walk error fails the test.
 - `real_image_var_skeleton`: `walk_image`, then collect the paths that start with `/ostree` or equal `/boot`, keep those whose depth after trimming the leading `/` is at most two and whose remainder is non-empty, print each kept path. No assertion beyond the walk succeeding (print-only diagnostic, Go parity).
-- Both tests run from one `cargo test -p naedoko-xfs --test real_image -- --nocapture` invocation; task 4 wires that into the cells.
+- Both tests run from one `cargo test -p naedoko-xfs --test real_image -- --nocapture --test-threads=1` invocation; serial execution keeps the two walks from interleaving output and halves peak memory. Task 4 wires that into the cells.
 
 - [ ] **Step 1: Write the failing tests** — both gates with the env unset first assert the skip path prints and returns; then with the variable pointed at a missing file assert the panic (a `#[should_panic]`-style check or a subtest that runs the body and expects the panic; keep it in the same file, env manipulation through a helper that runs the logic on a given path so the tests do not mutate process env).
 - [ ] **Step 2: Run them to verify they fail.**
@@ -101,17 +101,17 @@
 
 **Behavior pins:**
 - Four new steps per cell, each placed immediately before its `go test` counterpart so the existing cleanup `rm` calls keep their position and the fixtures are alive for both implementations:
-  1. XFS reader: `XFS_REAL_IMAGE="$WORK/xfs-root.img" cargo test --release -p naedoko-xfs --test real_image -- --nocapture | tee xfs-realimage-rust.out`, then fail if the output contains the skip message.
-  2. Flatten oracle: `CONTAINERFS_IMAGE="$WORK/imgdir" CONTAINERFS_EXPORT="$WORK/export.tar" cargo test --release -p naedoko-ostree --test oracle_flatten -- --nocapture | tee flatten-rust.out`, skip-grep.
-  3. Real-repo oracle: `OSTREE_REF_TAR="$WORK/imgdir" cargo test --release -p naedoko-ostree --test oracle_ref_repo -- --nocapture | tee realrepo-rust.out`, skip-grep.
-  4. Matchpathcon oracle: the same `SELINUX_FCONTEXTS`/`SELINUX_HOMEDIRS`/`SELINUX_LOCAL`/`SELINUX_SUBS`/`SELINUX_SUBS_DIST`/`SELINUX_ORACLE`/`SELINUX_PATHS` exports the Go step uses, then `cargo test --release -p naedoko-selinux --test oracle -- --nocapture | tee selinux-rust.out`, skip-grep.
-- The skip-grep covers both message spellings: `! grep -qE '^(skip|SKIP): ' <file>` (the messages start their line under `--nocapture`).
+  1. XFS reader: `XFS_REAL_IMAGE="$WORK/xfs-root.img" cargo test --release -p naedoko-xfs --test real_image -- --nocapture --test-threads=1 2>&1 | tee xfs-realimage-rust.out`, then fail if the output contains the skip message.
+  2. Flatten oracle: `CONTAINERFS_IMAGE="$WORK/imgdir" CONTAINERFS_EXPORT="$WORK/export.tar" cargo test --release -p naedoko-ostree --test oracle_flatten -- --nocapture --test-threads=1 2>&1 | tee flatten-rust.out`, skip-grep.
+  3. Real-repo oracle: `OSTREE_REF_TAR="$WORK/imgdir" cargo test --release -p naedoko-ostree --test oracle_ref_repo -- --nocapture --test-threads=1 2>&1 | tee realrepo-rust.out`, skip-grep.
+  4. Matchpathcon oracle: the same `SELINUX_FCONTEXTS`/`SELINUX_HOMEDIRS`/`SELINUX_LOCAL`/`SELINUX_SUBS`/`SELINUX_SUBS_DIST`/`SELINUX_ORACLE`/`SELINUX_PATHS` exports the Go step uses, then `cargo test --release -p naedoko-selinux --test oracle -- --nocapture --test-threads=1 2>&1 | tee selinux-rust.out`, skip-grep.
+- The skip-grep covers both message spellings: `! grep -qE '^(skip|SKIP): ' <file>`. The `2>&1` is load-bearing: the skip messages print via `eprintln!` to stderr, and a stdout-only pipe never captures them.
 - `--release` reuses the job's existing `cargo build --release` artifacts for the library code and keeps the debug-profile double build off the runner; the workspace release profile carries `overflow-checks = true`, so nothing is lost.
 - The existing `go test` steps, the `Set up Go` step, the `GOMEMLIMIT` job env, and every Go job stay byte-identical. No change to `boot.yml` (its Rust cells boot QEMU images and have no in-process gates). No change to the extraction steps.
 - The canary `oracles-rust` cell mirrors the same four steps with its own fixture paths; check that cell's variable names before editing (`$WORK` there is a separate scratch directory).
 
 - [ ] **Step 1: Write the steps into both cells.**
-- [ ] **Step 2: Validate:** every new step's fixture exists at that point in the job (trace the `rm` calls); every skip-grep pattern matches the actual test message; `set -o pipefail` behavior (the GitHub `shell: bash` default) propagates the cargo exit code through `tee`.
+- [ ] **Step 2: Validate:** every new step's fixture exists at that point in the job (trace the `rm` calls); every skip-grep pattern matches the actual test message; `set -o pipefail` behavior (the GitHub `shell: bash` default) propagates the cargo exit code through `tee`; the `2>&1` merge sits before `tee` so stderr skip messages land in the captured file.
 - [ ] **Step 3: Full gate set** (the workflows are not runnable locally; the reviewer traces the YAML by hand against the job's step order).
 - [ ] **Step 4: Commit** — `ci: run the Rust in-process oracles in the Rust cells`
 
