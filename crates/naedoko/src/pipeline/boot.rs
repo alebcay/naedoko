@@ -119,6 +119,21 @@ fn validate_pretty_name(pretty: &str) -> Result<(), PipelineError> {
     Ok(())
 }
 
+/// Validates `canonical_ref` against newline and NUL.
+///
+/// Divergence: Go writes the raw `canonical_ref` into the `.origin` keyfile
+/// (`offline_build.go`); a newline injects extra keys. The sibling ref path
+/// is escaped but this origin is not. This rejects `\n`, `\r` and NUL with a
+/// named error instead of escaping, preserving provenance.
+fn validate_canonical_ref(canonical_ref: &str) -> Result<(), PipelineError> {
+    if canonical_ref.contains('\n') || canonical_ref.contains('\r') || canonical_ref.contains('\0') {
+        return Err(PipelineError::InvalidCanonicalRef {
+            reference: canonical_ref.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Renders the kernel arguments for the BLS entry.
 ///
 /// Mirrors `blsOptions` in Go: `root=UUID=<uuid> rw
@@ -375,6 +390,7 @@ pub fn write_origin(
     deploy_prefix: &str,
     canonical_ref: &str,
 ) -> Result<(), PipelineError> {
+    validate_canonical_ref(canonical_ref)?;
     let content =
         format!("[origin]\ncontainer-image-reference={OSTREE_IMAGE_REF_PREFIX}{canonical_ref}\n");
     tree.add_file(
@@ -991,5 +1007,45 @@ mod tests {
         // Should succeed under cap
         let img = emit_image_for_prefix(&tree, "/a").unwrap();
         assert!(!img.is_empty(), "image should not be empty");
+    }
+
+    #[test]
+    fn canonical_ref_with_newline_fails() {
+        let mut tree = Tree::new();
+        tree.add_directory("/ostree/deploy/default/deploy/abc123.0", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        let err = write_origin(
+            &mut tree,
+            "/ostree/deploy/default/deploy/abc123.0",
+            "quay.io/fedora/fedora-bootc:45\nevil=1",
+        )
+        .unwrap_err();
+        match err {
+            PipelineError::InvalidCanonicalRef { reference } => {
+                assert!(reference.contains('\n'))
+            }
+            other => panic!("want InvalidCanonicalRef, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn canonical_ref_benign_writes_pinned_origin() {
+        let mut tree = Tree::new();
+        tree.add_directory("/ostree/deploy/default/deploy/abc123.0", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        write_origin(
+            &mut tree,
+            "/ostree/deploy/default/deploy/abc123.0",
+            "quay.io/fedora/fedora-bootc:45",
+        )
+        .unwrap();
+        let node = tree
+            .node("/ostree/deploy/default/deploy/abc123.0.origin")
+            .expect("origin missing");
+        let content = String::from_utf8_lossy(&node.content);
+        assert_eq!(
+            content,
+            "[origin]\ncontainer-image-reference=ostree-unverified-registry:quay.io/fedora/fedora-bootc:45\n"
+        );
     }
 }

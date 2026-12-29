@@ -77,6 +77,13 @@ pub enum PipelineError {
         max: usize,
     },
 
+    /// Canonical ref contains control characters.
+    #[error("canonical ref contains control characters: {reference:?}")]
+    InvalidCanonicalRef {
+        /// The rejected value.
+        reference: String,
+    },
+
     /// Unknown filesystem.
     #[error("unknown filesystem {filesystem:?} (want ext4, xfs or btrfs)")]
     UnknownFilesystem {
