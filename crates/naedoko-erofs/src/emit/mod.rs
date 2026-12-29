@@ -7,9 +7,9 @@ pub mod collect;
 pub mod layout;
 pub mod model;
 pub mod render;
-pub mod xattrs;
 #[cfg(test)]
 pub mod test_helpers;
+pub mod xattrs;
 
 pub use collect::{CollectedKind, CollectedNode, SynthesizedXattr, collect};
 pub use model::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec, SymlinkSpec, WhiteoutSpec};
@@ -34,10 +34,10 @@ pub fn emit(spec: &ImageSpec) -> Result<Vec<u8>, ErofsError> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::emit::test_helpers::{selinux_root, selinux_val};
     use crate::format::{
         BLOCK_SIZE, COMPACT_INODE_SIZE, DIRENT_SIZE, EROFS_SUPER_MAGIC, SUPERBLOCK_OFFSET,
     };
-    use crate::emit::test_helpers::{selinux_root, selinux_val};
     use std::collections::BTreeMap;
 
     fn empty_root() -> DirSpec {

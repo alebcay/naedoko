@@ -754,7 +754,10 @@ mod tests {
             is_valid_hex64(&mixed),
             "mixed-case 64 hex must be valid (any-case)"
         );
-        assert!(!is_valid_hex64("0123456789abcde"), "63 chars must be invalid");
+        assert!(
+            !is_valid_hex64("0123456789abcde"),
+            "63 chars must be invalid"
+        );
         assert!(
             !is_valid_hex64(&("g".repeat(64))),
             "non-hex must be invalid"

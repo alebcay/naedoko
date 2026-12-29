@@ -11,8 +11,6 @@ use naedoko_ext4::write::{DirSpec, FileContent, FileSpec, FormatParams, SymlinkS
 use naedoko_ext4::{FileSystem, Inode};
 use std::path::{Path, PathBuf};
 
-
-
 fn writer_params(
     manifest: &harness::Manifest,
     writable: &harness::writer_input::WritableTree,
