@@ -346,7 +346,7 @@ pub fn convert_to_qcow2(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use std::io::Write as _;
+    use std::io::{Read as _, Write as _};
 
     #[test]
     fn copy_at_errors_on_short_read() {
@@ -382,7 +382,7 @@ mod tests {
             }
         }
         // Simulate copy_at logic with short reader: len=20, reader only delivers 11 then EOF
-        let mut dst = naedoko_block::InMemory::new(100);
+        let mut dst = naedoko_block::InMemory::new(100).unwrap();
         let len = 20u64;
         let mut short = ShortReader {
             data: b"hello world".to_vec(),
@@ -415,7 +415,7 @@ mod tests {
         // Also test real copy_at succeeds for normal file
         let real_src = tmp.path().join("real.bin");
         std::fs::write(&real_src, b"test data").unwrap();
-        let mut dst2 = naedoko_block::InMemory::new(100);
+        let mut dst2 = naedoko_block::InMemory::new(100).unwrap();
         copy_at(&mut dst2, &real_src, 0).unwrap();
         let mut out = vec![0u8; 9];
         dst2.read_at(0, &mut out).unwrap();

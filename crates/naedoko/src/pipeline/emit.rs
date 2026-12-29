@@ -693,7 +693,7 @@ mod tests {
     fn unknown_filesystem_fails() {
         let tree = Tree::new();
         let id = uuid::Uuid::new_v4();
-        let mut dev = naedoko_block::InMemory::new(10 * 1024 * 1024);
+        let mut dev = naedoko_block::InMemory::new(10 * 1024 * 1024).unwrap();
         let err = write_root_image_to_device(&mut dev, &tree, "btrfs", 10 * 1024 * 1024, &id.to_string()).unwrap_err();
         match err {
             EmitError::UnknownFilesystem { filesystem } => assert_eq!(filesystem, "btrfs"),
@@ -706,10 +706,10 @@ mod tests {
         let mut tree = Tree::new();
         tree.add_directory("/etc", 0o755, 0, 0, BTreeMap::new()).unwrap();
         let id = uuid::Uuid::new_v4();
-        let mut dev = naedoko_block::InMemory::new(10 * 1024 * 1024);
+        let mut dev = naedoko_block::InMemory::new(10 * 1024 * 1024).unwrap();
         // ext4 should succeed (empty tree still has root)
         write_root_image_to_device(&mut dev, &tree, "ext4", 10 * 1024 * 1024, &id.to_string()).unwrap();
-        let mut dev2 = naedoko_block::InMemory::new(10 * 1024 * 1024);
+        let mut dev2 = naedoko_block::InMemory::new(10 * 1024 * 1024).unwrap();
         write_root_image_to_device(&mut dev2, &tree, "xfs", 10 * 1024 * 1024, &id.to_string()).unwrap();
     }
 }

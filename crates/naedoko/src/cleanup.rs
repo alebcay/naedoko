@@ -202,9 +202,18 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use std::fs;
+    use std::sync::Mutex;
+
+    static TEST_MUTEX: Mutex<()> = Mutex::new(());
 
     #[test]
     fn cleanup_removes_file() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        // Clear any leftover from concurrent tests
+        {
+            let mut g = lock_poisoned(&PATHS);
+            g.clear();
+        }
         let tmp = tempfile::tempdir().unwrap();
         let file_path = tmp.path().join("temp.qcow2");
         fs::write(&file_path, b"data").unwrap();
@@ -212,12 +221,16 @@ mod tests {
         register(file_path.to_str().unwrap());
         run();
         assert!(!file_path.exists(), "file should be removed");
-        // Ensure registry drained
         assert!(lock_poisoned(&PATHS).is_empty());
     }
 
     #[test]
     fn cleanup_removes_dir() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut g = lock_poisoned(&PATHS);
+            g.clear();
+        }
         let tmp = tempfile::tempdir().unwrap();
         let dir_path = tmp.path().join("workdir");
         fs::create_dir(&dir_path).unwrap();
