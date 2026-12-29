@@ -26,6 +26,12 @@ const WALK_BUDGET_CEILING: u64 = 1 << 23;
 /// by the image size over 32: a small hostile artifact cannot declare
 /// its way past the budget. The floor keeps small images walkable and
 /// the ceiling bounds the largest.
+///
+/// The divisor is the format's inode size: 32 bytes for ext4 compact
+/// inodes (sibling EROFS uses the same 32 at
+/// `crates/naedoko-erofs/src/verify.rs:635`; XFS uses 512 at
+/// `crates/naedoko-xfs/src/verify.rs:85` via `INODE_SIZE`; OSTree at
+/// `crates/naedoko-ostree/src/walk.rs:202` takes an explicit budget).
 fn walk_budget(inodes: u64, image_size: u64, floor: u64) -> u64 {
     let effective = inodes.min(image_size / 32);
     effective

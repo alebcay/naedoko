@@ -198,6 +198,13 @@ pub fn walk_commit(
 
 /// Walks a commit under an explicit visit budget; the test seam for
 /// the hostile-DAG pins.
+///
+/// Unlike the format-specific budgets, this walk uses an explicit visit
+/// budget (`MAX_WALK_VISITS`) rather than a size-divisor formula. Sibling
+/// budgets use 32-byte compact inodes for EROFS
+/// (`crates/naedoko-erofs/src/verify.rs:635`) and ext4
+/// (`crates/naedoko-ext4/src/walk.rs:29`) and 512 bytes for XFS
+/// (`crates/naedoko-xfs/src/verify.rs:85`).
 #[cfg(test)]
 pub(crate) fn walk_commit_with_visit_budget(
     source: &dyn ObjectSource,
