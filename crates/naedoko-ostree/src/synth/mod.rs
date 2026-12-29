@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use naedoko_gvariant::{Type, Value, encode};
-use sha2::{Digest, Sha256};
+use naedoko_util::sha256_hex;
 
 use crate::OstreeError;
 use crate::store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};
@@ -227,10 +227,7 @@ pub struct SynthCommitInput {
 /// mount time. The two policies are intentionally different and
 /// cross-referenced here.
 fn is_valid_hex64(s: &str) -> bool {
-    if s.len() != 64 {
-        return false;
-    }
-    s.bytes().all(|c| c.is_ascii_hexdigit())
+    naedoko_util::is_hex_n_any(s, 64)
 }
 
 fn decode_checksum(s: &str) -> Option<Vec<u8>> {
@@ -397,21 +394,8 @@ pub struct SynthOptions {
     pub metadata: Vec<SynthMetaEntry>,
 }
 
-fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize())
-}
-
 fn parent_of(path: &str) -> Option<String> {
-    if path == "/" {
-        return None;
-    }
-    match path.rfind('/') {
-        None => None,
-        Some(0) => Some("/".to_string()),
-        Some(idx) => Some(path[..idx].to_string()),
-    }
+    naedoko_util::parent_of(path)
 }
 
 /// Synthesizes a repository from a stage tree.
@@ -691,10 +675,7 @@ impl<'a> Synthesizer<'a> {
 
 /// Returns the last path segment.
 fn basename(path: &str) -> &str {
-    match path.rfind('/') {
-        Some(idx) => &path[idx + 1..],
-        None => path,
-    }
+    naedoko_util::basename(path)
 }
 
 impl ObjectStore {

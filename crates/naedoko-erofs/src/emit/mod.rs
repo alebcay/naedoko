@@ -613,10 +613,7 @@ mod tests {
     fn emit_file_redirect_and_chunks() {
         let content = vec![0xAB; 5000];
         // Compute expected redirect via SHA256
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(&content);
-        let hash = hex::encode(hasher.finalize());
+        let hash = naedoko_util::sha256_hex(&content);
         let want_redirect = format!("/{}/{}", &hash[0..2], &hash[2..]);
 
         let mut root = empty_root();
@@ -696,10 +693,7 @@ mod tests {
         assert_eq!(n.size, 0);
         assert!(n.xattrs.contains_key("trusted.overlay.redirect"));
         // Compute empty hash
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update([]);
-        let hash = hex::encode(hasher.finalize());
+        let hash = naedoko_util::sha256_hex(b"");
         let want = format!("/{}/{}", &hash[0..2], &hash[2..]);
         assert_eq!(
             String::from_utf8_lossy(n.xattrs.get("trusted.overlay.redirect").unwrap()),
@@ -851,6 +845,7 @@ mod tests {
     }
 
     // Additional helper for hex encoding without external crate dependency.
+    #[allow(dead_code)]
     mod hex {
         pub fn encode(bytes: impl AsRef<[u8]>) -> String {
             let b = bytes.as_ref();

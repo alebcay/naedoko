@@ -14,6 +14,7 @@ hex.workspace = true
 lzma-rust2.workspace = true
 naedoko-gvariant = { workspace = true }
 naedoko-stage = { path = "../naedoko-stage" }
+naedoko-util = { path = "../naedoko-util" }
 sha2.workspace = true
 tar.workspace = true
 thiserror.workspace = true

@@ -25,11 +25,11 @@ pub trait ChildHook: Send + Sync {
     fn on_complete(&self, pid: u32);
 }
 
-use crate::manifest::sha256_hex;
 use crate::{
     DockerSaveManifest, ImageError, canonical_ref_from_repo_tags, docker_save_manifest_json,
     parse_manifest,
 };
+use naedoko_util::sha256_hex;
 
 /// An extracted docker-save image.
 ///

@@ -8,4 +8,5 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+naedoko-util = { path = "../naedoko-util" }
 thiserror.workspace = true

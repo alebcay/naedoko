@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 naedoko-stage = { path = "../naedoko-stage" }
+naedoko-util = { path = "../naedoko-util" }
 regex.workspace = true
 serde.workspace = true
 thiserror.workspace = true

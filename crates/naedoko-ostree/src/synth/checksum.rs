@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use naedoko_gvariant::{Value, encode};
-use sha2::{Digest, Sha256};
+use naedoko_util::sha256_hex;
 
 use super::pinned_type;
 
@@ -20,12 +20,13 @@ pub fn synth_file_checksum(
     content: &[u8],
 ) -> String {
     let header = synth_file_header(uid, gid, mode, symlink_target, xattrs);
-    let mut hasher = Sha256::new();
-    hasher.update(&header);
-    if !content.is_empty() {
-        hasher.update(content);
+    if content.is_empty() {
+        sha256_hex(&header)
+    } else {
+        let mut combined = header;
+        combined.extend_from_slice(content);
+        sha256_hex(&combined)
     }
-    hex::encode(hasher.finalize())
 }
 
 fn synth_file_header(

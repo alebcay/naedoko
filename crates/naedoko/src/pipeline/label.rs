@@ -32,7 +32,7 @@ pub fn apply_sysroot_labels(
                 let mut xattrs = node.xattrs.clone();
                 xattrs.insert(
                     "security.selinux".to_string(),
-                    format!("{value}\x00").into_bytes(),
+                    naedoko_util::selinux_xattr_value(value),
                 );
                 if p == "/" {
                     tree.set_root_attributes(node.mode, node.uid, node.gid, xattrs);
