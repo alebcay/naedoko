@@ -651,7 +651,6 @@ dependencies = [
 name = "naedoko-seed"
 version = "0.1.0"
 dependencies = [
- "naedoko-selinux",
  "naedoko-stage",
  "naedoko-util",
  "regex",

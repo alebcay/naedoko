@@ -8,7 +8,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-naedoko-selinux = { path = "../naedoko-selinux" }
 naedoko-stage = { path = "../naedoko-stage" }
 naedoko-util = { path = "../naedoko-util" }
 regex.workspace = true

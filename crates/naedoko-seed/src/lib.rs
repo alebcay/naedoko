@@ -14,13 +14,6 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-// Workspace-internal edge for M7: seed's substitution uses the sibling
-// crate's matcher semantics. The dependency is kept for the single
-// implementation invariant; the logic is duplicated here because the
-// sibling's apply_subs is private and the representations differ.
-#[allow(unused_imports)]
-use naedoko_selinux as _;
-
 /// Stateroot var directory inside the image.
 ///
 /// ostree mounts it at `/var` at boot, so a stanza path `/var/x` lands
