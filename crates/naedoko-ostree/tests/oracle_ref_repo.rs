@@ -107,15 +107,17 @@ fn synth_matches_reference_repo() {
                 obj.uid,
                 obj.gid,
                 0o120000 | 0o777,
-                obj.symlink.as_deref(),
+                obj.symlink.as_deref().unwrap(),
                 &xattrs,
                 &[],
             )
+            .unwrap()
         } else {
             let mode = 0o100000 | obj.mode;
             naedoko_ostree::synth::synth_file_checksum(
                 obj.uid, obj.gid, mode, None, &xattrs, &obj.data,
             )
+            .unwrap()
         };
         if got != id.hash {
             eprintln!(

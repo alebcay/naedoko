@@ -625,7 +625,8 @@ fn build_erofs_image_for_kver(kver: &str) -> Vec<u8> {
     let mk_file =
         |name: &str, mode: u16, xattrs: BTreeMap<String, Vec<u8>>, content: &[u8]| -> FileSpec {
             let hash =
-                synth_file_checksum(0, 0, 0o100000 | u32::from(mode), None, &xattrs, content);
+                synth_file_checksum(0, 0, 0o100000 | u32::from(mode), None, &xattrs, content)
+                    .unwrap();
             FileSpec::new(
                 name,
                 mode,
