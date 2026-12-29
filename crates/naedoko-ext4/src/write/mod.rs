@@ -618,10 +618,8 @@ impl<'a> Writer<'a> {
             }
             let start = *off;
             let end = start.checked_add(take).ok_or(Ext4Error::BadGeometry)?;
-            let first =
-                u32::try_from(start / block_size).map_err(|_| Ext4Error::BadGeometry)?;
-            let last =
-                u32::try_from((end - 1) / block_size).map_err(|_| Ext4Error::BadGeometry)?;
+            let first = u32::try_from(start / block_size).map_err(|_| Ext4Error::BadGeometry)?;
+            let last = u32::try_from((end - 1) / block_size).map_err(|_| Ext4Error::BadGeometry)?;
             for logical in first..=last {
                 touched.insert(logical);
             }
@@ -720,11 +718,13 @@ impl<'a> Writer<'a> {
                             if *off >= file.content.size {
                                 continue;
                             }
-                            let take =
-                                core::cmp::min(data.len() as u64, file.content.size - *off) as usize;
+                            let take = core::cmp::min(data.len() as u64, file.content.size - *off)
+                                as usize;
                             let data = &data[..take];
                             let run_start = *off;
-                            let run_end = run_start.checked_add(take as u64).ok_or(Ext4Error::BadGeometry)?;
+                            let run_end = run_start
+                                .checked_add(take as u64)
+                                .ok_or(Ext4Error::BadGeometry)?;
                             if run_end <= block_start || run_start >= block_end {
                                 continue;
                             }

@@ -95,7 +95,7 @@ impl Alloc {
         let mut inode_hint = vec![0u32; groups];
         // Initialize hints to the first free bit per group.
         for g in 0..groups {
-            let cap = u32::try_from(layout::blocks_in_group(&geometry, g as u32)?)
+            let cap = u32::try_from(layout::blocks_in_group(geometry, g as u32)?)
                 .map_err(|_| Ext4Error::BadGeometry)?;
             for bit in 0..cap {
                 if !Self::is_set(&block_bitmaps[g], bit) {
@@ -177,7 +177,8 @@ impl Alloc {
                     } else {
                         run_len = run_len.checked_add(1).ok_or(Ext4Error::NoSpace)?;
                         if run_len == need {
-                            let start_bit = bit.checked_sub(run_len - 1).ok_or(Ext4Error::NoSpace)?;
+                            let start_bit =
+                                bit.checked_sub(run_len - 1).ok_or(Ext4Error::NoSpace)?;
                             let group = &mut self.block_bitmaps[g as usize];
                             let end_bit = start_bit.checked_add(need).ok_or(Ext4Error::NoSpace)?;
                             for b in start_bit..end_bit {
@@ -604,7 +605,10 @@ mod tests {
             match expected {
                 Some(exp_blk) => {
                     let (got_blk, got_len) = result.expect("hinted alloc should succeed");
-                    assert_eq!(got_blk, exp_blk, "hinted block must match unhinted for need {need}");
+                    assert_eq!(
+                        got_blk, exp_blk,
+                        "hinted block must match unhinted for need {need}"
+                    );
                     assert_eq!(got_len, need);
                 }
                 None => {
