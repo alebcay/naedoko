@@ -194,6 +194,9 @@ fn member_bounds(
     if info.nvar > 0 {
         start = read_slot(bytes, size, os, info.nvar)?;
     }
+    // Wrapping math mirrors Go's uint64 decoder; the parser caps
+    // type width far below the u64 edge, so no real OSTree type
+    // wraps — this keeps Go parity on absurd types.
     start = start.wrapping_add(info.a) & info.b | info.c;
     let end: u64 = if is_last {
         head_end as u64
@@ -202,6 +205,8 @@ fn member_bounds(
     } else {
         read_slot(bytes, size, os, info.nvar + 1)?
     };
+    // An empty member (end == start) is valid: an empty string or
+    // array still frames.
     if end < start || end > head_end as u64 {
         return Err(DecodeError::BadFraming);
     }

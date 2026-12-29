@@ -150,8 +150,10 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             let kind = e.kind();
             match kind {
                 ErrorKind::UnknownArgument => {
-                    let arg = invalid_arg(&e);
-                    let arg = if arg.is_empty() { "unknown".to_string() } else { arg };
+                    let arg = e
+                        .get(ContextKind::InvalidArg)
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
                     return Err(format!("unknown option: {arg}"));
                 }
                 ErrorKind::NoEquals => {
