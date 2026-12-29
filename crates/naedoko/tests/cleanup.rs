@@ -8,7 +8,9 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
+#[cfg(unix)]
 use std::sync::mpsc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use naedoko::cleanup;
@@ -30,8 +32,10 @@ static SIGNAL_SERIAL: Mutex<()> = Mutex::new(());
 
 // Shared sender for the shim exit function. Each signal test sets
 // this before sending the signal, and the handler drains it.
+#[cfg(unix)]
 static EXIT_SENDER: Mutex<Option<mpsc::Sender<i32>>> = Mutex::new(None);
 
+#[cfg(unix)]
 fn exit_shim(code: i32) {
     if let Some(tx) = EXIT_SENDER.lock().expect("exit sender poisoned").take() {
         let _ = tx.send(code);

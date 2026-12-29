@@ -4,6 +4,7 @@
 //! `internal/ostree/synth.go:396-442`.
 
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::{Mutex, OnceLock};
 
 use crate::OstreeError;
@@ -193,7 +194,11 @@ impl SynthRepo {
     pub fn write_repo(&self, dir: &Path) -> Result<(), OstreeError> {
         let _guard = UmaskGuard::new();
 
-        for sub in ["refs/heads", "refs/remotes", "tmp", "extensions"] {
+        // `state` matches the `ostree init` repository shape: the bootc
+        // layer import writes commitpartial transaction files there and
+        // fails on a repository that lacks it. Found by the live
+        // bootc upgrade/switch gate; the Go anchor shares the gap.
+        for sub in ["refs/heads", "refs/remotes", "tmp", "extensions", "state"] {
             let p = dir.join(sub);
             mkdir_all_with_mode(&p, 0o755)?;
         }
@@ -253,10 +258,10 @@ impl SynthRepo {
                         // to make the behavior explicit.
                         return Err(OstreeError::WriteEntry {
                             path: path.display().to_string(),
-                            source: Box::new(OstreeError::Io(std::io::Error::new(
-                                std::io::ErrorKind::Other,
-                                format!("symlink not supported on this platform: {}", target),
-                            ))),
+                            source: Box::new(OstreeError::Io(std::io::Error::other(format!(
+                                "symlink not supported on this platform: {}",
+                                target
+                            )))),
                         });
                     }
                 }

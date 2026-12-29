@@ -132,7 +132,7 @@ fn synthesize_repo_round_trip() {
     write_res.expect("write_repo");
 
     // Layout pins: dirs at 0755
-    for sub in ["refs/heads", "refs/remotes", "tmp", "extensions"] {
+    for sub in ["refs/heads", "refs/remotes", "tmp", "extensions", "state"] {
         let p = dir.path().join(sub);
         assert!(p.is_dir(), "missing dir {sub}");
         let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;

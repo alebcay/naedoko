@@ -103,6 +103,7 @@ impl naedoko_oci_image::ChildHook for Hook {
 /// This does not `wait` for the child; the killed child becomes a zombie
 /// orphan that is reaped by `init` after the process exits with `128+signal`,
 /// matching Go's `process.Kill` which also does not wait.
+#[cfg(unix)]
 fn kill_registered_children() {
     let pids = {
         let mut guard = CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
@@ -167,25 +168,12 @@ pub fn install_signal_handlers(exit: fn(i32)) {
             }
             #[cfg(not(unix))]
             {
-                use signal_hook::consts::SIGINT;
-                use signal_hook::iterator::Signals;
-
-                let mut signals = match Signals::new([SIGINT]) {
-                    Ok(s) => s,
-                    Err(_) => return,
-                };
-                for sig in signals.forever() {
-                    kill_registered_children();
-                    run();
-                    let code = 128 + sig;
-                    let exit_fn = {
-                        let guard = EXIT_FUNC.lock().unwrap_or_else(|e| e.into_inner());
-                        *guard
-                    };
-                    if let Some(f) = exit_fn {
-                        f(code);
-                    }
-                }
+                // Signal-driven cleanup is unix-only: `signal_hook`'s
+                // iterator module does not exist on Windows, and the
+                // Windows console-event machinery has no consumer
+                // contract here. Normal exits still drain the registry
+                // through the Drop paths; only signal termination is
+                // not covered on this platform.
             }
         });
     });

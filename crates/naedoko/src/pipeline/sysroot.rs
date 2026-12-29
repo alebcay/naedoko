@@ -226,6 +226,16 @@ fn stage_repository_from_layers(
     )
     .map_err(PipelineError::Stage)?;
 
+    // The image's repository tree never includes the empty `state`
+    // directory that `ostree init` creates on real installs, and the
+    // bootc layer import writes its commitpartial transaction files
+    // there, failing with ENOENT when it is absent. Create it to match
+    // the initialized repository shape. Found by the live bootc
+    // upgrade/switch gate; recorded as a divergence from the Go anchor,
+    // which shares the gap.
+    tree.upsert_directory("/ostree/repo/state", 0o755, 0, 0, BTreeMap::new())
+        .map_err(PipelineError::Stage)?;
+
     Ok((layer_objects, layer_has_commit))
 }
 
@@ -603,6 +613,7 @@ fn stage_synth_repo(
         "/ostree/repo/refs/remotes",
         "/ostree/repo/tmp",
         "/ostree/repo/extensions",
+        "/ostree/repo/state",
     ] {
         tree.add_directory(d, 0o755, 0, 0, BTreeMap::new())
             .map_err(PipelineError::Stage)?;
