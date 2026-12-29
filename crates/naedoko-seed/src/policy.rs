@@ -9,6 +9,12 @@
 //! to compile. Rules here carry `String`s, so the whole line goes. This
 //! is a recorded divergence under the session UTF-8 ruling, not
 //! anchor-faithfulness.
+//!
+//! Divergence from `naedoko-selinux`: a file_contexts line whose pattern
+//! fails to compile as a regex is dropped silently here. The selinux crate
+//! fails the whole load as `SelinuxError::InvalidRegex`; Go shares the
+//! drop, and this crate is a library with no logging channel, so the drop
+//! is kept and documented here.
 
 use regex::Regex;
 
