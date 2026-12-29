@@ -6,10 +6,6 @@
 //! lands in the deployment etc.
 //! Divergence from Go: Go carries raw bytes, Rust fails loudly on invalid UTF-8
 //! at strict parse boundaries.
-// demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
-#![allow(dead_code)]
-// demoted re-exports retained for internal use; unused after demotion but kept for documentation
-#![allow(unused_imports)]
 #![deny(missing_docs)]
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::expect_used)]
