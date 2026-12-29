@@ -150,26 +150,25 @@ fn root_partition_sectors(disk_gib: i64) -> u64 {
 
 /// Mirrors `escapeForRef` in Go.
 pub(crate) fn escape_for_ref(s: &str) -> Result<String, PipelineError> {
-    let bytes = s.as_bytes();
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
     let mut out = String::new();
     let mut prev_alnum = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        let c = b as char;
+    for (i, (_, c)) in chars.iter().enumerate() {
         if c.is_ascii_alphanumeric() {
-            out.push(c);
+            out.push(*c);
             prev_alnum = true;
             continue;
         }
-        if (c == '/' && prev_alnum && i + 1 < bytes.len()) || c == '-' {
-            out.push(c);
-        } else if c == '_' {
+        if (*c == '/' && prev_alnum && i + 1 < chars.len()) || *c == '-' {
+            out.push(*c);
+        } else if *c == '_' {
             out.push_str("__");
-        } else if c == '\0' {
+        } else if *c == '\0' {
             return Err(PipelineError::Other(
                 "invalid NUL in string for ostree ref".to_string(),
             ));
         } else {
-            out.push_str(&format!("_{:02X}_", b as u32));
+            out.push_str(&format!("_{:02X}_", *c as u32));
         }
         prev_alnum = false;
     }
@@ -426,4 +425,30 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn escape_for_ref_ascii_parity() {
+        // Alphanumeric and '-' pass through.
+        assert_eq!(escape_for_ref("abc-123").unwrap(), "abc-123");
+        // Slash survives when previous is alnum and not at end.
+        assert_eq!(escape_for_ref("a/b").unwrap(), "a/b");
+        // Underscore doubles.
+        assert_eq!(escape_for_ref("a_b").unwrap(), "a__b");
+        // Dot is escaped as rune hex.
+        assert_eq!(escape_for_ref("a.b").unwrap(), "a_2E_b");
+    }
+
+    #[test]
+    fn escape_for_ref_non_ascii_rune_parity() {
+        // é (U+00E9) must escape as rune _E9_, not bytes _C3__A9_.
+        assert_eq!(escape_for_ref("café").unwrap(), "caf_E9_");
+        assert_eq!(escape_for_ref("aéb").unwrap(), "a_E9_b");
+    }
 }
