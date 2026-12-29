@@ -54,6 +54,13 @@ pub enum PipelineError {
     #[error("disk size must be at least 2 GiB")]
     DiskTooSmall,
 
+    /// PRETTY_NAME contains control characters.
+    #[error("PRETTY_NAME contains control characters: {pretty:?}")]
+    InvalidPrettyName {
+        /// The rejected value.
+        pretty: String,
+    },
+
     /// Unknown filesystem.
     #[error("unknown filesystem {filesystem:?} (want ext4, xfs or btrfs)")]
     UnknownFilesystem {

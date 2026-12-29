@@ -103,6 +103,22 @@ pub fn pretty_name_from_os_release(s: &str) -> String {
     "Linux".to_string()
 }
 
+/// Validates `PRETTY_NAME` against control characters.
+///
+/// Divergence: Go interpolates the raw os-release value into the BLS title
+/// with no escaping (`internal/pipeline/offline_build.go:1207-1218`); a
+/// newline injects arbitrary BLS directives. os-release values cannot
+/// legitimately contain control characters, so this rejects the C0 range
+/// (`\n`, `\r`, NUL and the rest) with a named error instead of sanitizing.
+fn validate_pretty_name(pretty: &str) -> Result<(), PipelineError> {
+    if pretty.chars().any(|c| c.is_control()) {
+        return Err(PipelineError::InvalidPrettyName {
+            pretty: pretty.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Renders the kernel arguments for the BLS entry.
 ///
 /// Mirrors `blsOptions` in Go: `root=UUID=<uuid> rw
@@ -194,6 +210,7 @@ pub fn write_loader_entries_tree(
     };
     // Divergence: Go's string() preserves non-UTF-8 bytes; Rust uses from_utf8_lossy, replacing invalid bytes with U+FFFD (hostile-only difference).
     let pretty = pretty_name_from_os_release(&String::from_utf8_lossy(&os_release.content));
+    validate_pretty_name(&pretty)?;
 
     let k_vmlinuz = format!("/boot/ostree/default-{commit}/vmlinuz-{kver}");
     if !tree.has(&k_vmlinuz) {
@@ -744,4 +761,118 @@ pub fn log_tree_summary(tree: &Tree, verbose: bool, w: &mut dyn Write) {
         w,
         "tree: {total} entries ({files} files, {dirs} directories, {symlinks} symlinks, {xattrs} xattrs)"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    fn minimal_tree_with_os_release(pretty_line: &str) -> Tree {
+        let mut tree = Tree::new();
+        let commit = "abc123";
+        let kver = "6.12.9-200.fc41.x86_64";
+        let deploy_prefix = format!("/ostree/deploy/default/deploy/{commit}.0");
+        // deployment prefix dir
+        tree.add_directory(&deploy_prefix, 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_directory(
+            &format!("{deploy_prefix}/usr/lib"),
+            0o755,
+            0,
+            0,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let os_release_content = format!("{pretty_line}\nID=fedora\n");
+        tree.add_file(
+            &format!("{deploy_prefix}/usr/lib/os-release"),
+            Arc::from(os_release_content.into_bytes()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        // kernel payloads
+        let boot_dir = format!("/boot/ostree/default-{commit}");
+        tree.add_directory(&boot_dir, 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            &format!("{boot_dir}/vmlinuz-{kver}"),
+            Arc::from(b"kernel".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        tree.add_file(
+            &format!("{boot_dir}/initramfs-{kver}.img"),
+            Arc::from(b"initramfs".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        tree
+    }
+
+    #[test]
+    fn pretty_name_with_newline_fails() {
+        let mut tree = minimal_tree_with_os_release("PRETTY_NAME=\"evil\nlinux options injected\"");
+        let err = write_loader_entries_tree(
+            &mut tree,
+            "/ostree/deploy/default/deploy/abc123.0",
+            "abc123",
+            "6.12.9-200.fc41.x86_64",
+            "uuid-1",
+            "amd64",
+        )
+        .unwrap_err();
+        match err {
+            PipelineError::InvalidPrettyName { pretty } => {
+                assert!(pretty.contains('\n'), "pretty should contain newline: {pretty:?}");
+            }
+            other => panic!("want InvalidPrettyName, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pretty_name_control_chars_rejected() {
+        // NUL and \r also rejected
+        assert!(validate_pretty_name("hello\x00world").is_err());
+        assert!(validate_pretty_name("hello\rworld").is_err());
+        assert!(validate_pretty_name("hello\x1fworld").is_err());
+        assert!(validate_pretty_name("Fedora Linux 41").is_ok());
+    }
+
+    #[test]
+    fn pretty_name_benign_produces_pinned_bls() {
+        let mut tree = minimal_tree_with_os_release("PRETTY_NAME=\"Fedora Linux 41\"");
+        write_loader_entries_tree(
+            &mut tree,
+            "/ostree/deploy/default/deploy/abc123.0",
+            "abc123",
+            "6.12.9-200.fc41.x86_64",
+            "11111111-1111-1111-1111-111111111111",
+            "amd64",
+        )
+        .unwrap();
+        let bls_path = "/boot/loader.0/entries/ostree-0.conf";
+        let node = tree.node(bls_path).expect("BLS missing");
+        let content = String::from_utf8_lossy(&node.content);
+        assert!(content.starts_with("title Fedora Linux 41 (ostree:0)\n"), "bls title wrong: {content:?}");
+        assert!(content.contains("version 0\n"), "missing version");
+        assert!(content.contains("linux /boot/ostree/default-abc123/vmlinuz-6.12.9-200.fc41.x86_64\n"), "linux line wrong");
+        assert!(content.contains("initrd /boot/ostree/default-abc123/initramfs-6.12.9-200.fc41.x86_64.img\n"), "initrd wrong");
+        // Ensure no extra injected directives
+        assert_eq!(content.matches('\n').count(), 5, "unexpected extra lines: {content:?}");
+    }
 }
