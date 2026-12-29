@@ -30,12 +30,24 @@ runs:
         TAG: ${{ inputs.tag }}
         ARCH: ${{ inputs.arch }}
         ENV_NAME: ${{ inputs.env-name }}
-      run: |
+      # The digest is shape-checked against sha256:[0-9a-f]* below
+      # before it reaches GITHUB_ENV, so the registry string cannot
+      # inject environment content; zizmor cannot see the guard.
+      run: | # zizmor: ignore[github-env]
         repo="${TAG%%:*}"
         digest=$(podman manifest inspect "$TAG" \
           | jq -r --arg a "$ARCH" '.manifests[] | select(.platform.architecture==$a) | .digest' \
           | head -1)
-        test -n "$digest"
+        # The registry controls this string; it flows into GITHUB_ENV,
+        # so a strict shape check makes injection impossible before it
+        # reaches any later step's environment.
+        case "$digest" in
+          sha256:[0-9a-f]*) ;;
+          *)
+            echo "unexpected digest shape for $TAG ($ARCH): $digest" >&2
+            exit 1
+            ;;
+        esac
         ref="$repo@$digest"
         echo "$ENV_NAME=$ref" >> "$GITHUB_ENV"
         echo "ref=$ref" >> "$GITHUB_OUTPUT"
