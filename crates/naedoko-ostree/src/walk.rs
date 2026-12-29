@@ -111,6 +111,14 @@ pub struct WalkEntry {
     /// Verbatim from the file object's tar link name; the walk
     /// performs no validation, matching Go.
     pub link_target: Option<String>,
+    /// Whether this entry is a symlink.
+    ///
+    /// Classification comes from the tar typeflag, never from the link name.
+    /// Divergence from Go: Go emits a symlink even when the link name is empty;
+    /// Rust records the flag and surfaces an empty-target error at materialize,
+    /// failing at the boundary instead of later at the writers which already
+    /// reject empty targets.
+    pub is_symlink: bool,
     /// Object hash referenced by the parent dirtree.
     pub object_hash: String,
 }
@@ -609,6 +617,7 @@ fn visit_next(
                 uid: fc.uid,
                 gid: fc.gid,
                 link_target,
+                is_symlink,
                 object_hash: hash.clone(),
             };
             let res = visitor.on_entry(&we).map_err(|e| OstreeError::VisitEntry {
@@ -801,11 +810,13 @@ mod tests {
         assert_eq!(a_txt.data.as_ref().unwrap().as_ref(), b"hello from a.txt\n");
         assert_eq!(a_txt.mode, 0o644);
         assert!(a_txt.link_target.is_none());
+        assert!(!a_txt.is_symlink);
         assert_eq!(a_txt.object_hash, file_hash_a_txt());
 
         let link = by_path.get("/link.txt").expect("no entry for /link.txt");
         assert!(link.data.is_none());
         assert_eq!(link.link_target.as_deref(), Some("/a.txt"));
+        assert!(link.is_symlink);
         assert_eq!(link.object_hash, file_hash_empty());
 
         let passwd = by_path
@@ -1346,6 +1357,7 @@ mod tests {
             a_txt.link_target.is_none(),
             "a regular entry is not a symlink"
         );
+        assert!(!a_txt.is_symlink, "regular entry must not be symlink");
     }
 
     #[test]
@@ -1359,6 +1371,7 @@ mod tests {
             .expect("/link.txt entry");
         assert!(link.data.is_none(), "symlink entry must not carry data");
         assert!(link.link_target.is_none());
+        assert!(link.is_symlink, "empty-target symlink must be symlink");
     }
 
     #[test]
