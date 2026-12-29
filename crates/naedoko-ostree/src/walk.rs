@@ -9,7 +9,7 @@
 //! DAG). The cycle error names the dirtree hash and the path.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use crate::parse::{
@@ -181,7 +181,26 @@ impl ObjectSource for StoreSource<'_> {
 /// 10,000,000 visits leaves two orders of magnitude of headroom over
 /// legitimate repositories and bounds a hostile diamond (2^33 paths
 /// from 33 dirtrees) to a named error.
+///
+/// The walk also caps total decompressed metadata bytes (see
+/// [`MAX_WALK_DECOMPRESSED_BYTES`]) and charges the visit budget per
+/// entry in addition to per dirtree, with an LRU memo of 128 objects to
+/// keep honest diamonds cheap.
 pub const MAX_WALK_VISITS: usize = 10_000_000;
+
+/// Caps total decompressed metadata bytes for one walk to 1 GiB.
+///
+/// The ostree store has no bounded device to derive a ceiling from, so this is
+/// a fixed product constant. Real metadata objects are a few kilobytes; 1 GiB
+/// allows ~16k max-size (64 MiB) objects and bounds hostile re-decompression
+/// of many distinct large objects. Exceeding it fails with
+/// [`OstreeError::WalkDecompressedBudgetExceeded`], consistent with
+/// [`OstreeError::WalkBudgetExceeded`].
+pub const MAX_WALK_DECOMPRESSED_BYTES: usize = 1 << 30;
+
+/// LRU capacity for decompressed metadata memo (128 objects). Honest revisits
+/// of one dirtree/dirmeta do not re-decompress; eviction is LRU.
+const WALK_MEMO_CAPACITY: usize = 128;
 
 /// Walks a commit, delivering directory and file entries to the visitor.
 ///
@@ -199,11 +218,12 @@ pub fn walk_commit(
 /// Walks a commit under an explicit visit budget; the test seam for
 /// the hostile-DAG pins.
 ///
-/// Unlike the format-specific budgets, this walk uses an explicit visit
-/// budget (`MAX_WALK_VISITS`) rather than a size-divisor formula. Sibling
-/// budgets use 32-byte compact inodes for EROFS
-/// (`crates/naedoko-erofs/src/verify.rs:635`) and ext4
-/// (`crates/naedoko-ext4/src/walk.rs:29`) and 512 bytes for XFS
+/// Unlike the format-specific budgets, this walk uses explicit budgets
+/// ([`MAX_WALK_VISITS`] for visits and [`MAX_WALK_DECOMPRESSED_BYTES`] for
+/// decompressed metadata, the latter fixed because the ostree store has no
+/// bounded device) rather than a size-divisor formula. Sibling budgets use
+/// 32-byte compact inodes for EROFS (`crates/naedoko-erofs/src/verify.rs:635`)
+/// and ext4 (`crates/naedoko-ext4/src/walk.rs:29`) and 512 bytes for XFS
 /// (`crates/naedoko-xfs/src/verify.rs:85`).
 #[cfg(test)]
 pub(crate) fn walk_commit_with_visit_budget(
@@ -215,19 +235,53 @@ pub(crate) fn walk_commit_with_visit_budget(
     walk_with_budget(source, visitor, commit, budget)
 }
 
+#[cfg(test)]
+pub(crate) fn walk_commit_with_decompressed_budget(
+    source: &dyn ObjectSource,
+    visitor: &mut dyn Visitor,
+    commit: &str,
+    visit_budget: usize,
+    decompressed_budget: usize,
+) -> Result<(), OstreeError> {
+    let mut walk_budget = WalkBudget::new(visit_budget);
+    walk_budget.decompressed_limit = decompressed_budget;
+    let commit_id = ObjectId::new(ObjectKind::Commit, commit.to_string());
+    let commit_bytes = fetch_metadata(source, &mut walk_budget, &commit_id).map_err(|e| {
+        OstreeError::LoadCommit {
+            hash: commit.to_string(),
+            source: Box::new(e),
+        }
+    })?;
+    let info = parse_commit(&commit_bytes).map_err(|e| OstreeError::ParseCommit {
+        hash: commit.to_string(),
+        source: Box::new(e),
+    })?;
+    let tree_hash = info.tree_hash.ok_or(OstreeError::MissingRootTree)?;
+    let dir_meta_hash = info.dir_meta_hash.ok_or(OstreeError::MissingRootDirMeta)?;
+    walk_dir_tree(
+        source,
+        visitor,
+        &tree_hash,
+        &dir_meta_hash,
+        "/",
+        &mut walk_budget,
+    )
+}
+
 fn walk_with_budget(
     source: &dyn ObjectSource,
     visitor: &mut dyn Visitor,
     commit: &str,
     budget: usize,
 ) -> Result<(), OstreeError> {
+    let mut walk_budget = WalkBudget::new(budget);
     let commit_id = ObjectId::new(ObjectKind::Commit, commit.to_string());
-    let commit_bytes = source
-        .metadata(&commit_id)
-        .map_err(|e| OstreeError::LoadCommit {
+    let commit_bytes = fetch_metadata(source, &mut walk_budget, &commit_id).map_err(|e| {
+        OstreeError::LoadCommit {
             hash: commit.to_string(),
             source: Box::new(e),
-        })?;
+        }
+    })?;
     let info = parse_commit(&commit_bytes).map_err(|e| OstreeError::ParseCommit {
         hash: commit.to_string(),
         source: Box::new(e),
@@ -241,17 +295,111 @@ fn walk_with_budget(
         &tree_hash,
         &dir_meta_hash,
         "/",
-        VisitBudget {
-            limit: budget,
-            remaining: budget,
-        },
+        &mut walk_budget,
     )
 }
 
-/// Visit budget for one walk: the configured limit and what remains.
-struct VisitBudget {
-    limit: usize,
-    remaining: usize,
+/// Budget for one walk: visits and decompressed bytes with LRU memo.
+struct WalkBudget {
+    visit_limit: usize,
+    visit_remaining: usize,
+    decompressed_limit: usize,
+    decompressed_used: usize,
+    cache: LruCache,
+}
+
+impl WalkBudget {
+    fn new(visit_limit: usize) -> Self {
+        Self {
+            visit_limit,
+            visit_remaining: visit_limit,
+            decompressed_limit: MAX_WALK_DECOMPRESSED_BYTES,
+            decompressed_used: 0,
+            cache: LruCache::new(WALK_MEMO_CAPACITY),
+        }
+    }
+
+    fn charge_visit(&mut self) -> Result<(), OstreeError> {
+        if self.visit_remaining == 0 {
+            return Err(OstreeError::WalkBudgetExceeded {
+                limit: self.visit_limit,
+            });
+        }
+        self.visit_remaining -= 1;
+        Ok(())
+    }
+
+    fn charge_decompressed(&mut self, n: usize) -> Result<(), OstreeError> {
+        self.decompressed_used = self.decompressed_used.checked_add(n).ok_or(
+            OstreeError::WalkDecompressedBudgetExceeded {
+                limit: self.decompressed_limit,
+            },
+        )?;
+        if self.decompressed_used > self.decompressed_limit {
+            return Err(OstreeError::WalkDecompressedBudgetExceeded {
+                limit: self.decompressed_limit,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Bounded LRU for decompressed metadata (capacity 128). Keyed by object id;
+/// eviction order is least-recently-used.
+struct LruCache {
+    capacity: usize,
+    map: BTreeMap<ObjectId, Vec<u8>>,
+    order: VecDeque<ObjectId>,
+}
+
+impl LruCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            map: BTreeMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, id: &ObjectId) -> Option<Vec<u8>> {
+        let v = self.map.get(id)?.clone();
+        // Move to most-recent.
+        self.order.retain(|k| k != id);
+        self.order.push_back(id.clone());
+        Some(v)
+    }
+
+    fn insert(&mut self, id: ObjectId, data: Vec<u8>) {
+        if self.map.contains_key(&id) {
+            self.map.insert(id.clone(), data);
+            self.order.retain(|k| k != &id);
+            self.order.push_back(id);
+            return;
+        }
+        if self.map.len() >= self.capacity {
+            if let Some(lru) = self.order.pop_front() {
+                self.map.remove(&lru);
+            }
+        }
+        self.map.insert(id.clone(), data);
+        self.order.push_back(id);
+    }
+}
+
+fn fetch_metadata<'a>(
+    source: &'a dyn ObjectSource,
+    budget: &mut WalkBudget,
+    id: &ObjectId,
+) -> Result<Cow<'a, [u8]>, OstreeError> {
+    if let Some(cached) = budget.cache.get(id) {
+        return Ok(Cow::Owned(cached));
+    }
+    let data = source.metadata(id)?;
+    let len = data.len();
+    budget.charge_decompressed(len)?;
+    let owned = data.into_owned();
+    budget.cache.insert(id.clone(), owned.clone());
+    Ok(Cow::Owned(owned))
 }
 
 /// One open directory on the walk stack.
@@ -300,7 +448,7 @@ fn walk_dir_tree(
     tree_hash: &str,
     dir_meta_hash: &str,
     dir_path: &str,
-    mut budget: VisitBudget,
+    budget: &mut WalkBudget,
 ) -> Result<(), OstreeError> {
     let mut stack = vec![Step::Enter(EnterFrame {
         tree_hash: tree_hash.to_string(),
@@ -315,21 +463,14 @@ fn walk_dir_tree(
                 let p = frame.path.clone();
                 (
                     p,
-                    enter_dir(
-                        source,
-                        visitor,
-                        &mut ancestors,
-                        &mut budget,
-                        &mut stack,
-                        frame,
-                    ),
+                    enter_dir(source, visitor, &mut ancestors, budget, &mut stack, frame),
                 )
             }
             Step::Next(open) => {
                 let p = open.dir_path.clone();
                 (
                     p,
-                    visit_next(source, visitor, &mut ancestors, &mut stack, open),
+                    visit_next(source, visitor, &mut ancestors, budget, &mut stack, open),
                 )
             }
         };
@@ -357,7 +498,7 @@ fn enter_dir(
     source: &dyn ObjectSource,
     visitor: &mut dyn Visitor,
     ancestors: &mut BTreeSet<String>,
-    budget: &mut VisitBudget,
+    budget: &mut WalkBudget,
     stack: &mut Vec<Step>,
     frame: EnterFrame,
 ) -> Result<(), OstreeError> {
@@ -366,12 +507,7 @@ fn enter_dir(
         meta_hash,
         path,
     } = frame;
-    if budget.remaining == 0 {
-        return Err(OstreeError::WalkBudgetExceeded {
-            limit: budget.limit,
-        });
-    }
-    budget.remaining -= 1;
+    budget.charge_visit()?;
     if ancestors.contains(&tree_hash) {
         return Err(OstreeError::Cycle {
             hash: tree_hash,
@@ -381,9 +517,8 @@ fn enter_dir(
     ancestors.insert(tree_hash.clone());
 
     let dir_meta_id = ObjectId::new(ObjectKind::DirMeta, meta_hash.clone());
-    let meta_bytes = source
-        .metadata(&dir_meta_id)
-        .map_err(|e| OstreeError::LoadDirMeta {
+    let meta_bytes =
+        fetch_metadata(source, budget, &dir_meta_id).map_err(|e| OstreeError::LoadDirMeta {
             hash: meta_hash.clone(),
             source: Box::new(e),
         })?;
@@ -395,9 +530,8 @@ fn enter_dir(
     let tree_id = ObjectId::new(ObjectKind::DirTree, tree_hash.clone());
     let frame_tree_hash = tree_hash.clone();
 
-    let tree_bytes = source
-        .metadata(&tree_id)
-        .map_err(|e| OstreeError::LoadDirTree {
+    let tree_bytes =
+        fetch_metadata(source, budget, &tree_id).map_err(|e| OstreeError::LoadDirTree {
             hash: tree_hash.clone(),
             source: Box::new(e),
         })?;
@@ -429,6 +563,7 @@ fn visit_next(
     source: &dyn ObjectSource,
     visitor: &mut dyn Visitor,
     ancestors: &mut BTreeSet<String>,
+    budget: &mut WalkBudget,
     stack: &mut Vec<Step>,
     mut open: OpenDir,
 ) -> Result<(), OstreeError> {
@@ -454,6 +589,7 @@ fn visit_next(
             Ok(())
         }
         TreeEntryChild::File { hash } => {
+            budget.charge_visit()?;
             let fc = source.file(&hash).map_err(|e| OstreeError::File {
                 path: full_path.clone(),
                 hash: hash.clone(),
@@ -1341,6 +1477,236 @@ mod tests {
             .expect_err("diamond fan-out must exhaust the visit budget");
         assert!(
             matches!(deepest_error(&err), OstreeError::WalkBudgetExceeded { limit } if *limit == 1_000),
+            "got {err:?}"
+        );
+    }
+
+    struct CountingSource<'a> {
+        inner: StoreSource<'a>,
+        count: std::cell::Cell<usize>,
+    }
+
+    impl<'a> CountingSource<'a> {
+        fn new(store: &'a ObjectStore) -> Self {
+            Self {
+                inner: StoreSource::new(store),
+                count: std::cell::Cell::new(0),
+            }
+        }
+        fn count(&self) -> usize {
+            self.count.get()
+        }
+    }
+
+    impl ObjectSource for CountingSource<'_> {
+        fn metadata(&self, id: &ObjectId) -> Result<Cow<'_, [u8]>, OstreeError> {
+            self.count.set(self.count.get() + 1);
+            self.inner.metadata(id)
+        }
+        fn file(&self, hash: &str) -> Result<FileContents, OstreeError> {
+            self.inner.file(hash)
+        }
+    }
+
+    #[test]
+    fn walk_diamond_memo_stays_cheap() {
+        // Honest diamond: root a->shared, b->shared. Memo should make
+        // shared dirtree/dirmeta decompressed once, not twice.
+        let root_tree = cycle_test_hash("11");
+        let root_meta = cycle_test_hash("22");
+        let shared_tree = cycle_test_hash("33");
+        let shared_meta = cycle_test_hash("44");
+        let file_hash = cycle_test_hash("55");
+        let commit_hash = cycle_test_hash("66");
+
+        let shared = encode_dir_tree(vec![("leaf", &file_hash)], vec![]);
+        let root = encode_dir_tree(
+            vec![],
+            vec![
+                ("a", &shared_tree, &shared_meta),
+                ("b", &shared_tree, &shared_meta),
+            ],
+        );
+
+        let mut store = ObjectStore::new();
+        store.set_repo_mode(RepoMode::new("bare"));
+        insert_object(&mut store, root_tree.clone(), ObjectKind::DirTree, root);
+        insert_object(&mut store, shared_tree.clone(), ObjectKind::DirTree, shared);
+        insert_object(
+            &mut store,
+            root_meta.clone(),
+            ObjectKind::DirMeta,
+            encode_dir_meta(0, 0, 0o40755),
+        );
+        insert_object(
+            &mut store,
+            shared_meta.clone(),
+            ObjectKind::DirMeta,
+            encode_dir_meta(0, 0, 0o700),
+        );
+        insert_object(
+            &mut store,
+            file_hash.clone(),
+            ObjectKind::File,
+            b"leaf-content\n".to_vec(),
+        );
+        insert_object(
+            &mut store,
+            commit_hash.clone(),
+            ObjectKind::Commit,
+            encode_commit(&root_tree, &root_meta, 0),
+        );
+
+        let source = CountingSource::new(&store);
+        let mut visitor = CollectingVisitor {
+            dirs: Vec::new(),
+            metas: BTreeMap::new(),
+            entries: Vec::new(),
+        };
+        walk_commit(&source, &mut visitor, &commit_hash).unwrap();
+        // Distinct metadata objects: commit, root dirmeta, root dirtree,
+        // shared dirmeta, shared dirtree =5. Without memo, shared pair
+        // would be fetched twice =>7.
+        assert_eq!(
+            source.count(),
+            5,
+            "memo should dedup shared dirtree/dirmeta, got {}",
+            source.count()
+        );
+        // Verify walk still visited both a and b.
+        assert!(visitor.dirs.contains(&"/a".to_string()));
+        assert!(visitor.dirs.contains(&"/b".to_string()));
+    }
+
+    #[test]
+    fn walk_diamond_over_bomb_hits_decompressed_budget() {
+        // Chain of large dirtrees whose decompressed size exceeds 1 MiB budget.
+        // Each dirtree is ~500 KiB, so 3 exceed 1 MiB.
+        let meta_hash = cycle_test_hash("a0");
+        let commit_hash = cycle_test_hash("b0");
+        let depth = 3;
+        let tree_hash = |i: usize| format!("{:064x}", 2000 + i);
+        let mut store = ObjectStore::new();
+        store.set_repo_mode(RepoMode::new("archive"));
+        // Need repo mode archive to force decompression; store compressed
+        // dirtrees with zlib.
+        let compress = |data: Vec<u8>| {
+            use std::io::Write;
+            let mut enc =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(&data).unwrap();
+            enc.finish().unwrap()
+        };
+        insert_object(
+            &mut store,
+            meta_hash.clone(),
+            ObjectKind::DirMeta,
+            compress(encode_dir_meta(0, 0, 0o40755)),
+        );
+        // Pre-insert dummy file objects for the large dirtrees.
+        for i in 0..8000 {
+            let hash = format!("{:064x}", i + 10000);
+            insert_object(&mut store, hash, ObjectKind::File, b"x".to_vec());
+        }
+        for i in 0..depth {
+            let next = tree_hash(i + 1);
+            let mut files = Vec::new();
+            for j in 0..8000 {
+                let name = format!("f{j:05}");
+                let hash = format!("{:064x}", j + 10000);
+                files.push((name, hash));
+            }
+            let file_refs: Vec<(&str, &str)> = files
+                .iter()
+                .map(|(n, h)| (n.as_str(), h.as_str()))
+                .collect();
+            let dt = encode_dir_tree(file_refs, vec![("next", &next, &meta_hash)]);
+            insert_object(&mut store, tree_hash(i), ObjectKind::DirTree, compress(dt));
+        }
+        insert_object(
+            &mut store,
+            tree_hash(depth),
+            ObjectKind::DirTree,
+            compress(encode_dir_tree(vec![], vec![])),
+        );
+        insert_object(
+            &mut store,
+            commit_hash.clone(),
+            ObjectKind::Commit,
+            encode_commit(&tree_hash(0), &meta_hash, 0),
+        );
+
+        let source = StoreSource::new(&store);
+        let mut visitor = CollectingVisitor {
+            dirs: Vec::new(),
+            metas: BTreeMap::new(),
+            entries: Vec::new(),
+        };
+        // 1 MiB decompressed budget is small; our large dirtrees should exceed it.
+        let err = walk_commit_with_decompressed_budget(
+            &source,
+            &mut visitor,
+            &commit_hash,
+            10_000_000,
+            1 << 20,
+        )
+        .expect_err("bomb chain must exhaust decompressed budget");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("WalkDecompressedBudgetExceeded") && msg.contains("1048576"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn walk_file_entries_charge_visit_budget() {
+        // One dirtree with 10 file entries, budget 5 should fail on file visit.
+        let tree_hash = cycle_test_hash("a1");
+        let meta_hash = cycle_test_hash("a2");
+        let commit_hash = cycle_test_hash("a3");
+        let mut store = ObjectStore::new();
+        store.set_repo_mode(RepoMode::new("bare"));
+        let mut files = Vec::new();
+        for i in 0..10 {
+            let name = format!("f{i}");
+            let hash = format!("{:064x}", 3000 + i);
+            files.push((name, hash.clone()));
+            insert_object(&mut store, hash, ObjectKind::File, b"content".to_vec());
+        }
+        let file_refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(n, h)| (n.as_str(), h.as_str()))
+            .collect();
+        insert_object(
+            &mut store,
+            tree_hash.clone(),
+            ObjectKind::DirTree,
+            encode_dir_tree(file_refs, vec![]),
+        );
+        insert_object(
+            &mut store,
+            meta_hash.clone(),
+            ObjectKind::DirMeta,
+            encode_dir_meta(0, 0, 0o40755),
+        );
+        insert_object(
+            &mut store,
+            commit_hash.clone(),
+            ObjectKind::Commit,
+            encode_commit(&tree_hash, &meta_hash, 0),
+        );
+        let source = StoreSource::new(&store);
+        let mut visitor = CollectingVisitor {
+            dirs: Vec::new(),
+            metas: BTreeMap::new(),
+            entries: Vec::new(),
+        };
+        // Budget 5: 1 for root dirtree + 5 file entries =6 >5, should fail.
+        // Without per-entry charging, would succeed.
+        let err = walk_commit_with_visit_budget(&source, &mut visitor, &commit_hash, 5)
+            .expect_err("file entries must charge visit budget");
+        assert!(
+            matches!(deepest_error(&err), OstreeError::WalkBudgetExceeded { .. }),
             "got {err:?}"
         );
     }
