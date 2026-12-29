@@ -200,7 +200,6 @@ pub fn install_signal_handlers(exit: fn(i32)) {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::*;
     use std::fs;
 
     #[test]
@@ -228,5 +227,4 @@ mod tests {
         fs::remove_dir_all(&dir_path).unwrap();
         assert!(!dir_path.exists(), "dir should be removed");
     }
-
 }

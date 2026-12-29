@@ -1270,8 +1270,14 @@ mod tests {
         let mut tree = Tree::new();
         tree.add_directory("/modules", 0o755, 0, 0, BTreeMap::new())
             .unwrap();
-        tree.add_directory("/modules/6.12.9-200.fc41.x86_64", 0o755, 0, 0, BTreeMap::new())
-            .unwrap();
+        tree.add_directory(
+            "/modules/6.12.9-200.fc41.x86_64",
+            0o755,
+            0,
+            0,
+            BTreeMap::new(),
+        )
+        .unwrap();
         tree.add_directory("/modules/bad*kver", 0o755, 0, 0, BTreeMap::new())
             .unwrap();
         let err = module_versions_from_tree(&tree, "/modules").unwrap_err();

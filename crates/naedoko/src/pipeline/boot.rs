@@ -126,7 +126,8 @@ fn validate_pretty_name(pretty: &str) -> Result<(), PipelineError> {
 /// is escaped but this origin is not. This rejects `\n`, `\r` and NUL with a
 /// named error instead of escaping, preserving provenance.
 fn validate_canonical_ref(canonical_ref: &str) -> Result<(), PipelineError> {
-    if canonical_ref.contains('\n') || canonical_ref.contains('\r') || canonical_ref.contains('\0') {
+    if canonical_ref.contains('\n') || canonical_ref.contains('\r') || canonical_ref.contains('\0')
+    {
         return Err(PipelineError::InvalidCanonicalRef {
             reference: canonical_ref.to_string(),
         });
@@ -871,7 +872,10 @@ mod tests {
         .unwrap_err();
         match err {
             PipelineError::InvalidPrettyName { pretty } => {
-                assert!(pretty.contains('\r'), "pretty should contain control: {pretty:?}");
+                assert!(
+                    pretty.contains('\r'),
+                    "pretty should contain control: {pretty:?}"
+                );
             }
             other => panic!("want InvalidPrettyName, got {other:?}"),
         }
@@ -903,12 +907,27 @@ mod tests {
         let bls_path = "/boot/loader.0/entries/ostree-0.conf";
         let node = tree.node(bls_path).expect("BLS missing");
         let content = String::from_utf8_lossy(&node.content);
-        assert!(content.starts_with("title Fedora Linux 41 (ostree:0)\n"), "bls title wrong: {content:?}");
+        assert!(
+            content.starts_with("title Fedora Linux 41 (ostree:0)\n"),
+            "bls title wrong: {content:?}"
+        );
         assert!(content.contains("version 0\n"), "missing version");
-        assert!(content.contains("linux /boot/ostree/default-abc123/vmlinuz-6.12.9-200.fc41.x86_64\n"), "linux line wrong");
-        assert!(content.contains("initrd /boot/ostree/default-abc123/initramfs-6.12.9-200.fc41.x86_64.img\n"), "initrd wrong");
+        assert!(
+            content.contains("linux /boot/ostree/default-abc123/vmlinuz-6.12.9-200.fc41.x86_64\n"),
+            "linux line wrong"
+        );
+        assert!(
+            content.contains(
+                "initrd /boot/ostree/default-abc123/initramfs-6.12.9-200.fc41.x86_64.img\n"
+            ),
+            "initrd wrong"
+        );
         // Ensure no extra injected directives
-        assert_eq!(content.matches('\n').count(), 5, "unexpected extra lines: {content:?}");
+        assert_eq!(
+            content.matches('\n').count(),
+            5,
+            "unexpected extra lines: {content:?}"
+        );
     }
 
     #[test]
@@ -974,7 +993,10 @@ mod tests {
         .unwrap();
         let node = tree.node("/boot/loader.0/entries/ostree-0.conf").unwrap();
         let content = String::from_utf8_lossy(&node.content);
-        assert!(content.contains("vmlinuz-6.12.9-200.fc41.x86_64"), "pinned path missing: {content:?}");
+        assert!(
+            content.contains("vmlinuz-6.12.9-200.fc41.x86_64"),
+            "pinned path missing: {content:?}"
+        );
     }
 
     #[test]
@@ -984,11 +1006,13 @@ mod tests {
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
                 let mut tree = Tree::new();
-                tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new()).unwrap();
+                tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new())
+                    .unwrap();
                 let mut cur = "/a".to_string();
                 for i in 0..1025 {
                     let next = format!("{cur}/dir{i}");
-                    tree.add_directory(&next, 0o755, 0, 0, BTreeMap::new()).unwrap();
+                    tree.add_directory(&next, 0o755, 0, 0, BTreeMap::new())
+                        .unwrap();
                     cur = next;
                 }
                 let err = emit_image_for_prefix(&tree, "/a").unwrap_err();
@@ -1007,11 +1031,13 @@ mod tests {
     #[test]
     fn composefs_shallow_tree_builds() {
         let mut tree = Tree::new();
-        tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new()).unwrap();
+        tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
         let mut cur = "/a".to_string();
         for i in 0..500 {
             let next = format!("{cur}/dir{i}");
-            tree.add_directory(&next, 0o755, 0, 0, BTreeMap::new()).unwrap();
+            tree.add_directory(&next, 0o755, 0, 0, BTreeMap::new())
+                .unwrap();
             cur = next;
         }
         // Should succeed under cap (500 << 1024)
@@ -1022,8 +1048,14 @@ mod tests {
     #[test]
     fn canonical_ref_with_newline_fails() {
         let mut tree = Tree::new();
-        tree.add_directory("/ostree/deploy/default/deploy/abc123.0", 0o755, 0, 0, BTreeMap::new())
-            .unwrap();
+        tree.add_directory(
+            "/ostree/deploy/default/deploy/abc123.0",
+            0o755,
+            0,
+            0,
+            BTreeMap::new(),
+        )
+        .unwrap();
         let err = write_origin(
             &mut tree,
             "/ostree/deploy/default/deploy/abc123.0",
@@ -1041,8 +1073,14 @@ mod tests {
     #[test]
     fn canonical_ref_benign_writes_pinned_origin() {
         let mut tree = Tree::new();
-        tree.add_directory("/ostree/deploy/default/deploy/abc123.0", 0o755, 0, 0, BTreeMap::new())
-            .unwrap();
+        tree.add_directory(
+            "/ostree/deploy/default/deploy/abc123.0",
+            0o755,
+            0,
+            0,
+            BTreeMap::new(),
+        )
+        .unwrap();
         write_origin(
             &mut tree,
             "/ostree/deploy/default/deploy/abc123.0",
