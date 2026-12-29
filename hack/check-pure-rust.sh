@@ -46,12 +46,20 @@
 # and signal-hook into workspace members, following the naedoko-ostree
 # precedent.
 #
+# clap (the approved CLI library) detects Windows console colors
+# through anstream, whose anstyle-query and anstyle-wincon backends
+# bind the console APIs via windows-sys. The bindings carry no C code
+# beyond what std already links. The gate allows windows-sys, the only
+# -sys crate it ever allows, when every path to it goes through the
+# anstyle crates, anstream, and clap into workspace members. Other
+# -sys crates are never allowed.
+#
 # Exits non-zero and prints every offending dependency line.
 set -eu
 
 tree=$(cargo tree --workspace -e normal --prefix none)
 
-sys_bad=$(printf '%s\n' "$tree" | grep -E '^[^ ]+-sys v' || true)
+sys_bad=$(printf '%s\n' "$tree" | grep -E '^[^ ]+-sys v' | grep -v '^windows-sys v' || true)
 
 libc_line=$(printf '%s\n' "$tree" | grep -E '^libc v' || true)
 libc_bad=""
@@ -243,6 +251,63 @@ if [ -n "$libc_bad" ]; then
 		bad="$libc_bad"
 	fi
 fi
+
+# windows-sys is allowed only inside clap's color chain, checked level
+# by level: every parent of windows-sys is anstyle-query or
+# anstyle-wincon, every parent of those is anstream, every parent of
+# anstream is clap_builder, every parent of clap_builder is clap, and
+# clap reaches workspace members only. The version comes from the tree
+# so the spec stays unambiguous across lockfile updates.
+windows_line=$(printf '%s\n' "$tree" | grep -E '^windows-sys v' || true)
+if [ -n "$windows_line" ]; then
+	ws_ver=$(printf '%s\n' "$windows_line" | head -n 1 | sed 's/^windows-sys v//')
+	ws_ok=true
+	ws_parents=$(cargo tree -i "windows-sys@$ws_ver" -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
+	if [ -z "$(printf '%s\n' "$ws_parents" | grep .)" ]; then
+		ws_ok=false
+	fi
+	for parent in $(printf '%s\n' "$ws_parents" | cut -d' ' -f1 | sort -u); do
+		case "$parent" in
+			anstyle-query|anstyle-wincon)
+				as_parents=$(cargo tree -i "$parent" -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
+				if printf '%s\n' "$as_parents" | grep -v '^anstream v' | grep -q .; then
+					ws_ok=false
+					break
+				fi
+				;;
+			*)
+				ws_ok=false
+				break
+				;;
+		esac
+	done
+	if [ "$ws_ok" = "true" ]; then
+		anstream_parents=$(cargo tree -i anstream -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
+		if printf '%s\n' "$anstream_parents" | grep -v '^clap_builder v' | grep -q .; then
+			ws_ok=false
+		fi
+	fi
+	if [ "$ws_ok" = "true" ]; then
+		clap_builder_parents=$(cargo tree -i clap_builder -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
+		if printf '%s\n' "$clap_builder_parents" | grep -v '^clap v' | grep -q .; then
+			ws_ok=false
+		fi
+	fi
+	if [ "$ws_ok" = "true" ]; then
+		clap_parents=$(cargo tree -i clap -e normal --depth 1 --prefix none 2>/dev/null | tail -n +2 || true)
+		if ! workspace_parents_only "$clap_parents"; then
+			ws_ok=false
+		fi
+	fi
+	if [ "$ws_ok" != "true" ]; then
+		if [ -n "$bad" ]; then
+			bad=$(printf '%s\n%s\n' "$bad" "$windows_line")
+		else
+			bad="$windows_line"
+		fi
+	fi
+fi
+
 
 if [ -n "$bad" ]; then
 	echo "check-pure-rust: C-linked crate(s) in the normal dependency graph:" >&2
