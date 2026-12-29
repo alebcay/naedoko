@@ -104,6 +104,7 @@ fn validate_name(raw: &str) -> Result<String, ImageError> {
         || cleaned.starts_with('/')
         || cleaned.starts_with("..")
         || raw.starts_with('/')
+        || raw.contains('\0')
     {
         return Err(ImageError::UnsafePath {
             name: raw.to_string(),
@@ -280,5 +281,29 @@ mod tests {
             }
             other => panic!("from_raw(non-UTF-8) = {other:?}, want UnsafePath"),
         }
+    }
+
+    #[test]
+    fn validate_name_rejects_nul() {
+        assert!(
+            matches!(
+                validate_name("foo\0bar"),
+                Err(ImageError::UnsafePath { .. })
+            ),
+            "NUL in name must be rejected"
+        );
+        assert!(
+            matches!(validate_name("a/b\0c"), Err(ImageError::UnsafePath { .. })),
+            "NUL in segment must be rejected"
+        );
+    }
+
+    #[test]
+    fn from_raw_rejects_nul_names() {
+        let header = header_of(tar::EntryType::Regular);
+        assert!(matches!(
+            SafeEntry::from_raw(b"foo\0bar", 0, &header),
+            Err(ImageError::UnsafePath { .. })
+        ));
     }
 }
