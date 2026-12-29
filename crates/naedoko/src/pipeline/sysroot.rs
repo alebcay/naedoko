@@ -73,7 +73,6 @@ fn object_hash_from_path(p: &str) -> Option<String> {
 /// `sysroot/ostree/repo/` prefix is accepted. This keeps the production
 /// boundary byte-identical to the Go anchor; the short-prefix tolerance for
 /// tests lives in `map_archive_path_for_test` behind a `#[cfg(test)]` seam.
-#[allow(dead_code)]
 fn map_archive_path(clean: &str) -> Option<String> {
     if let Some(rest) = clean.strip_prefix("sysroot/ostree/repo/") {
         let rest = rest.trim_start_matches('/');
@@ -126,18 +125,13 @@ fn map_archive_path_for_test(clean: &str) -> Option<String> {
 /// non-repository paths (skip), `Ok(Some(dst))` for valid repo paths, and
 /// `Err` for unsafe paths.
 fn repo_dst_from_archive(clean: &str, original: &str) -> Result<Option<String>, PipelineError> {
-    if let Some(rest) = clean.strip_prefix("sysroot/ostree/repo/") {
-        let rest = rest.trim_start_matches('/');
-        if rest.is_empty()
-            || rest.starts_with("..")
-            || rest.contains("/../")
-            || rest.starts_with('/')
-        {
-            return Err(PipelineError::Other(format!(
-                "unsafe path in archive: {original:?}"
-            )));
-        }
-        return Ok(Some(format!("/ostree/repo/{rest}")));
+    if let Some(dst) = map_archive_path(clean) {
+        return Ok(Some(dst));
+    }
+    if clean.strip_prefix("sysroot/ostree/repo/").is_some() {
+        return Err(PipelineError::Other(format!(
+            "unsafe path in archive: {original:?}"
+        )));
     }
     #[cfg(any(test, debug_assertions))]
     if let Some(_rest) = clean.strip_prefix("objects/") {

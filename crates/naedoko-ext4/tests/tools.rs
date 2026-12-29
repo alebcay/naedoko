@@ -11,21 +11,7 @@ use naedoko_ext4::write::{DirSpec, FileContent, FileSpec, FormatParams, SymlinkS
 use naedoko_ext4::{FileSystem, Inode};
 use std::path::{Path, PathBuf};
 
-#[allow(dead_code)]
-const SCENARIOS: [&str; 12] = [
-    "smoke",
-    "dirs",
-    "symlinks",
-    "many-files",
-    "xattrs",
-    "hardlinks",
-    "sparse",
-    "bs-1k",
-    "bs-2k",
-    "inode-256",
-    "no-64bit",
-    "no-metacsum",
-];
+
 
 fn writer_params(
     manifest: &harness::Manifest,

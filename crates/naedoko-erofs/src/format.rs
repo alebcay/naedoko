@@ -56,23 +56,12 @@ pub const EROFS_NAME_LEN: usize = 255;
 
 // xattr index constants (`fs/erofs/erofs_fs.h:212-218`)
 
-/// Index for `user.` xattrs.
-pub const XATTR_INDEX_USER: u8 = 1;
 /// Index for `system.posix_acl_access`.
 pub const XATTR_INDEX_POSIX_ACL_ACCESS: u8 = 2;
 /// Index for `system.posix_acl_default`.
 pub const XATTR_INDEX_POSIX_ACL_DEFAULT: u8 = 3;
 /// Index for `trusted.` xattrs.
 pub const XATTR_INDEX_TRUSTED: u8 = 4;
-/// Index for `lustre.` xattrs.
-pub const XATTR_INDEX_LUSTRE: u8 = 5;
-/// Index for `security.` xattrs.
-pub const XATTR_INDEX_SECURITY: u8 = 6;
-/// Index for `system.` xattrs (Go xattr.go:36).
-pub const XATTR_INDEX_SYSTEM: u8 = 7;
-
-/// Long-name prefix bit (`fs/erofs/erofs_fs.h:224`).
-pub const XATTR_LONG_PREFIX: u8 = 0x80;
 /// Long-name prefix mask (`fs/erofs/erofs_fs.h:225`).
 pub const XATTR_LONG_PREFIX_MASK: u8 = 0x7f;
 
