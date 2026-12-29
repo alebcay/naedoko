@@ -631,9 +631,9 @@ fn parse_with_budget(
 ///
 /// The divisor is the format's inode size: 32 bytes for EROFS compact
 /// inodes (`COMPACT_INODE_SIZE`). Siblings use 32 bytes for ext4
-/// (`crates/naedoko-ext4/src/walk.rs:29`) and 512 bytes for XFS
-/// (`crates/naedoko-xfs/src/verify.rs:85` and `INODE_SIZE`), while
-/// `crates/naedoko-ostree/src/walk.rs:202` takes an explicit visit
+/// (`crates/naedoko-ext4/src/walk.rs::walk_budget`) and 512 bytes for XFS
+/// (`crates/naedoko-xfs/src/verify.rs::walk_budget_for` and `INODE_SIZE`), while
+/// `crates/naedoko-ostree/src/walk.rs::MAX_WALK_VISITS` takes an explicit visit
 /// budget.
 #[must_use]
 pub fn walk_budget_for(inos: u64, image_size: usize) -> i64 {
