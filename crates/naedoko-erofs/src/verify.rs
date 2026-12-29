@@ -43,7 +43,8 @@ pub struct NodeInfo {
     /// Node identifier.
     pub nid: Nid,
     /// Kind of node.
-    pub kind: NodeKind,
+    #[allow(dead_code)]
+    pub(crate) kind: NodeKind,
     /// File mode (including file-type bits, e.g. `0x4000` for dirs).
     pub mode: u16,
     /// Owner UID.

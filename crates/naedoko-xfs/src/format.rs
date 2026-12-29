@@ -47,6 +47,7 @@ pub const INODES_PER_CHUNK: usize = 64;
 /// `xfs_format.go:70` (`xfsAGCount = 1`): the filesystem declares a
 /// single AG that spans the whole disk so linear block numbering is
 /// valid.
+#[allow(dead_code)]
 pub(crate) const AG_COUNT: u32 = 1;
 
 /// Number of blocks in the internal log.
@@ -150,6 +151,7 @@ pub const FT_DIR: u8 = 2;
 /// Filetype symlink (`xfs_format.go:90`).
 pub(crate) const FT_SYMLINK: u8 = 7;
 
+#[allow(dead_code)]
 /// Feature incompat META_UUID (`xfs_format.go:96`).
 pub(crate) const FEAT_INCOMPAT_META_UUID: u32 = 0x4;
 

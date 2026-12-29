@@ -410,7 +410,7 @@ pub(crate) struct DirDataBlock {
 }
 
 /// Packs entries into XDD3 data blocks, returning blocks and placements.
-pub fn pack_dir_data_blocks(
+pub(crate) fn pack_dir_data_blocks(
     entries: &[DirEntry],
     owner: u64,
     uuid: [u8; 16],
@@ -518,7 +518,7 @@ fn finish_dir_data_block(
 
 /// Extracts bestfree lengths from packed data blocks, mirroring `dirBestfrees`.
 #[must_use]
-pub fn dir_bestfrees(blocks: &[DirDataBlock]) -> Vec<u16> {
+pub(crate) fn dir_bestfrees(blocks: &[DirDataBlock]) -> Vec<u16> {
     blocks.iter().map(|b| b.bestfree[0][1]).collect()
 }
 

@@ -29,14 +29,19 @@ pub struct SafeEntry {
     /// `..` or empty components.
     pub name: String,
     /// Size of the entry data, in bytes.
+    #[allow(dead_code)]
     pub size: u64,
     /// Permission bits from the tar header.
+    #[allow(dead_code)]
     pub mode: u32,
     /// Owner user ID from the tar header.
+    #[allow(dead_code)]
     pub uid: u64,
     /// Owner group ID from the tar header.
+    #[allow(dead_code)]
     pub gid: u64,
     /// Modification time from the tar header, in seconds.
+    #[allow(dead_code)]
     pub mtime: u64,
 }
 

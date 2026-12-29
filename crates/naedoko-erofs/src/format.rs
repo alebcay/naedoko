@@ -49,6 +49,7 @@ pub(crate) const EROFS_SUPER_MAGIC: u32 = 0xe0f5e1e2;
 pub(crate) const COMPOSEFS_MAGIC: u32 = 0xd078629a;
 
 /// Null chunk address `EROFS_NULL_ADDR` (`fs/erofs/erofs_fs.h:265`).
+#[allow(dead_code)]
 pub(crate) const EROFS_NULL_ADDR: u32 = 0xffff_ffff;
 
 /// Maximum name length (`fs/erofs/erofs_fs.h:294`).
@@ -60,6 +61,7 @@ pub(crate) const EROFS_NAME_LEN: usize = 255;
 pub(crate) const XATTR_INDEX_POSIX_ACL_ACCESS: u8 = 2;
 /// Index for `system.posix_acl_default`.
 pub(crate) const XATTR_INDEX_POSIX_ACL_DEFAULT: u8 = 3;
+#[allow(dead_code)]
 /// Index for `trusted.` xattrs.
 pub(crate) const XATTR_INDEX_TRUSTED: u8 = 4;
 /// Long-name prefix mask (`fs/erofs/erofs_fs.h:225`).
