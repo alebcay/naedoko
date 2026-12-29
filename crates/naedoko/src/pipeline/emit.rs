@@ -201,10 +201,7 @@ pub fn tree_to_xfs_spec(
 // Hardlink group validation (matches Go's ext4_bare.go:72-84 and xfs.go:171-185)
 // ---------------------------------------------------------------------------
 
-fn validate_hardlink_groups_common(
-    tree: &Tree,
-    groups: &[Vec<String>],
-) -> Result<(), EmitError> {
+fn validate_hardlink_groups_common(tree: &Tree, groups: &[Vec<String>]) -> Result<(), EmitError> {
     for group in groups {
         if group.len() < 2 {
             continue;
