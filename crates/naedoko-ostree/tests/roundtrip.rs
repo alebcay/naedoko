@@ -474,7 +474,9 @@ fn write_repo_multibyte_hash_slices_by_byte() {
         // macOS rejects non-UTF-8 directory names ("illegal byte
         // sequence"); Go's MkdirAll fails the same way there. The
         // pin is the clean error, never a panic on the boundary.
-        Err(OstreeError::Mkdir { .. } | OstreeError::WriteEntry { .. }) => {}
+        // Since the hash validation now rejects non-hex before slicing,
+        // InvalidChecksum is also an acceptable non-panic outcome.
+        Err(OstreeError::Mkdir { .. } | OstreeError::WriteEntry { .. } | OstreeError::InvalidChecksum { .. }) => {}
         Err(other) => panic!("unexpected error: {other:?}"),
     }
 }
