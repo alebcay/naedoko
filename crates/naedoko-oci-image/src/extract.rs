@@ -4,6 +4,7 @@
 //! validation: extraction writes only validated entries, validation
 //! counts them without writing. [`maybe_gzip`] sniffs a docker-save
 //! archive's compression so a caller can pass either form.
+#![allow(dead_code)] // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};

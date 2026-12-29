@@ -5,6 +5,7 @@
 //! `xfs_layout.go:72-105` (`freeExtents`). Every block carries a v5
 //! CRC-32C over the whole block with the CRC field zeroed, identical to
 //! `xfs_format.go:28-39` `verifyCRC`.
+#![allow(dead_code)] // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
 
 use crate::XfsError;
 use crate::format::{

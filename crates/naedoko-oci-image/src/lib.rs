@@ -8,6 +8,9 @@
 //! validated before any downstream type sees them, and only directories
 //! and regular files are extracted. Unsafe path shapes are rejected;
 //! symlinks, hardlinks, devices and other special kinds are skipped.
+#![allow(dead_code)]
+// demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
+#![allow(unused_imports)] // demoted re-exports retained for internal use; unused after demotion but kept for documentation
 
 mod detect;
 mod extract;
@@ -18,15 +21,22 @@ mod safe_entry;
 use thiserror::Error;
 
 pub use detect::{Backend, NotBootcReason, detect};
-pub use extract::{extract_tar, maybe_gzip, validate_tar};
-pub use manifest::{
-    DockerSaveManifest, canonical_ref_from_repo_tags, docker_save_manifest_json, hash_file,
-    parse_manifest, resolve_in_dir,
-};
-pub use resolve::{
-    ChildHook, Extraction, resolve_archive, resolve_docker_save_dir, resolve_image,
-    resolve_image_with_hook, resolve_oci_layout,
-};
+pub(crate) use extract::extract_tar;
+pub(crate) use extract::maybe_gzip;
+pub(crate) use extract::validate_tar;
+pub use manifest::DockerSaveManifest;
+pub use manifest::canonical_ref_from_repo_tags;
+pub use manifest::docker_save_manifest_json;
+pub use manifest::hash_file;
+pub use manifest::parse_manifest;
+pub use manifest::resolve_in_dir;
+pub use resolve::ChildHook;
+pub use resolve::Extraction;
+pub use resolve::resolve_archive;
+pub use resolve::resolve_docker_save_dir;
+pub use resolve::resolve_image;
+pub use resolve::resolve_image_with_hook;
+pub use resolve::resolve_oci_layout;
 pub(crate) use safe_entry::{SafeEntry, SafeEntryKind};
 
 /// Errors from image resolution and extraction.

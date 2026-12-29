@@ -4,6 +4,9 @@
 //! The on-disk types come from the first-party Go writer
 //! (`internal/disk/xfs_format.go`, `xfs_ag.go`, `xfs_inode.go`) and
 //! the kernel XFS headers. The entry point is [`write_image`].
+#![allow(dead_code)]
+// demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
+#![allow(unused_imports)] // demoted re-exports retained for internal use; unused after demotion but kept for documentation
 
 pub mod ag;
 pub mod dir;

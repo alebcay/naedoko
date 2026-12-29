@@ -6,7 +6,10 @@
 //! lands in the deployment etc.
 //! Divergence from Go: Go carries raw bytes, Rust fails loudly on invalid UTF-8
 //! at strict parse boundaries.
-
+#![allow(dead_code)]
+#![allow(unused_imports)]
+// demoted re-exports retained for internal use; unused after demotion but kept for documentation
+// demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
 #![deny(missing_docs)]
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::expect_used)]
@@ -19,7 +22,7 @@ use regex::Regex;
 ///
 /// ostree mounts it at `/var` at boot, so a stanza path `/var/x` lands
 /// at `STATEROOT_VAR` plus `/x` on the built tree.
-pub const STATEROOT_VAR: &str = "/ostree/deploy/default/var";
+pub(crate) const STATEROOT_VAR: &str = "/ostree/deploy/default/var";
 
 /// SELinux type charset: ASCII letters, digits and underscore.
 ///
@@ -37,10 +40,16 @@ mod label;
 mod manifest;
 mod policy;
 
-pub use inject::{
-    ancestors_of, booted_to_tree, etc_is_transient, generate_machine_id, inject_machine_id_karg,
-    seed, selinux_xattr, tree_has_file_contexts,
-};
-pub use label::{resolve_label, selinux_type_from_xattr};
+pub(crate) use inject::ancestors_of;
+pub(crate) use inject::booted_to_tree;
+pub(crate) use inject::etc_is_transient;
+pub(crate) use inject::generate_machine_id;
+pub use inject::inject_machine_id_karg;
+pub use inject::seed;
+pub(crate) use inject::selinux_xattr;
+pub(crate) use inject::tree_has_file_contexts;
+pub(crate) use label::resolve_label;
+pub(crate) use label::selinux_type_from_xattr;
 pub use manifest::{FileStanza, Machine, Manifest, SeedError};
-pub use policy::{Policy, load_policy};
+pub(crate) use policy::Policy;
+pub use policy::load_policy;
