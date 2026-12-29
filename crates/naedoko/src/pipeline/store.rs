@@ -232,6 +232,12 @@ fn parse_datetime_utc(s: &str) -> Option<u64> {
         return None;
     }
     let year: i32 = dparts[0].parse().ok()?;
+    // Divergence: Go's time.Parse rejects years outside 0000..=9999; this
+    // bounds the loop in days_since_epoch and restores parity by falling
+    // back instead of erroring.
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
     let month: u32 = dparts[1].parse().ok()?;
     let day: u32 = dparts[2].parse().ok()?;
     if month == 0 || month > 12 || day == 0 || day > 31 {
@@ -1069,4 +1075,37 @@ pub fn build_offline_tree_from_layers(
     )?;
 
     Ok((tree, meta))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn rfc3339_large_year_falls_back() {
+        // 10-digit year must fall back (fast) to REPOPLESS_FALLBACK_TIMESTAMP
+        let config = br#"{"created":"2147483647-01-01T00:00:00Z","config":{"Labels":{}}}"#;
+        let labels = config_labels(config);
+        let cm = repoless_commit_info(config, b"", &labels);
+        assert_eq!(cm.timestamp, REPOPLESS_FALLBACK_TIMESTAMP);
+        // Ensure it completes quickly (no 2.1e9 loop)
+        let start = std::time::Instant::now();
+        let _ = rfc3339_to_unix("2147483647-01-01T00:00:00Z");
+        assert!(start.elapsed().as_millis() < 100, "should be fast");
+    }
+
+    #[test]
+    fn rfc3339_normal_parses() {
+        // Normal timestamp parses identically to before
+        let ts = rfc3339_to_unix("2024-01-02T03:04:05Z").unwrap();
+        assert_eq!(ts, 1_704_166_625);
+        // With offset
+        let ts2 = rfc3339_to_unix("2024-01-02T03:04:05+00:00").unwrap();
+        assert_eq!(ts2, 1_704_166_625);
+        // Year 0..9999 allowed, but days_since_epoch for <1970 returns None => fallback
+        assert!(rfc3339_to_unix("0000-01-01T00:00:00Z").is_none());
+        // Year out of range falls back
+        assert!(rfc3339_to_unix("10000-01-01T00:00:00Z").is_none());
+    }
 }
