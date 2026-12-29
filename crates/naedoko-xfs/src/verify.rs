@@ -2447,11 +2447,20 @@ impl<'a> Walker<'a> {
         // that no directory references. Their numbers come from the
         // superblock, as xfs_repair's link-count phase reads them; the
         // writer pins 129/130, but mkfs places them elsewhere (rootino
-        // 64 puts them at 65/66).
+        // 64 puts them at 65/66). Quota inodes are likewise exempt when
+        // set (not NULLFSINO, 0xFFFFFFFFFFFFFFFF).
         let rbmino = self.sb.rbmino.get();
         let rsumino = self.sb.rsumino.get();
+        let uquotino = self.sb.uquotino.get();
+        let gquotino = self.sb.gquotino.get();
+        let pquotino = self.sb.pquotino.get();
+        let is_quota = |ino: u64| {
+            (uquotino != !0u64 && ino == uquotino)
+                || (gquotino != !0u64 && ino == gquotino)
+                || (pquotino != !0u64 && ino == pquotino)
+        };
         for (ino, rec) in &self.inodes {
-            if *ino == rbmino || *ino == rsumino {
+            if *ino == rbmino || *ino == rsumino || is_quota(*ino) {
                 continue;
             }
             let refs = self.dir_refs.get(ino).copied().unwrap_or(0) as u32;
@@ -2681,6 +2690,16 @@ fn decode_inode(raw: &[u8], geom_inodesize: u16) -> Result<InodeRec, XfsError> {
                     } else {
                         format!("user.{name}")
                     };
+                    // The kernel's xfs_attr_sf_findname returns the first
+                    // entry, so a duplicate name would certify content a
+                    // mount would not show. Hostile images could carry
+                    // duplicates; the writer's BTreeMap input cannot.
+                    if xattrs.contains_key(&full) {
+                        return Err(XfsError::BadInode {
+                            ino,
+                            detail: format!("duplicate xattr {full:?}"),
+                        });
+                    }
                     xattrs.insert(full, value);
                 }
                 if off != totsize {
@@ -5745,6 +5764,119 @@ mod tests {
         assert!(
             format!("{err}").contains("not present in bnobt"),
             "error must name the exhausted bnobt copy count: {err}"
+        );
+    }
+
+    #[test]
+    fn quota_inodes_exempt_from_nlink() {
+        let dev = build_image(basic_files(), 64 * 1024 * 1024);
+        let (mut sb, geom, sb_raw) = decode_superblock(&dev).unwrap();
+        // Real quota inodes are exempt when set; default is NULLFSINO (!0).
+        sb.uquotino = zerocopy::byteorder::big_endian::U64::new(500);
+        sb.gquotino = zerocopy::byteorder::big_endian::U64::new(501);
+        sb.pquotino = zerocopy::byteorder::big_endian::U64::new(502);
+        let mut w = Walker::new(&dev, sb, geom, sb_raw);
+        for ino in [500u64, 501, 502] {
+            w.inodes.insert(
+                ino,
+                InodeRec {
+                    ino,
+                    mode: 0o100644,
+                    nlink: 1,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    format: crate::format::FMT_LOCAL,
+                    extents: Vec::new(),
+                    local_data: Vec::new(),
+                    xattrs: BTreeMap::new(),
+                    is_dir: false,
+                    is_symlink: false,
+                },
+            );
+        }
+        // No directory references, but quota inodes carry nlink 1.
+        w.check_nlink().unwrap();
+        // When quota inodes are NULL (the writer's default), a normal
+        // mismatched nlink must still fail.
+        let (sb2, geom2, sb_raw2) = decode_superblock(&dev).unwrap();
+        let mut w2 = Walker::new(&dev, sb2, geom2, sb_raw2);
+        w2.inodes.insert(
+            999,
+            InodeRec {
+                ino: 999,
+                mode: 0o100644,
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                size: 0,
+                format: crate::format::FMT_LOCAL,
+                extents: Vec::new(),
+                local_data: Vec::new(),
+                xattrs: BTreeMap::new(),
+                is_dir: false,
+                is_symlink: false,
+            },
+        );
+        let err = w2.check_nlink().unwrap_err();
+        assert!(
+            matches!(err, XfsError::InvalidGeometry { .. }),
+            "non-quota mismatched nlink must fail, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_shortform_xattr_rejected() {
+        // Craft a 512-byte inode with a shortform attr fork that holds
+        // two entries with the same full name `security.foo`.
+        let mut raw = vec![0u8; 512];
+        // inode magic at 0x00
+        raw[0..2].copy_from_slice(&crate::format::DINODE_MAGIC.to_be_bytes());
+        // mode regular file at 0x02
+        raw[2..4].copy_from_slice(&0o100644u16.to_be_bytes());
+        // nlink at 0x10
+        raw[0x10..0x14].copy_from_slice(&1u32.to_be_bytes());
+        // size at 0x38
+        raw[0x38..0x40].copy_from_slice(&0u64.to_be_bytes());
+        // forkoff at 0x52: attr starts at 176+8*8=240
+        raw[0x52] = 8;
+        // aformat at 0x53: FMT_LOCAL
+        raw[0x53] = crate::format::FMT_LOCAL;
+        // ino at 0x98
+        raw[0x98..0xA0].copy_from_slice(&123u64.to_be_bytes());
+        // CRC placeholder at INODE_CRC_OFFSET (0x14) little-endian
+        let crc_off = crate::format::INODE_CRC_OFFSET;
+        let crc = crate::format::crc32c(&raw);
+        raw[crc_off..crc_off + 4].copy_from_slice(&crc.to_le_bytes());
+        // attr fork at 240: totsize 22, count 2
+        let attr_start = 240;
+        let totsize: u16 = 22;
+        raw[attr_start..attr_start + 2].copy_from_slice(&totsize.to_be_bytes());
+        raw[attr_start + 2] = 2; // count
+        raw[attr_start + 3] = 0; // pad
+        let mut off = attr_start + 4;
+        for _ in 0..2 {
+            raw[off] = 3; // name_len "foo"
+            raw[off + 1] = 3; // val_len "bar"
+            raw[off + 2] = crate::format::ATTR_SECURE; // security.
+            off += 3;
+            raw[off..off + 3].copy_from_slice(b"foo");
+            off += 3;
+            raw[off..off + 3].copy_from_slice(b"bar");
+            off += 3;
+        }
+        // Fix CRC after attr (zero the field before hashing, as seal does).
+        raw[crc_off..crc_off + 4].copy_from_slice(&[0, 0, 0, 0]);
+        let crc2 = crate::format::crc32c(&raw);
+        raw[crc_off..crc_off + 4].copy_from_slice(&crc2.to_le_bytes());
+        let err = decode_inode(&raw, 512).unwrap_err();
+        assert!(
+            matches!(err, XfsError::BadInode { .. }),
+            "duplicate xattr must be BadInode, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("duplicate xattr"),
+            "error must mention duplicate xattr, got {err}"
         );
     }
 }
