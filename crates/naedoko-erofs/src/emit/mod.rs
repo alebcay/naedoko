@@ -2,17 +2,24 @@
 //!
 //! This module owns the spec shape (`model`) through collection
 //! (`collect`). Xattr encoding, layout and rendering are tasks 3-5.
+#![allow(dead_code)]
+// demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
+#![allow(unused_imports)] // demoted re-exports retained for internal use; unused after demotion but kept for documentation
 
 pub(crate) mod collect;
-pub mod layout;
+pub(crate) mod layout;
 pub mod model;
-pub mod render;
+pub(crate) mod render;
 #[cfg(test)]
 pub(crate) mod test_helpers;
-pub mod xattrs;
+pub(crate) mod xattrs;
 
-pub use collect::{CollectedKind, CollectedNode, SynthesizedXattr, collect};
-pub use model::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec, SymlinkSpec, WhiteoutSpec};
+pub(crate) use collect::CollectedKind;
+pub(crate) use collect::CollectedNode;
+pub(crate) use collect::SynthesizedXattr;
+pub(crate) use collect::collect;
+pub(crate) use model::WhiteoutSpec;
+pub use model::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec, SymlinkSpec};
 
 use crate::ErofsError;
 
@@ -842,18 +849,5 @@ mod tests {
         let a = emit(&spec).expect("emit a");
         let b = emit(&spec).expect("emit b");
         assert_eq!(a, b, "two emissions differ");
-    }
-
-    // Additional helper for hex encoding without external crate dependency.
-    #[allow(dead_code)]
-    mod hex {
-        pub fn encode(bytes: impl AsRef<[u8]>) -> String {
-            let b = bytes.as_ref();
-            let mut s = String::with_capacity(b.len() * 2);
-            for byte in b {
-                s.push_str(&format!("{byte:02x}"));
-            }
-            s
-        }
     }
 }

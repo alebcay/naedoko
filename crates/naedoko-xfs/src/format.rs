@@ -9,6 +9,7 @@
 //! that the Go `encode` methods assume (512-byte sectors and 56-byte btree header).
 //! Line citations refer to the Go first-party writer; kernel citations
 //! refer to `fs/xfs/libxfs/xfs_format.h` as a facts-only reference.
+#![allow(dead_code)] // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
 
 use crc::Crc;
 use zerocopy::byteorder::big_endian::{U16 as BeU16, U32 as BeU32, U64 as BeU64};
@@ -47,7 +48,7 @@ pub const INODES_PER_CHUNK: usize = 64;
 /// `xfs_format.go:70` (`xfsAGCount = 1`): the filesystem declares a
 /// single AG that spans the whole disk so linear block numbering is
 /// valid.
-#[allow(dead_code)]
+#[allow(dead_code)] // documents single-AG invariant asserted with literal in ag.rs:941
 pub(crate) const AG_COUNT: u32 = 1;
 
 /// Number of blocks in the internal log.
@@ -151,8 +152,8 @@ pub const FT_DIR: u8 = 2;
 /// Filetype symlink (`xfs_format.go:90`).
 pub(crate) const FT_SYMLINK: u8 = 7;
 
-#[allow(dead_code)]
 /// Feature incompat META_UUID (`xfs_format.go:96`).
+#[allow(dead_code)] // referenced only by cfg(test) in ag.rs:954
 pub(crate) const FEAT_INCOMPAT_META_UUID: u32 = 0x4;
 
 /// Feature ro-compat rmapbt (`xfs_format.go:97`).

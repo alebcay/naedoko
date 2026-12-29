@@ -29,19 +29,19 @@ pub struct SafeEntry {
     /// `..` or empty components.
     pub name: String,
     /// Size of the entry data, in bytes.
-    #[allow(dead_code)]
+    #[allow(dead_code)] // parsed metadata, read only by unit tests at safe_entry.rs:230-234
     pub size: u64,
     /// Permission bits from the tar header.
-    #[allow(dead_code)]
+    #[allow(dead_code)] // parsed metadata, read only by unit tests at safe_entry.rs:230-234
     pub mode: u32,
     /// Owner user ID from the tar header.
-    #[allow(dead_code)]
+    #[allow(dead_code)] // parsed metadata, read only by unit tests at safe_entry.rs:230-234
     pub uid: u64,
     /// Owner group ID from the tar header.
-    #[allow(dead_code)]
+    #[allow(dead_code)] // parsed metadata, read only by unit tests at safe_entry.rs:230-234
     pub gid: u64,
     /// Modification time from the tar header, in seconds.
-    #[allow(dead_code)]
+    #[allow(dead_code)] // parsed metadata, read only by unit tests at safe_entry.rs:230-234
     pub mtime: u64,
 }
 

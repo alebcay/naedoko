@@ -3,23 +3,24 @@
 //! Ports `Parse`/`Validate`/`parseWalk`/`parseDirentBlock` (`erofs.go:49-412`)
 //! and `parseSuperblock`/`readInodeXattrs` (`xattr.go:63-196`), with the budget
 //! formula and depth cap from `composefs.go:167-194`.
+#![allow(dead_code)] // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
 
 use std::collections::BTreeMap;
 
 use crate::format::{
-    BLOCK_SIZE, BLOCK_SIZE_BITS, COMPACT_INODE_SIZE, COMPOSEFS_MAGIC, DIRENT_SIZE,
+    BLOCK_SIZE, BLOCK_SIZE_BITS, COMPACT_INODE_SIZE, COMPOSEFS_MAGIC, DIRENT_SIZE, EROFS_NULL_ADDR,
     EROFS_SUPER_MAGIC, SUPERBLOCK_OFFSET,
 };
 use crate::{ErofsError, Nid};
 
 /// Maximum directory nesting depth (from `composefs.go:167`).
-pub const MAX_WALK_DEPTH: u32 = 512;
+pub(crate) const MAX_WALK_DEPTH: u32 = 512;
 
 /// Floor for the walk budget (`composefs.go:174`).
 pub(crate) const MAX_WALK_ENTRIES: i64 = 1 << 20;
 
 /// Ceiling for the walk budget (`composefs.go:179`).
-pub const MAX_WALK_ENTRIES_CEILING: i64 = 1 << 23;
+pub(crate) const MAX_WALK_ENTRIES_CEILING: i64 = 1 << 23;
 
 /// Kind of a node in the verified image.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,9 +43,6 @@ pub(crate) enum NodeKind {
 pub struct NodeInfo {
     /// Node identifier.
     pub nid: Nid,
-    /// Kind of node.
-    #[allow(dead_code)]
-    pub(crate) kind: NodeKind,
     /// File mode (including file-type bits, e.g. `0x4000` for dirs).
     pub mode: u16,
     /// Owner UID.
@@ -333,7 +331,6 @@ fn parse_with_budget(
 
         let mut node = NodeInfo {
             nid: Nid::new(nid as u32),
-            kind: kind.clone(),
             mode,
             uid,
             gid,
@@ -572,7 +569,7 @@ fn parse_with_budget(
                                 }
                             })? as usize;
                             let val = read_u32_le(image, off).unwrap_or(0);
-                            if val != 0xffffffff {
+                            if val != EROFS_NULL_ADDR {
                                 return Err(ErofsError::BadName {
                                     name: format!(
                                         "file {path} chunk {idx} = {val:#010x}, want 0xffffffff (EROFS_NULL_ADDR)"

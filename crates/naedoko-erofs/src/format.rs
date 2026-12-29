@@ -7,6 +7,7 @@
 //! refer to torvalds/linux commit
 //! `e87827da8c351db0de504534e6aa17be3014bc25` (2026-06-21); the block
 //! drifts across kernel versions (see docs/erofs.md).
+#![allow(dead_code)] // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
 
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
@@ -49,7 +50,6 @@ pub(crate) const EROFS_SUPER_MAGIC: u32 = 0xe0f5e1e2;
 pub(crate) const COMPOSEFS_MAGIC: u32 = 0xd078629a;
 
 /// Null chunk address `EROFS_NULL_ADDR` (`fs/erofs/erofs_fs.h:265`).
-#[allow(dead_code)]
 pub(crate) const EROFS_NULL_ADDR: u32 = 0xffff_ffff;
 
 /// Maximum name length (`fs/erofs/erofs_fs.h:294`).
@@ -61,9 +61,6 @@ pub(crate) const EROFS_NAME_LEN: usize = 255;
 pub(crate) const XATTR_INDEX_POSIX_ACL_ACCESS: u8 = 2;
 /// Index for `system.posix_acl_default`.
 pub(crate) const XATTR_INDEX_POSIX_ACL_DEFAULT: u8 = 3;
-#[allow(dead_code)]
-/// Index for `trusted.` xattrs.
-pub(crate) const XATTR_INDEX_TRUSTED: u8 = 4;
 /// Long-name prefix mask (`fs/erofs/erofs_fs.h:225`).
 pub(crate) const XATTR_LONG_PREFIX_MASK: u8 = 0x7f;
 

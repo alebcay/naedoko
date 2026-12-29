@@ -203,17 +203,7 @@ pub fn synthesize_xattrs(node: &CollectedNode) -> Result<Vec<SynthesizedXattr>, 
                     }
                     hash.clone()
                 }
-                Some(FileContent::Bytes(b)) => {
-                    use sha2::{Digest, Sha256};
-                    let mut hasher = Sha256::new();
-                    hasher.update(b);
-                    let result = hasher.finalize();
-                    let mut hex = String::with_capacity(64);
-                    for byte in result {
-                        hex.push_str(&format!("{byte:02x}"));
-                    }
-                    hex
-                }
+                Some(FileContent::Bytes(b)) => naedoko_util::sha256_hex(b),
                 None => {
                     return Err(ErofsError::BadObjectHash {
                         hash: String::new(),
