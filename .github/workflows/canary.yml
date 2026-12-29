@@ -831,7 +831,7 @@ jobs:
       - name: "Gate: the podman-export flatten oracle (Rust binary)"
         shell: bash
         run: |
-          # cargo before Go: $WORK/imgdir and $WORK/export.tar live from export until Go real-repo's rm.
+          # cargo before Go: $WORK/imgdir lives until the Go real-repo step's rm, $WORK/export.tar until the fixture step's rm.
           # unanchored grep: skip lands mid-line after libtest prefix.
           CONTAINERFS_IMAGE="$WORK/imgdir" CONTAINERFS_EXPORT="$WORK/export.tar" cargo test --release -p naedoko-ostree --test oracle_flatten -- --nocapture --test-threads=1 2>&1 | tee flatten-rust.out
           ! grep -q 'set CONTAINERFS_IMAGE' flatten-rust.out
