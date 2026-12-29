@@ -39,6 +39,26 @@ pub use resolve::resolve_image_with_hook;
 pub use resolve::resolve_oci_layout;
 pub(crate) use safe_entry::{SafeEntry, SafeEntryKind};
 
+/// Caps metadata blob reads (manifest.json, config, index.json, OCI manifest
+/// blobs) to 64 MiB. Real blobs are a few kilobytes; the cap bounds a
+/// gzip-bomb archive that expands to multi-GB on disk before parsing.
+pub const MAX_METADATA_BLOB_BYTES: u64 = 64 << 20;
+
+/// Reads `path` as bytes, rejecting files larger than [`MAX_METADATA_BLOB_BYTES`].
+pub(crate) fn read_capped_file(
+    path: &std::path::Path,
+    what: &'static str,
+) -> Result<Vec<u8>, ImageError> {
+    let meta = std::fs::metadata(path).map_err(ImageError::Io)?;
+    if meta.len() > MAX_METADATA_BLOB_BYTES {
+        return Err(ImageError::TooLarge {
+            what,
+            limit: MAX_METADATA_BLOB_BYTES,
+        });
+    }
+    std::fs::read(path).map_err(ImageError::Io)
+}
+
 /// Errors from image resolution and extraction.
 #[derive(Debug, Error)]
 pub enum ImageError {
@@ -101,6 +121,14 @@ pub enum ImageError {
         tool: String,
         /// What went wrong.
         detail: String,
+    },
+    /// A metadata blob is too large.
+    #[error("{what} exceeds {limit} byte limit")]
+    TooLarge {
+        /// What was too large.
+        what: &'static str,
+        /// Byte limit.
+        limit: u64,
     },
     /// An I/O error.
     #[error(transparent)]
