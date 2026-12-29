@@ -4,10 +4,19 @@ use crate::write::layout::{self, Geometry};
 use crate::{Block, Ext4Error, Inode};
 
 /// Per-group block and inode bitmaps, first-fit cursors.
+///
+/// The cursors are first-free hints: each per-group hint names the
+/// first bit that may be free, so a scan can skip the prefix known
+/// fully allocated. The hint only skips regions that are fully
+/// allocated; after a free the hint is lowered to the freed start, so
+/// the granted block for any request is identical to an unhinted scan.
+/// This preserves byte-identical output while avoiding O(N^2) rescans.
 pub(crate) struct Alloc {
     geometry: Geometry,
     block_bitmaps: Vec<Vec<u8>>,
     inode_bitmaps: Vec<Vec<u8>>,
+    block_hint: Vec<u32>,
+    inode_hint: Vec<u32>,
 }
 
 impl Alloc {
@@ -82,10 +91,35 @@ impl Alloc {
             }
         }
 
+        let mut block_hint = vec![0u32; groups];
+        let mut inode_hint = vec![0u32; groups];
+        // Initialize hints to the first free bit per group.
+        for g in 0..groups {
+            let cap = u32::try_from(layout::blocks_in_group(&geometry, g as u32)?)
+                .map_err(|_| Ext4Error::BadGeometry)?;
+            for bit in 0..cap {
+                if !Self::is_set(&block_bitmaps[g], bit) {
+                    block_hint[g] = bit;
+                    break;
+                }
+            }
+            for bit in 0..geometry.inodes_per_group {
+                if !Self::is_set(&inode_bitmaps[g], bit) {
+                    inode_hint[g] = bit;
+                    break;
+                }
+            }
+            // If no free bit, hint stays 0 but the bitmap is full; the
+            // allocator will scan and fail, which is fine.
+            // Tail-marked groups may have no free bit; hint remains 0.
+        }
+
         Ok(Self {
             geometry: geometry.clone(),
             block_bitmaps,
             inode_bitmaps,
+            block_hint,
+            inode_hint,
         })
     }
 
@@ -122,34 +156,49 @@ impl Alloc {
         }
         let need = u32::try_from(blocks).map_err(|_| Ext4Error::NoSpace)?;
 
-        // Search first-fit.
+        // Search first-fit, using the per-group hint to skip the prefix
+        // known fully allocated. The hint only skips bits known set, so
+        // the granted block is identical to an unhinted scan.
         for g in 0..self.geometry.groups {
             let capacity = u32::try_from(layout::blocks_in_group(&self.geometry, g)?)
                 .map_err(|_| Ext4Error::NoSpace)?;
-            let bitmap = &self.block_bitmaps[g as usize];
-            // The free run ending at `bit`; its start is derived.
-            let mut run_len: u32 = 0;
-            for bit in 0..capacity {
-                if Self::is_set(bitmap, bit) {
-                    run_len = 0;
+            // Try from hint to capacity, then wrap to 0..hint.
+            let hint = self.block_hint[g as usize].min(capacity);
+            for phase in 0..2 {
+                let (start, end) = if phase == 0 {
+                    (hint, capacity)
                 } else {
-                    run_len = run_len.checked_add(1).ok_or(Ext4Error::NoSpace)?;
-                    if run_len == need {
-                        let start_bit = bit.checked_sub(run_len - 1).ok_or(Ext4Error::NoSpace)?;
-                        let group = &mut self.block_bitmaps[g as usize];
-                        let end_bit = start_bit.checked_add(need).ok_or(Ext4Error::NoSpace)?;
-                        for b in start_bit..end_bit {
-                            Self::set_bit(group, b);
+                    (0, hint)
+                };
+                let mut run_len: u32 = 0;
+                for bit in start..end {
+                    if Self::is_set(&self.block_bitmaps[g as usize], bit) {
+                        run_len = 0;
+                    } else {
+                        run_len = run_len.checked_add(1).ok_or(Ext4Error::NoSpace)?;
+                        if run_len == need {
+                            let start_bit = bit.checked_sub(run_len - 1).ok_or(Ext4Error::NoSpace)?;
+                            let group = &mut self.block_bitmaps[g as usize];
+                            let end_bit = start_bit.checked_add(need).ok_or(Ext4Error::NoSpace)?;
+                            for b in start_bit..end_bit {
+                                Self::set_bit(group, b);
+                            }
+                            // Advance hint past the allocated run when it
+                            // started at the hint; otherwise the hint
+                            // stays at the first free bit.
+                            if start_bit == hint {
+                                self.advance_block_hint(g, end_bit, capacity);
+                            }
+                            let block_nr = u64::from(self.geometry.first_data_block)
+                                .checked_add(
+                                    u64::from(g)
+                                        .checked_mul(u64::from(self.geometry.blocks_per_group))
+                                        .ok_or(Ext4Error::NoSpace)?,
+                                )
+                                .and_then(|v| v.checked_add(u64::from(start_bit)))
+                                .ok_or(Ext4Error::NoSpace)?;
+                            return Ok((Block(block_nr), need));
                         }
-                        let block_nr = u64::from(self.geometry.first_data_block)
-                            .checked_add(
-                                u64::from(g)
-                                    .checked_mul(u64::from(self.geometry.blocks_per_group))
-                                    .ok_or(Ext4Error::NoSpace)?,
-                            )
-                            .and_then(|v| v.checked_add(u64::from(start_bit)))
-                            .ok_or(Ext4Error::NoSpace)?;
-                        return Ok((Block(block_nr), need));
                     }
                 }
             }
@@ -157,19 +206,47 @@ impl Alloc {
         Err(Ext4Error::NoSpace)
     }
 
+    fn advance_block_hint(&mut self, g: u32, from: u32, capacity: u32) {
+        let idx = g as usize;
+        let mut h = from;
+        while h < capacity && Self::is_set(&self.block_bitmaps[idx], h) {
+            h = h.saturating_add(1);
+        }
+        self.block_hint[idx] = h.min(capacity);
+    }
+
+    fn advance_inode_hint(&mut self, g: u32) {
+        let idx = g as usize;
+        let mut h = self.inode_hint[idx];
+        let cap = self.geometry.inodes_per_group;
+        while h < cap && Self::is_set(&self.inode_bitmaps[idx], h) {
+            h = h.saturating_add(1);
+        }
+        self.inode_hint[idx] = h.min(cap);
+    }
+
     /// Allocates one inode, first-fit from group 0.
     pub(crate) fn alloc_inode(&mut self) -> Result<Inode, Ext4Error> {
         for g in 0..self.geometry.groups {
             let bits = self.geometry.inodes_per_group;
-            for bit in 0..bits {
-                if !Self::is_set(&self.inode_bitmaps[g as usize], bit) {
-                    Self::set_bit(&mut self.inode_bitmaps[g as usize], bit);
-                    let ino = g
-                        .checked_mul(self.geometry.inodes_per_group)
-                        .and_then(|v| v.checked_add(bit))
-                        .and_then(|v| v.checked_add(1))
-                        .ok_or(Ext4Error::NoSpace)?;
-                    return Ok(Inode(ino));
+            let hint = self.inode_hint[g as usize].min(bits);
+            for phase in 0..2 {
+                let (start, end) = if phase == 0 { (hint, bits) } else { (0, hint) };
+                for bit in start..end {
+                    if !Self::is_set(&self.inode_bitmaps[g as usize], bit) {
+                        Self::set_bit(&mut self.inode_bitmaps[g as usize], bit);
+                        // Advance hint if we allocated at the hint.
+                        if bit == hint {
+                            self.inode_hint[g as usize] = bit.saturating_add(1).min(bits);
+                            self.advance_inode_hint(g);
+                        }
+                        let ino = g
+                            .checked_mul(self.geometry.inodes_per_group)
+                            .and_then(|v| v.checked_add(bit))
+                            .and_then(|v| v.checked_add(1))
+                            .ok_or(Ext4Error::NoSpace)?;
+                        return Ok(Inode(ino));
+                    }
                 }
             }
         }
@@ -209,6 +286,12 @@ impl Alloc {
         for b in bit..end {
             Self::clear_bit(bitmap, b);
         }
+        // Lower the hint to the freed start so the next scan finds the
+        // earliest free run again. This preserves first-fit after rollback.
+        let idx = group as usize;
+        if bit < self.block_hint[idx] {
+            self.block_hint[idx] = bit;
+        }
     }
 
     /// Frees the inode an earlier [`Alloc::alloc_inode`] granted.
@@ -228,6 +311,10 @@ impl Alloc {
         }
         let bitmap = &mut self.inode_bitmaps[group as usize];
         Self::clear_bit(bitmap, bit);
+        let idx = group as usize;
+        if bit < self.inode_hint[idx] {
+            self.inode_hint[idx] = bit;
+        }
     }
 
     /// Returns the free block count: sum over groups of
@@ -460,6 +547,73 @@ mod tests {
                 0,
                 "tail bit {bit} should stay marked"
             );
+        }
+    }
+
+    #[test]
+    fn hint_preserves_first_fit() {
+        // The hint may only skip regions known fully allocated. Verify
+        // that a hinted allocator grants the same blocks as a fresh
+        // unhinted scan over a deterministic pseudo-random sequence.
+        let params = smoke_params();
+        let geom = Geometry::compute(&params).unwrap();
+        let mut alloc = Alloc::new(&geom).unwrap();
+
+        // Simple deterministic LCG: x = x * 1664525 + 1013904223
+        let mut state: u64 = 0x1234_5678;
+        let mut needs: Vec<u32> = Vec::new();
+        for _ in 0..200 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let need = (state % 8 + 1) as u32; // 1..8 blocks
+            needs.push(need);
+        }
+
+        for &need in &needs {
+            // Compute expected first-fit by scanning from 0 without hint.
+            let expected = {
+                let mut found: Option<(u32, u32)> = None; // (group, start_bit)
+                for g in 0..geom.groups {
+                    let cap = u32::try_from(layout::blocks_in_group(&geom, g).unwrap()).unwrap();
+                    let bm = &alloc.block_bitmaps[g as usize];
+                    let mut run = 0u32;
+                    for bit in 0..cap {
+                        if Alloc::is_set(bm, bit) {
+                            run = 0;
+                        } else {
+                            run += 1;
+                            if run == need {
+                                let start = bit - (need - 1);
+                                found = Some((g, start));
+                                break;
+                            }
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                found.map(|(g, start)| {
+                    let blk = u64::from(geom.first_data_block)
+                        + u64::from(g) * u64::from(geom.blocks_per_group)
+                        + u64::from(start);
+                    Block(blk)
+                })
+            };
+
+            let result = alloc.alloc_extent(u64::from(need));
+            match expected {
+                Some(exp_blk) => {
+                    let (got_blk, got_len) = result.expect("hinted alloc should succeed");
+                    assert_eq!(got_blk, exp_blk, "hinted block must match unhinted for need {need}");
+                    assert_eq!(got_len, need);
+                }
+                None => {
+                    assert!(
+                        result.is_err(),
+                        "both hinted and unhinted should fail for need {need}"
+                    );
+                }
+            }
         }
     }
 }
