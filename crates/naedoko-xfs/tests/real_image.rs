@@ -10,7 +10,7 @@ use naedoko_block::InMemory;
 
 fn real_image_verifies_inner(path: &str) {
     if path.is_empty() {
-        eprintln!("\nskip: XFS_REAL_IMAGE not set");
+        eprintln!("skip: XFS_REAL_IMAGE not set");
         return;
     }
     let data =
@@ -28,9 +28,15 @@ fn real_image_verifies() {
     real_image_verifies_inner(&path);
 }
 
+#[test]
+#[should_panic(expected = "read XFS_REAL_IMAGE")]
+fn real_image_verifies_panics_on_unreadable() {
+    real_image_verifies_inner("/nonexistent-naedoko-real-image/no.img");
+}
+
 fn real_image_var_skeleton_inner(path: &str) {
     if path.is_empty() {
-        eprintln!("\nskip: XFS_REAL_IMAGE not set");
+        eprintln!("skip: XFS_REAL_IMAGE not set");
         return;
     }
     let data =
@@ -56,4 +62,10 @@ fn real_image_var_skeleton_inner(path: &str) {
 fn real_image_var_skeleton() {
     let path = std::env::var("XFS_REAL_IMAGE").unwrap_or_default();
     real_image_var_skeleton_inner(&path);
+}
+
+#[test]
+#[should_panic(expected = "read XFS_REAL_IMAGE")]
+fn real_image_var_skeleton_panics_on_unreadable() {
+    real_image_var_skeleton_inner("/nonexistent-naedoko-real-image/no.img");
 }
