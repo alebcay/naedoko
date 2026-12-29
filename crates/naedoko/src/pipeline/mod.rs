@@ -68,6 +68,15 @@ pub enum PipelineError {
         kver: String,
     },
 
+    /// Composefs tree depth exceeded.
+    #[error("composefs tree depth {depth} exceeds maximum {max}")]
+    ComposeFsDepthExceeded {
+        /// Reached depth.
+        depth: usize,
+        /// Maximum allowed.
+        max: usize,
+    },
+
     /// Unknown filesystem.
     #[error("unknown filesystem {filesystem:?} (want ext4, xfs or btrfs)")]
     UnknownFilesystem {
