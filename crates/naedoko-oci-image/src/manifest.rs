@@ -85,7 +85,7 @@ struct RawEntry {
 /// [`resolve_in_dir`]. Non-UTF-8 contents fail with
 /// [`ImageError::BadManifest`].
 pub fn parse_manifest(manifest_path: &Path) -> Result<DockerSaveManifest, ImageError> {
-    let data = fs::read(manifest_path)?;
+    let data = crate::read_capped_file(manifest_path, "manifest.json")?;
     let text = String::from_utf8(data).map_err(|err| ImageError::BadManifest {
         detail: format!(
             "manifest {} is not valid UTF-8: {err}",
@@ -170,7 +170,7 @@ pub fn docker_save_manifest_json(
     config_path: &Path,
     layers: &[PathBuf],
 ) -> Result<Vec<u8>, ImageError> {
-    let config_data = fs::read(config_path)?;
+    let config_data = crate::read_capped_file(config_path, "config")?;
     let config_hex = sha256_hex(&config_data);
     let mut manifest = OciManifest {
         schema_version: 2,
@@ -462,5 +462,19 @@ mod tests {
         fs::write(weird.join("layer.tar"), b"inside").unwrap();
         let q = resolve_in_dir(&weird, "layer.tar", "layer 0").unwrap();
         assert_eq!(fs::read(&q).unwrap(), b"inside");
+    }
+
+    #[test]
+    fn parse_manifest_rejects_oversized_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.json");
+        // Create sparse file >64 MiB without allocating.
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(crate::MAX_METADATA_BLOB_BYTES + 1).unwrap();
+        let err = parse_manifest(&path).unwrap_err();
+        assert!(
+            matches!(err, ImageError::TooLarge { .. }),
+            "oversized manifest must fail with TooLarge, got {err:?}"
+        );
     }
 }
