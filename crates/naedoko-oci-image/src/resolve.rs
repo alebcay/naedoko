@@ -387,12 +387,9 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
     {
         match crate::read_capped_file(&cfg_path, "config blob") {
             Ok(data) => config_json = data,
-            Err(ImageError::TooLarge { .. }) => {
-                return Err(ImageError::TooLarge {
-                    what: "config blob",
-                    limit: crate::MAX_METADATA_BLOB_BYTES,
-                });
-            }
+            // Divergence from Go: Go treats an oversized config blob as best-effort
+            // and ignores it; Rust hard-errors with TooLarge.
+            Err(e @ ImageError::TooLarge { .. }) => return Err(e),
             Err(_) => {}
         }
     }
