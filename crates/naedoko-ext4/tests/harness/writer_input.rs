@@ -135,7 +135,7 @@ pub fn writable_tree(manifest: &Manifest, name: &str) -> WritableTree {
                         xattrs,
                         content: FileContent {
                             size: content.len() as u64,
-                            runs: vec![(0, content.clone())],
+                            runs: vec![(0, content.clone().into())],
                         },
                     })
                 }
@@ -281,7 +281,7 @@ fn sparse_content(scenario: &Path, record: &Sparse) -> Vec<u8> {
     content
 }
 
-fn sparse_runs(scenario: &Path, record: &Sparse) -> Vec<(u64, Vec<u8>)> {
+fn sparse_runs(scenario: &Path, record: &Sparse) -> Vec<(u64, std::sync::Arc<[u8]>)> {
     let mut runs = Vec::new();
     for run in &record.runs {
         let bytes = match &run.content {
@@ -299,7 +299,7 @@ fn sparse_runs(scenario: &Path, record: &Sparse) -> Vec<(u64, Vec<u8>)> {
                 data
             }
         };
-        runs.push((run.offset, bytes));
+        runs.push((run.offset, bytes.into()));
     }
     runs
 }

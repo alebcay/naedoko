@@ -299,7 +299,7 @@ mod tests {
                     xattrs: Vec::new(),
                     content: FileContent {
                         size: content.len() as u64,
-                        runs: vec![(0, content.clone())],
+                        runs: vec![(0, content.clone().into())],
                     },
                 },
             )

@@ -94,7 +94,7 @@ fn hardlinks_scenario_round_trips() {
             xattrs,
             content: FileContent {
                 size: content.len() as u64,
-                runs: vec![(0, content.clone())],
+                runs: vec![(0, content.clone().into())],
             },
         };
         let ino = w.write_file(rep, file).unwrap();
@@ -188,7 +188,7 @@ fn too_many_links_fails() {
         xattrs: Vec::new(),
         content: FileContent {
             size: 3,
-            runs: vec![(0, b"hi\n".to_vec())],
+            runs: vec![(0, b"hi\n".to_vec().into())],
         },
     };
     let base = w.write_file("/orig", file).unwrap();
@@ -221,7 +221,7 @@ fn nlink_checksum_updates() {
         xattrs: Vec::new(),
         content: FileContent {
             size: 5,
-            runs: vec![(0, b"hello".to_vec())],
+            runs: vec![(0, b"hello".to_vec().into())],
         },
     };
     let base = w.write_file("/a.txt", file).unwrap();

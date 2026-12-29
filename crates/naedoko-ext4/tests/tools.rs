@@ -489,7 +489,7 @@ fn build_fragmented_image() -> (InMemory, Inode, Vec<u8>) {
         let offset = i * block_size * 2;
         let data = vec![b'A' + u8::try_from(i).unwrap(); 100];
         expected[offset as usize..offset as usize + 100].copy_from_slice(&data);
-        runs.push((offset, data));
+        runs.push((offset, data.into()));
     }
     let file = FileSpec {
         mode: 0o644,

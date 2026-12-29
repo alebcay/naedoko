@@ -74,7 +74,7 @@ fn small_list_stays_ibody() {
         xattrs: vec![(b"security.selinux".to_vec(), SELINUX_LABEL.to_vec())],
         content: FileContent {
             size: 3,
-            runs: vec![(0, b"hi\n".to_vec())],
+            runs: vec![(0, b"hi\n".to_vec().into())],
         },
     };
     let ino = w.write_file("/a.txt", file).unwrap();
@@ -136,7 +136,7 @@ fn xattrs_scenario_round_trips() {
             xattrs,
             content: FileContent {
                 size: content.len() as u64,
-                runs: vec![(0, content)],
+                runs: vec![(0, content.into())],
             },
         };
         w.write_file(&path, file).unwrap();

@@ -87,7 +87,7 @@ fn smoke_tree_lists() {
         xattrs: Vec::new(),
         content: FileContent {
             size: hello.len() as u64,
-            runs: vec![(0, hello.clone())],
+            runs: vec![(0, hello.clone().into())],
         },
     };
     let ino_hello = w.write_file("/hello.txt", file).unwrap();
@@ -243,7 +243,7 @@ fn dirs_scenario_round_trips() {
                     xattrs: entry.xattrs.clone(),
                     content: FileContent {
                         size: content.len() as u64,
-                        runs: vec![(0, content.clone())],
+                        runs: vec![(0, content.clone().into())],
                     },
                 };
                 w.write_file(&entry.path, file).unwrap();
@@ -540,7 +540,7 @@ fn used_dirs_counted() {
                         xattrs: entry.xattrs.clone(),
                         content: FileContent {
                             size: content.len() as u64,
-                            runs: vec![(0, content.clone())],
+                            runs: vec![(0, content.clone().into())],
                         },
                     },
                 )

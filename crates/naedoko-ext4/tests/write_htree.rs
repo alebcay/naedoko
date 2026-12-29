@@ -211,7 +211,7 @@ fn many_files_round_trips() {
                         xattrs: entry.xattrs.clone(),
                         content: FileContent {
                             size: content.len() as u64,
-                            runs: vec![(0, content.clone())],
+                            runs: vec![(0, content.clone().into())],
                         },
                     },
                 )
@@ -312,7 +312,7 @@ fn collision_names_share_a_leaf() {
                 xattrs: Vec::new(),
                 content: FileContent {
                     size: 1,
-                    runs: vec![(0, vec![b'x'])],
+                    runs: vec![(0, vec![b'x'].into())],
                 },
             },
         )
@@ -330,7 +330,7 @@ fn collision_names_share_a_leaf() {
                 xattrs: Vec::new(),
                 content: FileContent {
                     size: 1,
-                    runs: vec![(0, vec![b'y'])],
+                    runs: vec![(0, vec![b'y'].into())],
                 },
             },
         )
@@ -475,7 +475,7 @@ fn dx_checksum_first_principles() {
                     xattrs: entry.xattrs.clone(),
                     content: FileContent {
                         size: content.len() as u64,
-                        runs: vec![(0, content.clone())],
+                        runs: vec![(0, content.clone().into())],
                     },
                 },
             )

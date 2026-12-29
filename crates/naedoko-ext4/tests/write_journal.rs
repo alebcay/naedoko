@@ -50,7 +50,7 @@ fn journal_spans_groups_when_no_run_holds_it() {
                     xattrs: Vec::new(),
                     content: FileContent {
                         size: 5,
-                        runs: vec![(0, b"hello".to_vec())],
+                        runs: vec![(0, b"hello".to_vec().into())],
                     },
                 },
             )
