@@ -31,7 +31,7 @@ pub const FT_SYMLINK: u8 = 7;
 
 /// One dirent entry as planned for a directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DirentEntry {
+pub(crate) struct DirentEntry {
     /// NID of the child.
     pub nid: u64,
     /// File type.
@@ -54,8 +54,10 @@ pub(crate) struct LayoutNode {
     /// GID.
     pub gid: u32,
     /// Symlink target if applicable.
+    #[allow(dead_code)]
     pub symlink_target: Option<String>,
     /// File content if applicable.
+    #[allow(dead_code)]
     pub file_content: Option<crate::emit::model::FileContent>,
     /// NID assigned.
     pub nid: Nid,
@@ -85,9 +87,10 @@ pub(crate) struct LayoutNode {
 
 /// The full layout.
 #[derive(Clone, Debug)]
-pub struct Layout {
+pub(crate) struct Layout {
     /// Nodes in NID order (BFS, parent-first).
     pub order: Vec<LayoutNode>,
+    #[allow(dead_code)]
     /// First dir block number.
     pub dir_base: BlockNo,
     /// Total blocks in image (inodes + dir blocks).
@@ -129,7 +132,11 @@ pub fn align32(n: u64) -> Option<u64> {
 ///
 /// `self_nid` and `parent_nid` are the NIDs for `"."` and `".."`.
 #[must_use]
-pub fn build_dirents(children: &[&LayoutNode], self_nid: u64, parent_nid: u64) -> Vec<DirentEntry> {
+pub(crate) fn build_dirents(
+    children: &[&LayoutNode],
+    self_nid: u64,
+    parent_nid: u64,
+) -> Vec<DirentEntry> {
     let mut entries = Vec::with_capacity(children.len() + 2);
     entries.push(DirentEntry {
         nid: self_nid,
@@ -157,7 +164,7 @@ pub fn build_dirents(children: &[&LayoutNode], self_nid: u64, parent_nid: u64) -
 /// Each block is at most `BLOCK_SIZE` bytes; non-final blocks are padded to
 /// `BLOCK_SIZE`.
 #[allow(clippy::needless_range_loop)]
-pub fn plan_dirent_blocks(entries: &[DirentEntry]) -> Result<Vec<Vec<u8>>, ErofsError> {
+pub(crate) fn plan_dirent_blocks(entries: &[DirentEntry]) -> Result<Vec<Vec<u8>>, ErofsError> {
     if entries.is_empty() {
         return Ok(Vec::new());
     }
