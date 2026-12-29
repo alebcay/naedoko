@@ -150,7 +150,7 @@ impl WalkBudget {
             budget: limit,
             path: path.to_string(),
         };
-        *used = used.checked_add(n).ok_or_else(&exceeded)?;
+        *used = used.checked_add(n).ok_or_else(exceeded)?;
         if *used > limit {
             return Err(exceeded());
         }
