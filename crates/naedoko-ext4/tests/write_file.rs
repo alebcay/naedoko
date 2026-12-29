@@ -57,7 +57,7 @@ fn round_trips_smoke_file() {
         xattrs: Vec::new(),
         content: FileContent {
             size: bytes.len() as u64,
-            runs: vec![(0, bytes.clone())],
+            runs: vec![(0, bytes.clone().into())],
         },
     };
     let ino = w.write_file("/hello.txt", file).unwrap();
@@ -120,7 +120,7 @@ fn deep_tree_round_trips() {
         for (j, b) in data.iter().enumerate() {
             expected_bytes[offset as usize + j] = *b;
         }
-        runs.push((offset, data));
+        runs.push((offset, data.into()));
     }
     let file = FileSpec {
         mode: 0o644,
@@ -165,7 +165,7 @@ fn setuid_mode_round_trips() {
         xattrs: Vec::new(),
         content: FileContent {
             size: 6,
-            runs: vec![(0, b"setuid".to_vec())],
+            runs: vec![(0, b"setuid".to_vec().into())],
         },
     };
     let ino = w.write_file("/setuid.bin", file).unwrap();
@@ -191,7 +191,7 @@ fn rejects_overlapping_runs() {
         xattrs: Vec::new(),
         content: FileContent {
             size: 100,
-            runs: vec![(0, vec![1; 60]), (50, vec![2; 60])],
+            runs: vec![(0, vec![1; 60].into()), (50, vec![2; 60].into())],
         },
     };
     let err = w.write_file("/bad.txt", file).unwrap_err();
@@ -212,7 +212,7 @@ fn rejects_bad_paths() {
         xattrs: Vec::new(),
         content: FileContent {
             size: 5,
-            runs: vec![(0, b"hello".to_vec())],
+            runs: vec![(0, b"hello".to_vec().into())],
         },
     };
 
@@ -250,7 +250,7 @@ fn node_checksums_verified_by_reader() {
     for i in 0..12u64 {
         let offset = i * block_size * 2;
         let data = vec![b'A' + (i as u8 % 26); 100];
-        runs.push((offset, data));
+        runs.push((offset, data.into()));
     }
     let file = FileSpec {
         mode: 0o644,
@@ -304,7 +304,7 @@ fn dense_file_larger_than_one_group_round_trips() {
         xattrs: Vec::new(),
         content: FileContent {
             size: blocks * 1024,
-            runs: vec![(0, content.clone())],
+            runs: vec![(0, content.clone().into())],
         },
     };
     let written = w.write_file("/big.bin", file).unwrap();

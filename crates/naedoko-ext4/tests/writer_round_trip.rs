@@ -449,7 +449,7 @@ fn rejects_tree_too_large() {
             xattrs: Vec::new(),
             content: FileContent {
                 size: 4,
-                runs: vec![(0, b"hi\n".to_vec())],
+                runs: vec![(0, b"hi\n".to_vec().into())],
             },
         };
         match w.write_file(&path, file) {

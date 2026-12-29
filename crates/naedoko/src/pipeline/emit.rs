@@ -386,7 +386,8 @@ pub fn write_ext4_image(
             NodeKind::File => {
                 let content = naedoko_ext4::write::FileContent {
                     size: node.content.len() as u64,
-                    runs: vec![(0, node.content.to_vec())],
+                    // Shared with the tree: no per-file copy.
+                    runs: vec![(0, std::sync::Arc::clone(&node.content))],
                 };
                 let spec = naedoko_ext4::write::FileSpec {
                     mode: node.mode,

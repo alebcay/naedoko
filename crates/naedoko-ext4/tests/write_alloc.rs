@@ -375,8 +375,13 @@ fn nospace_mid_file_rolls_back_its_allocations() {
 
     let mut failed = InMemory::new(total).unwrap();
     let mut w = Writer::format(&mut failed, &params, smoke_root()).unwrap();
-    let runs: Vec<(u64, Vec<u8>)> = (0..5u8)
-        .map(|i| (u64::from(i) * 2 * 1024, vec![i + 1; 1024]))
+    let runs: Vec<(u64, std::sync::Arc<[u8]>)> = (0..5u8)
+        .map(|i| {
+            (
+                u64::from(i) * 2 * 1024,
+                std::sync::Arc::from(vec![i + 1; 1024].into_boxed_slice()),
+            )
+        })
         .collect();
     let big = FileSpec {
         mode: 0o644,
@@ -431,7 +436,7 @@ fn small_file() -> FileSpec {
         xattrs: Vec::new(),
         content: FileContent {
             size: 1024,
-            runs: vec![(0, vec![0xAA; 1024])],
+            runs: vec![(0, vec![0xAA; 1024].into())],
         },
     }
 }

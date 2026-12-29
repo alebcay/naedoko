@@ -75,7 +75,7 @@ fn sparse_to_file_content(sparse: &Sparse) -> FileContent {
                 data
             }
         };
-        runs.push((run.offset, bytes));
+        runs.push((run.offset, bytes.into()));
     }
     FileContent {
         size: sparse.size,
@@ -203,7 +203,7 @@ fn leading_and_trailing_holes() {
         xattrs: Vec::new(),
         content: FileContent {
             size,
-            runs: vec![(block_size, middle_data.clone())],
+            runs: vec![(block_size, middle_data.clone().into())],
         },
     };
     let ino = w.write_file("/holey.bin", file).unwrap();

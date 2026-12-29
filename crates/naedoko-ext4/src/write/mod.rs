@@ -101,7 +101,9 @@ pub struct FileContent {
     /// The file's size in bytes, holes included.
     pub size: u64,
     /// The data runs: `(offset, bytes)`, ordered and non-overlapping.
-    pub runs: Vec<(u64, Vec<u8>)>,
+    /// The bytes are shared: the pipeline hands the tree's content
+    /// allocation over without copying, matching the XFS spec.
+    pub runs: Vec<(u64, std::sync::Arc<[u8]>)>,
 }
 
 /// The spec for a regular file entry.

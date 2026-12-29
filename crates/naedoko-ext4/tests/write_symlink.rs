@@ -165,7 +165,7 @@ fn symlinks_scenario_round_trips() {
                     runs: if content.is_empty() {
                         Vec::new()
                     } else {
-                        vec![(0, content.clone())]
+                        vec![(0, content.clone().into())]
                     },
                 };
                 let spec = naedoko_ext4::write::FileSpec {

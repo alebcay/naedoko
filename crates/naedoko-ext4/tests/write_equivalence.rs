@@ -93,7 +93,7 @@ fn build_equivalence_image() -> InMemory {
     let selinux = b"system_u:object_r:var_lib_t:s0\x00".to_vec();
     let file_content = FileContent {
         size: content.len() as u64,
-        runs: vec![(0, content.clone())],
+        runs: vec![(0, content.clone().into())],
     };
     let ino_data = writer
         .write_file(

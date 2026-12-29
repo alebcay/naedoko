@@ -577,6 +577,21 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
         )));
     }
 
+    // One pass groups children by parent. Scanning the whole map per
+    // directory made the emitter quadratic: the ucore tree holds 12k
+    // directories over 127k entries, so the old shape recomputed a
+    // parent string for every entry once per directory.
+    let mut children_map: BTreeMap<String, Vec<(&str, &naedoko_stage::Node)>> = BTreeMap::new();
+    for (rel, node) in &rel_map {
+        let Some(parent) = parent_of(rel) else {
+            continue;
+        };
+        children_map
+            .entry(parent)
+            .or_default()
+            .push((rel.as_str(), *node));
+    }
+
     // Recursive helper to build DirSpec from rel_map
     fn parent_of(path: &str) -> Option<String> {
         if path == "/" {
@@ -599,6 +614,7 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
     fn build_dir(
         path: &str,
         rel_map: &BTreeMap<String, &naedoko_stage::Node>,
+        children_map: &BTreeMap<String, Vec<(&str, &naedoko_stage::Node)>>,
     ) -> Result<DirSpec, PipelineError> {
         let node = rel_map
             .get(path)
@@ -608,17 +624,14 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
                 "expected directory at {path:?}"
             )));
         }
-        // Collect direct children
+        // Collect direct children: the one-pass grouping keeps the
+        // order the whole-map scan produced (sorted rels).
         let mut children: Vec<EntrySpec> = Vec::new();
-        // Use BTreeMap for deterministic order: iterate sorted rels
-        for (rel, child_node) in rel_map.iter() {
-            if *rel == path {
-                continue;
-            }
-            let parent = parent_of(rel).unwrap_or_else(|| "/".to_string());
-            if parent != path {
-                continue;
-            }
+        for (rel, child_node) in children_map
+            .get(path)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
             let name = base_name_of(rel).to_string();
             if child_node.uid > 65535 || child_node.gid > 65535 {
                 return Err(PipelineError::Other(format!(
@@ -635,15 +648,18 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
             }
             match child_node.kind {
                 NodeKind::Directory => {
-                    let dir_spec = build_dir(rel, rel_map)?;
+                    let dir_spec = build_dir(rel, rel_map, children_map)?;
                     children.push(EntrySpec::Dir(dir_spec));
                 }
                 NodeKind::File => {
                     let mode_u16 = (child_node.mode & 0o7777) as u16;
-                    let content = child_node.content.to_vec();
                     let hash_opt = child_node.object_hash.clone();
+                    // Object-backed files are the majority: their content
+                    // never enters the composefs image (only the hash and
+                    // size do), so it must not be copied out of the tree.
+                    // Inline files copy once; they are few and small.
                     let file_content = match &hash_opt {
-                        Some(h) if h.is_empty() => FileContent::Bytes(content.clone()),
+                        Some(h) if h.is_empty() => FileContent::Bytes(child_node.content.to_vec()),
                         Some(h) => {
                             if h.len() == 64
                                 && h.chars()
@@ -651,7 +667,7 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
                             {
                                 FileContent::Object {
                                     hash: h.clone(),
-                                    size: content.len() as u64,
+                                    size: child_node.content.len() as u64,
                                 }
                             } else {
                                 return Err(PipelineError::Other(format!(
@@ -659,7 +675,7 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
                                 )));
                             }
                         }
-                        None => FileContent::Bytes(content.clone()),
+                        None => FileContent::Bytes(child_node.content.to_vec()),
                     };
                     children.push(EntrySpec::File(FileSpec::new(
                         name,
@@ -715,7 +731,7 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
         ))
     }
 
-    let root_spec = build_dir("/", &rel_map)?;
+    let root_spec = build_dir("/", &rel_map, &children_map)?;
     let spec = ImageSpec {
         prefix: "/".to_string(),
         root: root_spec,
