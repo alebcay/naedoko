@@ -30,8 +30,8 @@
 //!
 //! The pinned vectors were produced by the Go `ulikunitz/xz` writer, the
 //! same library the Go tree uses, generated 2026-12-28.
-#![allow(dead_code)]
 // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
+#![allow(dead_code)]
 #![allow(unused_imports)] // demoted re-exports retained for internal use; unused after demotion but kept for documentation
 
 use std::io;

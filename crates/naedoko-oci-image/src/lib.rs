@@ -8,8 +8,8 @@
 //! validated before any downstream type sees them, and only directories
 //! and regular files are extracted. Unsafe path shapes are rejected;
 //! symlinks, hardlinks, devices and other special kinds are skipped.
-#![allow(dead_code)]
 // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
+#![allow(dead_code)]
 #![allow(unused_imports)] // demoted re-exports retained for internal use; unused after demotion but kept for documentation
 
 mod detect;
