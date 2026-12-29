@@ -382,6 +382,16 @@ impl<'a> Writer<'a> {
                 &mut undo,
             )?;
             write_nodes(device, geometry.block_size, &tree.nodes)?;
+            // The journal's i_blocks counts data blocks plus index
+            // blocks. This diverges from the Go anchor at
+            // `internal/ext4/ext4.go:2783` which counts data alone;
+            // the file, symlink and directory call sites were fixed
+            // in 762e83c and the journal was missed. e2fsck reports
+            // "i_blocks is X, should be Y" without the nodes. At
+            // block_size 4096 the pipeline's only geometry the journal
+            // spans at most 2 extents and stays in the root, so the
+            // digest is unchanged.
+            let blocks_512 = extent::blocks_512(j_blocks, tree.nodes.len(), geometry.block_size)?;
             let spec = NewInode {
                 mode: 0o100600,
                 uid: 0,
@@ -390,7 +400,7 @@ impl<'a> Writer<'a> {
                 flags: EXTENTS_FLAG,
                 i_block: tree.i_block,
                 size: j_bytes,
-                blocks_512: j_bytes / 512,
+                blocks_512,
                 xattrs: Vec::new(),
             };
             inodes.insert(Inode(8), InodeRecord::from_spec(&spec, None, 0));
