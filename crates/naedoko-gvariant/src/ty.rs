@@ -223,16 +223,19 @@ fn parse_at(s: &str, pos: usize, depth: usize) -> Result<(Type, usize), TypeErro
         '(' => parse_tuple(s, pos, depth),
         '{' => parse_dict_entry(s, pos, depth),
         'a' | 'm' => {
+            // pos < s.len() was just verified by char_at, so pos+1 cannot overflow.
             let next = pos + 1;
             let (element, end) = parse_at(s, next, depth + 1)?;
             let kind = if c == 'a' { Kind::Array } else { Kind::Maybe };
             Ok((Type::for_container(kind, &s[pos..end], element), end))
         }
         'v' => {
+            // pos < s.len() was just verified by char_at, so pos+1 cannot overflow.
             let next = pos + 1;
             Ok((Type::for_variant(), next))
         }
         'b' | 'y' | 'n' | 'q' | 'i' | 'u' | 'h' | 'x' | 't' | 'd' | 's' | 'o' | 'g' => {
+            // pos < s.len() was just verified by char_at, so pos+1 cannot overflow.
             let next = pos + 1;
             Ok((Type::for_basic(c), next))
         }
