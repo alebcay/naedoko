@@ -68,7 +68,7 @@ pub struct ReadEntry {
     /// File content for regular files (resolved via backing store or decoded).
     /// Aliased dirents share one buffer via `Arc` so M entries pointing
     /// at one compressed nid retain one decoded copy.
-    pub content: Arc<Vec<u8>>,
+    pub content: Arc<[u8]>,
     /// Symlink target for symlinks.
     pub target: Option<String>,
     /// Object hash for files that came from a redirect.
@@ -1531,7 +1531,7 @@ fn walk_body(
                     uid: 0,
                     gid: 0,
                     xattrs: BTreeMap::new(),
-                    content: Arc::new(Vec::new()),
+                    content: Arc::from(Vec::<u8>::new()),
                     target: None,
                     object_hash: None,
                 },
@@ -1569,7 +1569,7 @@ fn walk_body(
     // retained memory approaches ~40x image². The memo bounds it to one
     // decode per unique nid (each decode is S1-capped and dirent count
     // is budget-charged).
-    let mut content_memo: HashMap<u64, (Arc<Vec<u8>>, Option<String>)> = HashMap::new();
+    let mut content_memo: HashMap<u64, (Arc<[u8]>, Option<String>)> = HashMap::new();
 
     while let Some(task) = stack.pop() {
         let Task {
@@ -1641,7 +1641,7 @@ fn walk_body(
                     uid: meta.uid,
                     gid: meta.gid,
                     xattrs: filtered,
-                    content: Arc::new(Vec::new()),
+                    content: Arc::from(Vec::<u8>::new()),
                     target: None,
                     object_hash: None,
                 },
@@ -1783,7 +1783,7 @@ fn walk_body(
                             uid: child_meta.uid,
                             gid: child_meta.gid,
                             xattrs: filtered,
-                            content: Arc::new(Vec::new()),
+                            content: Arc::from(Vec::<u8>::new()),
                             target: None,
                             object_hash: None,
                         },
@@ -1816,7 +1816,7 @@ fn walk_body(
                             uid: child_meta.uid,
                             gid: child_meta.gid,
                             xattrs: filtered,
-                            content: Arc::new(Vec::new()),
+                            content: Arc::from(Vec::<u8>::new()),
                             target: Some(target),
                             object_hash: None,
                         },
@@ -1837,7 +1837,7 @@ fn walk_body(
                                 &child_meta,
                                 resolve,
                             )?;
-                            let arc = Arc::new(content);
+                            let arc = Arc::from(content);
                             content_memo.insert(e_nid, (Arc::clone(&arc), obj_hash.clone()));
                             (arc, obj_hash)
                         };
@@ -2358,7 +2358,7 @@ mod tests {
             .get("/usr/lib/os-release")
             .expect("os-release missing");
         assert_eq!(
-            String::from_utf8_lossy(rel.content.as_slice()),
+            String::from_utf8_lossy(&rel.content),
             "PRETTY_NAME=\"Synthetic Fedora Linux 45 (Test)\"\n"
         );
         assert_eq!(
@@ -2748,7 +2748,7 @@ mod tests {
         };
         let tree = walk(&img, "/", &mut resolve).expect("lz4 walk");
         let entry = tree.entries.get("/file").expect("file missing");
-        assert_eq!(*entry.content, original);
+        assert_eq!(entry.content.as_ref(), original.as_slice());
     }
 
     #[test]
@@ -2792,7 +2792,7 @@ mod tests {
         };
         let tree = walk(&img, "/", &mut resolve).expect("deflate walk");
         let entry = tree.entries.get("/file").expect("file missing");
-        assert_eq!(*entry.content, original);
+        assert_eq!(entry.content.as_ref(), original.as_slice());
     }
 
     #[test]
@@ -2804,7 +2804,7 @@ mod tests {
         };
         let tree = walk(&img, "/", &mut resolve).expect("extended walk");
         let entry = tree.entries.get("/file").expect("file missing");
-        assert_eq!(*entry.content, original);
+        assert_eq!(entry.content.as_ref(), original.as_slice());
     }
 
     fn no_backing() -> impl FnMut(&str) -> Result<Vec<u8>, std::io::Error> {
@@ -3236,7 +3236,7 @@ mod tests {
         let mut resolve = no_backing();
         let tree = walk(&img, "/", &mut resolve).expect("walk");
         let entry = tree.entries.get("/file").expect("file missing");
-        assert_eq!(*entry.content, original);
+        assert_eq!(entry.content.as_ref(), original.as_slice());
     }
 
     #[test]
@@ -3261,7 +3261,7 @@ mod tests {
         let mut resolve = no_backing();
         let tree = walk(&img, "/", &mut resolve).expect("walk");
         let entry = tree.entries.get("/file").expect("file missing");
-        assert_eq!(*entry.content, original);
+        assert_eq!(entry.content.as_ref(), original.as_slice());
     }
 
     #[test]
@@ -3314,7 +3314,7 @@ mod tests {
         let mut want = Vec::new();
         want.extend_from_slice(&c0);
         want.extend_from_slice(&c1);
-        assert_eq!(*entry.content, want);
+        assert_eq!(entry.content.as_ref(), want.as_slice());
     }
 
     #[test]
@@ -3666,8 +3666,8 @@ mod tests {
         let b = tree.entries.get("/b").expect("b missing");
         assert_eq!(a.kind, EntryKind::RegularFile);
         assert_eq!(b.kind, EntryKind::RegularFile);
-        assert_eq!(a.content.as_slice(), original.as_slice());
-        assert_eq!(b.content.as_slice(), original.as_slice());
+        assert_eq!(a.content.as_ref(), original.as_slice());
+        assert_eq!(b.content.as_ref(), original.as_slice());
         // The two dirents share one nid, so their Arc pointers must be identical:
         // only one decode, one buffer retained.
         assert!(
