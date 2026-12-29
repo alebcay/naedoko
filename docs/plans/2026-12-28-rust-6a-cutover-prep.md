@@ -4,7 +4,7 @@
 
 **Goal:** Close every local gap that today keeps the cutover criteria from being checkable in CI, without touching the Go tree or the Go cells. Four gaps exist: the two XFS real-image verification gates have no Rust home, the golden writer build has no Rust-side hash pin, there is no release workflow, and the Rust cells still run their four in-process oracles through `go test`. After this wave the Rust cells are self-sufficient, the goldens are pinned to Rust output, and a tag push can ship prebuilt binaries. The Go deletion itself is wave 6b, gated on repeated CI green per the cutover checklist.
 
-**Branch:** `rust-6a` from `main` at `9830aea`, worktree `~/.worktrees/rust-6a`.
+**Branch:** `rust-6a` from `main` at `fa3ae15`, worktree `~/.worktrees/rust-6a`.
 
 **Spec:** `docs/specs/2026-12-23-rust-rewrite-design.md`, phase 6 (cutover: re-pin the goldens, add the release workflow, delete Go, update the docs — this wave delivers the first two and the enabling wiring for the third), cutover criteria at :390-407, migration mechanics at :409-438 (release workflow, `cargo install --git`, versioning, licensing). The roadmap `docs/plans/2026-12-27-rust-phase5.md` carries the 5a-5d corrections and the open follow-up "wire the Go-exact selinux oracle gate into CI" that task 4 closes. The 5d wave's cutover checklist, archived with the 5d wave's process records, records which criteria need repeated CI runs; this wave is the local half of that list.
 

@@ -306,7 +306,7 @@ kernel sync, BLS entries, composefs, ESP, ext4/XFS root, qcow2).
      `bootc status`/`rpm-ostree` fail with "Not a symbolic link:
      boot/loader" without it).
 - **Fail-without/pass-with discipline** (verified in a scratch
-  worktree at the pre-8d commit `c575fa4`): `undefined: Repoless`
+  worktree at the pre-8d commit `170d03c`): `undefined: Repoless`
   (backend), `undefined: buildRepolessStore` (pipeline), and the
   compilable subset fails at runtime with the pre-8d "ships no OSTree
   repository… not supported yet (Phase 8)" error.
@@ -372,7 +372,7 @@ bare-split-xattrs object, plus the whole-tree synthesis.
   tar into the container.
 - Tests: 11 encoder unit tests, 2 synthesis/round-trip tests, 2
   env-gated real-image gates. **Fail without 8c, pass with it —
-  verified in a scratch worktree at the pre-8c commit (5414338):
+  verified in a scratch worktree at the pre-8c commit (7513131):
   `undefined: SynthRepo`, `undefined: SynthDirMeta`,
   `undefined: ostree.SynthesizeRepo` (build failures across both
   packages).**
@@ -409,7 +409,7 @@ env-gated podman-export oracle.
   test (synthetic layered image carrying its own policy — the 8d
   flow), plus the env-gated podman-export oracle. **Fail without the
   8a/8b changes, pass with them — verified in a scratch worktree at
-  the pre-8a/8b commit (46aa045): the stage tests fail to build
+  the pre-8a/8b commit (a3d711a): the stage tests fail to build
   (`tr.Remove undefined`), and the selinux/containerfs packages fail
   to build (`undefined: Labeler`, `undefined: FlattenWithStats`).**
 
