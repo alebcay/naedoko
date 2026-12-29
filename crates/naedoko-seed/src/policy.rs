@@ -143,8 +143,13 @@ fn tolerant_lines(data: &[u8]) -> impl Iterator<Item = &str> {
 /// Parses file_contexts lines into `entries` starting at `start_order`.
 ///
 /// Comment and blank lines are skipped; unparsable lines are skipped without
-/// error. Returns the next order value.
-fn parse_file_contexts_lines(data: &[u8], entries: &mut Vec<FcEntry>, start_order: usize) -> usize {
+/// error, except a line whose SELinux type fails the charset check, which
+/// returns an error. Returns the next order value.
+fn parse_file_contexts_lines(
+    data: &[u8],
+    entries: &mut Vec<FcEntry>,
+    start_order: usize,
+) -> Result<usize, crate::manifest::SeedError> {
     let mut order = start_order;
     for line in tolerant_lines(data) {
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -185,7 +190,11 @@ fn parse_file_contexts_lines(data: &[u8], entries: &mut Vec<FcEntry>, start_orde
             if ctx_fields.len() < 3 || ctx_fields[2].is_empty() {
                 continue;
             }
-            Some(ctx_fields[2].to_string())
+            let t = ctx_fields[2].to_string();
+            if !crate::SELINUX_TYPE_RE.is_match(&t) {
+                return Err(crate::manifest::SeedError::InvalidPolicyType { typ: t });
+            }
+            Some(t)
         };
         let anchored = format!("^(?:{pattern})$");
         // Go compiles RE2 octal escapes; without the flag the regex
@@ -209,7 +218,7 @@ fn parse_file_contexts_lines(data: &[u8], entries: &mut Vec<FcEntry>, start_orde
         });
         order += 1;
     }
-    order
+    Ok(order)
 }
 
 /// Parses a substitution file: one `alias actual` pair per line.
@@ -237,18 +246,23 @@ impl Policy {
     /// `subs` is `file_contexts.subs`. Empty slices mean the file is absent.
     /// A nil return in Go (empty `main`) is an empty policy that never
     /// matches.
-    pub fn new(main: &[u8], local: &[u8], subs_dist: &[u8], subs_bytes: &[u8]) -> Self {
+    pub fn new(
+        main: &[u8],
+        local: &[u8],
+        subs_dist: &[u8],
+        subs_bytes: &[u8],
+    ) -> Result<Self, crate::manifest::SeedError> {
         if main.is_empty() {
-            return Self {
+            return Ok(Self {
                 entries: Vec::new(),
                 subs: Vec::new(),
-            };
+            });
         }
         let mut entries = Vec::new();
         let mut subs = Vec::new();
-        let order = parse_file_contexts_lines(main, &mut entries, 0);
+        let order = parse_file_contexts_lines(main, &mut entries, 0)?;
         if !local.is_empty() {
-            parse_file_contexts_lines(local, &mut entries, order);
+            parse_file_contexts_lines(local, &mut entries, order)?;
         }
         if !subs_dist.is_empty() {
             parse_subs(subs_dist, &mut subs);
@@ -259,7 +273,7 @@ impl Policy {
         // Longest alias first, like libselinux. Reverse is a zero-cost
         // wrapper; clippy's unnecessary_sort_by enforces the key form.
         subs.sort_by_key(|s| std::cmp::Reverse(s.alias.len()));
-        Self { entries, subs }
+        Ok(Self { entries, subs })
     }
 
     /// Applies the longest matching alias.
@@ -333,7 +347,10 @@ impl Policy {
 /// policy is present. The companions `file_contexts.local`,
 /// `file_contexts.subs_dist` and `file_contexts.subs` are loaded
 /// alongside the main file.
-pub fn load_policy(tree: &naedoko_stage::Tree, deploy_usr_etc: &str) -> Option<Policy> {
+pub fn load_policy(
+    tree: &naedoko_stage::Tree,
+    deploy_usr_etc: &str,
+) -> Result<Option<Policy>, crate::manifest::SeedError> {
     let read = |p: &str| -> Vec<u8> {
         if let Some(n) = tree.node(p)
             && n.kind == naedoko_stage::NodeKind::File
@@ -385,19 +402,19 @@ pub fn load_policy(tree: &naedoko_stage::Tree, deploy_usr_etc: &str) -> Option<P
     }
 
     if policy_dir.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let files = format!("{policy_dir}/contexts/files/");
     let main = read(&format!("{files}file_contexts"));
     if main.is_empty() {
-        return None;
+        return Ok(None);
     }
     let local = read(&format!("{files}file_contexts.local"));
     let subs_dist = read(&format!("{files}file_contexts.subs_dist"));
     let subs = read(&format!("{files}file_contexts.subs"));
 
-    Some(Policy::new(&main, &local, &subs_dist, &subs))
+    Ok(Some(Policy::new(&main, &local, &subs_dist, &subs)?))
 }
 
 #[cfg(test)]
@@ -464,6 +481,7 @@ mod tests {
             subs.as_bytes(),
             b"",
         )
+        .unwrap()
     }
 
     #[test]
@@ -536,7 +554,8 @@ mod tests {
             b"",
             b"/var/roothome /root\n",
             b"",
-        );
+        )
+        .unwrap();
         assert_eq!(
             p.match_path("/var/roothome/.ssh/authorized_keys", false)
                 .as_deref(),
@@ -552,7 +571,7 @@ mod tests {
     fn octal_escape_rule_is_kept() {
         // Go compiles RE2 octal escapes; the rule must stay in the
         // policy instead of being dropped for a compile failure.
-        let p = Policy::new(b"/dev/\\0123 system_u:object_r:dev_t:s0\n", b"", b"", b"");
+        let p = Policy::new(b"/dev/\\0123 system_u:object_r:dev_t:s0\n", b"", b"", b"").unwrap();
         assert_eq!(p.entry_count(), 1, "the octal-escape rule was dropped");
         assert_eq!(p.match_path("/dev/\n3", false).as_deref(), Some("dev_t"));
     }
@@ -564,7 +583,8 @@ mod tests {
             b"/etc/motd  system_u:object_r:local_motd_t:s0\n",
             b"",
             b"",
-        );
+        )
+        .unwrap();
         assert_eq!(
             p.match_path("/etc/motd", false).as_deref(),
             Some("local_motd_t")
@@ -578,7 +598,8 @@ mod tests {
             b"",
             b"",
             b"",
-        );
+        )
+        .unwrap();
         assert_eq!(p.match_path("/etc/mls", false).as_deref(), Some("mls_t"));
     }
 
@@ -589,7 +610,7 @@ mod tests {
             "/etc/tie.*  system_u:object_r:regex_t:s0\n/etc/tie    system_u:object_r:literal_t:s0\n",
         ];
         for fc in orders {
-            let p = Policy::new(fc.as_bytes(), b"", b"", b"");
+            let p = Policy::new(fc.as_bytes(), b"", b"", b"").unwrap();
             assert_eq!(
                 p.match_path("/etc/tie", false).as_deref(),
                 Some("literal_t"),
@@ -605,7 +626,7 @@ mod tests {
 
     #[test]
     fn match_no_policy() {
-        let p = Policy::new(b"", b"", b"", b"");
+        let p = Policy::new(b"", b"", b"", b"").unwrap();
         assert_eq!(p.match_path("/etc/hostname", false), None);
     }
 
@@ -619,7 +640,8 @@ mod tests {
             b"",
             b"",
             b"",
-        );
+        )
+        .unwrap();
         // Catch-alls return Some but are not specific; match_with_specific distinguishes.
         let (typ, specific) = p.match_with_specific("/etc/unknown", false);
         assert_eq!(typ.as_deref(), Some("etc_t"));
@@ -640,7 +662,8 @@ mod tests {
             b"",
             b"",
             b"",
-        );
+        )
+        .unwrap();
         assert_eq!(
             p.match_path("/var/lib/ucore/foo", false).as_deref(),
             Some("ucore_t")
@@ -655,7 +678,8 @@ mod tests {
             b"",
             b"",
             b"",
-        );
+        )
+        .unwrap();
         assert_eq!(
             p.match_path("/var/lib/data", true).as_deref(),
             Some("data_dir_t")
@@ -673,7 +697,8 @@ mod tests {
             b"",
             b"",
             b"",
-        );
+        )
+        .unwrap();
         // -p never matches file or dir lookup, so var_t wins.
         assert_eq!(
             p.match_path("/var/log/pipe", false).as_deref(),
@@ -693,7 +718,8 @@ mod tests {
             b"",
             b"/var/roothome /root\n/var /other\n",
             b"",
-        );
+        )
+        .unwrap();
         // /var/roothome should map to /root, not /other via /var prefix.
         assert_eq!(
             p.match_path("/var/roothome/.ssh/a", false).as_deref(),
@@ -753,7 +779,8 @@ mod tests {
             b"",
             b"",
             b"",
-        );
+        )
+        .unwrap();
         assert_eq!(p.match_path("/var/lib/excluded/x", false), None);
         // Ensure shorter rule does NOT answer when longer <<none>> wins.
         let (typ, specific) = p.match_with_specific("/var/lib/excluded/x", false);
@@ -774,7 +801,8 @@ mod tests {
             b"",
             b"",
             b"",
-        );
+        )
+        .unwrap();
         // Exact literal should not match longer path without regex.
         assert_eq!(
             p.match_path("/etc/hostname2", false).as_deref(),
@@ -793,7 +821,8 @@ mod tests {
             b"",
             b"",
             b"",
-        );
+        )
+        .unwrap();
         assert_eq!(p.entry_count(), 1);
         assert_eq!(p.match_path("/etc/hostname", false).as_deref(), Some("a_t"));
     }
@@ -806,7 +835,8 @@ mod tests {
             b"",
             b"",
             b"",
-        );
+        )
+        .unwrap();
         assert_eq!(
             p.match_path("/etc/motd", false).as_deref(),
             Some("second_t")
@@ -819,6 +849,7 @@ mod tests {
         add_file_contexts(&mut tree, "mls", "mls_motd_t");
         add_file_contexts(&mut tree, "targeted", "targeted_motd_t");
         let p = load_policy(&tree, &format!("{SEED_TEST_DEPLOY_PREFIX}/usr/etc"))
+            .unwrap()
             .expect("load_policy found no policy");
         let (got, specific) = p.match_with_specific("/etc/motd", false);
         assert_eq!(
@@ -846,12 +877,28 @@ mod tests {
         )
         .unwrap();
         let p = load_policy(&tree, &format!("{SEED_TEST_DEPLOY_PREFIX}/usr/etc"))
+            .unwrap()
             .expect("load_policy found no policy");
         let got = p.match_path("/etc/motd", false);
         assert_eq!(
             got.as_deref(),
             Some("mls_motd_t"),
             "the config-selected policy lost: got {got:?}, want mls_motd_t"
+        );
+    }
+
+    #[test]
+    fn malformed_selinux_type_fails_load() {
+        let err = Policy::new(
+            b"/etc/hostname  system_u:object_r:bad-type!:s0\n",
+            b"",
+            b"",
+            b"",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("bad-type!"),
+            "error {err:?} should mention the bad type"
         );
     }
 }

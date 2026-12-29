@@ -254,6 +254,13 @@ pub enum SeedError {
         /// Config path.
         path: String,
     },
+
+    /// file_contexts holds an invalid SELinux type.
+    #[error("file_contexts: invalid SELinux type {typ:?}")]
+    InvalidPolicyType {
+        /// Offending type.
+        typ: String,
+    },
 }
 
 /// One file of a machine.
