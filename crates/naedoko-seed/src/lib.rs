@@ -36,16 +36,34 @@ mod label;
 mod manifest;
 mod policy;
 
+// demoted re-exports retained for internal use; unused after demotion but kept for documentation
+#[allow(unused_imports)]
 pub(crate) use inject::ancestors_of;
+// demoted re-exports retained for internal use; unused after demotion but kept for documentation
+#[allow(unused_imports)]
 pub(crate) use inject::booted_to_tree;
+// demoted re-exports retained for internal use; unused after demotion but kept for documentation
+#[allow(unused_imports)]
 pub(crate) use inject::etc_is_transient;
+// demoted re-exports retained for internal use; unused after demotion but kept for documentation
+#[allow(unused_imports)]
 pub(crate) use inject::generate_machine_id;
 pub use inject::inject_machine_id_karg;
 pub use inject::seed;
+// demoted re-exports retained for internal use; unused after demotion but kept for documentation
+#[allow(unused_imports)]
 pub(crate) use inject::selinux_xattr;
+// demoted re-exports retained for internal use; unused after demotion but kept for documentation
+#[allow(unused_imports)]
 pub(crate) use inject::tree_has_file_contexts;
+// demoted re-exports retained for internal use; unused after demotion but kept for documentation
+#[allow(unused_imports)]
 pub(crate) use label::resolve_label;
+// demoted re-exports retained for internal use; unused after demotion but kept for documentation
+#[allow(unused_imports)]
 pub(crate) use label::selinux_type_from_xattr;
 pub use manifest::{FileStanza, Machine, Manifest, SeedError};
+// demoted re-exports retained for internal use; unused after demotion but kept for documentation
+#[allow(unused_imports)]
 pub(crate) use policy::Policy;
 pub use policy::load_policy;
