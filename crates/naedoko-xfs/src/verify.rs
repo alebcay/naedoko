@@ -85,9 +85,9 @@ pub struct NodeInfo {
 ///
 /// The divisor is the format's inode size: 512 bytes for XFS
 /// (`INODE_SIZE`), versus 32 bytes for EROFS compact inodes
-/// (`crates/naedoko-erofs/src/verify.rs:635`) and ext4
-/// (`crates/naedoko-ext4/src/walk.rs:29`). OSTree at
-/// `crates/naedoko-ostree/src/walk.rs:202` takes an explicit visit
+/// (`crates/naedoko-erofs/src/verify.rs::walk_budget_for`) and ext4
+/// (`crates/naedoko-ext4/src/walk.rs::walk_budget`). OSTree at
+/// `crates/naedoko-ostree/src/walk.rs::MAX_WALK_VISITS` takes an explicit visit
 /// budget.
 #[must_use]
 pub fn walk_budget_for(effective_inodes: u64, image_size: u64, inode_size: u64) -> u64 {

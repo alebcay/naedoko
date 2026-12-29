@@ -36,13 +36,13 @@ const WALK_BUDGET_CEILING: u64 = 1 << 23;
 /// them at 2x image bytes. The entries leg is the budget this
 /// function returns; the bytes and reads legs are the image size and
 /// twice it, mirroring the XFS reader's three-leg budget at
-/// `crates/naedoko-xfs/src/verify.rs:112-143`.
+/// `crates/naedoko-xfs/src/verify.rs::WalkBudget`.
 ///
 /// The divisor is the format's inode size: 32 bytes for ext4 compact
 /// inodes (sibling EROFS uses the same 32 at
-/// `crates/naedoko-erofs/src/verify.rs:635`; XFS uses 512 at
-/// `crates/naedoko-xfs/src/verify.rs:85` via `INODE_SIZE`; OSTree at
-/// `crates/naedoko-ostree/src/walk.rs:202` takes an explicit budget).
+/// `crates/naedoko-erofs/src/verify.rs::walk_budget_for`; XFS uses 512 at
+/// `crates/naedoko-xfs/src/verify.rs::walk_budget_for` via `INODE_SIZE`; OSTree at
+/// `crates/naedoko-ostree/src/walk.rs::MAX_WALK_VISITS` takes an explicit budget).
 fn walk_budget(inodes: u64, image_size: u64, floor: u64) -> u64 {
     let effective = inodes.min(image_size / 32);
     effective
