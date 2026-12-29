@@ -146,17 +146,13 @@ impl WalkBudget {
     fn charge_into(used: &mut u64, limit: u64, n: u64, path: &str) -> Result<(), XfsError> {
         // The add-overflow arm is exhaustion like the limit arm: both
         // mean the walk cannot pay for what it is about to do.
-        *used = used
-            .checked_add(n)
-            .ok_or_else(|| XfsError::BudgetExceeded {
-                budget: limit,
-                path: path.to_string(),
-            })?;
+        let exceeded = || XfsError::BudgetExceeded {
+            budget: limit,
+            path: path.to_string(),
+        };
+        *used = used.checked_add(n).ok_or_else(&exceeded)?;
         if *used > limit {
-            return Err(XfsError::BudgetExceeded {
-                budget: limit,
-                path: path.to_string(),
-            });
+            return Err(exceeded());
         }
         Ok(())
     }
