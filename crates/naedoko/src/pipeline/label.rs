@@ -25,7 +25,11 @@ pub fn apply_sysroot_labels(
 ) -> Result<(), PipelineError> {
     // Helper mirrors Go's inner `apply` closure: it writes the selinux xattr
     // for each path that exists, counting those that do not.
-    fn apply_paths(tree: &mut naedoko_stage::Tree, paths: &[String], value: &str) -> usize {
+    fn apply_paths(
+        tree: &mut naedoko_stage::Tree,
+        paths: &[String],
+        value: &str,
+    ) -> Result<usize, PipelineError> {
         let mut skipped = 0usize;
         for p in paths {
             if let Some(node) = tree.node(p).cloned() {
@@ -40,10 +44,11 @@ pub fn apply_sysroot_labels(
                 }
                 match node.kind {
                     naedoko_stage::NodeKind::Directory => {
-                        let _ = tree.upsert_directory(p, node.mode, node.uid, node.gid, xattrs);
+                        tree.upsert_directory(p, node.mode, node.uid, node.gid, xattrs)
+                            .map_err(PipelineError::Stage)?;
                     }
                     naedoko_stage::NodeKind::File => {
-                        let _ = tree.upsert_file(
+                        tree.upsert_file(
                             p,
                             std::sync::Arc::clone(&node.content),
                             node.mode,
@@ -51,24 +56,26 @@ pub fn apply_sysroot_labels(
                             node.gid,
                             xattrs,
                             node.object_hash.clone(),
-                        );
+                        )
+                        .map_err(PipelineError::Stage)?;
                     }
                     naedoko_stage::NodeKind::Symlink => {
-                        let _ = tree.upsert_symlink(
+                        tree.upsert_symlink(
                             p,
                             &node.target,
                             node.uid,
                             node.gid,
                             xattrs,
                             node.object_hash.clone(),
-                        );
+                        )
+                        .map_err(PipelineError::Stage)?;
                     }
                 }
             } else {
                 skipped += 1;
             }
         }
-        skipped
+        Ok(skipped)
     }
 
     let mut skipped: usize = 0;
@@ -78,7 +85,7 @@ pub fn apply_sysroot_labels(
         tree,
         &["/".to_string(), "/.bootc-aleph.json".to_string()],
         "system_u:object_r:root_t:s0",
-    );
+    )?;
 
     // Boot entries
     let boot_paths: Vec<String> = vec![
@@ -95,7 +102,7 @@ pub fn apply_sysroot_labels(
         "/boot/grub2/bootuuid.cfg".to_string(),
         "/boot/grub2/grubenv".to_string(),
     ];
-    skipped += apply_paths(tree, &boot_paths, "system_u:object_r:boot_t:s0");
+    skipped += apply_paths(tree, &boot_paths, "system_u:object_r:boot_t:s0")?;
 
     // OSTree skeleton
     let ostree_paths: Vec<String> = vec![
@@ -110,25 +117,25 @@ pub fn apply_sysroot_labels(
         "/ostree/deploy/default/backing".to_string(),
         "/ostree/bootc".to_string(),
     ];
-    skipped += apply_paths(tree, &ostree_paths, "system_u:object_r:usr_t:s0");
+    skipped += apply_paths(tree, &ostree_paths, "system_u:object_r:usr_t:s0")?;
 
     skipped += apply_paths(
         tree,
         &[format!("/ostree/boot.0.1/default/{commit}/0")],
         "system_u:object_r:root_t:s0",
-    );
+    )?;
 
     skipped += apply_paths(
         tree,
         &["/ostree/deploy/default/var".to_string()],
         "system_u:object_r:var_t:s0",
-    );
+    )?;
 
     skipped += apply_paths(
         tree,
         &[format!("/ostree/deploy/default/deploy/{commit}.0.origin")],
         "system_u:object_r:system_conf_t:s0",
-    );
+    )?;
 
     // Repository static directories and shard directories
     let repo = "/ostree/repo";
@@ -147,11 +154,11 @@ pub fn apply_sysroot_labels(
     ];
     for d in repo_labels {
         let path = format!("{repo}{d}");
-        skipped += apply_paths(tree, &[path], "system_u:object_r:system_conf_t:s0");
+        skipped += apply_paths(tree, &[path], "system_u:object_r:system_conf_t:s0")?;
     }
     for i in 0u16..256 {
         let path = format!("{repo}/objects/{i:02x}");
-        skipped += apply_paths(tree, &[path], "system_u:object_r:system_conf_t:s0");
+        skipped += apply_paths(tree, &[path], "system_u:object_r:system_conf_t:s0")?;
     }
 
     // Repository metadata objects: .dirtree/.dirmeta/.commit carry static label
@@ -184,10 +191,11 @@ pub fn apply_sysroot_labels(
             );
             match node.kind {
                 naedoko_stage::NodeKind::Directory => {
-                    let _ = tree.upsert_directory(p, node.mode, node.uid, node.gid, xattrs);
+                    tree.upsert_directory(p, node.mode, node.uid, node.gid, xattrs)
+                        .map_err(PipelineError::Stage)?;
                 }
                 naedoko_stage::NodeKind::File => {
-                    let _ = tree.upsert_file(
+                    tree.upsert_file(
                         p,
                         std::sync::Arc::clone(&node.content),
                         node.mode,
@@ -195,17 +203,19 @@ pub fn apply_sysroot_labels(
                         node.gid,
                         xattrs,
                         node.object_hash.clone(),
-                    );
+                    )
+                    .map_err(PipelineError::Stage)?;
                 }
                 naedoko_stage::NodeKind::Symlink => {
-                    let _ = tree.upsert_symlink(
+                    tree.upsert_symlink(
                         p,
                         &node.target,
                         node.uid,
                         node.gid,
                         xattrs,
                         node.object_hash.clone(),
-                    );
+                    )
+                    .map_err(PipelineError::Stage)?;
                 }
             }
         }
@@ -223,11 +233,11 @@ pub fn apply_sysroot_labels(
         "/.bootc_labeled",
     ] {
         let path = format!("{storage}{d}");
-        skipped += apply_paths(tree, &[path], container_var_lib);
+        skipped += apply_paths(tree, &[path], container_var_lib)?;
     }
     for d in ["/overlay", "/overlay-images", "/overlay-layers"] {
         let path = format!("{storage}{d}");
-        skipped += apply_paths(tree, &[path], container_ro);
+        skipped += apply_paths(tree, &[path], container_ro)?;
     }
 
     if verbose && skipped > 0 {
