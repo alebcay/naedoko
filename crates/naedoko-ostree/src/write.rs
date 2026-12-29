@@ -222,16 +222,15 @@ impl SynthRepo {
         set_permissions(&ref_path, 0o644)?;
 
         for obj in &self.objects {
+            if !naedoko_util::is_hex_n_lower(&obj.hash, 64) {
+                return Err(OstreeError::InvalidChecksum {
+                    what: "object hash",
+                });
+            }
             // Slice the hash by bytes, like Go's o.Name[:2]: a hand-built
             // SynthRepo may carry a hash with multi-byte UTF-8, and str
             // slicing would panic on the character boundary.
             let hash_bytes = obj.hash.as_bytes();
-            if hash_bytes.len() < 2 {
-                return Err(OstreeError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid hash {}", obj.hash),
-                )));
-            }
             let shard = dir.join("objects").join(os_bytes(&hash_bytes[..2]));
             mkdir_all_with_mode(&shard, 0o755)?;
 
@@ -285,5 +284,71 @@ impl SynthRepo {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::store::ObjectKind;
+    use crate::synth::{SynthBody, SynthObject, SynthRepo};
+    use std::sync::Arc;
+
+    fn valid_hash() -> String {
+        "a".repeat(64)
+    }
+
+    #[test]
+    fn write_repo_rejects_traversal_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = SynthRepo {
+            objects: vec![SynthObject {
+                hash: "../../evil".to_string(),
+                kind: ObjectKind::File,
+                uid: 0,
+                gid: 0,
+                body: SynthBody::File {
+                    data: Arc::from(b"evil".as_slice()),
+                    mode: 0o644,
+                },
+            }],
+            commit: valid_hash(),
+        };
+        let err = repo.write_repo(dir.path()).unwrap_err();
+        assert!(
+            matches!(err, OstreeError::InvalidChecksum { .. }),
+            "traversal hash must fail with InvalidChecksum, got {err:?}"
+        );
+        // Ensure no file was written outside dir.
+        assert!(!dir.path().join("../../evil").exists());
+    }
+
+    #[test]
+    fn write_repo_accepts_valid_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = SynthRepo {
+            objects: vec![SynthObject {
+                hash: valid_hash(),
+                kind: ObjectKind::File,
+                uid: 0,
+                gid: 0,
+                body: SynthBody::File {
+                    data: Arc::from(b"hello".as_slice()),
+                    mode: 0o644,
+                },
+            }],
+            commit: valid_hash(),
+        };
+        repo.write_repo(dir.path()).unwrap();
+        let shard = dir.path().join("objects").join("aa");
+        assert!(shard.exists(), "shard dir should exist");
+        let obj_path = shard.join(format!(
+            "{}{}",
+            "a".repeat(62),
+            ObjectKind::File.extension()
+        ));
+        assert!(obj_path.exists(), "object file should exist");
     }
 }
