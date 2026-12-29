@@ -213,11 +213,19 @@ pub struct SynthCommitInput {
     pub meta_checksum: String,
 }
 
-/// Returns whether `s` is 64 hexadecimal characters.
+/// Returns whether `s` is 64 hexadecimal characters (either case).
 ///
 /// Go's `synth.go:172-177` accepted any 64-character string; Rust rejects non-hex as a
 /// recorded divergence. Garbage cannot reach this path through `synthesize_repo` or the
 /// pipeline's merge-commit path.
+///
+/// This accepts upper- and lower-case hex via `is_ascii_hexdigit`, unlike the
+/// EROFS validators in `crates/naedoko-erofs/src/emit/collect.rs:76` and
+/// `crates/naedoko-erofs/src/verify.rs:781` which are lowercase-only
+/// (`a-f`) to match Go's `internal/composefs/erofs.go:105` `isHexN` and the
+/// EROFS overlay redirect that must be lowercase to match the digest at
+/// mount time. The two policies are intentionally different and
+/// cross-referenced here.
 fn is_valid_hex64(s: &str) -> bool {
     if s.len() != 64 {
         return false;
@@ -725,5 +733,31 @@ impl ObjectStore {
             store.insert(id, object);
         }
         store
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_valid_hex64_case_behavior() {
+        let lower = "0123456789abcdef".repeat(4);
+        let upper = "0123456789ABCDEF".repeat(4);
+        let mixed = "0123456789abCDEF".repeat(4);
+        assert!(is_valid_hex64(&lower), "lowercase 64 hex must be valid");
+        assert!(
+            is_valid_hex64(&upper),
+            "uppercase 64 hex must be valid (any-case)"
+        );
+        assert!(
+            is_valid_hex64(&mixed),
+            "mixed-case 64 hex must be valid (any-case)"
+        );
+        assert!(!is_valid_hex64("0123456789abcde"), "63 chars must be invalid");
+        assert!(
+            !is_valid_hex64(&("g".repeat(64))),
+            "non-hex must be invalid"
+        );
     }
 }

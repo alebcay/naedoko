@@ -100,6 +100,17 @@ pub enum Qcow2Error {
     Io(#[from] std::io::Error),
 }
 
+pub(crate) fn oom(label: &str, err: impl std::fmt::Display) -> Qcow2Error {
+    Qcow2Error::Io(std::io::Error::new(
+        std::io::ErrorKind::OutOfMemory,
+        format!("{label} allocation failed: {err}"),
+    ))
+}
+
+pub(crate) fn to_usize(value: u64, label: &str) -> Result<usize, Qcow2Error> {
+    usize::try_from(value).map_err(|e| oom(label, e))
+}
+
 /// Placement of qcow2 tables and data for a virtual disk.
 ///
 /// This mirrors `newQCOW2Writer` in `internal/disk/qcow2.go`.

@@ -1,22 +1,11 @@
 //! The qcow2 writer.
 
-use crate::{Qcow2Error, layout};
+use crate::{Qcow2Error, layout, oom, to_usize};
 use naedoko_block::BlockDevice;
 use std::io;
 
 const COPIED_FLAG: u64 = 1u64 << 63;
 const OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
-
-fn oom(label: &str, err: impl std::fmt::Display) -> Qcow2Error {
-    Qcow2Error::Io(io::Error::new(
-        io::ErrorKind::OutOfMemory,
-        format!("{label} allocation failed: {err}"),
-    ))
-}
-
-fn to_usize(value: u64, label: &str) -> Result<usize, Qcow2Error> {
-    usize::try_from(value).map_err(|e| oom(label, e))
-}
 
 fn alloc_zeroed(len: usize, label: &str) -> Result<Vec<u8>, Qcow2Error> {
     let mut v = Vec::new();

@@ -71,7 +71,15 @@ pub struct SynthesizedXattr {
 
 /// Reports whether `s` is exactly `n` lowercase hex characters.
 ///
-/// Mirrors `isHexN` in `erofs.go:105`.
+/// Mirrors `isHexN` in `erofs.go:105` (`internal/composefs/erofs.go:105`,
+/// lowercase-only `a-f`). The sibling validator in
+/// `crates/naedoko-erofs/src/verify.rs:781` is identical (lowercase-only,
+/// composefs EROFS). The OSTree commit validator in
+/// `crates/naedoko-ostree/src/synth/mod.rs:221` is intentionally looser
+/// (any-case via `is_ascii_hexdigit`) because it validates commit
+/// checksums that may arrive via `hex::decode` in either case; the hash
+/// string must still be lowercase to match the EROFS overlay redirect at
+/// boot time, so the two policies are cross-referenced here.
 #[must_use]
 pub fn is_hex_n(s: &str, n: usize) -> bool {
     if s.len() != n {
@@ -540,16 +548,8 @@ fn collect_entries(
 mod tests {
     use super::*;
     use crate::emit::model::{DirSpec, EntrySpec, FileSpec, ImageSpec};
+    use crate::emit::test_helpers::selinux_root;
     use std::collections::BTreeMap;
-
-    fn selinux_root() -> BTreeMap<String, Vec<u8>> {
-        let mut m = BTreeMap::new();
-        m.insert(
-            "security.selinux".to_string(),
-            b"system_u:object_r:root_t:s0\x00".to_vec(),
-        );
-        m
-    }
 
     /// Builds a spec with `levels` directories nested under the root,
     /// constructed bottom-up so the shape is iteratively assembled.
@@ -1213,5 +1213,19 @@ mod tests {
             root,
         };
         assert!(collect(&spec).is_err());
+    }
+
+    #[test]
+    fn is_hex_n_case_behavior() {
+        let lower = "0123456789abcdef".repeat(4);
+        let upper = "0123456789ABCDEF".repeat(4);
+        assert!(is_hex_n(&lower, 64), "lowercase 64 hex must be valid");
+        assert!(
+            !is_hex_n(&upper, 64),
+            "uppercase 64 hex must be invalid (lowercase-only)"
+        );
+        assert!(!is_hex_n("ab", 3), "wrong length must be invalid");
+        assert!(is_hex_n("ab", 2), "lowercase 2 hex must be valid");
+        assert!(!is_hex_n("AB", 2), "uppercase 2 hex must be invalid");
     }
 }
