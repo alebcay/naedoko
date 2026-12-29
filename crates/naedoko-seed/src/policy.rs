@@ -694,7 +694,8 @@ mod tests {
                 .as_deref(),
             Some("ssh_home_t")
         );
-        // Wildcard must consume a non-empty component: /home/ alone does not match.
+        // Wildcard does consume ".ssh" (one component), but the substituted
+        // path "/export/home/.ssh/..." still matches the catch-all, so var_t wins.
         assert_eq!(
             p.match_path("/home/.ssh/authorized_keys", false).as_deref(),
             Some("var_t")
