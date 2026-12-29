@@ -332,9 +332,9 @@ static MACHINE_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Validates and canonicalizes an absolute slash-separated path.
 ///
-/// Rejects non-absolute paths, `.`, `..`, empty segments and components
-/// longer than 255 bytes. The canonical form has no trailing slash except
-/// the root `/`.
+/// Rejects non-absolute paths, `.`, `..`, empty segments, NUL bytes and
+/// components longer than 255 bytes. The canonical form has no trailing
+/// slash except the root `/`.
 fn normalize(path: &str) -> Result<String, SeedError> {
     if !path.starts_with('/') {
         return Err(SeedError::InvalidPath {
@@ -348,6 +348,12 @@ fn normalize(path: &str) -> Result<String, SeedError> {
     let mut canon = String::with_capacity(path.len());
     canon.push('/');
     for (i, seg) in path.split('/').skip(1).enumerate() {
+        if seg.contains('\0') {
+            return Err(SeedError::InvalidPath {
+                path: path.to_string(),
+                reason: format!("segment {seg:?} contains NUL"),
+            });
+        }
         if seg.is_empty() || seg == "." || seg == ".." {
             return Err(SeedError::InvalidPath {
                 path: path.to_string(),
@@ -1097,5 +1103,13 @@ name = "hci-01"
         let err = Manifest::load(&path).unwrap_err();
         let s = err.to_string();
         assert!(s.contains("not valid UTF-8") || matches!(err, SeedError::SourceNotUtf8 { .. }));
+    }
+
+    #[test]
+    fn normalize_rejects_nul() {
+        assert!(normalize("/\0a").is_err());
+        assert!(normalize("/a/\0b").is_err());
+        assert!(normalize("/a/b\0").is_err());
+        assert!(normalize("/a/b/c").is_ok());
     }
 }

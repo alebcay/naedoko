@@ -15,6 +15,9 @@
 //!   Go has no overlap check and silently re-keys into itself or no-ops.
 //! - `validate` also rejects non-canonical paths as deliberate extra hardening
 //!   beyond the anchor.
+//! - `normalize` rejects NUL bytes in any segment; Go carried the bytes and
+//!   the ext4/xfs writers rejected them later. The stage now fails loudly at
+//!   the earliest boundary.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -152,9 +155,9 @@ pub struct Tree {
 
 /// Normalizes and validates an absolute slash-separated path.
 ///
-/// Rejects non-absolute paths, `.`, `..`, empty segments and components
-/// longer than 255 bytes. The canonical form has no trailing slash
-/// except the root `/`.
+/// Rejects non-absolute paths, `.`, `..`, empty segments, NUL bytes and
+/// components longer than 255 bytes. The canonical form has no trailing
+/// slash except the root `/`.
 pub fn normalize(path: &str) -> Result<String, StageError> {
     if !path.starts_with('/') {
         return Err(StageError::BadPath {
@@ -168,6 +171,12 @@ pub fn normalize(path: &str) -> Result<String, StageError> {
     let parts: Vec<&str> = path.split('/').skip(1).collect();
     let mut out: Vec<&str> = Vec::with_capacity(parts.len());
     for p in parts {
+        if p.contains('\0') {
+            return Err(StageError::BadPath {
+                path: path.to_string(),
+                reason: format!("segment {p:?} contains NUL"),
+            });
+        }
         if p.is_empty() || p == "." || p == ".." {
             return Err(StageError::BadPath {
                 path: path.to_string(),
@@ -1021,6 +1030,45 @@ mod tests {
         // silently canonicalize; it must reject non-canonical forms
         assert!(normalize("/a/").is_err());
         assert!(normalize("/a//b").is_err());
+    }
+
+    #[test]
+    fn normalize_rejects_nul_in_first_segment() {
+        assert!(normalize("/\0a/b").is_err());
+        assert!(normalize("/a\0/b").is_err());
+    }
+
+    #[test]
+    fn normalize_rejects_nul_in_middle_segment() {
+        assert!(normalize("/a/\0b/c").is_err());
+        assert!(normalize("/a/b\0/c").is_err());
+    }
+
+    #[test]
+    fn normalize_rejects_nul_in_last_segment() {
+        assert!(normalize("/a/b/\0c").is_err());
+        assert!(normalize("/a/b/c\0").is_err());
+    }
+
+    #[test]
+    fn normalize_nul_does_not_break_clean_build() {
+        let mut tree = Tree::new();
+        tree.add_directory("/var", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            "/var/lib/dbus/machine-id",
+            Arc::from(b"abc\n".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        tree.add_directory("/var/log", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        assert!(tree.has("/var/lib/dbus/machine-id"));
+        assert!(tree.has("/var/log"));
     }
 
     #[test]
