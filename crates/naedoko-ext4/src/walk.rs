@@ -218,7 +218,7 @@ impl FileSystem<'_> {
             // extent sharing amplifies linearly.
             budget.charge_reads(u64::from(self.superblock.inode_size()))?;
             if inode.file_acl != 0 {
-                budget.charge_reads(u64::from(self.superblock.block_size()))?;
+                budget.charge_reads(self.superblock.block_size())?;
             }
             let kind = match inode.mode & MODE_TYPE_MASK {
                 MODE_DIR => {

@@ -95,7 +95,7 @@ impl Alloc {
         let mut inode_hint = vec![0u32; groups];
         // Initialize hints to the first free bit per group.
         for g in 0..groups {
-            let cap = u32::try_from(layout::blocks_in_group(&geometry, g as u32)?)
+            let cap = u32::try_from(layout::blocks_in_group(geometry, g as u32)?)
                 .map_err(|_| Ext4Error::BadGeometry)?;
             for bit in 0..cap {
                 if !Self::is_set(&block_bitmaps[g], bit) {
