@@ -504,11 +504,13 @@ fn build_expected_from_tree_dir(tree_dir: &Path) -> BTreeMap<String, ExpectedEnt
             // Use symlink_metadata to detect symlink without following
             let md = std::fs::symlink_metadata(&p).unwrap();
             if md.file_type().is_symlink() {
+                // Windows checkouts carry the target with backslashes;
+                // the image stores it with forward slashes.
                 let target = std::fs::read_link(&p)
                     .unwrap()
                     .to_str()
                     .unwrap()
-                    .to_string();
+                    .replace('\\', "/");
                 out.insert(
                     abs,
                     ExpectedEntry {
@@ -797,6 +799,7 @@ fn sha256_manifest() {
                 .unwrap()
                 .to_str()
                 .unwrap()
+                .replace('\\', "/")
                 .as_bytes()
                 .to_vec()
         } else {
