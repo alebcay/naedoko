@@ -152,8 +152,10 @@ impl Fat32Image {
     /// Creates a new FAT32 image.
     ///
     /// `size_bytes` is the partition size; `hidden_sectors` lands in the BPB
-    /// (the ESP passes 2048). Rejects geometry outside the FAT32 cluster
-    /// range.
+    /// (the ESP passes 2048). Rejects geometry that is too small
+    /// (below 512 KiB), not a multiple of 512, or that cannot form a valid
+    /// FAT layout (FAT too small or too large); it does not enforce the
+    /// FAT32 minimum cluster count of 65,525.
     pub fn new(size_bytes: u64, hidden_sectors: u32) -> Result<Self, FatError> {
         if size_bytes < MIN_SIZE_BYTES || !size_bytes.is_multiple_of(512) {
             return Err(FatError::InvalidGeometry { size_bytes });
