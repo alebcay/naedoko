@@ -7,6 +7,15 @@ use std::io;
 const COPIED_FLAG: u64 = 1u64 << 63;
 const OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
 
+fn l2_entry(raw: u64) -> Result<u64, Qcow2Error> {
+    // Host offsets must fit in 56 bits; the mask would otherwise truncate
+    // silently. Unreachable via the allocation path, but checked here.
+    if raw >> 56 != 0 {
+        return Err(Qcow2Error::HostOffsetTooLarge { offset: raw });
+    }
+    Ok((raw & OFFSET_MASK) | COPIED_FLAG)
+}
+
 fn alloc_zeroed(len: usize, label: &str) -> Result<Vec<u8>, Qcow2Error> {
     let mut v = Vec::new();
     v.try_reserve(len).map_err(|e| oom(label, e))?;
@@ -179,7 +188,7 @@ pub fn convert_raw<S: BlockDevice + ?Sized, D: BlockDevice + ?Sized>(
                     .data_offset
                     .checked_add(guest.checked_mul(cluster_size).ok_or_else(too_large)?)
                     .ok_or_else(too_large)?;
-                let entry = (raw & OFFSET_MASK) | COPIED_FLAG;
+                let entry = l2_entry(raw)?;
                 let l2_index_usize = to_usize(l2_index, "l2 table index")?;
                 let (start, end) = be_range(l2_index_usize, 8, "l2 table")?;
                 l2[start..end].copy_from_slice(&entry.to_be_bytes());
@@ -524,5 +533,23 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn l2_entry_rejects_offset_above_2_pow_56() {
+        let good = (1u64 << 56) - 0x200;
+        assert!(super::l2_entry(good).is_ok());
+        let bad = 1u64 << 56;
+        let err = super::l2_entry(bad).unwrap_err();
+        assert!(
+            matches!(err, crate::Qcow2Error::HostOffsetTooLarge { offset } if offset == bad),
+            "got {err:?}"
+        );
+        let huge = !0u64;
+        let err = super::l2_entry(huge).unwrap_err();
+        assert!(
+            matches!(err, crate::Qcow2Error::HostOffsetTooLarge { .. }),
+            "got {err:?}"
+        );
     }
 }

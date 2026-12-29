@@ -95,6 +95,13 @@ pub enum Qcow2Error {
         /// Cluster index.
         cluster: u64,
     },
+    /// Host offset too large.
+    #[error("host offset {offset:#x} exceeds 2^56")]
+    HostOffsetTooLarge {
+        /// The offset that failed.
+        offset: u64,
+    },
+
     /// I/O error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
