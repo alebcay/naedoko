@@ -33,6 +33,12 @@ pub(crate) mod xattr;
 /// `metadata_csum` and `has_journal` — control the 64bit,
 /// metadata_csum (and csum_seed when it is on) and has_journal
 /// features.
+///
+/// The filesystem size is limited by `s_block_group_nr` (u16): a group
+/// number past 65535 fails with `BadGeometry` at the superblock build.
+/// The first sparse backup group past that is 78125, about 9.5 TiB at
+/// 4096-byte blocks, so `format` supports at most ~9.5 TiB; larger
+/// images fail instead of wrapping.
 #[derive(Clone)]
 pub struct FormatParams {
     /// The filesystem UUID: 16 raw bytes.
@@ -340,7 +346,20 @@ impl<'a> Writer<'a> {
                 if chunk == 0 {
                     return Err(Ext4Error::NoSpace);
                 }
-                let (start, len) = alloc.alloc_extent(chunk)?;
+                let mut try_size = chunk;
+                let (start, len) = loop {
+                    match alloc.alloc_extent(try_size) {
+                        Ok(v) => break v,
+                        Err(Ext4Error::NoSpace) if try_size > 1 => {
+                            try_size /= 2;
+                            if try_size == 0 {
+                                try_size = 1;
+                            }
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
                 runs.push((logical, len, start, true));
                 logical = logical.checked_add(len).ok_or(Ext4Error::BadGeometry)?;
                 remaining = remaining
@@ -586,40 +605,31 @@ impl<'a> Writer<'a> {
 
         let block_size = u64::from(self.geometry.block_size);
 
-        // The runs clipped to the file's size, gathered into whole
-        // block buffers: a run may start or end inside a block, and a
-        // block no run touches stays a hole.
-        let mut block_buffers: std::collections::BTreeMap<u32, Vec<u8>> =
-            std::collections::BTreeMap::new();
+        // The logical blocks that contain data after clipping to size.
+        // A block no run touches stays a hole and is not allocated.
+        let mut touched: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
         for (off, data) in &file.content.runs {
             if *off >= file.content.size {
                 continue;
             }
-            let take = core::cmp::min(data.len() as u64, file.content.size - *off) as usize;
-            let data = &data[..take];
-            let mut cur_off = *off;
-            let mut data_offset = 0usize;
-            while data_offset < data.len() {
-                let logical =
-                    u32::try_from(cur_off / block_size).map_err(|_| Ext4Error::BadGeometry)?;
-                let intra = (cur_off % block_size) as usize;
-                let block_remaining = block_size as usize - intra;
-                let to_copy = core::cmp::min(data.len() - data_offset, block_remaining);
-                let buf = block_buffers
-                    .entry(logical)
-                    .or_insert_with(|| vec![0u8; block_size as usize]);
-                buf[intra..intra + to_copy]
-                    .copy_from_slice(&data[data_offset..data_offset + to_copy]);
-                data_offset += to_copy;
-                cur_off = cur_off
-                    .checked_add(to_copy as u64)
-                    .ok_or(Ext4Error::BadGeometry)?;
+            let take = core::cmp::min(data.len() as u64, file.content.size - *off);
+            if take == 0 {
+                continue;
+            }
+            let start = *off;
+            let end = start.checked_add(take).ok_or(Ext4Error::BadGeometry)?;
+            let first =
+                u32::try_from(start / block_size).map_err(|_| Ext4Error::BadGeometry)?;
+            let last =
+                u32::try_from((end - 1) / block_size).map_err(|_| Ext4Error::BadGeometry)?;
+            for logical in first..=last {
+                touched.insert(logical);
             }
         }
 
         // Group contiguous logical blocks with data into extents.
         let mut extents_to_alloc: Vec<(u32, u32)> = Vec::new();
-        for logical in block_buffers.keys().copied() {
+        for logical in touched.iter().copied() {
             match extents_to_alloc.last_mut() {
                 Some((start, len)) if start.checked_add(*len) == Some(logical) => {
                     *len = len.checked_add(1).ok_or(Ext4Error::BadGeometry)?;
@@ -648,10 +658,25 @@ impl<'a> Writer<'a> {
                 if chunk == 0 {
                     return Err(Ext4Error::NoSpace);
                 }
-                let (phys_start, phys_len) = self.alloc.alloc_extent(u64::from(chunk))?;
-                if u64::from(phys_len) != u64::from(chunk) {
-                    return Err(Ext4Error::BadGeometry);
-                }
+                // On NoSpace, retry with progressively smaller chunks halved
+                // down to 1. This only triggers for inputs that error today;
+                // benign inputs that fit as one extent allocate identically,
+                // so the golden digest is unchanged.
+                let mut try_size = chunk;
+                let (phys_start, _phys_len) = loop {
+                    match self.alloc.alloc_extent(u64::from(try_size)) {
+                        Ok(v) => break v,
+                        Err(Ext4Error::NoSpace) if try_size > 1 => {
+                            try_size /= 2;
+                            if try_size == 0 {
+                                try_size = 1;
+                            }
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                let chunk = try_size;
                 undo.track_extent(phys_start, chunk);
                 allocated_extents.push((chunk_start, chunk, phys_start, true));
                 total_data_blocks = total_data_blocks
@@ -661,13 +686,57 @@ impl<'a> Writer<'a> {
                     let logical = chunk_start
                         .checked_add(offset)
                         .ok_or(Ext4Error::BadGeometry)?;
-                    if let Some(buf) = block_buffers.get(&logical) {
-                        let phys = phys_start
-                            .0
-                            .checked_add(u64::from(offset))
-                            .ok_or(Ext4Error::BadGeometry)?;
-                        let dev_off = phys.checked_mul(block_size).ok_or(Ext4Error::BadGeometry)?;
-                        self.device.write_at(dev_off, buf)?;
+                    let block_start = u64::from(logical)
+                        .checked_mul(block_size)
+                        .ok_or(Ext4Error::BadGeometry)?;
+                    let block_end = block_start
+                        .checked_add(block_size)
+                        .ok_or(Ext4Error::BadGeometry)?;
+                    // Check if this block is fully covered by a single run.
+                    let mut direct: Option<&[u8]> = None;
+                    for (off, data) in &file.content.runs {
+                        if *off >= file.content.size {
+                            continue;
+                        }
+                        let take = core::cmp::min(data.len() as u64, file.content.size - *off);
+                        let run_start = *off;
+                        let run_end = run_start.checked_add(take).ok_or(Ext4Error::BadGeometry)?;
+                        if block_start >= run_start && block_end <= run_end {
+                            let intra = (block_start - run_start) as usize;
+                            direct = Some(&data[intra..intra + block_size as usize]);
+                            break;
+                        }
+                    }
+                    let phys = phys_start
+                        .0
+                        .checked_add(u64::from(offset))
+                        .ok_or(Ext4Error::BadGeometry)?;
+                    let dev_off = phys.checked_mul(block_size).ok_or(Ext4Error::BadGeometry)?;
+                    if let Some(slice) = direct {
+                        self.device.write_at(dev_off, slice)?;
+                    } else {
+                        let mut buf = vec![0u8; block_size as usize];
+                        for (off, data) in &file.content.runs {
+                            if *off >= file.content.size {
+                                continue;
+                            }
+                            let take =
+                                core::cmp::min(data.len() as u64, file.content.size - *off) as usize;
+                            let data = &data[..take];
+                            let run_start = *off;
+                            let run_end = run_start.checked_add(take as u64).ok_or(Ext4Error::BadGeometry)?;
+                            if run_end <= block_start || run_start >= block_end {
+                                continue;
+                            }
+                            let overlap_start = run_start.max(block_start);
+                            let overlap_end = run_end.min(block_end);
+                            let src_off = (overlap_start - run_start) as usize;
+                            let dst_off = (overlap_start - block_start) as usize;
+                            let len = (overlap_end - overlap_start) as usize;
+                            buf[dst_off..dst_off + len]
+                                .copy_from_slice(&data[src_off..src_off + len]);
+                        }
+                        self.device.write_at(dev_off, &buf)?;
                     }
                 }
                 chunk_start = chunk_start

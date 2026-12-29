@@ -26,11 +26,12 @@ pub(crate) fn journal_blocks(blocks: u64, block_size: u32) -> Result<u64, Ext4Er
 /// Big-endian fields: magic 0xC03B3998 at 0x00, block type 4 at 0x04
 /// (kernel jbd2 block-type enum `JBD2_SUPERBLOCK_V2`; the smoke fixture
 /// confirms), sequence 0 at 0x08, `s_blocksize` at 0x0C, `s_maxlen` at 0x10,
-/// `s_first`/`s_start`/`s_errno` zero, compat 0 at 0x24, incompat at
-/// 0x28 = 0x10 when metadata_csum else 0, ro_compat 0, UUID at 0x30,
-/// `s_nr_users` 1 at 0x40, checksum at 0xFC (crc32c(!0, bytes 0..0x3FC
-/// with the field zeroed, big-endian) always written regardless of the
-/// 0x28 incompat bit).
+/// `s_first` 1 at 0x14, `s_sequence` 1 at 0x18, `s_start` 0 at 0x1C,
+/// `s_errno` 0 at 0x20, compat 0 at 0x24, incompat at 0x28 = 0x10 when
+/// metadata_csum else 0, ro_compat 0, UUID at 0x30, `s_nr_users` 1 at
+/// 0x40, checksum at 0xFC (crc32c(!0, bytes 0..1024 with the field
+/// zeroed, big-endian) always written regardless of the 0x28 incompat
+/// bit, per kernel `jbd2_superblock_csum`).
 pub(crate) fn build_journal_superblock(
     params: &FormatParams,
     journal_block_count: u64,

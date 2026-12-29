@@ -1,4 +1,15 @@
 //! The directory materializer: linear and indexed layouts.
+//!
+//! Input contracts: a directory whose entries fit one data block stays
+//! linear; a larger one gets a single-level htree (`dx_root` plus
+//! leaves). One major-hash group must fit one leaf block: a group
+//! whose packed size exceeds the leaf capacity fails with `NoSpace`,
+//! which a cheap offline 32-bit half-MD4 collision set (~150 names)
+//! can trigger. Similarly, `leaves.len() > root_capacity` fails with
+//! `NoSpace` (around 75k entries at 4096 bytes, fewer with checksums).
+//! The kernel uses multi-level htrees; this writer pins
+//! `indirect_levels = 0` and documents the limits instead of
+//! implementing them.
 
 use crate::dir::{
     DIRENT_HEADER_SIZE, DX_DOT_REC_LEN, DX_ENTRY_SIZE, DX_ROOT_COUNTLIMIT_OFFSET, DX_TAIL_SIZE,
