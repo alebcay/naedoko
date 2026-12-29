@@ -130,6 +130,7 @@ pub(crate) fn encode_ibody(entries: &[SynthesizedXattr]) -> Result<EncodedIbody,
 
     let capacity = ibody_capacity();
     let mut total = XATTR_IBODY_HEADER_SIZE;
+    let mut sized: Vec<(&SynthesizedXattr, usize)> = Vec::with_capacity(sorted.len());
 
     for e in &sorted {
         let aligned = aligned_entry_size(e)?;
@@ -144,14 +145,14 @@ pub(crate) fn encode_ibody(entries: &[SynthesizedXattr]) -> Result<EncodedIbody,
             });
         }
         total = new_total;
+        sized.push((e, aligned));
     }
 
     // Build buffer: 12-byte header (zeroed, no filter, no shared entries).
     let mut data = vec![0u8; XATTR_IBODY_HEADER_SIZE];
     let mut words: usize = 0;
 
-    for e in &sorted {
-        let aligned = aligned_entry_size(e)?;
+    for (e, aligned) in sized {
         let mut rec = vec![0u8; aligned];
         // e_name_len, e_name_index, e_value_size
         rec[0] = e.name.len() as u8;

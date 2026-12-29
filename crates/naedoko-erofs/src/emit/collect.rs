@@ -183,6 +183,17 @@ fn check_no_overlay_xattrs(
     Ok(())
 }
 
+fn check_xattr_schemes(xattrs: &BTreeMap<String, Vec<u8>>, path: &str) -> Result<(), ErofsError> {
+    for name in xattrs.keys() {
+        if xattr_index_for(name).is_err() {
+            return Err(ErofsError::UnknownXattrScheme {
+                name: format!("node {path}: unsupported xattr scheme for name {name:?}"),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Synthesizes the full xattr list for `node`.
 ///
 /// Mirrors `synthesizeXattrs` in `emit.go:319-350`.
@@ -262,9 +273,10 @@ pub fn collect(spec: &ImageSpec) -> Result<Vec<CollectedNode>, ErofsError> {
         });
     }
 
-    // Validate root uid/gid
+    // Validate root uid/gid and xattr scheme
     check_uid_gid(spec.root.uid, spec.root.gid, "/")?;
     check_no_overlay_xattrs(&spec.root.xattrs, "/")?;
+    check_xattr_schemes(&spec.root.xattrs, "/")?;
 
     let mut nodes: BTreeMap<String, CollectedNode> = BTreeMap::new();
 
@@ -283,26 +295,6 @@ pub fn collect(spec: &ImageSpec) -> Result<Vec<CollectedNode>, ErofsError> {
 
     // Walk children recursively
     collect_entries(&spec.root.children, "/", &mut nodes)?;
-
-    // Check whiteout collisions (appendWhiteouts collision check)
-    for path in nodes.keys() {
-        if path == "/" {
-            continue;
-        }
-        let trimmed = path.trim_start_matches('/');
-        let (head, rest) = match trimmed.split_once('/') {
-            Some((h, r)) => (h, Some(r)),
-            None => (trimmed, None),
-        };
-        if rest.is_none() && is_hex_n(head, 2) {
-            return Err(ErofsError::BadName {
-                name: format!(
-                    "deployment contains {:?}, which collides with the composefs whiteout set",
-                    path
-                ),
-            });
-        }
-    }
 
     // Append whiteouts
     for i in 0..256 {
@@ -330,20 +322,6 @@ pub fn collect(spec: &ImageSpec) -> Result<Vec<CollectedNode>, ErofsError> {
             synthesized_xattrs: Vec::new(),
         };
         nodes.insert(p, wn);
-    }
-
-    // Check xattr schemes for all nodes (including whiteouts)
-    for (path, node) in &nodes {
-        for name in node.xattrs.keys() {
-            if xattr_index_for(name).is_err() {
-                // Also check overlay prefix already done, but keep
-                return Err(ErofsError::UnknownXattrScheme {
-                    name: format!("node {path}: unsupported xattr scheme for name {name:?}"),
-                });
-            }
-        }
-        // Also check overlay prefix for whiteouts? Already done at insertion but check
-        check_no_overlay_xattrs(&node.xattrs, path)?;
     }
 
     // Synthesize xattrs for each node, validating object hashes
@@ -437,6 +415,7 @@ fn collect_entries(
                         prepare_child_path(&f.name, parent_path, &mut frame.seen_names, nodes)?;
                     check_uid_gid(f.uid, f.gid, &path)?;
                     check_no_overlay_xattrs(&f.xattrs, &path)?;
+                    check_xattr_schemes(&f.xattrs, &path)?;
                     let node = CollectedNode {
                         path: path.clone(),
                         kind: CollectedKind::File,
@@ -456,6 +435,7 @@ fn collect_entries(
                         prepare_child_path(&d.name, parent_path, &mut frame.seen_names, nodes)?;
                     check_uid_gid(d.uid, d.gid, &path)?;
                     check_no_overlay_xattrs(&d.xattrs, &path)?;
+                    check_xattr_schemes(&d.xattrs, &path)?;
                     let node = CollectedNode {
                         path: path.clone(),
                         kind: CollectedKind::Dir,
@@ -481,6 +461,7 @@ fn collect_entries(
                         prepare_child_path(&s.name, parent_path, &mut frame.seen_names, nodes)?;
                     check_uid_gid(s.uid, s.gid, &path)?;
                     check_no_overlay_xattrs(&s.xattrs, &path)?;
+                    check_xattr_schemes(&s.xattrs, &path)?;
                     let node = CollectedNode {
                         path: path.clone(),
                         kind: CollectedKind::Symlink,
