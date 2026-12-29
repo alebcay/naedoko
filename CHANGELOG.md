@@ -626,7 +626,7 @@ labeling (2026-12-19)
   no-op) and `Tree.RemoveChildren` (one-pass) for whiteout semantics.
 - Test discipline (the Phase 6b precedent, applied to 8a/8b): the
   tests fail without the sub-phases and pass with them — verified in
-  a scratch worktree at the pre-8a/8b commit (46aa045), where the
+  a scratch worktree at the pre-8a/8b commit (a3d711a), where the
   stage tests fail to build (`tr.Remove undefined`) and the
   containerfs/selinux packages do not exist. Coverage: 22 flattener
   unit tests, 1 flatten-then-label integration test, 29 labeler unit
