@@ -631,6 +631,13 @@ fn parse_with_budget(
 }
 
 /// Walk budget calculation (from `composefs.go:191`).
+///
+/// The divisor is the format's inode size: 32 bytes for EROFS compact
+/// inodes (`COMPACT_INODE_SIZE`). Siblings use 32 bytes for ext4
+/// (`crates/naedoko-ext4/src/walk.rs:29`) and 512 bytes for XFS
+/// (`crates/naedoko-xfs/src/verify.rs:85` and `INODE_SIZE`), while
+/// `crates/naedoko-ostree/src/walk.rs:202` takes an explicit visit
+/// budget.
 #[must_use]
 pub fn walk_budget_for(inos: u64, image_size: usize) -> i64 {
     walk_budget_for_with_floor(inos, image_size, MAX_WALK_ENTRIES)
@@ -778,6 +785,15 @@ pub(crate) fn parse_superblock(image: &[u8]) -> Result<SuperblockInfo, ErofsErro
     })
 }
 
+/// Reports whether `s` is exactly `n` lowercase hex characters.
+///
+/// Mirrors `isHexN` in `internal/composefs/erofs.go:105` (lowercase-only).
+/// The sibling validator in `crates/naedoko-erofs/src/emit/collect.rs:76`
+/// is identical. The OSTree validator in
+/// `crates/naedoko-ostree/src/synth/mod.rs:221` accepts any case via
+/// `is_ascii_hexdigit`; the two policies are intentionally different and
+/// cross-referenced here because a hash string must be lowercase to match
+/// the digest in the EROFS overlay redirect at mount time.
 pub(crate) fn is_hex_n(s: &str, n: usize) -> bool {
     if s.len() != n {
         return false;
@@ -1187,5 +1203,19 @@ mod tests {
         // Remainder beyond names is zeroed; scanning must trim at first NUL
         // and not include zeros.
         assert!(padded[exact_len] == 0 && padded[padded_len - 1] == 0);
+    }
+
+    #[test]
+    fn is_hex_n_case_behavior() {
+        let lower = "0123456789abcdef".repeat(4);
+        let upper = "0123456789ABCDEF".repeat(4);
+        assert!(is_hex_n(&lower, 64), "lowercase 64 hex must be valid");
+        assert!(
+            !is_hex_n(&upper, 64),
+            "uppercase 64 hex must be invalid (lowercase-only)"
+        );
+        assert!(!is_hex_n("0123456789abcde", 64), "63 chars must be invalid");
+        assert!(is_hex_n("ab", 2), "lowercase 2 hex must be valid");
+        assert!(!is_hex_n("AB", 2), "uppercase 2 hex must be invalid");
     }
 }
