@@ -187,6 +187,20 @@ pub fn resolve_archive(archive_path: &Path) -> Result<Extraction, ImageError> {
     Extraction::from_docker_save(&manifest_path, manifest, canonical_ref, Some(temp_dir))
 }
 
+fn map_oci_parse_error(err: serde_json::Error, ctx: &str) -> ImageError {
+    let msg = err.to_string();
+    let lower = msg.to_lowercase();
+    if lower.contains("digest") || lower.contains("encoded") || lower.contains("algorithm") {
+        ImageError::BadDigest {
+            digest: msg.clone(),
+        }
+    } else {
+        ImageError::BadManifest {
+            detail: format!("{ctx}: {err}"),
+        }
+    }
+}
+
 /// Validates that `digest` is a `sha256` digest with no path separators.
 ///
 /// The check mirrors `blob_path_for` and the Go `blobPath` sanitization,
@@ -258,19 +272,9 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
     // path separators, even when the strict oci-spec parser rejects them
     // first. The heuristic is narrowed to digest-specific substrings so
     // unrelated JSON errors (e.g. "invalid type") surface as BadManifest.
-    let index: oci_spec::image::ImageIndex = serde_json::from_str(&index_text).map_err(|err| {
-        let msg = err.to_string();
-        let lower = msg.to_lowercase();
-        if lower.contains("digest") || lower.contains("encoded") || lower.contains("algorithm") {
-            ImageError::BadDigest {
-                digest: msg.clone(),
-            }
-        } else {
-            ImageError::BadManifest {
-                detail: format!("parse index.json: {err}"),
-            }
-        }
-    })?;
+    let index: oci_spec::image::ImageIndex =
+        serde_json::from_str(&index_text)
+            .map_err(|err| map_oci_parse_error(err, "parse index.json"))?;
     if index.manifests().is_empty() {
         return Err(ImageError::BadManifest {
             detail: "index.json has no manifests".to_string(),
@@ -316,20 +320,8 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
     // descriptor mediaType/digest/size are required here, a recorded
     // divergence from the Go anchor (see resolve_oci_layout).
     let manifest: oci_spec::image::ImageManifest =
-        serde_json::from_str(manifest_text).map_err(|err| {
-            let msg = err.to_string();
-            let lower = msg.to_lowercase();
-            if lower.contains("digest") || lower.contains("encoded") || lower.contains("algorithm")
-            {
-                ImageError::BadDigest {
-                    digest: msg.clone(),
-                }
-            } else {
-                ImageError::BadManifest {
-                    detail: format!("parse manifest blob: {err}"),
-                }
-            }
-        })?;
+        serde_json::from_str(manifest_text)
+            .map_err(|err| map_oci_parse_error(err, "parse manifest blob"))?;
     if manifest.layers().is_empty() {
         return Err(ImageError::BadManifest {
             detail: "manifest blob has no layers".to_string(),
