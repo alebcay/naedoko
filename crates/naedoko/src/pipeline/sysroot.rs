@@ -767,7 +767,7 @@ fn build_composefs_tree(
             EntryKind::RegularFile => {
                 dep.add_file(
                     &path,
-                    Arc::from(entry.content),
+                    Arc::clone(&entry.content),
                     entry.mode,
                     entry.uid,
                     entry.gid,
