@@ -54,6 +54,13 @@ pub enum PipelineError {
     #[error("disk size must be at least 2 GiB")]
     DiskTooSmall,
 
+    /// Disk size too large.
+    #[error("disk size {size} GiB out of range (2..4096)")]
+    DiskTooLarge {
+        /// Requested size.
+        size: i64,
+    },
+
     /// PRETTY_NAME contains control characters.
     #[error("PRETTY_NAME contains control characters: {pretty:?}")]
     InvalidPrettyName {
@@ -255,6 +262,9 @@ pub fn run_offline_bootable_fs(
 ) -> Result<(), PipelineError> {
     if disk_gib < 2 {
         return Err(PipelineError::DiskTooSmall);
+    }
+    if disk_gib > 4096 {
+        return Err(PipelineError::DiskTooLarge { size: disk_gib });
     }
     match filesystem {
         "ext4" | "xfs" => {}
@@ -504,5 +514,30 @@ mod tests {
         // é (U+00E9) must escape as rune _E9_, not bytes _C3__A9_.
         assert_eq!(escape_for_ref("café").unwrap(), "caf_E9_");
         assert_eq!(escape_for_ref("aéb").unwrap(), "a_E9_b");
+    }
+
+    #[test]
+    fn disk_gib_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out.qcow2");
+        // 0, 1, 4097 fail; 2 and 4096 pass the size check (they will fail later on image resolve, but not with DiskTooSmall/Large)
+        for size in [0, 1] {
+            let err = run_offline_bootable_fs("dummy", &out, size, "ext4", None, false, &mut Vec::new()).unwrap_err();
+            match err {
+                PipelineError::DiskTooSmall => {}
+                other => panic!("size {size} want DiskTooSmall, got {other:?}"),
+            }
+        }
+        let err = run_offline_bootable_fs("dummy", &out, 4097, "ext4", None, false, &mut Vec::new()).unwrap_err();
+        match err {
+            PipelineError::DiskTooLarge { size } => assert_eq!(size, 4097),
+            other => panic!("size 4097 want DiskTooLarge, got {other:?}"),
+        }
+        // 2 and 4096 pass bounds (they fail later, but not on size)
+        for size in [2, 4096] {
+            let err = run_offline_bootable_fs("dummy", &out, size, "ext4", None, false, &mut Vec::new()).unwrap_err();
+            // Should not be DiskTooSmall/Large; could be Image error due to dummy ref
+            assert!(!matches!(err, PipelineError::DiskTooSmall | PipelineError::DiskTooLarge { .. }), "size {size} should pass bounds, got {err:?}");
+        }
     }
 }
