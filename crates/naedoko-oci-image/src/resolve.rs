@@ -97,8 +97,8 @@ impl Extraction {
         temp_dir: Option<TempDir>,
     ) -> Result<Self, ImageError> {
         let manifest_json = docker_save_manifest_json(&manifest.config, &manifest.layers)?;
-        let config_json = std::fs::read(&manifest.config)?;
-        let manifest_data = std::fs::read(manifest_path)?;
+        let config_json = crate::read_capped_file(&manifest.config, "config")?;
+        let manifest_data = crate::read_capped_file(manifest_path, "manifest.json")?;
         let manifest_digest = format!("sha256:{}", sha256_hex(&manifest_json));
         let manifest_sha256 = sha256_hex(&manifest_data);
         Ok(Extraction {
@@ -205,7 +205,8 @@ fn map_oci_parse_error(err: serde_json::Error, ctx: &str) -> ImageError {
 ///
 /// The check mirrors `blob_path_for` and the Go `blobPath` sanitization,
 /// rejecting any digest that does not start with `sha256:` or whose hex
-/// part contains `/`, `\` or `..`.
+/// part contains `/`, `\` or `.`. Go's `strings.ContainsAny(digest, "/\\..")`
+/// rejects any dot, not just `..`.
 fn validate_digest(digest: &str) -> Result<(), ImageError> {
     if !digest.starts_with("sha256:") {
         return Err(ImageError::BadDigest {
@@ -216,7 +217,7 @@ fn validate_digest(digest: &str) -> Result<(), ImageError> {
     if hex_part.is_empty()
         || hex_part.contains('/')
         || hex_part.contains('\\')
-        || hex_part.contains("..")
+        || hex_part.contains('.')
     {
         return Err(ImageError::BadDigest {
             digest: digest.to_string(),
@@ -256,9 +257,13 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
     }
 
     // Read index.json as bytes to enforce UTF-8 handling.
-    let index_bytes =
-        std::fs::read(layout_dir.join("index.json")).map_err(|err| ImageError::BadManifest {
-            detail: format!("read index.json: {err}"),
+    let index_bytes = crate::read_capped_file(&layout_dir.join("index.json"), "index.json")
+        .map_err(|e| match e {
+            ImageError::TooLarge { .. } => e,
+            ImageError::Io(err) => ImageError::BadManifest {
+                detail: format!("read index.json: {err}"),
+            },
+            other => other,
         })?;
     let index_text = String::from_utf8(index_bytes).map_err(|err| ImageError::BadManifest {
         detail: format!("index.json is not valid UTF-8: {err}"),
@@ -307,7 +312,12 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
     let manifest_digest_str = first.digest().to_string();
     validate_digest(&manifest_digest_str)?;
     let manifest_blob_path = blob_path_for(&manifest_digest_str)?;
-    let manifest_data = std::fs::read(&manifest_blob_path).map_err(ImageError::Io)?;
+    let manifest_data =
+        crate::read_capped_file(&manifest_blob_path, "manifest blob").map_err(|e| match e {
+            ImageError::TooLarge { .. } => e,
+            ImageError::Io(err) => ImageError::Io(err),
+            other => other,
+        })?;
 
     // UTF-8 check for the manifest blob (named error per session ruling).
     let manifest_text =
@@ -374,11 +384,17 @@ pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
     // `if cfgBlob, err := blobPath(...); err == nil` guard.
     if validate_digest(&config_digest_str).is_ok()
         && let Ok(cfg_path) = blob_path_for(&config_digest_str)
-        && let Ok(data) = std::fs::read(&cfg_path)
     {
-        // Config JSON should be UTF-8, but the Go anchor silently
-        // ignores read errors; we keep the bytes verbatim if present.
-        config_json = data;
+        match crate::read_capped_file(&cfg_path, "config blob") {
+            Ok(data) => config_json = data,
+            Err(ImageError::TooLarge { .. }) => {
+                return Err(ImageError::TooLarge {
+                    what: "config blob",
+                    limit: crate::MAX_METADATA_BLOB_BYTES,
+                });
+            }
+            Err(_) => {}
+        }
     }
 
     Ok(Extraction {
@@ -977,5 +993,24 @@ mod tests {
             found.is_some(),
             "unset PATH must still search the current directory"
         );
+    }
+
+    #[test]
+    fn validate_digest_rejects_single_dot() {
+        for bad in ["sha256:.", "sha256:a.b", "sha256:abc.def"] {
+            assert!(
+                matches!(validate_digest(bad), Err(ImageError::BadDigest { .. })),
+                "validate_digest({bad:?}) should be BadDigest"
+            );
+        }
+        // Existing .. and / still rejected
+        for bad in ["sha256:..", "sha256:a/..b", "sha256:ab/cd"] {
+            assert!(
+                matches!(validate_digest(bad), Err(ImageError::BadDigest { .. })),
+                "validate_digest({bad:?}) should be BadDigest"
+            );
+        }
+        // Good digest passes
+        assert!(validate_digest("sha256:abcdef1234567890").is_ok());
     }
 }
