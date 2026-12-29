@@ -138,11 +138,28 @@ impl BlockDevice for FileDevice {
 fn copy_at(dst: &mut dyn BlockDevice, src_path: &Path, offset: u64) -> Result<(), DiskError> {
     let mut src = fs::File::open(src_path)?;
     let len = src.metadata()?.len();
+    use std::io::Seek;
+    src.seek(std::io::SeekFrom::Start(0))?;
+    copy_at_from_reader(dst, &mut src, len, src_path, offset)
+}
+
+/// Copies `len` bytes from `src` into `dst` at `offset`.
+///
+/// `copy_at` delegates here after opening the file and statting its
+/// length. The split exists so tests can drive the `remaining > 0`
+/// failure path with a short reader; a regular file's `read` cannot
+/// return early without a concurrent truncate race, so no deterministic
+/// public `copy_at(Path)` seam exists (see test below).
+fn copy_at_from_reader(
+    dst: &mut dyn BlockDevice,
+    src: &mut dyn io::Read,
+    len: u64,
+    src_path: &Path,
+    offset: u64,
+) -> Result<(), DiskError> {
     let mut buf = vec![0u8; 4 * 1024 * 1024];
     let mut off = offset;
     let mut remaining = len;
-    use std::io::{Read, Seek, SeekFrom};
-    src.seek(SeekFrom::Start(0))?;
     while remaining > 0 {
         let to_read = std::cmp::min(buf.len() as u64, remaining) as usize;
         let n = src.read(&mut buf[..to_read])?;
@@ -346,20 +363,16 @@ pub fn convert_to_qcow2(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use std::io::{Read as _, Write as _};
 
     #[test]
     fn copy_at_errors_on_short_read() {
-        // Stub that under-delivers: len=10 but read returns 0 after 5 bytes.
-        let tmp = tempfile::tempdir().unwrap();
-        let src_path = tmp.path().join("src.bin");
-        {
-            let mut f = std::fs::File::create(&src_path).unwrap();
-            f.write_all(b"hello world").unwrap(); // 11 bytes
-        }
-        // Truncate to simulate shrinking: set len larger than actual readable
-        // by writing 11 bytes then setting len to 20 (file will have 11 bytes + 9 zeros, read will succeed with zeros, not trigger error).
-        // Instead test the logic directly with a stub reader.
+        // No deterministic public `copy_at(Path)` seam can produce a short read:
+        // it opens the file and stats the same handle (`File::open` + `metadata().len()`
+        // on that handle), then reads that handle to EOF. Only a concurrent
+        // truncate between `metadata` and the read loop could make `read` return
+        // Ok(0) with `remaining > 0`, and the caller controls only the path.
+        // `copy_at` delegates to `copy_at_from_reader` so the `remaining > 0`
+        // branch is exercised without a race (minimal seam).
         struct ShortReader {
             data: Vec<u8>,
             pos: usize,
@@ -374,45 +387,36 @@ mod tests {
                 let avail = std::cmp::min(n, self.data.len() - self.pos);
                 buf[..avail].copy_from_slice(&self.data[self.pos..self.pos + avail]);
                 self.pos += avail;
-                // After limit, return 0 even though len suggests more bytes remain
-                if self.pos >= self.limit {
-                    return Ok(avail);
-                }
                 Ok(avail)
             }
         }
-        // Simulate copy_at logic with short reader: len=20, reader only delivers 11 then EOF
-        let mut dst = naedoko_block::InMemory::new(100).unwrap();
-        let len = 20u64;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_path = tmp.path().join("src.bin");
         let mut short = ShortReader {
             data: b"hello world".to_vec(),
             pos: 0,
             limit: 11,
         };
-        let mut buf = [0u8; 4];
-        let mut remaining = len;
-        let mut off = 0u64;
-        let mut got = 0u64;
-        while remaining > 0 {
-            let to_read = std::cmp::min(buf.len() as u64, remaining) as usize;
-            let n = short.read(&mut buf[..to_read]).unwrap();
-            if n == 0 {
-                break;
+        let mut dst = naedoko_block::InMemory::new(100).unwrap();
+        // len 20 promised but reader delivers 11 then EOF -> copy_at_from_reader must error.
+        let err = copy_at_from_reader(&mut dst, &mut short, 20, &src_path, 0).unwrap_err();
+        match &err {
+            DiskError::UnexpectedEof {
+                expected,
+                got,
+                path,
+                ..
+            } => {
+                assert_eq!(*expected, 20);
+                assert_eq!(*got, 11);
+                assert!(path.contains("src.bin"));
             }
-            dst.write_at(off, &buf[..n]).unwrap();
-            off += n as u64;
-            remaining -= n as u64;
-            got += n as u64;
+            other => panic!("expected UnexpectedEof, got {other:?}"),
         }
-        assert!(remaining > 0, "should have remaining after short read");
-        let err = DiskError::UnexpectedEof {
-            path: src_path.display().to_string(),
-            expected: len,
-            got,
-        };
-        assert!(err.to_string().contains("unexpected EOF"), "err: {err}");
+        assert!(err.to_string().contains("unexpected EOF"));
 
-        // Also test real copy_at succeeds for normal file
+        // Real file via public copy_at succeeds end-to-end.
         let real_src = tmp.path().join("real.bin");
         std::fs::write(&real_src, b"test data").unwrap();
         let mut dst2 = naedoko_block::InMemory::new(100).unwrap();
