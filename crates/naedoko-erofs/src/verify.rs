@@ -16,14 +16,14 @@ use crate::{ErofsError, Nid};
 pub const MAX_WALK_DEPTH: u32 = 512;
 
 /// Floor for the walk budget (`composefs.go:174`).
-pub const MAX_WALK_ENTRIES: i64 = 1 << 20;
+pub(crate) const MAX_WALK_ENTRIES: i64 = 1 << 20;
 
 /// Ceiling for the walk budget (`composefs.go:179`).
 pub const MAX_WALK_ENTRIES_CEILING: i64 = 1 << 23;
 
 /// Kind of a node in the verified image.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum NodeKind {
+pub(crate) enum NodeKind {
     /// Directory.
     Directory,
     /// Regular file.

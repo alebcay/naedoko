@@ -19,58 +19,58 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 ///
 /// The header defines `EROFS_SUPER_OFFSET 1024` at
 /// `fs/erofs/erofs_fs.h:13`.
-pub const SUPERBLOCK_OFFSET: u64 = 1024;
+pub(crate) const SUPERBLOCK_OFFSET: u64 = 1024;
 
 /// Filesystem block size for composefs images.
 ///
 /// The Go code records 4096 at `internal/composefs/erofs.go:15` and
 /// `xattr.go:26`; the kernel header uses `blkszbits` with 12.
-pub const BLOCK_SIZE: u64 = 4096;
+pub(crate) const BLOCK_SIZE: u64 = 4096;
 
 /// Block-size shift for composefs images.
-pub const BLOCK_SIZE_BITS: u8 = 12;
+pub(crate) const BLOCK_SIZE_BITS: u8 = 12;
 
 /// Size of a compact inode.
-pub const COMPACT_INODE_SIZE: usize = 32;
+pub(crate) const COMPACT_INODE_SIZE: usize = 32;
 
 /// Size of an extended inode.
-pub const EXTENDED_INODE_SIZE: usize = 64;
+pub(crate) const EXTENDED_INODE_SIZE: usize = 64;
 
 /// Size of a directory entry.
-pub const DIRENT_SIZE: usize = 12;
+pub(crate) const DIRENT_SIZE: usize = 12;
 
 /// Size of the xattr ibody header.
-pub const XATTR_IBODY_HEADER_SIZE: usize = 12;
+pub(crate) const XATTR_IBODY_HEADER_SIZE: usize = 12;
 
 /// EROFS superblock magic `0xE0F5E1E2` (`fs/erofs/erofs_fs.h:55`).
-pub const EROFS_SUPER_MAGIC: u32 = 0xe0f5e1e2;
+pub(crate) const EROFS_SUPER_MAGIC: u32 = 0xe0f5e1e2;
 
 /// Composefs header magic `0xd078629a` (`erofs.go:61`).
-pub const COMPOSEFS_MAGIC: u32 = 0xd078629a;
+pub(crate) const COMPOSEFS_MAGIC: u32 = 0xd078629a;
 
 /// Null chunk address `EROFS_NULL_ADDR` (`fs/erofs/erofs_fs.h:265`).
-pub const EROFS_NULL_ADDR: u32 = 0xffff_ffff;
+pub(crate) const EROFS_NULL_ADDR: u32 = 0xffff_ffff;
 
 /// Maximum name length (`fs/erofs/erofs_fs.h:294`).
-pub const EROFS_NAME_LEN: usize = 255;
+pub(crate) const EROFS_NAME_LEN: usize = 255;
 
 // xattr index constants (`fs/erofs/erofs_fs.h:212-218`)
 
 /// Index for `system.posix_acl_access`.
-pub const XATTR_INDEX_POSIX_ACL_ACCESS: u8 = 2;
+pub(crate) const XATTR_INDEX_POSIX_ACL_ACCESS: u8 = 2;
 /// Index for `system.posix_acl_default`.
-pub const XATTR_INDEX_POSIX_ACL_DEFAULT: u8 = 3;
+pub(crate) const XATTR_INDEX_POSIX_ACL_DEFAULT: u8 = 3;
 /// Index for `trusted.` xattrs.
-pub const XATTR_INDEX_TRUSTED: u8 = 4;
+pub(crate) const XATTR_INDEX_TRUSTED: u8 = 4;
 /// Long-name prefix mask (`fs/erofs/erofs_fs.h:225`).
-pub const XATTR_LONG_PREFIX_MASK: u8 = 0x7f;
+pub(crate) const XATTR_LONG_PREFIX_MASK: u8 = 0x7f;
 
 /// Prefix for index 1.
-pub const XATTR_PREFIX_USER: &str = "user.";
+pub(crate) const XATTR_PREFIX_USER: &str = "user.";
 /// Prefix for index 4.
-pub const XATTR_PREFIX_TRUSTED: &str = "trusted.";
+pub(crate) const XATTR_PREFIX_TRUSTED: &str = "trusted.";
 /// Prefix for index 5.
-pub const XATTR_PREFIX_LUSTRE: &str = "lustre.";
+pub(crate) const XATTR_PREFIX_LUSTRE: &str = "lustre.";
 /// Prefix for index 6.
 pub const XATTR_PREFIX_SECURITY: &str = "security.";
 /// Prefix for index 7.
@@ -368,7 +368,7 @@ pub struct XattrIbodyHeader {
 /// `fs/erofs/erofs_fs.h:232-238` and its `BUILD_BUG_ON` at line 453.
 #[derive(Clone, Copy, Debug, FromBytes, Immutable, IntoBytes)]
 #[repr(C)]
-pub struct XattrEntry {
+pub(crate) struct XattrEntry {
     /// Name length at offset 0 (line 233).
     pub e_name_len: u8,
     /// Name index at offset 1 (line 234).

@@ -23,16 +23,16 @@ use crate::format::{
 // ---------------------------------------------------------------------------
 
 /// First entry offset in a shortform directory past `.` and `..` data entries.
-pub const SF_OFFSET_BASE: u64 = 96;
+pub(crate) const SF_OFFSET_BASE: u64 = 96;
 
 /// Maximum bests per XDF3 free-index block: `(4096-64)/2`.
-pub const DIR_FREE_BESTS_MAX: usize = (BLOCK_SIZE - 64) / 2;
+pub(crate) const DIR_FREE_BESTS_MAX: usize = (BLOCK_SIZE - 64) / 2;
 
 /// Maximum entries per LEAFN block: `(4096-64)/8`.
-pub const DIR_LEAF_N_MAX: usize = (BLOCK_SIZE - 64) / 8;
+pub(crate) const DIR_LEAF_N_MAX: usize = (BLOCK_SIZE - 64) / 8;
 
 /// Tail reserve for LEAF1: bestcount BE32.
-pub const DIR_LEAF1_TAIL_RESERVE: usize = 4;
+pub(crate) const DIR_LEAF1_TAIL_RESERVE: usize = 4;
 
 // ---------------------------------------------------------------------------
 // Entry types
@@ -400,7 +400,7 @@ pub fn encode_dir_data_unused(offset: usize, length: usize) -> Vec<u8> {
 
 /// One packed XDD3 data block, mirroring `dirDataBlock`.
 #[derive(Clone, Debug)]
-pub struct DirDataBlock {
+pub(crate) struct DirDataBlock {
     /// 4 KiB buffer with CRC finalized.
     pub data: Vec<u8>,
     /// Bestfree entries.

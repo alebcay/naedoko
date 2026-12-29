@@ -49,7 +49,7 @@ pub struct CollectedNode {
     /// For files: content (hash or bytes).
     pub file_content: Option<FileContent>,
     /// Synthesized xattrs (overlay redirect/metacopy/opaque plus validated originals).
-    pub synthesized_xattrs: Vec<SynthesizedXattr>,
+    pub(crate) synthesized_xattrs: Vec<SynthesizedXattr>,
 }
 
 /// A synthesized xattr: index + short name + value.

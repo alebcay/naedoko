@@ -1,7 +1,7 @@
 //! The FAT32 writer.
 
 /// 8.3 name folding and validation.
-pub mod names;
+pub(crate) mod names;
 
 mod emit;
 

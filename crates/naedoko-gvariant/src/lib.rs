@@ -50,7 +50,7 @@ pub const MAX_DEPTH: usize = 128;
 /// `"(y*500_000)"`. The parser rejects wider types with
 /// [`TypeError::TooLarge`], a fuzz-facing bound that guarantees the
 /// crate never allocates wildly.
-pub const MAX_MEMBERS: usize = 4096;
+pub(crate) const MAX_MEMBERS: usize = 4096;
 
 /// The maximum length in bytes of a type string.
 ///
@@ -60,7 +60,7 @@ pub const MAX_MEMBERS: usize = 4096;
 /// is 24 bytes) while rejecting hostile variant type strings before
 /// the parser allocates. The bound leaves room for nesting beyond the
 /// [`MAX_MEMBERS`] width limit.
-pub const MAX_TYPE_LEN: usize = 8192;
+pub(crate) const MAX_TYPE_LEN: usize = 8192;
 
 /// The maximum number of elements an array or tuple decode may produce.
 ///
@@ -68,7 +68,7 @@ pub const MAX_TYPE_LEN: usize = 8192;
 /// far above any legitimate object while bounding the `Vec<Value>`
 /// allocation an attacker can force with a hostile framing table. The
 /// decoder rejects larger counts with [`DecodeError::TooLarge`].
-pub const MAX_ELEMENTS: usize = 1_000_000;
+pub(crate) const MAX_ELEMENTS: usize = 1_000_000;
 
 mod decode;
 mod encode;

@@ -15,13 +15,13 @@ pub const MAGIC: [u8; 4] = *b"QFI\xfb";
 pub const DEFAULT_CLUSTER_BITS: u32 = 16;
 
 /// Minimum cluster bits.
-pub const MIN_CLUSTER_BITS: u32 = 9;
+pub(crate) const MIN_CLUSTER_BITS: u32 = 9;
 
 /// Maximum cluster bits.
-pub const MAX_CLUSTER_BITS: u32 = 22;
+pub(crate) const MAX_CLUSTER_BITS: u32 = 22;
 
 /// Maximum virtual size: 1 << 62 bytes.
-pub const MAX_TOTAL_SIZE: u64 = 1 << 62;
+pub(crate) const MAX_TOTAL_SIZE: u64 = 1 << 62;
 
 const HEADER_SIZE: u64 = 72;
 const VERSION: u32 = 2;

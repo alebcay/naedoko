@@ -47,7 +47,7 @@ pub const INODES_PER_CHUNK: usize = 64;
 /// `xfs_format.go:70` (`xfsAGCount = 1`): the filesystem declares a
 /// single AG that spans the whole disk so linear block numbering is
 /// valid.
-pub const AG_COUNT: u32 = 1;
+pub(crate) const AG_COUNT: u32 = 1;
 
 /// Number of blocks in the internal log.
 ///
@@ -58,58 +58,58 @@ pub const LOG_BLOCKS: u32 = 1024;
 pub const SUPER_MAGIC: u32 = 0x5846_5342;
 
 /// AGF magic `XAGF` (`xfs_format.go:75`).
-pub const AGF_MAGIC: u32 = 0x5841_4746;
+pub(crate) const AGF_MAGIC: u32 = 0x5841_4746;
 
 /// AGI magic `XAGI` (`xfs_format.go:76`).
-pub const AGI_MAGIC: u32 = 0x5841_4749;
+pub(crate) const AGI_MAGIC: u32 = 0x5841_4749;
 
 /// AGFL magic `XAFL` (`xfs_format.go:77`).
-pub const AGFL_MAGIC: u32 = 0x5841_464c;
+pub(crate) const AGFL_MAGIC: u32 = 0x5841_464c;
 
 /// Bno-btree magic `AB3B` (`xfs_format.go:79`).
-pub const ABTB_MAGIC: u32 = 0x4142_3342;
+pub(crate) const ABTB_MAGIC: u32 = 0x4142_3342;
 
 /// Cnt-btree magic `AB3C` (`xfs_format.go:80`).
-pub const ABTC_MAGIC: u32 = 0x4142_3343;
+pub(crate) const ABTC_MAGIC: u32 = 0x4142_3343;
 
 /// Inode-btree magic `IAB3` (`xfs_format.go:81`).
-pub const IABT_MAGIC: u32 = 0x4941_4233;
+pub(crate) const IABT_MAGIC: u32 = 0x4941_4233;
 
 /// Dinode magic `IN` (`xfs_format.go:83`).
-pub const DINODE_MAGIC: u16 = 0x494e;
+pub(crate) const DINODE_MAGIC: u16 = 0x494e;
 
 /// Null AG block (`xfs_format.go:100`).
-pub const NULL_AGBLOCK: u32 = 0xffff_ffff;
+pub(crate) const NULL_AGBLOCK: u32 = 0xffff_ffff;
 
 /// Directory leaf dblock (`xfs_format.go:106`).
-pub const DIR_LEAF_DBLK: u64 = 8_388_608;
+pub(crate) const DIR_LEAF_DBLK: u64 = 8_388_608;
 
 /// Directory free-index dblock (`xfs_format.go:107`).
-pub const DIR_FREE_DBLK: u64 = 16_777_216;
+pub(crate) const DIR_FREE_DBLK: u64 = 16_777_216;
 
 /// Directory single-block magic `XDB3` (`xfs_format.go:109`).
-pub const DIR3_BLOCK_MAGIC: u32 = 0x5844_4233;
+pub(crate) const DIR3_BLOCK_MAGIC: u32 = 0x5844_4233;
 
 /// Directory data-block magic `XDD3` (`xfs_format.go:110`).
-pub const DIR3_DATA_MAGIC: u32 = 0x5844_4433;
+pub(crate) const DIR3_DATA_MAGIC: u32 = 0x5844_4433;
 
 /// Directory free-index magic `XDF3` (`xfs_format.go:111`).
-pub const DIR3_FREE_MAGIC: u32 = 0x5844_4633;
+pub(crate) const DIR3_FREE_MAGIC: u32 = 0x5844_4633;
 
 /// Directory DA3 node magic (`xfs_format.go:112`).
-pub const DIR3_NODE_MAGIC: u16 = 0x3ebe;
+pub(crate) const DIR3_NODE_MAGIC: u16 = 0x3ebe;
 
 /// Directory DA3 leaf1 magic (`xfs_format.go:113`).
-pub const DIR3_LEAF1_MAGIC: u16 = 0x3df1;
+pub(crate) const DIR3_LEAF1_MAGIC: u16 = 0x3df1;
 
 /// Directory DA3 leafn magic (`xfs_format.go:114`).
-pub const DIR3_LEAFN_MAGIC: u16 = 0x3dff;
+pub(crate) const DIR3_LEAFN_MAGIC: u16 = 0x3dff;
 
 /// Directory address shift (`xfs_format.go:117`).
 pub const DIR_ADDR_SHIFT: u8 = 3;
 
 /// Inode format local (`xfs_format.go:85`).
-pub const FMT_LOCAL: u8 = 1;
+pub(crate) const FMT_LOCAL: u8 = 1;
 
 /// Inode format extents (`xfs_format.go:86`).
 pub const FMT_EXTENTS: u8 = 2;
@@ -121,11 +121,11 @@ pub const FMT_BTREE: u8 = 3;
 /// record can describe. The record stores `blockcount` in the low 21
 /// bits of its second 64-bit word (kernel
 /// `fs/xfs/libxfs/xfs_format.h`, `xfs_bmbt_rec_64_t`).
-pub const MAX_BMBT_EXTLEN: u64 = (1 << 21) - 1;
+pub(crate) const MAX_BMBT_EXTLEN: u64 = (1 << 21) - 1;
 
 /// XFS_ATTR_ROOT: the attribute belongs to the `trusted.` namespace
 /// (kernel `fs/xfs/libxfs/xfs_da_format.h`).
-pub const ATTR_ROOT: u8 = 1 << 1;
+pub(crate) const ATTR_ROOT: u8 = 1 << 1;
 
 /// XFS_ATTR_SECURE: the attribute belongs to the `security.`
 /// namespace (kernel `fs/xfs/libxfs/xfs_da_format.h`).
@@ -148,25 +148,25 @@ pub const FT_REG_FILE: u8 = 1;
 pub const FT_DIR: u8 = 2;
 
 /// Filetype symlink (`xfs_format.go:90`).
-pub const FT_SYMLINK: u8 = 7;
+pub(crate) const FT_SYMLINK: u8 = 7;
 
 /// Feature incompat META_UUID (`xfs_format.go:96`).
-pub const FEAT_INCOMPAT_META_UUID: u32 = 0x4;
+pub(crate) const FEAT_INCOMPAT_META_UUID: u32 = 0x4;
 
 /// Feature ro-compat rmapbt (`xfs_format.go:97`).
-pub const FEAT_RO_RMAPBT: u32 = 0x2;
+pub(crate) const FEAT_RO_RMAPBT: u32 = 0x2;
 
 /// Feature ro-compat reflink (`xfs_format.go:98`).
-pub const FEAT_RO_REFLINK: u32 = 0x4;
+pub(crate) const FEAT_RO_REFLINK: u32 = 0x4;
 
 /// Inode core size in bytes (`xfs_inode.go:33`).
-pub const INODE_CORE_SIZE: usize = 176;
+pub(crate) const INODE_CORE_SIZE: usize = 176;
 
 /// Data fork offset inside a 512-byte inode (`xfs_inode.go:36`).
-pub const DATA_FORK_OFFSET: usize = 176;
+pub(crate) const DATA_FORK_OFFSET: usize = 176;
 
 /// Literal area size in a 512-byte inode (`xfs_inode.go:36`, 512 − 176 = 336).
-pub const INODE_LITERAL_SIZE: usize = INODE_SIZE - INODE_CORE_SIZE;
+pub(crate) const INODE_LITERAL_SIZE: usize = INODE_SIZE - INODE_CORE_SIZE;
 
 // ---------------------------------------------------------------------------
 // CRC helper

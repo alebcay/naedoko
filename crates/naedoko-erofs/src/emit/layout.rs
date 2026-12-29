@@ -42,7 +42,7 @@ pub struct DirentEntry {
 
 /// A node after layout.
 #[derive(Clone, Debug)]
-pub struct LayoutNode {
+pub(crate) struct LayoutNode {
     /// Absolute path (`"/"` for root).
     pub path: String,
     /// Kind.
@@ -276,7 +276,7 @@ fn join_blocks(blocks: &[Vec<u8>]) -> Vec<u8> {
 /// bytewise-sorted output of `collect`; this function re-derives parent
 /// relationships via `parent_rel_of` and sorts children bytewise, then BFS
 /// orders for NID assignment. All arithmetic is checked.
-pub fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
+pub(crate) fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError> {
     if nodes.is_empty() {
         return Err(ErofsError::InvalidStructure {
             detail: "no nodes to layout".to_string(),
