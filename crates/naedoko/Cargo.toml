@@ -10,7 +10,6 @@ workspace = true
 [dependencies]
 clap.workspace = true
 flate2.workspace = true
-hex.workspace = true
 naedoko-block = { path = "../naedoko-block" }
 naedoko-ext4 = { path = "../naedoko-ext4" }
 naedoko-fat = { path = "../naedoko-fat" }
@@ -26,7 +25,6 @@ naedoko-selinux = { path = "../naedoko-selinux" }
 naedoko-stage = { path = "../naedoko-stage" }
 naedoko-seed = { path = "../naedoko-seed" }
 serde_json.workspace = true
-sha2.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
@@ -40,6 +38,8 @@ libc.workspace = true
 
 [dev-dependencies]
 gptman.workspace = true
+hex.workspace = true
+sha2.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 uuid.workspace = true

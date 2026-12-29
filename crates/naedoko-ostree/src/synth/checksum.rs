@@ -1,9 +1,6 @@
-//! File-header checksum.
-
 use std::collections::BTreeMap;
 
 use naedoko_gvariant::{Value, encode};
-use naedoko_util::sha256_hex;
 
 use super::pinned_type;
 
@@ -19,14 +16,12 @@ pub fn synth_file_checksum(
     xattrs: &BTreeMap<String, Vec<u8>>,
     content: &[u8],
 ) -> String {
+    use sha2::{Digest, Sha256};
     let header = synth_file_header(uid, gid, mode, symlink_target, xattrs);
-    if content.is_empty() {
-        sha256_hex(&header)
-    } else {
-        let mut combined = header;
-        combined.extend_from_slice(content);
-        sha256_hex(&combined)
-    }
+    let mut hasher = Sha256::new();
+    hasher.update(&header);
+    hasher.update(content);
+    hex::encode(hasher.finalize())
 }
 
 fn synth_file_header(
