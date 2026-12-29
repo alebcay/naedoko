@@ -89,28 +89,29 @@ impl Alloc {
         })
     }
 
+    fn bit_coords(bit: u32) -> (usize, u8) {
+        ((bit >> 3) as usize, (bit & 7) as u8)
+    }
+
     fn set_bit(bitmap: &mut [u8], bit: u32) {
-        let idx = (bit / 8) as usize;
+        let (idx, off) = Self::bit_coords(bit);
         if idx < bitmap.len() {
-            let off = (bit % 8) as u8;
             bitmap[idx] |= 1 << off;
         }
     }
 
     fn clear_bit(bitmap: &mut [u8], bit: u32) {
-        let idx = (bit / 8) as usize;
+        let (idx, off) = Self::bit_coords(bit);
         if idx < bitmap.len() {
-            let off = (bit % 8) as u8;
             bitmap[idx] &= !(1 << off);
         }
     }
 
     fn is_set(bitmap: &[u8], bit: u32) -> bool {
-        let idx = (bit / 8) as usize;
+        let (idx, off) = Self::bit_coords(bit);
         if idx >= bitmap.len() {
             return true;
         }
-        let off = (bit % 8) as u8;
         (bitmap[idx] >> off) & 1 == 1
     }
 
