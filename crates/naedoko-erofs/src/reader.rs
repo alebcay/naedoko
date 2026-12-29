@@ -18,8 +18,9 @@
 //! features the reader does not decode fail with
 //! `UnsupportedCompressedLayout` (no silent mis-decode).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::format::{
     BLOCK_SIZE, COMPACT_INODE_SIZE, COMPOSEFS_MAGIC, EXTENDED_INODE_SIZE, SUPERBLOCK_OFFSET,
@@ -65,7 +66,9 @@ pub struct ReadEntry {
     /// Extended attributes (filtered, without composefs overlay keys).
     pub xattrs: BTreeMap<String, Vec<u8>>,
     /// File content for regular files (resolved via backing store or decoded).
-    pub content: Vec<u8>,
+    /// Aliased dirents share one buffer via `Arc` so M entries pointing
+    /// at one compressed nid retain one decoded copy.
+    pub content: Arc<Vec<u8>>,
     /// Symlink target for symlinks.
     pub target: Option<String>,
     /// Object hash for files that came from a redirect.
@@ -1528,7 +1531,7 @@ fn walk_body(
                     uid: 0,
                     gid: 0,
                     xattrs: BTreeMap::new(),
-                    content: Vec::new(),
+                    content: Arc::new(Vec::new()),
                     target: None,
                     object_hash: None,
                 },
@@ -1561,6 +1564,12 @@ fn walk_body(
         depth: 0,
         ancestors: None,
     }];
+    // Per-nid memo for decoded file content: M dirents aliasing one
+    // compressed nid would otherwise retain M decoded copies, so
+    // retained memory approaches ~40x image². The memo bounds it to one
+    // decode per unique nid (each decode is S1-capped and dirent count
+    // is budget-charged).
+    let mut content_memo: HashMap<u64, (Arc<Vec<u8>>, Option<String>)> = HashMap::new();
 
     while let Some(task) = stack.pop() {
         let Task {
@@ -1632,7 +1641,7 @@ fn walk_body(
                     uid: meta.uid,
                     gid: meta.gid,
                     xattrs: filtered,
-                    content: Vec::new(),
+                    content: Arc::new(Vec::new()),
                     target: None,
                     object_hash: None,
                 },
@@ -1774,7 +1783,7 @@ fn walk_body(
                             uid: child_meta.uid,
                             gid: child_meta.gid,
                             xattrs: filtered,
-                            content: Vec::new(),
+                            content: Arc::new(Vec::new()),
                             target: None,
                             object_hash: None,
                         },
@@ -1807,16 +1816,27 @@ fn walk_body(
                             uid: child_meta.uid,
                             gid: child_meta.gid,
                             xattrs: filtered,
-                            content: Vec::new(),
+                            content: Arc::new(Vec::new()),
                             target: Some(target),
                             object_hash: None,
                         },
                     );
                 }
                 0x8000 => {
-                    // Regular file
-                    let (content, obj_hash) =
-                        read_file_content(image, sb, e_nid, &child_xattrs, &child_meta, resolve)?;
+                    // Regular file: memoize decoded content per nid so
+                    // aliased dirents share one buffer via Arc.
+                    let (content, obj_hash) = if let Some((cached, cached_hash)) =
+                        content_memo.get(&e_nid)
+                    {
+                        (Arc::clone(cached), cached_hash.clone())
+                    } else {
+                        let (content, obj_hash) =
+                            read_file_content(image, sb, e_nid, &child_xattrs, &child_meta, resolve)?;
+                        let arc = Arc::new(content);
+                        content_memo
+                            .insert(e_nid, (Arc::clone(&arc), obj_hash.clone()));
+                        (arc, obj_hash)
+                    };
                     let filtered = without_composefs_xattrs(&child_xattrs);
                     if tree.entries.contains_key(&child_abs) {
                         return Err(ErofsError::InvalidStructure {
@@ -2334,7 +2354,7 @@ mod tests {
             .get("/usr/lib/os-release")
             .expect("os-release missing");
         assert_eq!(
-            String::from_utf8_lossy(&rel.content),
+            String::from_utf8_lossy(rel.content.as_slice()),
             "PRETTY_NAME=\"Synthetic Fedora Linux 45 (Test)\"\n"
         );
         assert_eq!(
@@ -2724,7 +2744,7 @@ mod tests {
         };
         let tree = walk(&img, "/", &mut resolve).expect("lz4 walk");
         let entry = tree.entries.get("/file").expect("file missing");
-        assert_eq!(entry.content, original);
+        assert_eq!(*entry.content, original);
     }
 
     #[test]
@@ -2768,7 +2788,7 @@ mod tests {
         };
         let tree = walk(&img, "/", &mut resolve).expect("deflate walk");
         let entry = tree.entries.get("/file").expect("file missing");
-        assert_eq!(entry.content, original);
+        assert_eq!(*entry.content, original);
     }
 
     #[test]
@@ -2780,7 +2800,7 @@ mod tests {
         };
         let tree = walk(&img, "/", &mut resolve).expect("extended walk");
         let entry = tree.entries.get("/file").expect("file missing");
-        assert_eq!(entry.content, original);
+        assert_eq!(*entry.content, original);
     }
 
     fn no_backing() -> impl FnMut(&str) -> Result<Vec<u8>, std::io::Error> {
@@ -3212,7 +3232,7 @@ mod tests {
         let mut resolve = no_backing();
         let tree = walk(&img, "/", &mut resolve).expect("walk");
         let entry = tree.entries.get("/file").expect("file missing");
-        assert_eq!(entry.content, original);
+        assert_eq!(*entry.content, original);
     }
 
     #[test]
@@ -3237,7 +3257,7 @@ mod tests {
         let mut resolve = no_backing();
         let tree = walk(&img, "/", &mut resolve).expect("walk");
         let entry = tree.entries.get("/file").expect("file missing");
-        assert_eq!(entry.content, original);
+        assert_eq!(*entry.content, original);
     }
 
     #[test]
@@ -3290,7 +3310,7 @@ mod tests {
         let mut want = Vec::new();
         want.extend_from_slice(&c0);
         want.extend_from_slice(&c1);
-        assert_eq!(entry.content, want);
+        assert_eq!(*entry.content, want);
     }
 
     #[test]
@@ -3592,5 +3612,67 @@ mod tests {
         }
         let base = path.rsplit('/').next().unwrap_or("");
         base.len() == 2 && base.chars().all(|c| c.is_ascii_hexdigit())
+    }
+
+    fn craft_two_alias_compressed(original: &[u8]) -> Vec<u8> {
+        // Build a single-file compressed image, then patch its dir block
+        // to contain two aliases "a" and "b" pointing at the same nid.
+        let mut img = craft_compressed_image(original, 0, false, false);
+        // Root inode's dir block is at i_u (offset 16) in the root inode.
+        let root_off = (FIRST_NID * 32) as usize;
+        let dir_block = u32::from_le_bytes(img[root_off + 16..root_off + 20].try_into().unwrap()) as u64;
+        let dir_size = u32::from_le_bytes(img[root_off + 8..root_off + 12].try_into().unwrap());
+        // The single-file image has 3 dirents: ".", "..", "file" with size 43.
+        // We will replace it with 4 dirents: ".", "..", "a", "b" (size 53).
+        // The dir block currently holds the old dirents; we overwrite it.
+        let block_size = BLOCK_SIZE as usize;
+        let blk_off = dir_block as usize * block_size;
+        // Clear old dir block.
+        for b in img[blk_off..blk_off + block_size].iter_mut() {
+            *b = 0;
+        }
+        let file_nid = 37u64;
+        let names = [".", "..", "a", "b"];
+        let mut nameoff = 12 * names.len();
+        for (j, n) in names.iter().enumerate() {
+            let nid = if *n == "a" || *n == "b" {
+                file_nid
+            } else {
+                FIRST_NID
+            };
+            let ftype = if *n == "a" || *n == "b" { 1 } else { 2 };
+            u64le(&mut img, blk_off + j * 12, nid);
+            u16le(&mut img, blk_off + j * 12 + 8, nameoff as u16);
+            img[blk_off + j * 12 + 10] = ftype;
+            img[blk_off + nameoff..blk_off + nameoff + n.len()].copy_from_slice(n.as_bytes());
+            nameoff += n.len();
+        }
+        // Update root inode's size to reflect new dir block contents.
+        let new_dir_size = 12 * 4 + (1 + 2 + 1 + 1);
+        img[root_off + 8..root_off + 12].copy_from_slice(&(new_dir_size as u32).to_le_bytes());
+        let _ = dir_size; // suppress unused warning
+        img
+    }
+
+    #[test]
+    fn two_alias_compressed_shares_one_decode() {
+        let original = b"shared content for alias test ".repeat(20);
+        let img = craft_two_alias_compressed(&original);
+        let mut resolve = |_: &str| -> Result<Vec<u8>, std::io::Error> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no backing"))
+        };
+        let tree = walk(&img, "/", &mut resolve).expect("walk with alias");
+        let a = tree.entries.get("/a").expect("a missing");
+        let b = tree.entries.get("/b").expect("b missing");
+        assert_eq!(a.kind, EntryKind::RegularFile);
+        assert_eq!(b.kind, EntryKind::RegularFile);
+        assert_eq!(a.content.as_slice(), original.as_slice());
+        assert_eq!(b.content.as_slice(), original.as_slice());
+        // The two dirents share one nid, so their Arc pointers must be identical:
+        // only one decode, one buffer retained.
+        assert!(
+            Arc::ptr_eq(&a.content, &b.content),
+            "aliased dirents must share one Arc buffer"
+        );
     }
 }
