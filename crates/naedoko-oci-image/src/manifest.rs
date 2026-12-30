@@ -166,6 +166,8 @@ struct OciManifest {
 /// Reads `config_path` and each entry in `layers`, hashes them, and
 /// serializes the OCI manifest with stable field order, as in
 /// `dockerSaveManifestJSON`.
+///
+/// Resolution step exercised by the crate's own dispatch tests.
 pub fn docker_save_manifest_json(
     config_path: &Path,
     layers: &[PathBuf],

@@ -8,6 +8,15 @@
 //! archive path creates a temporary directory under the system temp directory
 //! with the `naedoko-` prefix; the directory is owned by the
 //! [`Extraction`] and removed on every error path and on [`Drop`].
+//!
+//! This module exposes a fixture and test-support surface. The `pub`
+//! on its items is deliberate: [`resolve_image`] and
+//! [`resolve_docker_save_dir`] are fixture APIs consumed by the OSTree
+//! oracle suites and the pipeline integration tests, while
+//! [`resolve_archive`], [`resolve_oci_layout`] and
+//! [`docker_save_manifest_json`](crate::docker_save_manifest_json) are
+//! resolution steps exercised by the crate's own dispatch tests.
+//! Production enters through [`resolve_image_with_hook`].
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -152,6 +161,9 @@ fn create_temp_dir() -> Result<TempDir, ImageError> {
 /// No copying is needed; the directory is used in place. The manifest's
 /// `Config` and `Layers` entries are validated through `resolve_in_dir` so a
 /// crafted manifest cannot escape the directory.
+///
+/// Fixture API consumed by the OSTree oracle suites and the pipeline
+/// integration tests.
 pub fn resolve_docker_save_dir(dir: &Path) -> Result<Extraction, ImageError> {
     let manifest_path = dir.join("manifest.json");
     let manifest = parse_manifest(&manifest_path)?;
@@ -169,6 +181,8 @@ pub fn resolve_docker_save_dir(dir: &Path) -> Result<Extraction, ImageError> {
 /// is created under the system temp directory with the `naedoko-`
 /// prefix and is owned by the returned [`Extraction`]; it is removed on every
 /// error path after creation.
+///
+/// Resolution step exercised by the crate's own dispatch tests.
 pub fn resolve_archive(archive_path: &Path) -> Result<Extraction, ImageError> {
     let temp_dir = create_temp_dir()?;
 
@@ -245,6 +259,8 @@ fn validate_digest(digest: &str) -> Result<(), ImageError> {
 /// resolves in Go and fails with [`ImageError::BadManifest`] here.
 /// Rust rejects more and never accepts more; the failure is loud
 /// (docs/plans/2026-12-27-rust-phase5.md, 5b corrections).
+///
+/// Resolution step exercised by the crate's own dispatch tests.
 pub fn resolve_oci_layout(layout_dir: &Path) -> Result<Extraction, ImageError> {
     // Marker check: the Go anchor rejects a directory without oci-layout.
     if std::fs::metadata(layout_dir.join("oci-layout")).is_err() {
@@ -437,6 +453,9 @@ fn io_context(context: String, err: ImageError) -> ImageError {
 /// containing `index.json` is treated as an OCI layout; otherwise it
 /// is treated as a docker-save directory; a local file is treated as
 /// a docker-save archive.
+///
+/// Fixture API consumed by the OSTree oracle suites and the pipeline
+/// integration tests.
 pub fn resolve_image(image_ref: &str) -> Result<Extraction, ImageError> {
     resolve_image_inner(image_ref, find_container_tool, None)
 }
@@ -446,6 +465,9 @@ pub fn resolve_image(image_ref: &str) -> Result<Extraction, ImageError> {
 /// The hook is the D1 seam: after `Command::spawn` the child is
 /// registered; on signal it is killed before the process exit; on
 /// completion it is unregistered. No signal code lives in this crate.
+///
+/// Production entry point for image resolution; fixture consumers use
+/// [`resolve_image`] and [`resolve_docker_save_dir`] instead.
 pub fn resolve_image_with_hook(
     image_ref: &str,
     hook: Option<&dyn ChildHook>,
