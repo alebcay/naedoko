@@ -77,6 +77,29 @@ impl Drop for TempDir {
     }
 }
 
+impl Extraction {
+    /// Creates an extraction for tests without a temp dir.
+    #[must_use]
+    pub fn for_test(
+        layer_paths: Vec<PathBuf>,
+        config_json: Vec<u8>,
+        manifest_json: Vec<u8>,
+        manifest_digest: String,
+        manifest_sha256: String,
+        canonical_ref: String,
+    ) -> Self {
+        Self {
+            layer_paths,
+            config_json,
+            manifest_json,
+            manifest_digest,
+            manifest_sha256,
+            canonical_ref,
+            temp_dir: None,
+        }
+    }
+}
+
 impl std::fmt::Debug for Extraction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Extraction")

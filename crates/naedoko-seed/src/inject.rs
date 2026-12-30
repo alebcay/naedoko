@@ -164,11 +164,21 @@ pub fn tree_has_file_contexts(tree: &Tree) -> bool {
 ///
 /// `/var` and `/etc` map to their subtree roots so a seeded build never
 /// creates `/var` or `/etc` directories at the disk root.
+///
+/// For the composefs-native backend the stateroot var lives at
+/// `/sysroot/state/os/default/var` (see `composefs_consts::SHARED_VAR_PATH`);
+/// the deploy prefix is `/sysroot/state/deploy/<id>` so `deploy_etc` starts
+/// with that prefix. The `/ostree` path is the legacy ostree stateroot.
 pub fn booted_to_tree(target: &str, deploy_etc: &str) -> String {
     if target == "/var" || target.starts_with("/var/") {
+        let stateroot_var = if deploy_etc.starts_with("/sysroot/state/deploy/") {
+            "/sysroot/state/os/default/var"
+        } else {
+            STATEROOT_VAR
+        };
         return format!(
             "{}{}",
-            STATEROOT_VAR,
+            stateroot_var,
             target.strip_prefix("/var").unwrap_or("")
         );
     }

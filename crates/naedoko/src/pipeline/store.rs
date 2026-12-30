@@ -931,6 +931,10 @@ pub fn build_offline_tree_from_layers(
         let _ = writeln!(w, "image backend: {backend}");
     }
 
+    if backend == Backend::ComposefsNative {
+        return build_native_offline_tree(extraction, &meta_inputs, verbose, w, &labels, &architecture);
+    }
+
     if backend != Backend::Composefs {
         warn_derived_layers(&extraction.config_json, w);
     }
@@ -1075,6 +1079,62 @@ pub fn build_offline_tree_from_layers(
         container_commit_opt.as_deref(),
     )?;
 
+    Ok((tree, meta))
+}
+
+/// Builds the offline tree for the composefs-native backend.
+///
+/// Flattens layers directly, applies the repoless fstab and labeling stages,
+/// and delegates to the native sysroot assembly which emits the composefs
+/// image, verifies the digest (ruling 2) and builds the repository layout.
+/// The `expected` digest is the image's precomputed `composefs.digest`
+/// label when present; the native sysroot verifier hard-fails on mismatch.
+fn build_native_offline_tree(
+    extraction: &Extraction,
+    meta_inputs: &MetaInputs,
+    verbose: bool,
+    w: &mut dyn Write,
+    labels: &BTreeMap<String, String>,
+    architecture: &str,
+) -> Result<(Tree, OfflineImageMeta), PipelineError> {
+    let layer_paths = &extraction.layer_paths;
+    let expected = match naedoko_oci_image::read_composefs_digest(&extraction.config_json) {
+        Ok(naedoko_oci_image::ComposefsDigest::Present { hex }) => Some(hex),
+        Ok(naedoko_oci_image::ComposefsDigest::Absent) => None,
+        Err(e) => return Err(PipelineError::Other(format!("read composefs digest: {e}"))),
+    };
+    let (mut flat, stats) = flatten_layers(layer_paths)?;
+    if verbose {
+        let _ = writeln!(
+            w,
+            "flattened container filesystem: {} layers, {} directories, {} files, {} symlinks, {} hardlinks",
+            stats.layers, stats.directories, stats.files, stats.symlinks, stats.hardlinks
+        );
+    }
+    inject_repoless_fstab(&mut flat, verbose, w)?;
+    label_repoless_tree(&mut flat, verbose, w)?;
+    repoless_commit_tree(&mut flat, verbose, w)?;
+    let kernel = labels.get("ostree.linux").cloned().unwrap_or_default();
+    let mut meta = OfflineImageMeta {
+        commit: String::new(),
+        composefs_digest: expected.clone().unwrap_or_default(),
+        kernel,
+        rootfs_uuid: meta_inputs.rootfs_uuid.clone(),
+        manifest_sha256: extraction.manifest_sha256.clone(),
+        manifest_digest: extraction.manifest_digest.clone(),
+        canonical_ref: extraction.canonical_ref.clone(),
+        architecture: architecture.to_string(),
+        labels: labels.clone(),
+    };
+    let tree = crate::pipeline::sysroot::assemble_native_sysroot_tree(
+        flat,
+        expected,
+        &mut meta,
+        verbose,
+        w,
+        layer_paths,
+        &extraction.manifest_json,
+    )?;
     Ok((tree, meta))
 }
 

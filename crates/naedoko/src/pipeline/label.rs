@@ -248,3 +248,155 @@ pub fn apply_sysroot_labels(
     }
     Ok(())
 }
+
+/// Applies the static SELinux labels for the composefs-native sysroot.
+///
+/// The `/sysroot/composefs` skeleton and deployment dirs are labeled with the
+/// policy's type for `system_conf_t`/`var_t`/`etc_t` etc, mirroring bootc's
+/// on-disk expectations. Paths that do not exist are counted as skipped.
+pub fn apply_native_sysroot_labels(
+    tree: &mut naedoko_stage::Tree,
+    deployment_id: &str,
+    verbose: bool,
+    w: &mut dyn Write,
+) -> Result<(), PipelineError> {
+    fn apply_paths(
+        tree: &mut naedoko_stage::Tree,
+        paths: &[String],
+        value: &str,
+    ) -> Result<usize, PipelineError> {
+        let mut skipped = 0usize;
+        for p in paths {
+            if let Some(node) = tree.node(p).cloned() {
+                let mut xattrs = node.xattrs.clone();
+                xattrs.insert(
+                    "security.selinux".to_string(),
+                    naedoko_util::selinux_xattr_value(value),
+                );
+                if p == "/" {
+                    tree.set_root_attributes(node.mode, node.uid, node.gid, xattrs);
+                    continue;
+                }
+                match node.kind {
+                    naedoko_stage::NodeKind::Directory => {
+                        tree.upsert_directory(p, node.mode, node.uid, node.gid, xattrs)
+                            .map_err(PipelineError::Stage)?;
+                    }
+                    naedoko_stage::NodeKind::File => {
+                        tree.upsert_file(
+                            p,
+                            std::sync::Arc::clone(&node.content),
+                            node.mode,
+                            node.uid,
+                            node.gid,
+                            xattrs,
+                            node.object_hash.clone(),
+                        )
+                        .map_err(PipelineError::Stage)?;
+                    }
+                    naedoko_stage::NodeKind::Symlink => {
+                        tree.upsert_symlink(
+                            p,
+                            &node.target,
+                            node.uid,
+                            node.gid,
+                            xattrs,
+                            node.object_hash.clone(),
+                        )
+                        .map_err(PipelineError::Stage)?;
+                    }
+                }
+            } else {
+                skipped += 1;
+            }
+        }
+        Ok(skipped)
+    }
+
+    let mut skipped: usize = 0;
+
+    // Root and bootc aleph (if present).
+    skipped += apply_paths(
+        tree,
+        &["/".to_string(), "/.bootc-aleph.json".to_string()],
+        "system_u:object_r:root_t:s0",
+    )?;
+
+    // Boot entries (native layout).
+    let boot_paths: Vec<String> = vec![
+        "/boot".to_string(),
+        "/boot/efi".to_string(),
+        "/boot/loader".to_string(),
+        "/boot/loader/entries".to_string(),
+        "/boot/loader/entries/composefs-0.conf".to_string(),
+        "/boot/loader.0".to_string(),
+        "/boot/loader.0/entries".to_string(),
+        "/boot/loader.0/entries/composefs-0.conf".to_string(),
+        format!("/boot/bootc_composefs-{deployment_id}"),
+        "/boot/grub2".to_string(),
+        "/boot/grub2/grub.cfg".to_string(),
+        "/boot/grub2/bootuuid.cfg".to_string(),
+        "/boot/grub2/grubenv".to_string(),
+    ];
+    skipped += apply_paths(tree, &boot_paths, "system_u:object_r:boot_t:s0")?;
+
+    // Sysroot skeleton.
+    let sysroot_paths: Vec<String> = vec![
+        "/sysroot".to_string(),
+        "/sysroot/composefs".to_string(),
+        "/sysroot/state".to_string(),
+        "/sysroot/state/deploy".to_string(),
+        format!("/sysroot/state/deploy/{deployment_id}"),
+        format!("/sysroot/state/deploy/{deployment_id}/etc"),
+        format!("/sysroot/state/deploy/{deployment_id}/var"),
+        format!("/sysroot/state/deploy/{deployment_id}/{deployment_id}.origin"),
+        "/sysroot/state/os".to_string(),
+        "/sysroot/state/os/default".to_string(),
+        "/sysroot/state/os/default/var".to_string(),
+        "/sysroot/composefs/meta.json".to_string(),
+    ];
+    skipped += apply_paths(tree, &sysroot_paths, "system_u:object_r:system_conf_t:s0")?;
+
+    // Repository objects: meta.json and per-object files already covered; label objects dir.
+    skipped += apply_paths(tree, &["/sysroot/composefs/objects".to_string()], "system_u:object_r:system_conf_t:s0")?;
+    skipped += apply_paths(tree, &["/sysroot/composefs/images".to_string()], "system_u:object_r:system_conf_t:s0")?;
+
+    // Bootc storage (native physical location + compat symlink).
+    let storage = "/sysroot/composefs/bootc/storage";
+    let classic = "/ostree/bootc/storage";
+    for base in [storage, classic] {
+        let paths: Vec<String> = vec![
+            base.to_string(),
+            format!("{base}/libpod"),
+            format!("{base}/volumes"),
+            format!("{base}/overlay"),
+            format!("{base}/overlay-images"),
+            format!("{base}/overlay-containers"),
+            format!("{base}/overlay-layers"),
+            format!("{base}/tmp"),
+            format!("{base}/.bootc_labeled"),
+        ];
+        // Label storage dirs with container contexts similar to ostree path.
+        for p in &paths {
+            let label = if p.ends_with("/overlay") || p.ends_with("/overlay-images") || p.ends_with("/overlay-layers") {
+                "system_u:object_r:container_ro_file_t:s0"
+            } else {
+                "system_u:object_r:container_var_lib_t:s0"
+            };
+            skipped += apply_paths(tree, &[p.clone()], label)?;
+        }
+    }
+
+    // Compat symlink itself.
+    skipped += apply_paths(tree, &["/sysroot/ostree/bootc".to_string()], "system_u:object_r:usr_t:s0")?;
+    skipped += apply_paths(tree, &["/sysroot/ostree".to_string()], "system_u:object_r:usr_t:s0")?;
+
+    // Deployment etc/var are already labeled via skeleton; ensure any extra boot paths.
+    if verbose && skipped > 0 {
+        let _ = writeln!(
+            w,
+            "sysroot labels: {skipped} paths did not exist in the tree (skipped)"
+        );
+    }
+    Ok(())
+}

@@ -396,16 +396,28 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
     let (mut tree, meta) =
         store::build_offline_tree_from_layers(extraction, &meta_inputs, verbose, w)?;
     if verbose {
-        let _ = writeln!(
-            w,
-            "staged deployment for commit {} (kernel {})",
-            meta.commit, meta.kernel
-        );
+        if !meta.composefs_digest.is_empty() {
+            let _ = writeln!(
+                w,
+                "staged composefs-native deployment {} (kernel {})",
+                meta.composefs_digest, meta.kernel
+            );
+        } else {
+            let _ = writeln!(
+                w,
+                "staged deployment for commit {} (kernel {})",
+                meta.commit, meta.kernel
+            );
+        }
     }
 
     // 3a. Seed the machine identity.
     if let Some(seed) = seed_spec {
-        let deploy_prefix = format!("/ostree/deploy/default/deploy/{}.0", meta.commit);
+        let deploy_prefix = if !meta.composefs_digest.is_empty() {
+            format!("/sysroot/state/deploy/{}", meta.composefs_digest)
+        } else {
+            format!("/ostree/deploy/default/deploy/{}.0", meta.commit)
+        };
         // Warnings print unconditionally; verbose controls the seeded summary.
         let machine_id = naedoko_seed::seed(
             &mut tree,
@@ -416,12 +428,32 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
             },
         )
         .map_err(|e| PipelineError::Other(e.to_string()))?;
-        if let Err(e) = naedoko_seed::inject_machine_id_karg(
-            &mut tree,
-            &machine_id,
-            "/boot/loader.0/entries/ostree-0.conf",
-        ) {
-            return Err(PipelineError::Other(e.to_string()));
+        let bls_path = if !meta.composefs_digest.is_empty() {
+            "/boot/loader/entries/composefs-0.conf"
+        } else {
+            "/boot/loader.0/entries/ostree-0.conf"
+        };
+        // For native we also need to inject into the compat path; seed only needs one.
+        if let Err(e) =
+            naedoko_seed::inject_machine_id_karg(&mut tree, &machine_id, bls_path)
+        {
+            // For native, also try the compat path if primary fails (e.g. seed expects both).
+            if !meta.composefs_digest.is_empty() {
+                let compat = "/boot/loader.0/entries/composefs-0.conf";
+                if tree.has(compat) {
+                    let _ = naedoko_seed::inject_machine_id_karg(&mut tree, &machine_id, compat);
+                } else {
+                    return Err(PipelineError::Other(e.to_string()));
+                }
+            } else {
+                return Err(PipelineError::Other(e.to_string()));
+            }
+        } else if !meta.composefs_digest.is_empty() {
+            // Mirror to compat path for native.
+            let compat = "/boot/loader.0/entries/composefs-0.conf";
+            if tree.has(compat) {
+                let _ = naedoko_seed::inject_machine_id_karg(&mut tree, &machine_id, compat);
+            }
         }
         if verbose {
             let _ = writeln!(
@@ -434,7 +466,11 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
     }
 
     // 4. Build the ESP from the image's EFI payloads.
-    let deploy_prefix = format!("/ostree/deploy/default/deploy/{}.0", meta.commit);
+    let deploy_prefix = if !meta.composefs_digest.is_empty() {
+        format!("/sysroot/state/deploy/{}", meta.composefs_digest)
+    } else {
+        format!("/ostree/deploy/default/deploy/{}.0", meta.commit)
+    };
     let esp_path = work_path.join("esp.img");
     if verbose {
         let _ = writeln!(w, "building EFI system partition");

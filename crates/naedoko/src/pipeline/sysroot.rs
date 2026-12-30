@@ -974,6 +974,644 @@ pub fn assemble_sysroot_tree(
     Ok(tree)
 }
 
+/// Assembles the sysroot tree for the composefs-native backend.
+///
+/// Takes the flattened container filesystem (`flat`) which has already been
+/// labeled and had its `/etc` remapped to `/usr/etc`. Emits the composefs
+/// image via the first-party emitter with `FsVerityObject` payloads,
+/// verifies the digest against the image's precomputed label (ruling 2),
+/// builds the repository layout via `naedoko_erofs::repo`, and populates
+/// the deployment state. Reuses the backend-agnostic stages for `/etc`
+/// seeding, var handling, kernel sync, and boot tail (with native kargs).
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_native_sysroot_tree(
+    flat: Tree,
+    expected_digest: Option<String>,
+    meta: &mut OfflineImageMeta,
+    verbose: bool,
+    w: &mut dyn Write,
+    _layer_paths: &[PathBuf],
+    manifest_json: &[u8],
+) -> Result<Tree, PipelineError> {
+    use naedoko_erofs::digest::ImageDigest as ErofsImageDigest;
+    use naedoko_erofs::digest::ObjectDigest as ErofsObjectDigest;
+    use naedoko_erofs::repo::{ComposefsRepo, DeploymentId, DeploymentState, OriginSpec};
+
+    // Determine kernel version from the flat tree (labels or /usr/lib/modules scan).
+    let mut kver = meta.kernel.clone();
+    if kver.is_empty() {
+        let kvs = module_versions_from_tree(&flat, "/usr/lib/modules").unwrap_or_default();
+        if !kvs.is_empty() {
+            kver = kvs[0].clone();
+            if verbose {
+                let _ = writeln!(w, "no ostree.linux label; using kernel {kver}");
+            }
+        }
+    }
+    if !kver.is_empty() {
+        crate::pipeline::validate_kver(&kver)?;
+    }
+    meta.kernel = kver.clone();
+
+    // Emit the composefs image from the flat tree via the native emitter.
+    let image = emit_native_image_from_flat(&flat)?;
+    let image_digest = ErofsImageDigest::of_image(&image);
+    let hex = image_digest.to_hex();
+    if let Some(expected) = &expected_digest {
+        let expected_lower = expected.to_ascii_lowercase();
+        if expected_lower != hex {
+            return Err(PipelineError::Other(format!(
+                "composefs digest mismatch: expected {expected_lower}, computed {hex}"
+            )));
+        }
+        if verbose {
+            let _ = writeln!(w, "verified composefs digest {hex} against image label");
+        }
+    } else if verbose {
+        let _ = writeln!(w, "computed composefs digest {hex} (no label present)");
+    }
+    meta.composefs_digest = hex.clone();
+
+    // Build per-file object store (fs-verity SHA-512 of each file's content).
+    let mut objects: std::collections::BTreeMap<ErofsObjectDigest, Vec<u8>> =
+        std::collections::BTreeMap::new();
+    for p in flat.paths() {
+        let Some(node) = flat.node(&p) else { continue };
+        if node.kind != NodeKind::File {
+            continue;
+        }
+        let od = ErofsObjectDigest::of_bytes(&node.content);
+        objects.entry(od).or_insert_with(|| node.content.to_vec());
+    }
+
+    // Build repository and deployment layouts via T3's writer.
+    let repo = ComposefsRepo::new(&image, &objects);
+    let deployment_id = DeploymentId::from_image(&image);
+    // Compute boot digest (SHA256 of vmlinuz + initrd) for the origin.
+    let boot_digest = compute_boot_digest_native(&flat, &kver);
+    let manifest_digest = if meta.manifest_digest.is_empty() {
+        if !meta.manifest_sha256.is_empty() {
+            format!("sha256:{}", meta.manifest_sha256)
+        } else {
+            String::new()
+        }
+    } else {
+        meta.manifest_digest.clone()
+    };
+    let container_ref = if meta.canonical_ref.is_empty() {
+        "localhost/composefs-native:latest".to_string()
+    } else {
+        meta.canonical_ref.clone()
+    };
+    let origin = OriginSpec::new(
+        format!("ostree-unverified-image:docker://{container_ref}"),
+        "bls",
+        boot_digest.clone(),
+        manifest_digest.clone(),
+    );
+    let deployment = DeploymentState::new(deployment_id.clone(), &origin, None);
+    let (shared_var_path, shared_var_entry) = naedoko_erofs::repo::shared_var_entry();
+    let shared_var = (shared_var_path, shared_var_entry);
+
+    // Assemble the final sysroot tree (root "/").
+    let mut tree = Tree::new();
+
+    // Ensure /sysroot hierarchy exists.
+    for d in ["/sysroot", "/sysroot/composefs", "/sysroot/state", "/sysroot/state/deploy", "/sysroot/state/os", "/sysroot/state/os/default"] {
+        tree.add_directory(d, 0o755, 0, 0, BTreeMap::new())
+            .map_err(PipelineError::Stage)?;
+    }
+    // Shared parents for shared var leaf (T3 integration note: pipeline must create parents).
+    // The leaf is "state/os/default/var" relative to /sysroot; parents are state/, state/os, state/os/default/
+    // Already created above, but keep idempotent.
+    for d in ["/sysroot/state", "/sysroot/state/os", "/sysroot/state/os/default"] {
+        if !tree.has(d) {
+            tree.add_directory(d, 0o755, 0, 0, BTreeMap::new())
+                .map_err(PipelineError::Stage)?;
+        }
+    }
+
+    // Helper to ensure parent directories for a path.
+    let ensure_parents = |tree: &mut Tree, path: &str| -> Result<(), PipelineError> {
+        if let Some(parent) = naedoko_util::parent_of(path) {
+            if parent != "/" && !tree.has(&parent) {
+                // Recursively ensure grandparents.
+                let mut to_create: Vec<String> = Vec::new();
+                let mut cur = parent.clone();
+                while cur != "/" && !tree.has(&cur) {
+                    to_create.push(cur.clone());
+                    if let Some(p) = naedoko_util::parent_of(&cur) {
+                        cur = p;
+                    } else {
+                        break;
+                    }
+                }
+                to_create.reverse();
+                for d in to_create {
+                    tree.add_directory(&d, 0o755, 0, 0, BTreeMap::new())
+                        .map_err(PipelineError::Stage)?;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    // Stage repository entries at /sysroot/composefs/<repo-relative>.
+    for (rel, entry) in repo.entries() {
+        let dest = format!("/sysroot/composefs/{rel}");
+        ensure_parents(&mut tree, &dest)?;
+        match entry.kind {
+            naedoko_erofs::repo::RepoEntryKind::Directory => {
+                tree.add_directory(&dest, u32::from(entry.mode), 0, 0, BTreeMap::new())
+                    .map_err(PipelineError::Stage)?;
+            }
+            naedoko_erofs::repo::RepoEntryKind::File => {
+                if let naedoko_erofs::repo::RepoContent::File(data) = &entry.content {
+                    tree.add_file(&dest, Arc::from(data.clone()), u32::from(entry.mode), 0, 0, BTreeMap::new(), None)
+                        .map_err(PipelineError::Stage)?;
+                }
+            }
+            naedoko_erofs::repo::RepoEntryKind::Symlink => {
+                if let naedoko_erofs::repo::RepoContent::Symlink(target) = &entry.content {
+                    tree.add_symlink(&dest, target, 0, 0, BTreeMap::new(), None)
+                        .map_err(PipelineError::Stage)?;
+                }
+            }
+        }
+    }
+
+    // Stage deployment entries at /sysroot/<deployment-relative>.
+    for (rel, entry) in deployment.entries() {
+        let dest = format!("/sysroot/{rel}");
+        ensure_parents(&mut tree, &dest)?;
+        match entry.kind {
+            naedoko_erofs::repo::RepoEntryKind::Directory => {
+                tree.add_directory(&dest, u32::from(entry.mode), 0, 0, BTreeMap::new())
+                    .map_err(PipelineError::Stage)?;
+            }
+            naedoko_erofs::repo::RepoEntryKind::File => {
+                if let naedoko_erofs::repo::RepoContent::File(data) = &entry.content {
+                    tree.add_file(&dest, Arc::from(data.clone()), u32::from(entry.mode), 0, 0, BTreeMap::new(), None)
+                        .map_err(PipelineError::Stage)?;
+                }
+            }
+            naedoko_erofs::repo::RepoEntryKind::Symlink => {
+                if let naedoko_erofs::repo::RepoContent::Symlink(target) = &entry.content {
+                    tree.add_symlink(&dest, target, 0, 0, BTreeMap::new(), None)
+                        .map_err(PipelineError::Stage)?;
+                }
+            }
+        }
+    }
+
+    // Stage shared var directory (leaf only per T3).
+    {
+        let (rel, entry) = shared_var;
+        let dest = format!("/sysroot/{rel}");
+        ensure_parents(&mut tree, &dest)?;
+        tree.add_directory(&dest, u32::from(entry.mode), 0, 0, BTreeMap::new())
+            .map_err(PipelineError::Stage)?;
+    }
+
+    // Populate /sysroot/state/deploy/<id>/etc from flat's /usr/etc.
+    let deploy_prefix = format!("/sysroot/state/deploy/{}", deployment_id.as_str());
+    let usr_etc = "/usr/etc";
+    if flat.has(usr_etc) {
+        // Clone subtree from flat into tree at deploy_prefix/etc
+        let src_prefix = usr_etc;
+        let dst_prefix = format!("{deploy_prefix}/etc");
+        for p in flat.paths() {
+            if p == src_prefix || p.starts_with(&format!("{src_prefix}/")) {
+                let rel = if p == src_prefix {
+                    String::new()
+                } else {
+                    p[src_prefix.len()..].to_string()
+                };
+                let dst = if rel.is_empty() {
+                    dst_prefix.clone()
+                } else {
+                    format!("{dst_prefix}{rel}")
+                };
+                if p == src_prefix {
+                    continue;
+                }
+                let Some(node) = flat.node(&p).cloned() else { continue };
+                ensure_parents(&mut tree, &dst)?;
+                match node.kind {
+                    NodeKind::Directory => {
+                        if !tree.has(&dst) {
+                            tree.add_directory(&dst, node.mode, node.uid, node.gid, node.xattrs.clone())
+                                .map_err(PipelineError::Stage)?;
+                        }
+                    }
+                    NodeKind::File => {
+                        tree.add_file(&dst, Arc::clone(&node.content), node.mode, node.uid, node.gid, node.xattrs.clone(), None)
+                            .map_err(PipelineError::Stage)?;
+                    }
+                    NodeKind::Symlink => {
+                        tree.add_symlink(&dst, &node.target, node.uid, node.gid, node.xattrs.clone(), None)
+                            .map_err(PipelineError::Stage)?;
+                    }
+                }
+            }
+        }
+        let _ = tree.strip_object_hash(&dst_prefix);
+    } else {
+        return Err(PipelineError::Other("image has no /usr/etc to seed /etc from".to_string()));
+    }
+
+    // Populate shared var from flat's /var (if present).
+    let flat_var = "/var";
+    if flat.has(flat_var) {
+        let src_prefix = flat_var;
+        let dst_prefix = "/sysroot/state/os/default/var".to_string();
+        for p in flat.paths() {
+            if p == src_prefix || p.starts_with(&format!("{src_prefix}/")) {
+                if p == src_prefix {
+                    continue;
+                }
+                let rel = p[src_prefix.len()..].to_string();
+                let dst = format!("{dst_prefix}{rel}");
+                let Some(node) = flat.node(&p).cloned() else { continue };
+                ensure_parents(&mut tree, &dst)?;
+                match node.kind {
+                    NodeKind::Directory => {
+                        if !tree.has(&dst) {
+                            tree.add_directory(&dst, node.mode, node.uid, node.gid, node.xattrs.clone())
+                                .map_err(PipelineError::Stage)?;
+                        }
+                    }
+                    NodeKind::File => {
+                        tree.add_file(&dst, Arc::clone(&node.content), node.mode, node.uid, node.gid, node.xattrs.clone(), None)
+                            .map_err(PipelineError::Stage)?;
+                    }
+                    NodeKind::Symlink => {
+                        tree.add_symlink(&dst, &node.target, node.uid, node.gid, node.xattrs.clone(), None)
+                            .map_err(PipelineError::Stage)?;
+                    }
+                }
+            }
+        }
+    }
+
+    // Copy EFI payloads from flat's /usr/lib/efi into deployment's /usr/lib/efi for ESP building.
+    // The ESP builder will look at deploy_prefix/usr/lib/efi in the final tree.
+    let efi_src = "/usr/lib/efi";
+    if flat.has(efi_src) {
+        for p in flat.paths() {
+            if p == efi_src || p.starts_with(&format!("{efi_src}/")) {
+                if p == efi_src {
+                    // Ensure parent dir exists at dest
+                    let dst_dir = format!("{deploy_prefix}/usr/lib/efi");
+                    ensure_parents(&mut tree, &dst_dir)?;
+                    if !tree.has(&dst_dir) {
+                        tree.add_directory(&dst_dir, 0o755, 0, 0, BTreeMap::new())
+                            .map_err(PipelineError::Stage)?;
+                    }
+                    continue;
+                }
+                let rel = p[efi_src.len()..].to_string();
+                let dst = format!("{deploy_prefix}/usr/lib/efi{rel}");
+                let Some(node) = flat.node(&p).cloned() else { continue };
+                ensure_parents(&mut tree, &dst)?;
+                match node.kind {
+                    NodeKind::Directory => {
+                        if !tree.has(&dst) {
+                            tree.add_directory(&dst, node.mode, node.uid, node.gid, node.xattrs.clone())
+                                .map_err(PipelineError::Stage)?;
+                        }
+                    }
+                    NodeKind::File => {
+                        tree.add_file(&dst, Arc::clone(&node.content), node.mode, node.uid, node.gid, node.xattrs.clone(), None)
+                            .map_err(PipelineError::Stage)?;
+                    }
+                    NodeKind::Symlink => {
+                        tree.add_symlink(&dst, &node.target, node.uid, node.gid, node.xattrs.clone(), None)
+                            .map_err(PipelineError::Stage)?;
+                    }
+                }
+            }
+        }
+    }
+
+    // Sync kernel to /boot (native layout: /boot/bootc_composefs-<id>/).
+    if !kver.is_empty() {
+        if verbose {
+            let _ = writeln!(w, "syncing kernel into /boot");
+        }
+        sync_kernel_to_tree_native(&mut tree, &flat, &kver, deployment_id.as_str())?;
+    }
+
+    // Native boot tail: BLS entries with composefs.digest karg, no ostree refs.
+    finish_native_boot_tail(
+        &mut tree,
+        deployment_id.as_str(),
+        &format!("/sysroot/state/deploy/{}", deployment_id.as_str()),
+        meta,
+        manifest_json,
+        verbose,
+        w,
+        &flat,
+    )?;
+
+    Ok(tree)
+}
+
+/// Syncs kernel payloads for the native backend.
+///
+/// Copies `vmlinuz`, `initramfs.img`, and optionally `dtb` from the flat
+/// tree's `/usr/lib/modules/<kver>` into `/boot/bootc_composefs-<id>/` in
+/// the sysroot tree. Mode bits and xattrs are preserved from the source.
+fn sync_kernel_to_tree_native(
+    tree: &mut Tree,
+    flat: &Tree,
+    kver: &str,
+    deployment_id: &str,
+) -> Result<(), PipelineError> {
+    let mod_dir = format!("/usr/lib/modules/{kver}");
+    let boot_dir = format!("/boot/bootc_composefs-{deployment_id}");
+    for (src, dst_name) in [
+        ("vmlinuz", format!("vmlinuz-{kver}")),
+        ("initramfs.img", format!("initramfs-{kver}.img")),
+        (".vmlinuz.hmac", format!(".vmlinuz-{kver}.hmac")),
+    ] {
+        let src_path = format!("{mod_dir}/{src}");
+        let Some(node) = flat.node(&src_path).cloned() else {
+            continue;
+        };
+        let dst_path = format!("{boot_dir}/{dst_name}");
+        // Ensure boot dir exists.
+        if !tree.has(&boot_dir) {
+            tree.add_directory(&boot_dir, 0o755, 0, 0, BTreeMap::new())
+                .map_err(PipelineError::Stage)?;
+        }
+        tree.add_file(
+            &dst_path,
+            Arc::clone(&node.content),
+            0o644,
+            0,
+            0,
+            node.xattrs.clone(),
+            node.object_hash.clone(),
+        )
+        .map_err(PipelineError::Stage)?;
+    }
+    if flat.has(&format!("{mod_dir}/dtb")) {
+        let src_dtb = format!("{mod_dir}/dtb");
+        let dst_dtb = format!("{boot_dir}/dtb");
+        // Clone subtree for dtb directory.
+        for p in flat.paths() {
+            if p == src_dtb || p.starts_with(&format!("{src_dtb}/")) {
+                let rel = if p == src_dtb {
+                    String::new()
+                } else {
+                    p[src_dtb.len()..].to_string()
+                };
+                let dst = if rel.is_empty() {
+                    dst_dtb.clone()
+                } else {
+                    format!("{dst_dtb}{rel}")
+                };
+                if p == src_dtb {
+                    if !tree.has(&dst) {
+                        tree.add_directory(&dst, 0o755, 0, 0, BTreeMap::new())
+                            .map_err(PipelineError::Stage)?;
+                    }
+                    continue;
+                }
+                let Some(node) = flat.node(&p).cloned() else { continue };
+                if !tree.has(&naedoko_util::parent_of(&dst).unwrap_or("/".to_string())) {
+                    let parent = naedoko_util::parent_of(&dst).unwrap();
+                    if !tree.has(&parent) {
+                        tree.add_directory(&parent, 0o755, 0, 0, BTreeMap::new())
+                            .map_err(PipelineError::Stage)?;
+                    }
+                }
+                match node.kind {
+                    NodeKind::Directory => {
+                        tree.add_directory(&dst, node.mode, node.uid, node.gid, node.xattrs.clone())
+                            .map_err(PipelineError::Stage)?;
+                    }
+                    NodeKind::File => {
+                        tree.add_file(&dst, Arc::clone(&node.content), node.mode, node.uid, node.gid, node.xattrs.clone(), None)
+                            .map_err(PipelineError::Stage)?;
+                    }
+                    NodeKind::Symlink => {
+                        tree.add_symlink(&dst, &node.target, node.uid, node.gid, node.xattrs.clone(), None)
+                            .map_err(PipelineError::Stage)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Completes the native boot tail after kernel sync.
+///
+/// Writes loader entries, boot symlinks, origin, aleph json, bootc storage
+/// skeleton, labels, the composefs image (already emitted), and the summary
+/// log line. The ostree-specific refs and boot symlinks are skipped.
+fn finish_native_boot_tail(
+    tree: &mut Tree,
+    deployment_id: &str,
+    deploy_prefix: &str,
+    meta: &OfflineImageMeta,
+    _manifest_json: &[u8],
+    verbose: bool,
+    w: &mut dyn Write,
+    flat: &Tree,
+) -> Result<(), PipelineError> {
+    // Loader entries with composefs.digest karg.
+    crate::pipeline::boot::write_loader_entries_tree_native(
+        tree,
+        deploy_prefix,
+        deployment_id,
+        &meta.kernel,
+        &meta.rootfs_uuid,
+        &meta.architecture,
+        flat,
+    )?;
+    // Boot symlinks are not needed for native (no ostree boot.0), but keep a minimal.
+    // The bootc storage skeleton is at /sysroot/composefs/bootc/storage with compat symlink.
+    crate::pipeline::boot::write_aleph_json_tree(
+        tree,
+        &meta.manifest_sha256,
+        &meta.canonical_ref,
+        &meta.kernel,
+        &meta.labels,
+    )?;
+    crate::pipeline::boot::write_bootc_storage_skeleton_tree_native(tree)?;
+    crate::pipeline::label::apply_native_sysroot_labels(tree, deployment_id, verbose, w)?;
+    crate::pipeline::boot::log_tree_summary(tree, verbose, w);
+    Ok(())
+}
+
+/// Emits the composefs EROFS image from the flat tree via the native emitter.
+///
+/// Builds an `ImageSpec` from the flat tree with `FsVerityObject` payloads
+/// (full fs-verity digests) and calls `emit_native`.
+fn emit_native_image_from_flat(flat: &Tree) -> Result<Vec<u8>, PipelineError> {
+    use naedoko_erofs::emit::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec, SymlinkSpec};
+    use naedoko_erofs::digest::ObjectDigest;
+    // Build rel_map and children_map from flat's absolute paths.
+    let mut rel_map: BTreeMap<String, &naedoko_stage::Node> = BTreeMap::new();
+    for p in flat.paths() {
+        if let Some(node) = flat.node(&p) {
+            rel_map.insert(p.clone(), node);
+        }
+    }
+    if !rel_map.contains_key("/") {
+        return Err(PipelineError::Other("flat deployment root not found".to_string()));
+    }
+    let mut children_map: BTreeMap<String, Vec<(&str, &naedoko_stage::Node)>> = BTreeMap::new();
+    for (rel, node) in &rel_map {
+        let Some(parent) = naedoko_util::parent_of(rel) else {
+            continue;
+        };
+        children_map
+            .entry(parent)
+            .or_default()
+            .push((rel.as_str(), *node));
+    }
+    const MAX_COMPOSEFS_TREE_DEPTH: usize = 1024;
+    fn build_dir_native(
+        path: &str,
+        rel_map: &BTreeMap<String, &naedoko_stage::Node>,
+        children_map: &BTreeMap<String, Vec<(&str, &naedoko_stage::Node)>>,
+        depth: usize,
+    ) -> Result<DirSpec, PipelineError> {
+        if depth > MAX_COMPOSEFS_TREE_DEPTH {
+            return Err(PipelineError::ComposeFsDepthExceeded {
+                depth,
+                max: MAX_COMPOSEFS_TREE_DEPTH,
+            });
+        }
+        let node = rel_map
+            .get(path)
+            .ok_or_else(|| PipelineError::Other(format!("missing directory {path:?}")))?;
+        if node.kind != NodeKind::Directory {
+            return Err(PipelineError::Other(format!("expected directory at {path:?}")));
+        }
+        let mut children: Vec<EntrySpec> = Vec::new();
+        for (rel, child_node) in children_map
+            .get(path)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let name = naedoko_util::basename(rel).to_string();
+            if child_node.uid > 65535 || child_node.gid > 65535 {
+                return Err(PipelineError::Other(format!(
+                    "node {rel}: uid/gid {} exceeds 65535 (compact inodes)",
+                    child_node.uid
+                )));
+            }
+            for xa_name in child_node.xattrs.keys() {
+                if xa_name.starts_with("trusted.overlay.") {
+                    return Err(PipelineError::Other(format!(
+                        "node {rel} carries composefs xattr {xa_name:?}; refusing to emit"
+                    )));
+                }
+            }
+            match child_node.kind {
+                NodeKind::Directory => {
+                    let dir_spec = build_dir_native(rel, rel_map, children_map, depth + 1)?;
+                    children.push(EntrySpec::Dir(dir_spec));
+                }
+                NodeKind::File => {
+                    let mode_u16 = (child_node.mode & 0o7777) as u16;
+                    // Native mode: every file is an FsVerityObject (full SHA-512).
+                    let od = ObjectDigest::of_bytes(&child_node.content);
+                    let hex = od.to_hex();
+                    children.push(EntrySpec::File(FileSpec::new(
+                        name,
+                        mode_u16,
+                        child_node.uid,
+                        child_node.gid,
+                        child_node.xattrs.clone(),
+                        FileContent::FsVerityObject {
+                            hash: hex,
+                            size: child_node.content.len() as u64,
+                        },
+                    )));
+                }
+                NodeKind::Symlink => {
+                    let mode_u16 = (child_node.mode & 0o7777) as u16;
+                    children.push(EntrySpec::Symlink(SymlinkSpec::new(
+                        name,
+                        mode_u16,
+                        child_node.uid,
+                        child_node.gid,
+                        child_node.xattrs.clone(),
+                        child_node.target.clone(),
+                    )));
+                }
+            }
+        }
+        children.sort_by(|a, b| {
+            let na = match a {
+                EntrySpec::Dir(d) => &d.name,
+                EntrySpec::File(f) => &f.name,
+                EntrySpec::Symlink(s) => &s.name,
+                EntrySpec::Whiteout(w) => &w.name,
+            };
+            let nb = match b {
+                EntrySpec::Dir(d) => &d.name,
+                EntrySpec::File(f) => &f.name,
+                EntrySpec::Symlink(s) => &s.name,
+                EntrySpec::Whiteout(w) => &w.name,
+            };
+            na.cmp(nb)
+        });
+        let mode_u16 = (node.mode & 0o7777) as u16;
+        let dir_name = if path == "/" {
+            "/".to_string()
+        } else {
+            naedoko_util::basename(path).to_string()
+        };
+        Ok(DirSpec::new(
+            dir_name,
+            mode_u16,
+            node.uid,
+            node.gid,
+            node.xattrs.clone(),
+            children,
+        ))
+    }
+    let root_spec = build_dir_native("/", &rel_map, &children_map, 0)?;
+    let spec = ImageSpec {
+        prefix: "/".to_string(),
+        root: root_spec,
+    };
+    naedoko_erofs::emit::emit_native(&spec)
+        .map_err(|e| PipelineError::Other(format!("emit native composefs image: {e}")))
+}
+
+/// Computes the boot digest for the native backend as SHA256(vmlinuz+initrd).
+///
+/// Reads `vmlinuz` and `initramfs.img` from `flat` at
+/// `/usr/lib/modules/<kver>/` and hashes their concatenation. Returns an
+/// empty string when the kernel payload is absent (the origin will carry an
+/// empty digest, matching bootc's `compute_boot_digest` fallback for
+/// missing payloads).
+fn compute_boot_digest_native(flat: &Tree, kver: &str) -> String {
+    if kver.is_empty() {
+        return String::new();
+    }
+    let mod_dir = format!("/usr/lib/modules/{kver}");
+    let vmlinuz_path = format!("{mod_dir}/vmlinuz");
+    let initramfs_path = format!("{mod_dir}/initramfs.img");
+    let vmlinuz = flat.node(&vmlinuz_path).map(|n| n.content.as_ref()).unwrap_or(&[][..]);
+    let initramfs = flat.node(&initramfs_path).map(|n| n.content.as_ref()).unwrap_or(&[][..]);
+    if vmlinuz.is_empty() && initramfs.is_empty() {
+        return String::new();
+    }
+    let mut combined = Vec::with_capacity(vmlinuz.len() + initramfs.len());
+    combined.extend_from_slice(vmlinuz);
+    combined.extend_from_slice(initramfs);
+    naedoko_util::sha256_hex(&combined)
+}
+
 // Expose helpers for tests
 #[cfg(test)]
 mod tests {
