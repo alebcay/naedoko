@@ -512,7 +512,7 @@ mod tests {
 
     use crate::Fat32Image;
     use naedoko_block::BlockDevice;
-use naedoko_testutil::InMemory;
+    use naedoko_testutil::InMemory;
 
     struct Fat32Reader {
         data: Vec<u8>,

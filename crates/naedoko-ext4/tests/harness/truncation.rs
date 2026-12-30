@@ -8,8 +8,8 @@
 
 use super::load_fixture;
 use naedoko_block::BlockDevice;
-use naedoko_testutil::InMemory;
 use naedoko_ext4::{Ext4Error, ExtentMap, FileSystem, Group, Inode, TreeEntry};
+use naedoko_testutil::InMemory;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 

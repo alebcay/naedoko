@@ -4,8 +4,8 @@
 
 mod harness;
 
-use naedoko_testutil::InMemory;
 use naedoko_ext4::{Ext4Error, FileSystem};
+use naedoko_testutil::InMemory;
 
 /// The byte offset of `s_magic`: the superblock starts at byte 1024
 /// and `s_magic` sits at offset 0x38 within it, little-endian

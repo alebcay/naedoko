@@ -515,6 +515,7 @@ dependencies = [
  "naedoko-seed",
  "naedoko-selinux",
  "naedoko-stage",
+ "naedoko-testutil",
  "naedoko-util",
  "naedoko-xfs",
  "serde_json",
@@ -530,8 +531,14 @@ dependencies = [
 name = "naedoko-block"
 version = "0.1.0"
 dependencies = [
+ "naedoko-block-core",
+ "naedoko-testutil",
  "tempfile",
 ]
+
+[[package]]
+name = "naedoko-block-core"
+version = "0.1.0"
 
 [[package]]
 name = "naedoko-compose-tests"
@@ -542,6 +549,7 @@ dependencies = [
  "naedoko-fat",
  "naedoko-gpt",
  "naedoko-qcow2",
+ "naedoko-testutil",
  "sha2",
  "tempfile",
 ]
@@ -565,6 +573,7 @@ dependencies = [
  "bitflags",
  "crc",
  "naedoko-block",
+ "naedoko-testutil",
  "serde",
  "sha2",
  "tempfile",
@@ -579,6 +588,7 @@ name = "naedoko-fat"
 version = "0.1.0"
 dependencies = [
  "naedoko-block",
+ "naedoko-testutil",
  "tempfile",
  "thiserror",
 ]
@@ -589,6 +599,7 @@ version = "0.1.0"
 dependencies = [
  "gptman",
  "naedoko-block",
+ "naedoko-testutil",
  "thiserror",
 ]
 
@@ -642,6 +653,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "naedoko-block",
+ "naedoko-testutil",
  "sha2",
  "tempfile",
  "thiserror",
@@ -678,6 +690,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "naedoko-testutil"
+version = "0.1.0"
+dependencies = [
+ "naedoko-block-core",
+]
+
+[[package]]
 name = "naedoko-util"
 version = "0.1.0"
 dependencies = [
@@ -692,6 +711,7 @@ dependencies = [
  "crc",
  "flate2",
  "naedoko-block",
+ "naedoko-testutil",
  "sha2",
  "tempfile",
  "thiserror",

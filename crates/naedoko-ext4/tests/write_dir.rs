@@ -7,9 +7,9 @@ mod harness;
 use harness::expected::expected_tree;
 use harness::kit;
 use naedoko_block::BlockDevice;
-use naedoko_testutil::InMemory;
 use naedoko_ext4::write::{DirSpec, FileContent, FileSpec, FormatParams};
 use naedoko_ext4::{FileSystem, Group, Inode};
+use naedoko_testutil::InMemory;
 
 fn smoke_params() -> FormatParams {
     FormatParams {

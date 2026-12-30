@@ -6,8 +6,8 @@
 mod harness;
 
 use harness::kit::{crc32c, le_u16, le_u32, put, rechecksum_with, xattr_block_checksum};
-use naedoko_testutil::InMemory;
 use naedoko_ext4::{Ext4Error, FileSystem, Inode, XattrList};
+use naedoko_testutil::InMemory;
 use std::path::PathBuf;
 
 /// The xattrs fixture's block size: the manifest's `[fs]` block_size.

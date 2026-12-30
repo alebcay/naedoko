@@ -5,8 +5,8 @@
 
 mod harness;
 
-use naedoko_testutil::InMemory;
 use naedoko_ext4::{FileSystem, Inode};
+use naedoko_testutil::InMemory;
 
 /// The committed bytes of tree/a.txt: the content the three-path
 /// group shares.

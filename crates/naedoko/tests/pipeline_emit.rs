@@ -17,8 +17,8 @@ use naedoko::pipeline::emit::{
     write_xfs_image,
 };
 use naedoko_block::BlockDevice;
-use naedoko_testutil::InMemory;
 use naedoko_stage::Tree;
+use naedoko_testutil::InMemory;
 
 // ---------------------------------------------------------------------------
 // Helpers

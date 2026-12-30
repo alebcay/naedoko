@@ -5,9 +5,9 @@
 mod harness;
 
 use harness::{Sparse, SparseContent};
-use naedoko_testutil::InMemory;
 use naedoko_ext4::write::{DirSpec, FileContent, FileSpec, FormatParams};
 use naedoko_ext4::{ExtentMap, FileSystem};
+use naedoko_testutil::InMemory;
 
 fn sparse_params() -> FormatParams {
     let manifest = harness::load_manifest("sparse");

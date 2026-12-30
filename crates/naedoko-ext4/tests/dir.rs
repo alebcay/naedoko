@@ -6,8 +6,8 @@
 mod harness;
 
 use harness::kit::{self, SMOKE_SEED, le_u16, le_u32, put, reseal_superblock};
-use naedoko_testutil::InMemory;
 use naedoko_ext4::{Ext4Error, FileSystem, Inode, RawDirEntry};
+use naedoko_testutil::InMemory;
 use std::path::PathBuf;
 
 /// The smoke fixture's block size: the manifest's `[fs]` block_size.

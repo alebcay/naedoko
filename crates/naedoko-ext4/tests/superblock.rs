@@ -4,10 +4,10 @@
 
 mod harness;
 
-use naedoko_testutil::InMemory;
 use naedoko_ext4::{
     Ext4Error, FeaturesCompat, FeaturesIncompat, FeaturesRoCompat, FileSystem, Superblock,
 };
+use naedoko_testutil::InMemory;
 
 /// A zeroed superblock carrying the magic and the minimum geometry the
 /// parser accepts, so a single-field write stays valid. Every offset

@@ -6,9 +6,9 @@ mod harness;
 
 use harness::expected::SELINUX_LABEL;
 use naedoko_block::BlockDevice;
-use naedoko_testutil::InMemory;
 use naedoko_ext4::write::{DirSpec, FileContent, FileSpec, FormatParams};
 use naedoko_ext4::{FileSystem, Inode};
+use naedoko_testutil::InMemory;
 
 fn params_from_manifest() -> FormatParams {
     let m = harness::load_manifest("xattrs");

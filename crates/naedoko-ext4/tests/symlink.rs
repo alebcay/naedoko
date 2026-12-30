@@ -6,8 +6,8 @@
 mod harness;
 
 use harness::kit::{self, SMOKE_INODE_SIZE, put, rechecksum_with, table_start};
-use naedoko_testutil::InMemory;
 use naedoko_ext4::{Ext4Error, ExtentMap, FileSystem, Inode};
+use naedoko_testutil::InMemory;
 
 /// The symlinks fixture's block size: the manifest's `[fs]` block_size.
 const BS: usize = 4096;
