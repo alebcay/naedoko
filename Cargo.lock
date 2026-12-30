@@ -547,12 +547,18 @@ name = "naedoko-compose-tests"
 version = "0.1.0"
 dependencies = [
  "gptman",
+ "naedoko",
  "naedoko-block",
+ "naedoko-erofs",
  "naedoko-fat",
  "naedoko-gpt",
+ "naedoko-oci-image",
+ "naedoko-ostree",
  "naedoko-qcow2",
  "naedoko-testutil",
+ "serde_json",
  "sha2",
+ "tar",
  "tempfile",
 ]
 
