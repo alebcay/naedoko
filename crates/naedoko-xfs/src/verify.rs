@@ -2819,7 +2819,7 @@ mod tests {
     use super::*;
     use crate::spec::{DirSpec, EntrySpec, FileSpec, SymlinkSpec, XfsSpec};
     use crate::test_support::{inode_slot_offset, uuid};
-    use naedoko_block::InMemory;
+    use naedoko_testutil::InMemory;
 
     fn basic_files() -> Vec<EntrySpec> {
         let mut entries = vec![

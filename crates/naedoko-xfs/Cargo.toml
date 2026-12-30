@@ -15,6 +15,7 @@ uuid.workspace = true
 zerocopy.workspace = true
 
 [dev-dependencies]
+naedoko-testutil = { path = "../naedoko-testutil" }
 flate2.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

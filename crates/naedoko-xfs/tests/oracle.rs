@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! xfsprogs oracles: xfs_repair -n, xfs_db, walk, hostile, and sha256.
 
-use naedoko_block::{BlockDevice, InMemory};
+use naedoko_block::BlockDevice;
+use naedoko_testutil::InMemory;
 use naedoko_xfs::spec::{DirSpec, EntrySpec, FileSpec, SymlinkSpec, XfsSpec};
 use naedoko_xfs::verify::NodeKind;
 use sha2::{Digest, Sha256};
