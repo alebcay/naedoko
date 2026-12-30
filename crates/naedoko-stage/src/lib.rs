@@ -670,6 +670,7 @@ impl Tree {
     }
 
     /// Returns the number of nodes in the tree.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
