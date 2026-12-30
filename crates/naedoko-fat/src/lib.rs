@@ -448,7 +448,7 @@ mod tests {
             let name = format!("F{i:03}.TXT");
             img.add_file(&name, b"x").unwrap();
         }
-        let mut dev = naedoko_block::InMemory::new(size).unwrap();
+        let mut dev = naedoko_testutil::InMemory::new(size).unwrap();
         let err = img.write_into(&mut dev).unwrap_err();
         match err {
             crate::FatError::DirectoryTooLarge {
