@@ -557,8 +557,8 @@ fn write_to_device(
 ) -> Result<(), EmitError> {
     validate_emit_fs_kind(filesystem)?;
     match filesystem {
-        "xfs" => return write_xfs_image(dev, tree, size, uuid),
-        "ext4" => return write_ext4_image(dev, tree, size, uuid),
+        "xfs" => write_xfs_image(dev, tree, size, uuid),
+        "ext4" => write_ext4_image(dev, tree, size, uuid),
         _ => unreachable!("validate_emit_fs_kind already rejected {filesystem:?}"),
     }
 }
