@@ -77,10 +77,13 @@ impl ImageDigest {
 ///
 /// Full 64-byte SHA-512 of the file's content via the same Merkle as
 /// the image digest. Stored in the `OverlayMetacopy` payload and referenced
-/// via `trusted.overlay.redirect` as `/{2-hex}/{126-hex}.file`? No: for
-/// the object store the naming is `objects/<2>/<126>` per composefs-rs.
-/// The redirect path is `/{2}/{remaining}.file` where `remaining` is
-/// `hex[2..]` plus `.file`.
+/// via `trusted.overlay.redirect` as `/{2-hex}/{126-hex}`. The object store
+/// naming is `objects/<2>/<126>` per composefs-rs (`repository.rs:2687`) and
+/// the native writer emits the redirect bare (`erofs/writer.rs:1174`,
+/// `format!("/{}", id.to_object_pathname())`) because the kernel lowerdir
+/// is `objects/<2>/<126>` with no extension. The ostree-mode redirect
+/// (`/<2>/<62>.file`, SHA-256 object store `objects/<2>/<62>.file`)
+/// remains distinct and byte-identical.
 ///
 /// Citations: `hashvalue.rs:104-117` (`to_object_pathname` = `{02x}/{hex[1..]}`),
 /// `crates/composefs/src/erofs/composefs.rs:1-59` (metacopy payload).
@@ -116,13 +119,16 @@ impl ObjectDigest {
         format!("{:02x}/{}", self.0[0], hex_encode(&self.0[1..]))
     }
 
-    /// Redirect value `/{2-hex}/{126-hex}.file`.
+    /// Redirect value `/{2-hex}/{126-hex}` (bare, no `.file` extension).
     ///
     /// Mirrors `cfsrs-src/crates/composefs/src/erofs/writer.rs:1174`
-    /// (`format!("/{}", id.to_object_pathname())` then `.file` suffix).
+    /// (`format!("/{}", id.to_object_pathname())`). The object store path is
+    /// `objects/<2>/<126>` with no extension, so the kernel lowerdir is that
+    /// bare path. Ostree-mode redirects remain `/{2}/{62}.file` and are handled
+    /// separately in `emit/collect.rs:236-237` to stay byte-identical.
     #[must_use]
     pub fn redirect_value(&self) -> Vec<u8> {
-        format!("/{}.file", self.object_pathname()).into_bytes()
+        format!("/{}", self.object_pathname()).into_bytes()
     }
 
     /// Raw bytes.
@@ -435,8 +441,26 @@ mod tests {
         let o = ObjectDigest(raw);
         let v = o.redirect_value();
         let s = String::from_utf8(v).unwrap();
+        // Native redirect is bare: /{2}/{126} (130 chars), no .file suffix.
+        // Ostree-mode redirects are /{2}/{62}.file (71 chars) and are handled
+        // separately in emit/collect.rs:236-237 to stay byte-identical.
         assert!(s.starts_with('/'));
-        assert!(s.ends_with(".file"));
+        assert!(!s.ends_with(".file"), "native redirect must not have .file suffix");
+        assert_eq!(s.len(), 1 + 2 + 1 + 126, "native redirect length 130");
+        assert_eq!(s, format!("/{}", o.object_pathname()));
+        // Object pathname 2+1+126=129, redirect 1+129=130.
+        assert_eq!(&s[1..3], "12");
+        assert_eq!(s.chars().filter(|&c| c == '/').count(), 1);
+    }
+
+    #[test]
+    fn redirect_value_is_bare_no_file_extension() {
+        let raw = [0xab; 64];
+        let o = ObjectDigest(raw);
+        let v = o.redirect_value();
+        let s = String::from_utf8(v).unwrap();
+        assert!(!s.contains(".file"));
+        assert_eq!(s, format!("/{}", o.object_pathname()));
     }
 
     #[test]

@@ -983,14 +983,19 @@ mod tests {
         assert_eq!(mc[1], 68, "metacopy len");
         assert_eq!(mc[2], 0, "metacopy flags");
         assert_eq!(mc[3], 2, "metacopy algo SHA-512");
-        // Redirect for FsVerityObject: /aa/aa... (2 + 126 hex) + .file
+        // Redirect for FsVerityObject: /aa/<126 hex> (130 chars, bare — no .file).
+        // Per cfsrs-src/crates/composefs/src/erofs/writer.rs:1174 the native
+        // writer emits format!("/{}", id.to_object_pathname()) because the
+        // object store is objects/<2>/<126> with no extension.
         let redir = String::from_utf8_lossy(
             bash.xattrs
                 .get("trusted.overlay.redirect")
                 .expect("redirect missing"),
         );
         assert!(redir.starts_with("/aa/"), "redirect prefix {redir:?}");
-        assert!(redir.ends_with(".file"), "redirect suffix {redir:?}");
+        assert!(!redir.ends_with(".file"), "native redirect must not have .file suffix");
+        assert_eq!(redir.len(), 130, "native redirect length 1+2+1+126");
+        assert_eq!(redir.chars().filter(|&c| c == '/').count(), 1);
         // Inline Bytes in native mode also carries metacopy (fs-verity hashed)
         let host = nodes.get("/etc/hostname").expect("hostname missing");
         let host_mc = host
@@ -1014,8 +1019,10 @@ mod tests {
             format!("{:x}", h.finalize())
         };
         // Pinned on first green run; re-pin only for intentional emitter changes.
+        // Re-pinned for the bare-redirect fix (native writer emits objects/<2>/<126> with no
+        // extension, so redirect is /{2}/{126} not /{2}/{126}.file).
         assert_eq!(
-            hasher, "8dc7d913b5200e89fb10ea4e0115a258bcf4634f82fa5635f9db544fba7207d7",
+            hasher, "da33bdc3b866f539af24d2cd40374164218f8b5e573bb6e295b9e2ab48e7f4fd",
             "native fixture pin: re-pin only for intentional emitter changes"
         );
     }

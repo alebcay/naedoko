@@ -94,7 +94,9 @@ pub enum FileContent {
     ///
     /// Composefs-native mode: metacopy carries the 68-byte
     /// `OverlayMetacopy` payload (`crates/composefs/src/erofs/composefs.rs`),
-    /// redirect is `/{2-hex}/{126-hex}.file`.
+    /// redirect is `/{2-hex}/{126-hex}` (bare, no `.file`; the object store is
+    /// `objects/<2>/<126>` and the kernel lowerdir is that bare path per
+    /// `erofs/writer.rs:1174`).
     FsVerityObject {
         /// Fs-verity object hash (128 lowercase hex chars, SHA-512).
         hash: String,
