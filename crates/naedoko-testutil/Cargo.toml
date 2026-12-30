@@ -8,4 +8,4 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-naedoko-block = { path = "../naedoko-block" }
+naedoko-block-core = { path = "../naedoko-block-core" }
