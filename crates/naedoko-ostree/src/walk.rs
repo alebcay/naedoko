@@ -352,8 +352,14 @@ impl WalkBudget {
     }
 }
 
-/// Bounded LRU for decompressed metadata (capacity 128). Keyed by object id;
-/// eviction order is least-recently-used.
+/// Bounded cache for decompressed metadata (capacity 128).
+///
+/// Approximate LRU: insertion order drives eviction, not access order.
+/// Exact recency is not required for correctness — only bounded size
+/// and reuse of hot entries — so hits do not promote. Eviction pops
+/// the oldest queued id that is still present, skipping stale entries
+/// left by overwrites; each id enters and leaves the queue once, so
+/// amortized cost is O(1).
 struct LruCache {
     capacity: usize,
     map: BTreeMap<ObjectId, Vec<u8>>,
@@ -370,27 +376,25 @@ impl LruCache {
     }
 
     fn get(&mut self, id: &ObjectId) -> Option<Vec<u8>> {
-        let v = self.map.get(id)?.clone();
-        // Move to most-recent.
-        self.order.retain(|k| k != id);
-        self.order.push_back(id.clone());
-        Some(v)
+        self.map.get(id).cloned()
     }
 
     fn insert(&mut self, id: ObjectId, data: Vec<u8>) {
-        if self.map.contains_key(&id) {
-            self.map.insert(id.clone(), data);
-            self.order.retain(|k| k != &id);
-            self.order.push_back(id);
-            return;
-        }
-        if self.map.len() >= self.capacity
-            && let Some(lru) = self.order.pop_front()
-        {
-            self.map.remove(&lru);
-        }
+        let is_new = !self.map.contains_key(&id);
         self.map.insert(id.clone(), data);
-        self.order.push_back(id);
+        if is_new {
+            self.order.push_back(id);
+            while self.map.len() > self.capacity {
+                if let Some(old) = self.order.pop_front() {
+                    if self.map.contains_key(&old) {
+                        self.map.remove(&old);
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
     }
 }
 
