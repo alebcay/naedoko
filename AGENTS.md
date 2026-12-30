@@ -34,9 +34,15 @@ sh hack/check-exec-command.sh       # exec-purity gate
 sh hack/check-ordered-collections.sh
 sh hack/check-pure-rust.sh
 sh hack/check-fuzz-builds.sh        # fuzz-workspace compile gate
+actionlint -ignore SC2251             # workflow linter, when workflows change
 ```
 
-The zizmor workflow lints `.github/workflows/*.yml` on pull requests.
+The zizmor workflow lints `.github/workflows/*.yml` on pull requests;
+run `actionlint` locally before pushing a workflow change: it catches
+context-availability and input-mismatch errors that zizmor does not.
+The `-ignore SC2251` skips the info-level shellcheck notice tripped by
+the byte-pinned skip-grep forms, which assert with a bare `! grep` at
+the end of a script where the exit status propagates.
 
 ## Hard rules
 

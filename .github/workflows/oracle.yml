@@ -24,22 +24,18 @@ on:
 permissions:
   contents: read
 
-env:
-  # The subject resolves to a digest at run start; the arm64 cells of
-  # the boot workflow resolve their own arch digest.
-  # The deployment origin records a registry tag, so the saved image
-  # must carry one: pull by digest, restore the tag, save by tag.
-  SUBJECT_TAG: quay.io/fedora/fedora-bootc:45
-  # The subject needs 2.4 GiB on the root partition; the deployment
-  # tree plus the pruned repository. 2 GiB is the CLI floor and the
-  # build fails there. 4 GiB holds the content at 65% and keeps the
-  # build transient small enough for a hosted runner.
-  DISK_GIB: '4'
-
 jobs:
   oracle:
     name: Format oracles against the emitted disk
+    # The subject resolves to a digest at run start; the arm64 cells of
+    # the boot workflow resolve their own arch digest.
+    # The deployment origin records a registry tag, so the saved image
+    # must carry one: pull by digest, restore the tag, save by tag.
     uses: ./.github/workflows/reusable-oracle.yml # zizmor: ignore[self-repository]
     with:
-      subject_tag: ${{ env.SUBJECT_TAG }}
-      disk_gib: ${{ env.DISK_GIB }}
+      subject_tag: quay.io/fedora/fedora-bootc:45
+      # The subject needs 2.4 GiB on the root partition; the deployment
+      # tree plus the pruned repository. 2 GiB is the CLI floor and the
+      # build fails there. 4 GiB holds the content at 65% and keeps the
+      # build transient small enough for a hosted runner.
+      disk_gib: '4'

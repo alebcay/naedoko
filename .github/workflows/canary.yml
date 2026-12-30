@@ -37,30 +37,32 @@ on:
 permissions:
   contents: read
 
-env:
-  SUBJECT_TAG: quay.io/fedora/fedora-bootc:latest
-  # The subject needs 2.4 GiB on the root partition; the deployment
-  # tree plus the pruned repository. 2 GiB is the CLI floor and the
-  # build fails there. 4 GiB holds the content at 65% and keeps the
-  # build transient small enough for a hosted runner. A newer subject
-  # that no longer fits is a canary finding, not a reason to raise
-  # this quietly.
-  DISK_GIB: '4'
+# The subject tag and disk size are inlined at both reusable-workflow
+# calls: the `env` context is not available in a called workflow's
+# `with:` block.
 
 jobs:
   oracles:
     name: Format oracles against the moving subject
+    # The moving subject is the point of the canary: the first
+    # exposure to `latest` moves belongs here, not in the nightly.
     uses: ./.github/workflows/reusable-oracle.yml # zizmor: ignore[self-repository]
     with:
-      subject_tag: ${{ env.SUBJECT_TAG }}
-      disk_gib: ${{ env.DISK_GIB }}
+      subject_tag: quay.io/fedora/fedora-bootc:latest
+      # The subject needs 2.4 GiB on the root partition; the deployment
+      # tree plus the pruned repository. 2 GiB is the CLI floor and the
+      # build fails there. 4 GiB holds the content at 65% and keeps the
+      # build transient small enough for a hosted runner. A newer
+      # subject that no longer fits is a canary finding, not a reason
+      # to raise this quietly.
+      disk_gib: '4'
 
   boot:
     name: Gate boot (x86_64, ext4) against the moving subject
     uses: ./.github/workflows/reusable-boot.yml # zizmor: ignore[self-repository]
     with:
-      subject_tag: ${{ env.SUBJECT_TAG }}
-      disk_gib: ${{ env.DISK_GIB }}
+      subject_tag: quay.io/fedora/fedora-bootc:latest
+      disk_gib: '4'
 
   file-issue:
     name: Open an issue for the failure
