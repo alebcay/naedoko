@@ -10,17 +10,6 @@ pub(crate) mod render;
 pub(crate) mod test_helpers;
 pub(crate) mod xattrs;
 
-// demoted re-exports retained for documentation; unused after demotion but kept for invariant
-#[allow(unused_imports)]
-pub(crate) use collect::CollectedKind;
-#[allow(unused_imports)]
-pub(crate) use collect::CollectedNode;
-#[allow(unused_imports)]
-pub(crate) use collect::SynthesizedXattr;
-#[allow(unused_imports)]
-pub(crate) use collect::collect;
-#[allow(unused_imports)]
-pub(crate) use model::WhiteoutSpec;
 pub use model::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec, SymlinkSpec};
 
 use crate::ErofsError;
