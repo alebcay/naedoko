@@ -552,7 +552,10 @@ pub fn flatten_layers(
     Ok(store)
 }
 
-/// Injects the fstab opt-out for CoreOS generator images.
+/// Injects the fstab opt-out for CoreOS generator images (ostree/repoless only).
+///
+/// Native composefs does not use this path; see `build_native_offline_tree`
+/// for the bootc-native citation (no `var.mount`, `/boot` via kargs).
 pub fn inject_repoless_fstab(
     tree: &mut Tree,
     verbose: bool,
@@ -1118,7 +1121,13 @@ fn build_native_offline_tree(
             stats.layers, stats.directories, stats.files, stats.symlinks, stats.hardlinks
         );
     }
-    inject_repoless_fstab(&mut flat, verbose, w)?;
+    // Do not inject the repoless fstab opt-out for native: bootc-native
+    // has no `var.mount` unit (generator.rs:180-181: "neither
+    // ostree-remount nor a var.mount unit exist" on native) and handles
+    // `/boot` via `systemd.mount-extra=` kargs (bootc_composefs/boot.rs:851,
+    // citing #1388) rather than `/etc/fstab`. The ostree path's
+    // `What=/sysroot/ostree/deploy/default/var` and `/sysroot/boot`
+    // bind would be wrong for native.
     label_repoless_tree(&mut flat, verbose, w)?;
     repoless_commit_tree(&mut flat, verbose, w)?;
     let kernel = labels.get("ostree.linux").cloned().unwrap_or_default();
