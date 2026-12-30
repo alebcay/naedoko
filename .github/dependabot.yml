@@ -18,18 +18,3 @@ updates:
     # skip the delay.
     cooldown:
       default-days: 7
-  - package-ecosystem: gomod
-    directory: /
-    schedule:
-      interval: weekly
-      day: monday
-    groups:
-      go-modules:
-        patterns: ["*"]
-    commit-message:
-      prefix: "chore(deps)"
-    # Hold non-security updates for seven days after a release; a
-    # yanked release never reaches a pull request. Security updates
-    # skip the delay.
-    cooldown:
-      default-days: 7
