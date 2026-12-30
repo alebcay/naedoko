@@ -103,9 +103,8 @@ fn normalize_digest(raw: &str) -> Result<String, ImageError> {
     validate_hex(trimmed)
 }
 
-/// Validates that `s` is exactly 128 lowercase hex characters.
-///
-/// Accepts mixed-case input and normalizes to lowercase.
+/// Validates that `s` is exactly 128 hex characters; mixed-case is accepted
+/// and normalized to lowercase for the returned value.
 fn validate_hex(s: &str) -> Result<String, ImageError> {
     let trimmed = s.trim();
     if trimmed.len() != 128 {
