@@ -1081,7 +1081,6 @@ pub fn assemble_native_sysroot_tree(
     // Ensure /sysroot hierarchy exists.
     for d in [
         "/sysroot",
-        "/sysroot/composefs",
         "/sysroot/state",
         "/sysroot/state/deploy",
         "/sysroot/state/os",
@@ -1090,6 +1089,10 @@ pub fn assemble_native_sysroot_tree(
         tree.add_directory(d, 0o755, 0, 0, BTreeMap::new())
             .map_err(PipelineError::Stage)?;
     }
+    // composefs-rs `Repository::init_path` creates "/sysroot/composefs" with 0700
+    // (repository.rs:1566); match that for the native sysroot.
+    tree.add_directory("/sysroot/composefs", 0o700, 0, 0, BTreeMap::new())
+        .map_err(PipelineError::Stage)?;
     // Shared parents for shared var leaf (T3 integration note: pipeline must create parents).
     // The leaf is "state/os/default/var" relative to /sysroot; parents are state/, state/os, state/os/default/
     // Already created above, but keep idempotent.

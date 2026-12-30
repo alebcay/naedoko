@@ -32,7 +32,7 @@ const EXPECTED_QCOW2_SHA256: &str =
     "26aec0911e99419cae275664fb8ee4a879395fa9b2ae4575d93497105003e7b0";
 
 const EXPECTED_QCOW2_SHA256_NATIVE: &str =
-    "670f9041328c36a8281f6f848d05269f7e478630bc9d3913d43de0f99d2c0649";
+    "69d143b861dda45e80d14c0b2faba3b46a6b73bffc468b2f24d8868101caa2a5";
 
 fn esp_files() -> Vec<(String, Vec<u8>)> {
     let grub = b"GRUB-CONTENT-".repeat(70000);
