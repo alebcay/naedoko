@@ -1206,6 +1206,12 @@ pub fn assemble_native_sysroot_tree(
             .map_err(PipelineError::Stage)?;
     }
 
+    // Four near-identical subtree copies (etc/var/efi/dtb) mirror the
+    // ostree pipeline's `collect`/`offline_build.go` copies; they stay
+    // separate because extracting a shared helper would touch the ostree
+    // twin's bytes and risk the existing ext4/erofs pins. Keep them in
+    // sync manually; see `crates/naedoko-erofs/src/emit/collect.rs` for
+    // the same rationale on `collect` vs `collect_native`.
     // Populate /sysroot/state/deploy/<id>/etc from flat's /usr/etc.
     let deploy_prefix = format!("/sysroot/state/deploy/{}", deployment_id.as_str());
     let usr_etc = "/usr/etc";

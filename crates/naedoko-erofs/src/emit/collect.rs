@@ -357,6 +357,11 @@ pub fn synthesize_xattrs_native(node: &CollectedNode) -> Result<Vec<SynthesizedX
 /// Flattens `spec` into the ordered node list, validating names, uid/gid,
 /// object hashes and xattr schemes, synthesizing overlay xattrs and
 /// appending the 256 whiteouts.
+///
+/// `collect_native` duplicates this logic for fs-verity semantics; a shared
+/// helper would touch this ostree path and risk the ext4/erofs pins, so
+/// the duplication is intentional (see `collect_native` comment and
+/// `crates/naedoko/src/pipeline/sysroot.rs`).
 pub fn collect(spec: &ImageSpec) -> Result<Vec<CollectedNode>, ErofsError> {
     let prefix = validate_prefix(&spec.prefix)?;
     // Empty-tree semantics: only "/" is considered present. Any other
@@ -439,6 +444,13 @@ pub fn collect(spec: &ImageSpec) -> Result<Vec<CollectedNode>, ErofsError> {
 /// plus redirect. Ostree-mode specs (SHA-256 `Object`) are rejected so the
 /// two modes cannot be mixed; `collect` stays the ostree entry point and
 /// remains byte-identical.
+///
+/// `collect` and `collect_native` intentionally duplicate the prefix/root
+/// validation, node insertion, whiteout synthesis and xattr synthesis
+/// blocks: extracting a shared helper would edit `collect`'s ostree path and
+/// risk the existing ext4/erofs determinism pins. The duplication is kept
+/// and any drift is checked by the pin tests; see the comment in
+/// `crates/naedoko/src/pipeline/sysroot.rs` for the same rationale.
 pub fn collect_native(spec: &ImageSpec) -> Result<Vec<CollectedNode>, ErofsError> {
     let prefix = validate_prefix(&spec.prefix)?;
     if prefix != "/" {
