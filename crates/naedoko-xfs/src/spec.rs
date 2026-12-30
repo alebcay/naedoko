@@ -124,6 +124,7 @@ impl EntrySpec {
     }
 
     /// Returns true if this entry is a directory.
+    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn is_dir(&self) -> bool {
         matches!(self, Self::Dir(_))
