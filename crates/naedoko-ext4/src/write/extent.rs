@@ -504,7 +504,11 @@ mod tests {
         let j_blocks: u64 = 5;
         let expected = blocks_512(j_blocks, tree.nodes.len(), 1024).unwrap();
         // 5 data blocks + 1 index node, each 1024 bytes = 2 sectors.
-        assert_eq!(expected, (5 + 1) * 2, "i_blocks must count data plus index nodes");
+        assert_eq!(
+            expected,
+            (5 + 1) * 2,
+            "i_blocks must count data plus index nodes"
+        );
     }
 
     #[test]

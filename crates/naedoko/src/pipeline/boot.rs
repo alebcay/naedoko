@@ -649,126 +649,126 @@ fn build_dir(
     children_map: &BTreeMap<String, Vec<(&str, &naedoko_stage::Node)>>,
     depth: usize,
 ) -> Result<DirSpec, PipelineError> {
-        if depth > MAX_COMPOSEFS_TREE_DEPTH {
-            return Err(PipelineError::ComposeFsDepthExceeded {
-                depth,
-                max: MAX_COMPOSEFS_TREE_DEPTH,
-            });
-        }
-        let node = rel_map
-            .get(path)
-            .ok_or_else(|| PipelineError::Other(format!("missing directory {path:?}")))?;
-        if node.kind != NodeKind::Directory {
+    if depth > MAX_COMPOSEFS_TREE_DEPTH {
+        return Err(PipelineError::ComposeFsDepthExceeded {
+            depth,
+            max: MAX_COMPOSEFS_TREE_DEPTH,
+        });
+    }
+    let node = rel_map
+        .get(path)
+        .ok_or_else(|| PipelineError::Other(format!("missing directory {path:?}")))?;
+    if node.kind != NodeKind::Directory {
+        return Err(PipelineError::Other(format!(
+            "expected directory at {path:?}"
+        )));
+    }
+    // Collect direct children: the one-pass grouping keeps the
+    // order the whole-map scan produced (sorted rels).
+    let mut children: Vec<EntrySpec> = Vec::new();
+    for (rel, child_node) in children_map
+        .get(path)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let name = naedoko_util::basename(rel).to_string();
+        if child_node.uid > 65535 || child_node.gid > 65535 {
             return Err(PipelineError::Other(format!(
-                "expected directory at {path:?}"
+                "node {rel}: uid/gid {} exceeds 65535 (compact inodes)",
+                child_node.uid
             )));
         }
-        // Collect direct children: the one-pass grouping keeps the
-        // order the whole-map scan produced (sorted rels).
-        let mut children: Vec<EntrySpec> = Vec::new();
-        for (rel, child_node) in children_map
-            .get(path)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-        {
-            let name = naedoko_util::basename(rel).to_string();
-            if child_node.uid > 65535 || child_node.gid > 65535 {
+        for xa_name in child_node.xattrs.keys() {
+            if xa_name.starts_with("trusted.overlay.") {
                 return Err(PipelineError::Other(format!(
-                    "node {rel}: uid/gid {} exceeds 65535 (compact inodes)",
-                    child_node.uid
+                    "node {rel} carries composefs xattr {xa_name:?}; refusing to emit"
                 )));
             }
-            for xa_name in child_node.xattrs.keys() {
-                if xa_name.starts_with("trusted.overlay.") {
-                    return Err(PipelineError::Other(format!(
-                        "node {rel} carries composefs xattr {xa_name:?}; refusing to emit"
-                    )));
-                }
+        }
+        match child_node.kind {
+            NodeKind::Directory => {
+                let dir_spec = build_dir(rel, rel_map, children_map, depth + 1)?;
+                children.push(EntrySpec::Dir(dir_spec));
             }
-            match child_node.kind {
-                NodeKind::Directory => {
-                    let dir_spec = build_dir(rel, rel_map, children_map, depth + 1)?;
-                    children.push(EntrySpec::Dir(dir_spec));
-                }
-                NodeKind::File => {
-                    let mode_u16 = (child_node.mode & 0o7777) as u16;
-                    let hash_opt = child_node.object_hash.clone();
-                    // Object-backed files are the majority: their content
-                    // never enters the composefs image (only the hash and
-                    // size do), so it must not be copied out of the tree.
-                    // Inline files copy once; they are few and small.
-                    let file_content = match &hash_opt {
-                        Some(h) if h.is_empty() => FileContent::Bytes(child_node.content.to_vec()),
-                        Some(h) => {
-                            if h.len() == 64
-                                && h.chars()
-                                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
-                            {
-                                FileContent::Object {
-                                    hash: h.clone(),
-                                    size: child_node.content.len() as u64,
-                                }
-                            } else {
-                                return Err(PipelineError::Other(format!(
-                                    "node {rel}: malformed object hash {h:?}"
-                                )));
+            NodeKind::File => {
+                let mode_u16 = (child_node.mode & 0o7777) as u16;
+                let hash_opt = child_node.object_hash.clone();
+                // Object-backed files are the majority: their content
+                // never enters the composefs image (only the hash and
+                // size do), so it must not be copied out of the tree.
+                // Inline files copy once; they are few and small.
+                let file_content = match &hash_opt {
+                    Some(h) if h.is_empty() => FileContent::Bytes(child_node.content.to_vec()),
+                    Some(h) => {
+                        if h.len() == 64
+                            && h.chars()
+                                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+                        {
+                            FileContent::Object {
+                                hash: h.clone(),
+                                size: child_node.content.len() as u64,
                             }
+                        } else {
+                            return Err(PipelineError::Other(format!(
+                                "node {rel}: malformed object hash {h:?}"
+                            )));
                         }
-                        None => FileContent::Bytes(child_node.content.to_vec()),
-                    };
-                    children.push(EntrySpec::File(FileSpec::new(
-                        name,
-                        mode_u16,
-                        child_node.uid,
-                        child_node.gid,
-                        child_node.xattrs.clone(),
-                        file_content,
-                    )));
-                }
-                NodeKind::Symlink => {
-                    let mode_u16 = (child_node.mode & 0o7777) as u16;
-                    children.push(EntrySpec::Symlink(SymlinkSpec::new(
-                        name,
-                        mode_u16,
-                        child_node.uid,
-                        child_node.gid,
-                        child_node.xattrs.clone(),
-                        child_node.target.clone(),
-                    )));
-                }
+                    }
+                    None => FileContent::Bytes(child_node.content.to_vec()),
+                };
+                children.push(EntrySpec::File(FileSpec::new(
+                    name,
+                    mode_u16,
+                    child_node.uid,
+                    child_node.gid,
+                    child_node.xattrs.clone(),
+                    file_content,
+                )));
+            }
+            NodeKind::Symlink => {
+                let mode_u16 = (child_node.mode & 0o7777) as u16;
+                children.push(EntrySpec::Symlink(SymlinkSpec::new(
+                    name,
+                    mode_u16,
+                    child_node.uid,
+                    child_node.gid,
+                    child_node.xattrs.clone(),
+                    child_node.target.clone(),
+                )));
             }
         }
-        // Children already sorted via BTreeMap iteration by rel, which correlates to base name order? But ensure sorted by name
-        children.sort_by(|a, b| {
-            let na = match a {
-                EntrySpec::Dir(d) => &d.name,
-                EntrySpec::File(f) => &f.name,
-                EntrySpec::Symlink(s) => &s.name,
-                EntrySpec::Whiteout(w) => &w.name,
-            };
-            let nb = match b {
-                EntrySpec::Dir(d) => &d.name,
-                EntrySpec::File(f) => &f.name,
-                EntrySpec::Symlink(s) => &s.name,
-                EntrySpec::Whiteout(w) => &w.name,
-            };
-            na.cmp(nb)
-        });
-        let mode_u16 = (node.mode & 0o7777) as u16;
-        let dir_name = if path == "/" {
-            "/".to_string()
-        } else {
-            naedoko_util::basename(path).to_string()
-        };
-        Ok(DirSpec::new(
-            dir_name,
-            mode_u16,
-            node.uid,
-            node.gid,
-            node.xattrs.clone(),
-            children,
-        ))
     }
+    // Children already sorted via BTreeMap iteration by rel, which correlates to base name order? But ensure sorted by name
+    children.sort_by(|a, b| {
+        let na = match a {
+            EntrySpec::Dir(d) => &d.name,
+            EntrySpec::File(f) => &f.name,
+            EntrySpec::Symlink(s) => &s.name,
+            EntrySpec::Whiteout(w) => &w.name,
+        };
+        let nb = match b {
+            EntrySpec::Dir(d) => &d.name,
+            EntrySpec::File(f) => &f.name,
+            EntrySpec::Symlink(s) => &s.name,
+            EntrySpec::Whiteout(w) => &w.name,
+        };
+        na.cmp(nb)
+    });
+    let mode_u16 = (node.mode & 0o7777) as u16;
+    let dir_name = if path == "/" {
+        "/".to_string()
+    } else {
+        naedoko_util::basename(path).to_string()
+    };
+    Ok(DirSpec::new(
+        dir_name,
+        mode_u16,
+        node.uid,
+        node.gid,
+        node.xattrs.clone(),
+        children,
+    ))
+}
 
 /// Returns the tree statistics for the summary log line.
 ///
@@ -1097,7 +1097,10 @@ mod tests {
                         }
                     }
                     let spec = build_dir("/", &rel_map, &children_map, 0).unwrap();
-                    assert!(!spec.children.is_empty(), "build_dir at 1023 must produce children");
+                    assert!(
+                        !spec.children.is_empty(),
+                        "build_dir at 1023 must produce children"
+                    );
                 }
                 // 511 through full emit: must succeed (just under collect cap of 512).
                 {
