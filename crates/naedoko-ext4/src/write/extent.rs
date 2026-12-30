@@ -354,6 +354,33 @@ fn write_node_checksum(
     Ok(())
 }
 
+/// Focused pin for the journal i_blocks index-node accounting.
+///
+/// The 592 MiB device test (`tests/write_journal.rs`) verifies
+/// end-to-end that a journal spanning more than 4 extents counts its
+/// index node via `blocks_512`. This test pins the same wiring with a
+/// small custom runs set through `build_extent_tree` + `blocks_512`,
+/// without the large device. If the big test is ever removed, this
+/// keeps the i_blocks coverage.
+#[cfg(test)]
+pub(crate) fn journal_geometry_1024() -> crate::write::layout::Geometry {
+    let params = crate::write::FormatParams {
+        uuid: [0u8; 16],
+        blocks: 8192 * 4,
+        block_size: 1024,
+        inode_size: 512,
+        inodes: Some(8192 * 4),
+        volume_name: String::new(),
+        ext64bit: true,
+        metadata_csum: true,
+        has_journal: true,
+    };
+    #[allow(clippy::unwrap_used)]
+    {
+        crate::write::layout::Geometry::compute(&params).unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -452,6 +479,32 @@ mod tests {
         let mut undo = Allocations::default();
         let tree = build_extent_tree(&extents, 4096, None, &mut alloc, &mut undo).unwrap();
         assert!(root_depth(&tree) <= 5);
+    }
+
+    #[test]
+    fn journal_i_blocks_counts_index_nodes_via_extent_wiring() {
+        // Small custom runs that force >4 extents to trigger an index
+        // node, pinning the journal i_blocks wiring without a 592 MiB
+        // device. The arithmetic mirrors the device test: 5 extents
+        // need one index node at 1024-byte blocks (root holds 4).
+        let geom = super::journal_geometry_1024();
+        let mut alloc = crate::write::alloc::Alloc::new(&geom).unwrap();
+        let mut undo = Allocations::default();
+        // 5 non-contiguous runs: logical 0..5 each one block, physical
+        // gaps prevent merging, so 5 extents => one index node.
+        let runs: Vec<(u32, u32, Block, bool)> = (0..5)
+            .map(|i| (i, 1, Block(100 + i as u64 * 10), true))
+            .collect();
+        let tree = build_extent_tree(&runs, 1024, None, &mut alloc, &mut undo).unwrap();
+        assert_eq!(
+            tree.nodes.len(),
+            1,
+            "5 extents should need one index node at 1024-byte blocks"
+        );
+        let j_blocks: u64 = 5;
+        let expected = blocks_512(j_blocks, tree.nodes.len(), 1024).unwrap();
+        // 5 data blocks + 1 index node, each 1024 bytes = 2 sectors.
+        assert_eq!(expected, (5 + 1) * 2, "i_blocks must count data plus index nodes");
     }
 
     #[test]
