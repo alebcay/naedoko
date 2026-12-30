@@ -169,6 +169,7 @@ impl Layout {
 
 /// Rounds a virtual size up to a whole cluster count and returns
 /// (total_size, clusters); rejects cluster bits and sizes out of range.
+// Used only by this crate's inline tests; kept out of the public surface.
 #[allow(dead_code)]
 pub(crate) fn geometry(virtual_size: u64, cluster_bits: u32) -> Result<(u64, u64), Qcow2Error> {
     let layout = layout(virtual_size, cluster_bits)?;

@@ -123,13 +123,6 @@ impl EntrySpec {
         }
     }
 
-    /// Returns true if this entry is a directory.
-    #[allow(dead_code)]
-    #[must_use]
-    pub(crate) fn is_dir(&self) -> bool {
-        matches!(self, Self::Dir(_))
-    }
-
     /// Returns the hardlink representative index, if any.
     #[must_use]
     pub fn hardlink_to(&self) -> Option<usize> {
