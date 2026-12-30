@@ -157,7 +157,7 @@ jobs:
       - name: Upload the disk
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: disk-${{ matrix.arch }}-${{ matrix.fs }}
+          name: disk-rust-${{ matrix.arch }}-${{ matrix.fs }}
           retention-days: 1
           if-no-files-found: error
           path: |
@@ -188,7 +188,7 @@ jobs:
       - name: Download the disk
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: disk-${{ matrix.arch }}-${{ matrix.fs }}
+          name: disk-rust-${{ matrix.arch }}-${{ matrix.fs }}
 
       - name: Boot the disk
         env:
@@ -281,7 +281,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: serial-gate-${{ matrix.arch }}-${{ matrix.fs }}
+          name: serial-gate-rust-${{ matrix.arch }}-${{ matrix.fs }}
           retention-days: 3
           path: |
             serial*.log
@@ -312,7 +312,7 @@ jobs:
       - name: Download the disk
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: disk-${{ matrix.arch }}-${{ matrix.fs }}
+          name: disk-rust-${{ matrix.arch }}-${{ matrix.fs }}
 
       - name: Force the classic fallback boot
         env:
@@ -429,7 +429,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: serial-variety-${{ matrix.arch }}-${{ matrix.fs }}
+          name: serial-variety-rust-${{ matrix.arch }}-${{ matrix.fs }}
           retention-days: 3
           path: |
             serial*.log
