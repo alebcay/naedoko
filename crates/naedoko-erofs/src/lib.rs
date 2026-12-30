@@ -11,6 +11,7 @@ pub(crate) mod format;
 pub mod fsverity;
 pub mod metacopy;
 pub mod reader;
+pub mod repo;
 pub mod verify;
 
 pub use format::Nid;

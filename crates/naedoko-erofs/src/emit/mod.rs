@@ -993,9 +993,12 @@ mod tests {
                 .expect("redirect missing"),
         );
         assert!(redir.starts_with("/aa/"), "redirect prefix {redir:?}");
-        assert!(!redir.ends_with(".file"), "native redirect must not have .file suffix");
+        assert!(
+            !redir.ends_with(".file"),
+            "native redirect must not have .file suffix"
+        );
         assert_eq!(redir.len(), 130, "native redirect length 1+2+1+126");
-        assert_eq!(redir.chars().filter(|&c| c == '/').count(), 1);
+        assert_eq!(redir.chars().filter(|&c| c == '/').count(), 2);
         // Inline Bytes in native mode also carries metacopy (fs-verity hashed)
         let host = nodes.get("/etc/hostname").expect("hostname missing");
         let host_mc = host

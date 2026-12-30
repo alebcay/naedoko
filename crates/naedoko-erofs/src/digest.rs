@@ -29,7 +29,7 @@ use crate::fsverity::{FsVerityHasher, SHA512_DIGEST_SIZE, SHA512_HEX_LEN};
 ///
 /// 64 raw bytes (128 hex). The repository stores the image at
 /// `images/<hex>` per `cfsrs-src/crates/composefs/src/repository.rs:2965`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ImageDigest(pub [u8; SHA512_DIGEST_SIZE]);
 
 impl ImageDigest {
@@ -87,7 +87,7 @@ impl ImageDigest {
 ///
 /// Citations: `hashvalue.rs:104-117` (`to_object_pathname` = `{02x}/{hex[1..]}`),
 /// `crates/composefs/src/erofs/composefs.rs:1-59` (metacopy payload).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObjectDigest(pub [u8; SHA512_DIGEST_SIZE]);
 
 impl ObjectDigest {
@@ -450,12 +450,15 @@ mod tests {
         // Ostree-mode redirects are /{2}/{62}.file (71 chars) and are handled
         // separately in emit/collect.rs:236-237 to stay byte-identical.
         assert!(s.starts_with('/'));
-        assert!(!s.ends_with(".file"), "native redirect must not have .file suffix");
+        assert!(
+            !s.ends_with(".file"),
+            "native redirect must not have .file suffix"
+        );
         assert_eq!(s.len(), 1 + 2 + 1 + 126, "native redirect length 130");
         assert_eq!(s, format!("/{}", o.object_pathname()));
         // Object pathname 2+1+126=129, redirect 1+129=130.
         assert_eq!(&s[1..3], "12");
-        assert_eq!(s.chars().filter(|&c| c == '/').count(), 1);
+        assert_eq!(s.chars().filter(|&c| c == '/').count(), 2);
     }
 
     #[test]
