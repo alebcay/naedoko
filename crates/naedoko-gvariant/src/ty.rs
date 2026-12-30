@@ -1,9 +1,18 @@
 //! The GVariant type string parser: `Kind`, `Type` and `TypeError`.
+//!
+//! This module is public introspection surface. [`Kind`] and
+//! [`TypeError`] appear in public function signatures and their `pub` is
+//! signature-locked. The [`Type`] accessors and the module's items are
+//! consumed by the crate's own decoder, type and depth test suites.
 
 use crate::{MAX_DEPTH, MAX_MEMBERS, MAX_TYPE_LEN};
 use thiserror::Error;
 
 /// The kind of a GVariant type.
+///
+/// Introspection surface consumed by the crate's own type and decoder
+/// test suites. This type also appears in public function signatures
+/// and its `pub` is signature-locked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// A one-character scalar type: `b`, `y`, `n`, `q`, `i`, `u`, `h`,
@@ -22,6 +31,10 @@ pub enum Kind {
 }
 
 /// An error from parsing a GVariant type string.
+///
+/// Introspection surface consumed by the crate's own type and decoder
+/// test suites. This type also appears in public function signatures
+/// and its `pub` is signature-locked.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TypeError {
     /// The type string is empty.
@@ -116,6 +129,9 @@ impl Type {
     }
 
     /// Returns the kind of this type.
+    ///
+    /// Introspection surface consumed by the crate's own type and decoder
+    /// test suites.
     pub fn kind(&self) -> Kind {
         self.kind
     }
@@ -123,6 +139,9 @@ impl Type {
     /// Returns the alignment in bytes of this type's values.
     ///
     /// The alignment is a power of two between 1 and 8.
+    ///
+    /// Introspection surface consumed by the crate's own type and decoder
+    /// test suites.
     pub fn alignment(&self) -> u64 {
         self.alignment
     }
@@ -131,18 +150,27 @@ impl Type {
     /// `None` when values of this type have different sizes.
     ///
     /// The empty tuple `()` is fixed-size one byte.
+    ///
+    /// Introspection surface consumed by the crate's own type and decoder
+    /// test suites.
     pub fn fixed_size(&self) -> Option<u64> {
         self.fixed_size
     }
 
     /// Returns the element type of a maybe or array type, and `None`
     /// for every other kind.
+    ///
+    /// Introspection surface consumed by the crate's own type and decoder
+    /// test suites.
     pub fn element(&self) -> Option<&Type> {
         self.element.as_deref()
     }
 
     /// Returns the member types of a tuple or dictionary entry, and an
     /// empty slice for every other kind.
+    ///
+    /// Introspection surface consumed by the crate's own type and decoder
+    /// test suites.
     pub fn members(&self) -> &[Type] {
         &self.members
     }

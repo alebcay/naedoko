@@ -146,6 +146,9 @@ impl Value<'_> {
     /// marker `<max-depth>` where the cap fires, instead of the
     /// value below it. Only a caller can build such a value: the
     /// decoder rejects wire data past the same cap.
+    ///
+    /// Introspection surface consumed by the crate's own type and
+    /// decoder test suites.
     pub fn print(&self) -> String {
         let mut out = String::new();
         self.print_into(&mut out, false, 0);
