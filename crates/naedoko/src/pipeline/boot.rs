@@ -627,19 +627,28 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
             .push((rel.as_str(), *node));
     }
 
-    /// Maximum composefs tree depth; far above any real image (hundreds of
-    /// levels) and far below the ~16k frames that exhaust the stack.
-    ///
-    /// Divergence: Go relies on growable goroutine stacks; Rust's fixed
-    /// stack would abort on hostile deep trees, so recursion is capped.
-    const MAX_COMPOSEFS_TREE_DEPTH: usize = 1024;
+    let root_spec = build_dir("/", &rel_map, &children_map, 0)?;
+    let spec = ImageSpec {
+        prefix: "/".to_string(),
+        root: root_spec,
+    };
+    naedoko_erofs::emit::emit(&spec)
+        .map_err(|e| PipelineError::Other(format!("emit composefs image: {e}")))
+}
 
-    fn build_dir(
-        path: &str,
-        rel_map: &BTreeMap<String, &naedoko_stage::Node>,
-        children_map: &BTreeMap<String, Vec<(&str, &naedoko_stage::Node)>>,
-        depth: usize,
-    ) -> Result<DirSpec, PipelineError> {
+/// Maximum composefs tree depth; far above any real image (hundreds of
+/// levels) and far below the ~16k frames that exhaust the stack.
+///
+/// Divergence: Go relies on growable goroutine stacks; Rust's fixed
+/// stack would abort on hostile deep trees, so recursion is capped.
+const MAX_COMPOSEFS_TREE_DEPTH: usize = 1024;
+
+fn build_dir(
+    path: &str,
+    rel_map: &BTreeMap<String, &naedoko_stage::Node>,
+    children_map: &BTreeMap<String, Vec<(&str, &naedoko_stage::Node)>>,
+    depth: usize,
+) -> Result<DirSpec, PipelineError> {
         if depth > MAX_COMPOSEFS_TREE_DEPTH {
             return Err(PipelineError::ComposeFsDepthExceeded {
                 depth,
@@ -760,15 +769,6 @@ fn emit_image_for_prefix(tree: &Tree, deploy_prefix: &str) -> Result<Vec<u8>, Pi
             children,
         ))
     }
-
-    let root_spec = build_dir("/", &rel_map, &children_map, 0)?;
-    let spec = ImageSpec {
-        prefix: "/".to_string(),
-        root: root_spec,
-    };
-    naedoko_erofs::emit::emit(&spec)
-        .map_err(|e| PipelineError::Other(format!("emit composefs image: {e}")))
-}
 
 /// Returns the tree statistics for the summary log line.
 ///
@@ -1043,6 +1043,80 @@ mod tests {
         // Should succeed under cap (500 << 1024)
         let img = emit_image_for_prefix(&tree, "/a").unwrap();
         assert!(!img.is_empty(), "image should not be empty");
+    }
+
+    #[test]
+    fn composefs_at_depth_1023_builds() {
+        // Pins the strict-greater boundary of MAX_COMPOSEFS_TREE_DEPTH
+        // (1024) from the benign side: depth 1023 must not hit the cap
+        // while 1025 does (tested in composefs_deep_tree_fails). The
+        // full emit path also carries the erofs collect cap of 512,
+        // which is tighter than 1024 and would fail at 1023 before
+        // reaching the composefs check. This test pins build_dir at
+        // 1023 via its own entry (the cap is now at module scope so
+        // the test can reach it) and also verifies 511 succeeds through
+        // the full emit path, both on a large stack to avoid overflow.
+        let handle = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                // 1023 via build_dir: must be Ok and not hit the cap.
+                {
+                    let mut tree = Tree::new();
+                    tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new())
+                        .unwrap();
+                    let mut cur = "/a".to_string();
+                    for i in 0..1023 {
+                        let next = format!("{cur}/dir{i}");
+                        tree.add_directory(&next, 0o755, 0, 0, BTreeMap::new())
+                            .unwrap();
+                        cur = next;
+                    }
+                    // Build the inputs build_dir sees, then call it at 1023 depth.
+                    let mut rel_map: BTreeMap<String, &naedoko_stage::Node> = BTreeMap::new();
+                    let prefix_slash = "/a/".to_string();
+                    for full in tree.paths() {
+                        let rel = if full == "/a" {
+                            "/".to_string()
+                        } else if full.starts_with(&prefix_slash) {
+                            format!("/{}", &full[prefix_slash.len()..])
+                        } else {
+                            continue;
+                        };
+                        if let Some(node) = tree.node(&full) {
+                            rel_map.insert(rel, node);
+                        }
+                    }
+                    let mut children_map: BTreeMap<String, Vec<(&str, &naedoko_stage::Node)>> =
+                        BTreeMap::new();
+                    for (rel, node) in &rel_map {
+                        if let Some(parent) = naedoko_util::parent_of(rel) {
+                            children_map
+                                .entry(parent)
+                                .or_default()
+                                .push((rel.as_str(), *node));
+                        }
+                    }
+                    let spec = build_dir("/", &rel_map, &children_map, 0).unwrap();
+                    assert!(!spec.children.is_empty(), "build_dir at 1023 must produce children");
+                }
+                // 511 through full emit: must succeed (just under collect cap of 512).
+                {
+                    let mut tree = Tree::new();
+                    tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new())
+                        .unwrap();
+                    let mut cur = "/a".to_string();
+                    for i in 0..511 {
+                        let next = format!("{cur}/dir{i}");
+                        tree.add_directory(&next, 0o755, 0, 0, BTreeMap::new())
+                            .unwrap();
+                        cur = next;
+                    }
+                    let img = emit_image_for_prefix(&tree, "/a").unwrap();
+                    assert!(!img.is_empty(), "image should not be empty at depth 511");
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 
     #[test]
