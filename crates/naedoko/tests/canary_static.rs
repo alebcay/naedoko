@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use naedoko::pipeline::disk::uuid_to_guid_bytes;
 use naedoko::pipeline::emit::{build_esp_image, write_ext4_image};
-use naedoko_block::{BlockCursor, BlockDevice, InMemory};
+use naedoko_block::{BlockCursor, BlockDevice};
+use naedoko_testutil::InMemory;
 use naedoko_stage::Tree;
 use std::sync::OnceLock;
 
