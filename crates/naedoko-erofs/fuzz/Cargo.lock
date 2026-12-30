@@ -117,6 +117,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
 name = "jobserver"
 version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -164,6 +170,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "lz4_flex",
+ "naedoko-util",
  "sha2",
  "thiserror",
  "zerocopy",
@@ -175,6 +182,14 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "naedoko-erofs",
+]
+
+[[package]]
+name = "naedoko-util"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "sha2",
 ]
 
 [[package]]
