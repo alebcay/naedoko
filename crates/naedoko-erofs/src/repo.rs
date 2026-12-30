@@ -486,6 +486,12 @@ impl DeploymentState {
 /// `ini.to_string()`). `tini::Ini::to_string` emits sections in insertion
 /// order with one `key = value` per line, a trailing newline per section,
 /// and no extra blank lines (verified against `testutils.rs:315-330`).
+///
+/// The optional `[bootc] source-image` branch from `state.rs:305-310`
+/// (`if source_imgref != target_imgref { config.section(ORIGIN_BOOTC)
+/// .item(ORIGIN_SOURCE_IMAGE, source) }`) is omitted here: on a fresh
+/// offline install the source and target refs are equal, so the condition
+/// is false and no `[bootc]` section is written.
 fn render_origin_ini(origin: &OriginSpec) -> Vec<u8> {
     // tini encodes as:
     // [origin]

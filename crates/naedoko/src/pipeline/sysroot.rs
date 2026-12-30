@@ -1033,8 +1033,7 @@ pub fn assemble_native_sysroot_tree(
     meta.composefs_digest = hex.clone();
 
     // Build per-file object store (fs-verity SHA-512 of each file's content).
-    let mut objects: std::collections::BTreeMap<ErofsObjectDigest, Vec<u8>> =
-        std::collections::BTreeMap::new();
+    let mut objects: BTreeMap<ErofsObjectDigest, Vec<u8>> = BTreeMap::new();
     for p in flat.paths() {
         let Some(node) = flat.node(&p) else { continue };
         if node.kind != NodeKind::File {
@@ -1063,6 +1062,9 @@ pub fn assemble_native_sysroot_tree(
     } else {
         meta.canonical_ref.clone()
     };
+    // No [bootc] source-image: on a fresh offline install source and
+    // target refs are equal, so bootc skips that branch per
+    // bootc-src crates/lib/src/bootc_composefs/state.rs:305-310.
     let origin = OriginSpec::new(
         format!("ostree-unverified-image:docker://{container_ref}"),
         "bls",
@@ -1077,14 +1079,25 @@ pub fn assemble_native_sysroot_tree(
     let mut tree = Tree::new();
 
     // Ensure /sysroot hierarchy exists.
-    for d in ["/sysroot", "/sysroot/composefs", "/sysroot/state", "/sysroot/state/deploy", "/sysroot/state/os", "/sysroot/state/os/default"] {
+    for d in [
+        "/sysroot",
+        "/sysroot/composefs",
+        "/sysroot/state",
+        "/sysroot/state/deploy",
+        "/sysroot/state/os",
+        "/sysroot/state/os/default",
+    ] {
         tree.add_directory(d, 0o755, 0, 0, BTreeMap::new())
             .map_err(PipelineError::Stage)?;
     }
     // Shared parents for shared var leaf (T3 integration note: pipeline must create parents).
     // The leaf is "state/os/default/var" relative to /sysroot; parents are state/, state/os, state/os/default/
     // Already created above, but keep idempotent.
-    for d in ["/sysroot/state", "/sysroot/state/os", "/sysroot/state/os/default"] {
+    for d in [
+        "/sysroot/state",
+        "/sysroot/state/os",
+        "/sysroot/state/os/default",
+    ] {
         if !tree.has(d) {
             tree.add_directory(d, 0o755, 0, 0, BTreeMap::new())
                 .map_err(PipelineError::Stage)?;
@@ -1127,8 +1140,16 @@ pub fn assemble_native_sysroot_tree(
             }
             naedoko_erofs::repo::RepoEntryKind::File => {
                 if let naedoko_erofs::repo::RepoContent::File(data) = &entry.content {
-                    tree.add_file(&dest, Arc::from(data.clone()), u32::from(entry.mode), 0, 0, BTreeMap::new(), None)
-                        .map_err(PipelineError::Stage)?;
+                    tree.add_file(
+                        &dest,
+                        Arc::from(data.clone()),
+                        u32::from(entry.mode),
+                        0,
+                        0,
+                        BTreeMap::new(),
+                        None,
+                    )
+                    .map_err(PipelineError::Stage)?;
                 }
             }
             naedoko_erofs::repo::RepoEntryKind::Symlink => {
@@ -1151,8 +1172,16 @@ pub fn assemble_native_sysroot_tree(
             }
             naedoko_erofs::repo::RepoEntryKind::File => {
                 if let naedoko_erofs::repo::RepoContent::File(data) = &entry.content {
-                    tree.add_file(&dest, Arc::from(data.clone()), u32::from(entry.mode), 0, 0, BTreeMap::new(), None)
-                        .map_err(PipelineError::Stage)?;
+                    tree.add_file(
+                        &dest,
+                        Arc::from(data.clone()),
+                        u32::from(entry.mode),
+                        0,
+                        0,
+                        BTreeMap::new(),
+                        None,
+                    )
+                    .map_err(PipelineError::Stage)?;
                 }
             }
             naedoko_erofs::repo::RepoEntryKind::Symlink => {
@@ -1195,29 +1224,54 @@ pub fn assemble_native_sysroot_tree(
                 if p == src_prefix {
                     continue;
                 }
-                let Some(node) = flat.node(&p).cloned() else { continue };
+                let Some(node) = flat.node(&p).cloned() else {
+                    continue;
+                };
                 ensure_parents(&mut tree, &dst)?;
                 match node.kind {
                     NodeKind::Directory => {
                         if !tree.has(&dst) {
-                            tree.add_directory(&dst, node.mode, node.uid, node.gid, node.xattrs.clone())
-                                .map_err(PipelineError::Stage)?;
+                            tree.add_directory(
+                                &dst,
+                                node.mode,
+                                node.uid,
+                                node.gid,
+                                node.xattrs.clone(),
+                            )
+                            .map_err(PipelineError::Stage)?;
                         }
                     }
                     NodeKind::File => {
-                        tree.add_file(&dst, Arc::clone(&node.content), node.mode, node.uid, node.gid, node.xattrs.clone(), None)
-                            .map_err(PipelineError::Stage)?;
+                        tree.add_file(
+                            &dst,
+                            Arc::clone(&node.content),
+                            node.mode,
+                            node.uid,
+                            node.gid,
+                            node.xattrs.clone(),
+                            None,
+                        )
+                        .map_err(PipelineError::Stage)?;
                     }
                     NodeKind::Symlink => {
-                        tree.add_symlink(&dst, &node.target, node.uid, node.gid, node.xattrs.clone(), None)
-                            .map_err(PipelineError::Stage)?;
+                        tree.add_symlink(
+                            &dst,
+                            &node.target,
+                            node.uid,
+                            node.gid,
+                            node.xattrs.clone(),
+                            None,
+                        )
+                        .map_err(PipelineError::Stage)?;
                     }
                 }
             }
         }
         let _ = tree.strip_object_hash(&dst_prefix);
     } else {
-        return Err(PipelineError::Other("image has no /usr/etc to seed /etc from".to_string()));
+        return Err(PipelineError::Other(
+            "image has no /usr/etc to seed /etc from".to_string(),
+        ));
     }
 
     // Populate shared var from flat's /var (if present).
@@ -1232,22 +1286,45 @@ pub fn assemble_native_sysroot_tree(
                 }
                 let rel = p[src_prefix.len()..].to_string();
                 let dst = format!("{dst_prefix}{rel}");
-                let Some(node) = flat.node(&p).cloned() else { continue };
+                let Some(node) = flat.node(&p).cloned() else {
+                    continue;
+                };
                 ensure_parents(&mut tree, &dst)?;
                 match node.kind {
                     NodeKind::Directory => {
                         if !tree.has(&dst) {
-                            tree.add_directory(&dst, node.mode, node.uid, node.gid, node.xattrs.clone())
-                                .map_err(PipelineError::Stage)?;
+                            tree.add_directory(
+                                &dst,
+                                node.mode,
+                                node.uid,
+                                node.gid,
+                                node.xattrs.clone(),
+                            )
+                            .map_err(PipelineError::Stage)?;
                         }
                     }
                     NodeKind::File => {
-                        tree.add_file(&dst, Arc::clone(&node.content), node.mode, node.uid, node.gid, node.xattrs.clone(), None)
-                            .map_err(PipelineError::Stage)?;
+                        tree.add_file(
+                            &dst,
+                            Arc::clone(&node.content),
+                            node.mode,
+                            node.uid,
+                            node.gid,
+                            node.xattrs.clone(),
+                            None,
+                        )
+                        .map_err(PipelineError::Stage)?;
                     }
                     NodeKind::Symlink => {
-                        tree.add_symlink(&dst, &node.target, node.uid, node.gid, node.xattrs.clone(), None)
-                            .map_err(PipelineError::Stage)?;
+                        tree.add_symlink(
+                            &dst,
+                            &node.target,
+                            node.uid,
+                            node.gid,
+                            node.xattrs.clone(),
+                            None,
+                        )
+                        .map_err(PipelineError::Stage)?;
                     }
                 }
             }
@@ -1272,22 +1349,45 @@ pub fn assemble_native_sysroot_tree(
                 }
                 let rel = p[efi_src.len()..].to_string();
                 let dst = format!("{deploy_prefix}/usr/lib/efi{rel}");
-                let Some(node) = flat.node(&p).cloned() else { continue };
+                let Some(node) = flat.node(&p).cloned() else {
+                    continue;
+                };
                 ensure_parents(&mut tree, &dst)?;
                 match node.kind {
                     NodeKind::Directory => {
                         if !tree.has(&dst) {
-                            tree.add_directory(&dst, node.mode, node.uid, node.gid, node.xattrs.clone())
-                                .map_err(PipelineError::Stage)?;
+                            tree.add_directory(
+                                &dst,
+                                node.mode,
+                                node.uid,
+                                node.gid,
+                                node.xattrs.clone(),
+                            )
+                            .map_err(PipelineError::Stage)?;
                         }
                     }
                     NodeKind::File => {
-                        tree.add_file(&dst, Arc::clone(&node.content), node.mode, node.uid, node.gid, node.xattrs.clone(), None)
-                            .map_err(PipelineError::Stage)?;
+                        tree.add_file(
+                            &dst,
+                            Arc::clone(&node.content),
+                            node.mode,
+                            node.uid,
+                            node.gid,
+                            node.xattrs.clone(),
+                            None,
+                        )
+                        .map_err(PipelineError::Stage)?;
                     }
                     NodeKind::Symlink => {
-                        tree.add_symlink(&dst, &node.target, node.uid, node.gid, node.xattrs.clone(), None)
-                            .map_err(PipelineError::Stage)?;
+                        tree.add_symlink(
+                            &dst,
+                            &node.target,
+                            node.uid,
+                            node.gid,
+                            node.xattrs.clone(),
+                            None,
+                        )
+                        .map_err(PipelineError::Stage)?;
                     }
                 }
             }
@@ -1379,7 +1479,9 @@ fn sync_kernel_to_tree_native(
                     }
                     continue;
                 }
-                let Some(node) = flat.node(&p).cloned() else { continue };
+                let Some(node) = flat.node(&p).cloned() else {
+                    continue;
+                };
                 if !tree.has(&naedoko_util::parent_of(&dst).unwrap_or("/".to_string())) {
                     let parent = naedoko_util::parent_of(&dst).unwrap();
                     if !tree.has(&parent) {
@@ -1389,16 +1491,37 @@ fn sync_kernel_to_tree_native(
                 }
                 match node.kind {
                     NodeKind::Directory => {
-                        tree.add_directory(&dst, node.mode, node.uid, node.gid, node.xattrs.clone())
-                            .map_err(PipelineError::Stage)?;
+                        tree.add_directory(
+                            &dst,
+                            node.mode,
+                            node.uid,
+                            node.gid,
+                            node.xattrs.clone(),
+                        )
+                        .map_err(PipelineError::Stage)?;
                     }
                     NodeKind::File => {
-                        tree.add_file(&dst, Arc::clone(&node.content), node.mode, node.uid, node.gid, node.xattrs.clone(), None)
-                            .map_err(PipelineError::Stage)?;
+                        tree.add_file(
+                            &dst,
+                            Arc::clone(&node.content),
+                            node.mode,
+                            node.uid,
+                            node.gid,
+                            node.xattrs.clone(),
+                            None,
+                        )
+                        .map_err(PipelineError::Stage)?;
                     }
                     NodeKind::Symlink => {
-                        tree.add_symlink(&dst, &node.target, node.uid, node.gid, node.xattrs.clone(), None)
-                            .map_err(PipelineError::Stage)?;
+                        tree.add_symlink(
+                            &dst,
+                            &node.target,
+                            node.uid,
+                            node.gid,
+                            node.xattrs.clone(),
+                            None,
+                        )
+                        .map_err(PipelineError::Stage)?;
                     }
                 }
             }
@@ -1452,8 +1575,8 @@ fn finish_native_boot_tail(
 /// Builds an `ImageSpec` from the flat tree with `FsVerityObject` payloads
 /// (full fs-verity digests) and calls `emit_native`.
 fn emit_native_image_from_flat(flat: &Tree) -> Result<Vec<u8>, PipelineError> {
-    use naedoko_erofs::emit::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec, SymlinkSpec};
     use naedoko_erofs::digest::ObjectDigest;
+    use naedoko_erofs::emit::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec, SymlinkSpec};
     // Build rel_map and children_map from flat's absolute paths.
     let mut rel_map: BTreeMap<String, &naedoko_stage::Node> = BTreeMap::new();
     for p in flat.paths() {
@@ -1462,7 +1585,9 @@ fn emit_native_image_from_flat(flat: &Tree) -> Result<Vec<u8>, PipelineError> {
         }
     }
     if !rel_map.contains_key("/") {
-        return Err(PipelineError::Other("flat deployment root not found".to_string()));
+        return Err(PipelineError::Other(
+            "flat deployment root not found".to_string(),
+        ));
     }
     let mut children_map: BTreeMap<String, Vec<(&str, &naedoko_stage::Node)>> = BTreeMap::new();
     for (rel, node) in &rel_map {
@@ -1491,7 +1616,9 @@ fn emit_native_image_from_flat(flat: &Tree) -> Result<Vec<u8>, PipelineError> {
             .get(path)
             .ok_or_else(|| PipelineError::Other(format!("missing directory {path:?}")))?;
         if node.kind != NodeKind::Directory {
-            return Err(PipelineError::Other(format!("expected directory at {path:?}")));
+            return Err(PipelineError::Other(format!(
+                "expected directory at {path:?}"
+            )));
         }
         let mut children: Vec<EntrySpec> = Vec::new();
         for (rel, child_node) in children_map
@@ -1601,8 +1728,14 @@ fn compute_boot_digest_native(flat: &Tree, kver: &str) -> String {
     let mod_dir = format!("/usr/lib/modules/{kver}");
     let vmlinuz_path = format!("{mod_dir}/vmlinuz");
     let initramfs_path = format!("{mod_dir}/initramfs.img");
-    let vmlinuz = flat.node(&vmlinuz_path).map(|n| n.content.as_ref()).unwrap_or(&[][..]);
-    let initramfs = flat.node(&initramfs_path).map(|n| n.content.as_ref()).unwrap_or(&[][..]);
+    let vmlinuz = flat
+        .node(&vmlinuz_path)
+        .map(|n| n.content.as_ref())
+        .unwrap_or(&[][..]);
+    let initramfs = flat
+        .node(&initramfs_path)
+        .map(|n| n.content.as_ref())
+        .unwrap_or(&[][..]);
     if vmlinuz.is_empty() && initramfs.is_empty() {
         return String::new();
     }
