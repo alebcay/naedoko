@@ -1557,6 +1557,14 @@ adds 5–10 days. Phase 9 (scheduled 2026-12-19): ~1 day.
 | Phase 8: memory blow-up flattening a 282-layer image (~8–11 GiB tree) | 8a spike measures before design; lazy content handles if the budget is exceeded |
 | Phase 8: runtime rejects the synthesized commit | Validate with the in-image ostree before any boot; match metadata to the BIB reference disk |
 
+## Reference datum
+
+The flattened-tree entry counts for the 10 GiB
+`quay.io/fedora/fedora-bootc:45` subject, recorded when the Go
+implementation completed this plan: 96,212 entries — 74,465 files,
+8,190 directories, 13,557 symlinks, 96,155 xattrs. The Rust port
+proved its flattened tree byte-identical against this summary.
+
 ## Out of scope
 
 - `--bootable` (BIB / podman) mode — deprecated; removal is part of the
