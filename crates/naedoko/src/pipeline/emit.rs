@@ -533,6 +533,21 @@ fn parse_root_uuid(input: &str) -> Result<uuid::Uuid, EmitError> {
     })
 }
 
+/// Validates the filesystem for the emit layer.
+///
+/// The CLI dispatch in `super::validate_fs_kind` covers the same ext4/xfs
+/// set plus a dedicated btrfs message; this inner layer only knows
+/// ext4/xfs and maps everything else to `UnknownFilesystem`. The two
+/// sites share the same domain for ext4/xfs so they cannot drift.
+fn validate_emit_fs_kind(filesystem: &str) -> Result<(), EmitError> {
+    match filesystem {
+        "ext4" | "xfs" => Ok(()),
+        other => Err(EmitError::UnknownFilesystem {
+            filesystem: other.to_string(),
+        }),
+    }
+}
+
 fn write_to_device(
     dev: &mut dyn BlockDevice,
     tree: &Tree,
@@ -540,12 +555,11 @@ fn write_to_device(
     size: u64,
     uuid: uuid::Uuid,
 ) -> Result<(), EmitError> {
+    validate_emit_fs_kind(filesystem)?;
     match filesystem {
-        "xfs" => write_xfs_image(dev, tree, size, uuid),
-        "ext4" => write_ext4_image(dev, tree, size, uuid),
-        other => Err(EmitError::UnknownFilesystem {
-            filesystem: other.to_string(),
-        }),
+        "xfs" => return write_xfs_image(dev, tree, size, uuid),
+        "ext4" => return write_ext4_image(dev, tree, size, uuid),
+        _ => unreachable!("validate_emit_fs_kind already rejected {filesystem:?}"),
     }
 }
 
