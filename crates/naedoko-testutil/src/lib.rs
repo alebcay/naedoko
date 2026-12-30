@@ -3,7 +3,7 @@
 //! This crate is a dev-only seam: it holds the in-memory [`BlockDevice`]
 //! that the workspace's tests and fuzz targets use to exercise the format
 //! writers and readers without touching the host filesystem. Production code
-//! uses [`naedoko_block::SparseFile`], which stores the image in a sparse
+//! uses `naedoko_block::SparseFile`, which stores the image in a sparse
 //! host file and backs the produced disk images.
 
 use std::collections::TryReserveError;
@@ -13,7 +13,7 @@ use naedoko_block_core::BlockDevice;
 
 /// A memory-backed block device for tests and fuzz targets.
 ///
-/// This is a dev-only seam: production code uses [`naedoko_block::SparseFile`],
+/// This is a dev-only seam: production code uses `naedoko_block::SparseFile`,
 /// which stores the image in a sparse host file. `InMemory` keeps the whole
 /// image in a `Vec<u8>` so tests and fuzz targets can run without touching
 /// the host filesystem.
