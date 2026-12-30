@@ -5,7 +5,7 @@
 mod harness;
 
 use harness::kit::{SMOKE_SEED, crc32c, descriptor_checksum, le_u16, le_u32, reseal_superblock};
-use naedoko_block::InMemory;
+use naedoko_testutil::InMemory;
 use naedoko_ext4::{
     Block, Ext4Error, FeaturesIncompat, FeaturesRoCompat, FileSystem, Group, Superblock,
 };

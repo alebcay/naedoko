@@ -5,7 +5,8 @@
 mod harness;
 
 use harness::kit::{crc32c, le_u32};
-use naedoko_block::{BlockDevice, InMemory};
+use naedoko_block::BlockDevice;
+use naedoko_testutil::InMemory;
 use naedoko_ext4::write::{DirSpec, FormatParams};
 use naedoko_ext4::{ExtentMap, FileSystem, Inode};
 

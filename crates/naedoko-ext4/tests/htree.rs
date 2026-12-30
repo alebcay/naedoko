@@ -6,7 +6,7 @@
 mod harness;
 
 use harness::kit::{self, le_u16, le_u32, put};
-use naedoko_block::InMemory;
+use naedoko_testutil::InMemory;
 use naedoko_ext4::{Ext4Error, ExtentMap, FileSystem, Inode, RawDirEntry};
 use std::path::PathBuf;
 

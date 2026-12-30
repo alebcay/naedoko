@@ -8,7 +8,7 @@ use harness::kit::{
     SMOKE_INODE_SIZE, SMOKE_SEED, crc32c, descriptor_checksum, inode_checksum, le_u16, le_u32, put,
     reseal_superblock, smoke_record, table_start,
 };
-use naedoko_block::InMemory;
+use naedoko_testutil::InMemory;
 use naedoko_ext4::{Ext4Error, FileSystem, Inode};
 
 #[test]

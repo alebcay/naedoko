@@ -5,7 +5,7 @@
 mod harness;
 
 use harness::{Sparse, SparseContent};
-use naedoko_block::InMemory;
+use naedoko_testutil::InMemory;
 use naedoko_ext4::write::{DirSpec, FileContent, FileSpec, FormatParams};
 use naedoko_ext4::{ExtentMap, FileSystem};
 

@@ -19,6 +19,7 @@ zerocopy.workspace = true
 # Test-only: the scenario manifest loader parses TOML. The pure-Rust
 # gate scans normal dependencies only.
 [dev-dependencies]
+naedoko-testutil = { path = "../naedoko-testutil" }
 serde.workspace = true
 tempfile.workspace = true
 toml.workspace = true
