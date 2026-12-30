@@ -13,6 +13,9 @@ libfuzzer-sys = "0.4"
 [dependencies.naedoko-block]
 path = "../../naedoko-block"
 
+[dependencies.naedoko-testutil]
+path = "../../naedoko-testutil"
+
 [dependencies.naedoko-xfs]
 path = ".."
 

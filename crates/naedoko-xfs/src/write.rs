@@ -212,7 +212,7 @@ mod tests {
     use crate::inode::Extent;
     use crate::spec::{DirSpec, EntrySpec, FileSpec, SymlinkSpec};
     use crate::test_support::{inode_slot_offset, uuid, verify_crc};
-    use naedoko_block::InMemory;
+    use naedoko_testutil::InMemory;
     use std::collections::{BTreeMap, BTreeSet};
     use zerocopy::FromBytes;
 

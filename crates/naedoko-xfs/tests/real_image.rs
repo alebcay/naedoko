@@ -6,7 +6,7 @@
 //! and `internal/disk/xfsvar_check_test.go` (two-deep `/ostree` and
 //! `/boot` listing) through `InMemory::with_data`.
 
-use naedoko_block::InMemory;
+use naedoko_testutil::InMemory;
 
 fn real_image_verifies_inner(path: &str) {
     if path.is_empty() {

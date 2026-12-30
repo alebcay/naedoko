@@ -7,7 +7,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use naedoko_block::{BlockDevice, InMemory};
+use naedoko_block::BlockDevice;
+use naedoko_testutil::InMemory;
 use naedoko_xfs::spec::{DirSpec, EntrySpec, FileSpec, SymlinkSpec, XfsSpec};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;

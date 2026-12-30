@@ -14,7 +14,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use naedoko_block::InMemory;
+use naedoko_testutil::InMemory;
 use naedoko_xfs::verify::{verify_image, walk_image};
 
 fuzz_target!(|data: &[u8]| {
