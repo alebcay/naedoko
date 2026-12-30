@@ -832,7 +832,7 @@ bootc images get an actionable error (2026-12-19)
 ### Removed — Scope reduction: `--bootable-offline` is the only mode (2026-12-18)
 
 - The tool is reduced to a single mode with no mode flags at all: the
-  command line is just `bootc-qcow2-builder < image> <out.qcow2>`.
+  command line is just `bootc-qcow2-builder <image> <out.qcow2>`.
   Removed: `internal/bootable/` (podman/BIB runner), the default/CI
   appliance mode (`internal/pipeline/run.go` and `RunDefault`), the
   `--bootable`, `--bootable-offline` and `--filesystem` CLI flags,

@@ -34,7 +34,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Build naedoko (Rust)
+      - name: Build naedoko
         shell: bash
         run: cargo build --release
 
@@ -77,7 +77,7 @@ jobs:
           podman rmi "$SUBJECT_IMAGE" "$SUBJECT_TAG"
           df -h
 
-      - name: Build the ext4 disk (Rust)
+      - name: Build the ext4 disk
         shell: bash
         run: |
           ./target/release/naedoko --verbose --filesystem=ext4 --disk-size="$DISK_GIB" "$WORK/imgdir" "$WORK/ext4.qcow2" 2>&1 | tee ext4-build.log
@@ -85,13 +85,13 @@ jobs:
           test -n "$commit"
           echo "COMMIT=$commit" >> "$GITHUB_ENV"
 
-      - name: "Oracle: qemu-img check on the ext4 qcow2 (Rust)"
+      - name: "Oracle: qemu-img check on the ext4 qcow2"
         shell: bash
         run: |
           qemu-img check "$WORK/ext4.qcow2" | tee ext4.qemu-check
           grep -q 'No errors were found' ext4.qemu-check
 
-      - name: "Oracle: GPT verification and partition carve (ext4, Rust)"
+      - name: "Oracle: GPT verification and partition carve (ext4)"
         shell: bash
         run: |
           esp_type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
@@ -118,15 +118,15 @@ jobs:
           rm "$fs.raw" "$fs.qcow2"
           df -h .
 
-      - name: "Oracle: e2fsck -fn on the ext4 root (Rust)"
+      - name: "Oracle: e2fsck -fn on the ext4 root"
         shell: bash
         run: e2fsck -fn "$WORK/ext4-root.img"
 
-      - name: "Oracle: fsck.vfat -n on the ext4 ESP (Rust)"
+      - name: "Oracle: fsck.vfat -n on the ext4 ESP"
         shell: bash
         run: fsck.vfat -n "$WORK/ext4-esp.img"
 
-      - name: "Oracle: fsck.erofs on the composefs artifact (Rust)"
+      - name: "Oracle: fsck.erofs on the composefs artifact"
         shell: bash
         run: |
           debugfs -R "dump /ostree/deploy/default/deploy/$COMMIT.0/.ostree.cfs root.cfs" "$WORK/ext4-root.img" 2>debugfs.err
@@ -135,17 +135,17 @@ jobs:
           fsck.erofs root.cfs
           rm "$WORK/ext4-root.img" "$WORK/ext4-esp.img"
 
-      - name: Build the XFS disk (Rust)
+      - name: Build the XFS disk
         shell: bash
         run: ./target/release/naedoko --filesystem=xfs --disk-size="$DISK_GIB" "$WORK/imgdir" "$WORK/xfs.qcow2"
 
-      - name: "Oracle: qemu-img check on the XFS qcow2 (Rust)"
+      - name: "Oracle: qemu-img check on the XFS qcow2"
         shell: bash
         run: |
           qemu-img check "$WORK/xfs.qcow2" | tee xfs.qemu-check
           grep -q 'No errors were found' xfs.qemu-check
 
-      - name: "Oracle: GPT verification and partition carve (XFS, Rust)"
+      - name: "Oracle: GPT verification and partition carve (XFS)"
         shell: bash
         run: |
           esp_type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
@@ -172,7 +172,7 @@ jobs:
           rm "$fs.raw" "$fs.qcow2"
           df -h .
 
-      - name: "Oracle: xfs_repair -n and xfs_db on the XFS root (Rust)"
+      - name: "Oracle: xfs_repair -n and xfs_db on the XFS root"
         shell: bash
         run: |
           if xfs_repair -n -o force_geometry "$WORK/xfs-root.img" > xfs-repair.out 2>&1; then
@@ -187,13 +187,13 @@ jobs:
           xfs_db -c 'sb 0' -c 'print magicnum' "$WORK/xfs-root.img" | tee xfsdb.out
           grep -q 'magicnum = 0x58465342' xfsdb.out
 
-      - name: "Oracle: fsck.vfat -n on the XFS ESP (Rust)"
+      - name: "Oracle: fsck.vfat -n on the XFS ESP"
         shell: bash
         run: |
           fsck.vfat -n "$WORK/xfs-esp.img"
           rm "$WORK/xfs-esp.img"
 
-      - name: "Gate: the in-process XFS reader over the carved root (Rust binary)"
+      - name: "Gate: the in-process XFS reader over the carved root"
         shell: bash
         run: |
           # $WORK/xfs-root.img was carved from the XFS image and remains available for this check.
@@ -214,7 +214,7 @@ jobs:
           podman export export-oracle-rust > "$WORK/export.tar"
           podman rm export-oracle-rust
 
-      - name: "Gate: the podman-export flatten oracle (Rust binary)"
+      - name: "Gate: the podman-export flatten oracle"
         shell: bash
         run: |
           # $WORK/imgdir remains until the real-repo step removes it; $WORK/export.tar remains until the fixture generation removes it.
@@ -222,7 +222,7 @@ jobs:
           CONTAINERFS_IMAGE="$WORK/imgdir" CONTAINERFS_EXPORT="$WORK/export.tar" cargo test --release -p naedoko-ostree --test oracle_flatten -- --nocapture --test-threads=1 2>&1 | tee flatten-rust.out
           ! grep -q 'set CONTAINERFS_IMAGE' flatten-rust.out
 
-      - name: "Gate: the real-repo oracle (Rust binary)"
+      - name: "Gate: the real-repo oracle"
         shell: bash
         run: |
           # $WORK/imgdir is available for this check and is removed after this step.
@@ -254,7 +254,7 @@ jobs:
           rm -rf "$WORK/rootfs" "$WORK/export.tar"
           df -h .
 
-      - name: "Gate: the matchpathcon oracle (Rust binary)"
+      - name: "Gate: the matchpathcon oracle"
         shell: bash
         run: |
           # Fixtures generated in the previous step remain in $PWD until the job ends.
