@@ -1,0 +1,304 @@
+# Composefs-native format reference
+
+This document describes the disk format that naedoko emits for
+composefs-native bootc images. It records the upstream contract,
+the on-disk layout, and the citations the implementation relies on.
+
+Upstream is `bootc` (`github.com/bootc-dev/bootc`, formerly
+`containers/bootc`) and `composefs-rs`
+(`github.com/composefs/composefs-rs`). The mode has been stable
+since bootc v1.16.0. See `bootc-composefs(7)` and the
+`bootc_composefs` module in the bootc tree for the canonical account.
+
+Naedoko's emitter follows the first-party pattern: it produces
+byte-identical EROFS images to `mkcomposefs --min-version=1` (the
+V1 format), uses composefs-rs as a skip-if-absent oracle, and does
+not link against it. V1 is the only format emitted; see below for
+the rationale.
+
+## Detection
+
+The pipeline detects the backend from tar headers only, without
+extracting layer content. The rules match
+`internal/backend/detect.go` in the Go anchor.
+
+- Presence of `sysroot/ostree/repo/config` classifies as ostree.
+- Presence of a composefs artifact (`.ostree.cfs`,
+  `*.cfs`/`*.composefs` at a known path) together with a repo config
+  classifies as composefs (EROFS image backed by the OSTree repository).
+- A composefs artifact without a repo config is an error
+  (`ComposefsWithoutRepo`), not a native image.
+- The native marker `usr/lib/composefs/setup-root-conf.toml` with no
+  repo config, no `prepare-root.conf` (`usr/lib/ostree/prepare-root.conf`
+  or `etc/ostree/prepare-root.conf`), and no composefs artifact
+  classifies as `ComposefsNative`. The marker may be empty; its
+  presence is the signal, and `setup-root-conf.toml` is what bootc
+  checks (`bootc_composefs`).
+- Presence of `usr/bin/bootc`, `usr/libexec/bootc`, or
+  `usr/lib/bootc/install/` without a repo and without the native
+  marker classifies as `Repoless` (the image carries no pre-materialized
+  repository; the pipeline synthesizes objects from the flattened
+  container filesystem with OCI semantics and labels them with the
+  image's own SELinux policy).
+
+## Repository layout at `/sysroot/composefs`
+
+The native mode writes no `/ostree` tree. The repository lives under
+`sysroot/composefs` with mode 0700, matching bootc's host layout.
+
+### `meta.json`
+
+`meta.json` is a pretty-printed JSON object with a trailing newline.
+It is hand-rolled without `serde_json` to pin exact bytes.
+
+```json
+{
+  "version": 1,
+  "algorithm": "fsverity-sha512-12",
+  "features": {
+    "compatible": [],
+    "read_only_compatible": [
+      "v1_erofs"
+    ]
+  },
+  "erofs_formats": {
+    "default": 1,
+    "extra": [
+      2
+    ]
+  }
+}
+```
+
+Field meanings, with citations to the composefs-rs source:
+
+- `version` is 1 (`cfsrs-src/crates/composefs/src/repository.rs:341-475`,
+  `RepoMetadata`).
+- `algorithm` is `fsverity-sha512-12`
+  (`hashvalue.rs:226-364`, `Algorithm::SHA512` display). The `-12`
+  is `log2` of the 4096-byte block size, not a hash truncation length.
+  Digests are the full 64-byte SHA-512 value.
+- `features.read_only_compatible` contains `v1_erofs`, the format family
+  for V1 images. `compatible` is empty.
+- `erofs_formats.default` is 1 (V1) and `extra` contains 2. The extra
+  entry declares dual-format capability so that a V2-aware reader
+  accepts the repository; the emitted images remain V1.
+
+The file is labeled `system_u:object_r:usr_t:s0` through the seed's
+static SELinux pass, the same path that labels the rest of the
+repository skeleton.
+
+### `objects/<2>/<126>`
+
+Every file payload is content-addressed by its SHA-512 fs-verity digest.
+The store path is `objects/<2-hex>/<126-hex>`, where the first two hex
+chars are the high byte of the digest and the remainder are the
+remaining 126 hex chars of the 128-char lower-case hex encoding.
+
+```
+objects/ab/cdef...   # 126 chars after the shard prefix
+```
+
+From `hashvalue.rs:104-117`
+(`to_object_pathname = "{:02x}/{}", b[0], hex::encode(&b[1..])`).
+Files are written plainly, without FICLONE or reflink: the store is a
+Linux optimization we do not need, and plain writes keep the emission
+cross-platform.
+
+The per-file digest is the fs-verity Merkle over the raw file bytes.
+The Merkle is implemented in pure Rust (`sha2` crate) following the
+linux fsverity specification; the same hasher is used for image digests.
+The implementation lives in `crates/naedoko-erofs/src/fsverity.rs`.
+
+### `images/<128-hex>`
+
+The composefs EROFS image is not copied into `images/`. The entry is a
+symlink whose target points at the corresponding object store entry:
+
+```
+images/<128-hex> -> ../objects/<2>/<126>
+```
+
+From `repository.rs:2960-2975`
+(`write_image`: `images/<hex>` symlink to `../objects/<2>/<126>`).
+The symlink-relative computation follows `repository.rs:3182-3217`
+(`symlink_impl`).
+
+The image itself is the EROFS filesystem emitted by the first-party
+writer in `crates/naedoko-erofs`. Its on-disk details are documented in
+`docs/erofs.md`.
+
+### `streams/`
+
+The composefs-rs repository format includes a `streams/` subtree for
+OCI splitstream content (`repository_format.rs:196-377`,
+`repository.rs:44-377`). Bootc writes it when it needs OCI splitstreams;
+the offline disk does not need it. Bootc only reads `streams/` when
+resolving OCI manifests via splitstream GC roots, and the offline disk
+has no OCI registry to pull. The TMT expectations in
+`bootc-src/crates/lib/src/testutils.rs:93-113` assert only
+`composefs/images/` and `state/deploy/`, never `streams/`.
+
+Naedoko never creates `streams/` on the emitted disk.
+
+## Deployment state at `/sysroot/state/deploy/<id>/`
+
+Each deployment directory is named after the image digest, the 128-hex
+fs-verity digest of the EROFS image itself:
+
+```
+sysroot/state/deploy/<128-hex>/
+  etc/                    # populated from the image's /usr/etc
+  var -> ../../os/default/var
+  <128-hex>.origin         # INI with [origin], [boot], [image]
+```
+
+Citations: deployment id is `id.to_hex()` where `id: Sha512HashValue`
+is the composefs image digest
+(`bootc-src/crates/lib/src/bootc_composefs/update.rs:203,252,305,382,486`,
+`write_composefs_state` in `state.rs:258-336`).
+
+The shared mutable state lives at `sysroot/state/os/default/var`, a
+single `var` that the deployment's `var` symlink points at. The pipeline
+creates the parent directories `sysroot/state`, `state/deploy`,
+`state/os`, `state/os/default` idempotently before staging entries.
+
+### `.origin`
+
+The `.origin` file carries three INI sections:
+
+```ini
+[origin]
+container-image-reference=ostree-unverified-image:docker://quay.io/example/os:latest
+bootc-source-image=  # omitted on fresh offline installs — source and target refs equal
+[boot]
+boot_type = bls
+boot_digest = sha256:<hex>
+[image]
+manifest_digest = sha256:<hex>
+```
+
+Citations: `[origin]` and `container-image-reference` from
+`state.rs:258-336`; omitting `bootc-source-image` when source equals
+target from `state.rs:305-310`; `boot_digest` is SHA-256 over the
+vmlinuz plus initramfs bytes (the kernel payload naedoko syncs into
+`/boot/bootc_composefs-<id>/`).
+
+No `/run/composefs/staged-deployment` marker is written to the disk.
+It is a transient in `/run` (`composefs_consts.rs:2-4`,
+`COMPOSEFS_TRANSIENT_STATE_DIR = "/run/composefs"`,
+`COMPOSEFS_STAGED_DEPLOYMENT_FNAME = "staged-deployment"`), created at
+staging time in `state.rs:339-351` and read by `status.rs:965-1007` at
+boot.
+
+### `/boot` tail
+
+Kernel payloads are synced from `usr/lib/modules/<kver>/` in the
+flattened image into:
+
+```
+/boot/bootc_composefs-<id>/vmlinuz-<kver>
+/boot/bootc_composefs-<id>/initramfs-<kver>.img
+/boot/bootc_composefs-<id>/.vmlinuz-<kver>.hmac   # when present
+/boot/bootc_composefs-<id>/dtb                    # when present
+```
+
+BLS entries are written at:
+
+```
+/boot/loader/entries/composefs-0.conf
+/boot/loader.0/entries/composefs-0.conf   # compat copy for seed injection
+```
+
+The compat copy exists because seed injection writes via
+`loader.0` for ostree modes; native mirrors it to both paths.
+
+## Digest forms and kernel arguments
+
+Two digest values circulate:
+
+- The per-object digest: fs-verity SHA-512 of each file's raw bytes,
+  stored as the object address and carried in the EROFS metacopy
+  payload (`trusted.overlay.metacopy` + `trusted.overlay.redirect`).
+- The image digest: fs-verity SHA-512 of the raw EROFS image bytes,
+  used as the deployment id and the boot karg.
+
+The verification rule is that the staged image digest must match the
+precomputed digest the image ships. When the image label
+`containers.composefs.digest` is present the pipeline verifies against
+it; when absent it computes the digest at staging time. A mismatch is a
+hard error and the build fails.
+
+Acceptance forms for the precomputed value in
+`crates/naedoko-oci-image/src/composefs_digest.rs`:
+
+- Bare `128-hex` (lower or mixed case, normalized to lower).
+- Karg form `v1-sha512-12:<128-hex>` or `v2-sha512-12:<128-hex>`,
+  with optional leading `?` for insecure (verity-optional) mode.
+- Legacy label `composefs.digest` is also accepted.
+
+Citations: `hashvalue.rs:1-200` for `FsVerityHashValue`, `Sha512HashValue`,
+`to_hex`, `to_object_pathname`; `hashvalue.rs:202-364` for
+`Algorithm::SHA512` (`Display = "fsverity-sha512-12"`);
+`repository.rs:2965` for `images/{id.to_hex()}`;
+`composefs-boot/src/cmdline.rs:1-345` for `KARG_V2`,
+`KARG_COMPOSEFS_DIGEST`, `ComposefsCmdline::V1/V2`, `verity_suffix()` and
+the `?` insecure prefix rule (`cmdline.rs:148-198`).
+
+The boot karg is the V1 form:
+
+```
+composefs.digest=v1-sha512-12:<128-hex>
+```
+
+V2 uses `composefs=<hex>`. Naedoko emits V1 only.
+
+The full BLS `options` line is:
+
+```
+root=UUID=<uuid> rw [<kargs.d entries>] composefs.digest=v1-sha512-12:<hex> [console=tty0 console=ttyS0,115200n8]
+```
+
+Image kargs come from `usr/lib/bootc/kargs.d/*.toml` (sorted by
+filename, filtered by `match-architectures` when present), inserted
+after `root=UUID=... rw` and before the digest karg per
+`bootc-src/crates/lib/src/bootc_kargs.rs:110-126` and
+`boot.rs:841-847`. The console pair is appended on x86_64 (when
+`arch == "amd64"` or `kver` ends with `.x86_64`).
+
+No `ostree=` karg is emitted. The `ostree=` line belongs to the
+ostree/composefs deployment modes and is absent here.
+
+## V1-only stance
+
+Naedoko emits only V1 (byte-identical to `mkcomposefs --min-version=1`,
+the padded EROFS layout for pre-6.12 kernels). V2 and Epoch2
+(composefs-rs's extended-inode legacy) are out of scope and are
+intentionally not emitted, per the plan's ruling 3. They remain
+upstream only as a fallback. `meta.json` still declares
+`erofs_formats` with `extra=[2]` so that a V2-aware reader accepts the
+repository; the images on the disk are V1.
+
+Verification relies on `fsck.erofs` against the carved image bytes
+(from `objects/<2>/<126>` via the `images/<128>` symlink) and on
+golden-vector pins (empty, `hello world`, `kernel-data`,
+`initramfs-data` object digests; `simple hello` and `empty root` image
+digests). The oracle follows in
+`crates/naedoko-erofs/src/fsverity.rs` and `crates/naedoko/tests`.
+
+## What is still `docs/erofs.md`
+
+The on-disk EROFS format (superblock, inode layouts, dirents, xattr
+ibody, whiteout stubs, chunk-based layout, divergence notes) continues
+to live in `docs/erofs.md`. The `ComposefsHeader`, metacopy and
+whiteout family there are the same structures referenced here; this
+document adds only the native dispatch sites and the repository shape.
+
+## Relationship to `docs/composefs-support.md`
+
+`docs/composefs-support.md` is kept as a pointer to this document. It
+was correct at the time of writing for the go-diskfs era and now
+records the disposition: the planned parser there is superseded by the
+first-party emitter described above, and the format facts there drift
+from the current V1 oracle-pinned emission. This note stays so that
+links from older commits still direct readers to the current reference.
