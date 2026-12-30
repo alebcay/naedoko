@@ -12,9 +12,13 @@ crates/
 │   ├── src/cleanup.rs       # staging-directory cleanup on exit/signal
 │   └── src/pipeline/        # offline bootable orchestration
 │       ├── mod.rs           # RunOfflineBootable entry, backend branching
+│       ├── sysroot.rs       # image staging, composefs artifacts, kver
 │       ├── materialize.rs   # commit → stage tree
-│       ├── disk.rs          # GPT assembly + qcow2 conversion
-│       └── repoless.rs      # repo-less path: flatten → label → synthesize
+│       ├── store.rs         # repo-less labeling and store assembly
+│       ├── boot.rs          # boot loader entries, composefs spec build
+│       ├── emit.rs          # ext4/XFS image emission
+│       ├── label.rs         # SELinux label application
+│       └── disk.rs          # GPT assembly + qcow2 conversion
 ├── naedoko-oci-image/       # image resolution
 │   └── src/
 │       ├── resolve.rs       # ResolveImage: docker-save / OCI / registry
