@@ -237,7 +237,8 @@ mod tests {
 
     use super::convert_raw;
     use crate::{DEFAULT_CLUSTER_BITS, layout};
-    use naedoko_block::{BlockDevice, InMemory, SparseFile};
+    use naedoko_block::{BlockDevice, SparseFile};
+use naedoko_testutil::InMemory;
 
     fn be_u64_at(dev: &impl BlockDevice, offset: u64) -> u64 {
         let mut buf = [0u8; 8];
