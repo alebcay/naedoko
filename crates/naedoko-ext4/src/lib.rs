@@ -1,4 +1,4 @@
-//! The ext4 reader.
+//! The ext4 reader and writer.
 //!
 //! The reader walks an ext4 filesystem on a
 //! [`BlockDevice`](naedoko_block::BlockDevice) and rejects every

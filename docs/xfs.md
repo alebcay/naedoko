@@ -9,13 +9,13 @@ relies on.
 
 Primary format reference is the writer in this repository:
 
-- `crates/naedoko-xfs/src/write/format.rs` — CRC-32C table with
+- `crates/naedoko-xfs/src/format.rs` — CRC-32C table with
   polynomial `0x82F63B78` and `crc32c` with seed `0xFFFFFFFF` and final
-  XOR `0xFFFFFFFF`, `verifyCRC` zeroing four bytes at the stored
+  XOR `0xFFFFFFFF`, `seal` zeroing four bytes at the stored
   offset, constants, superblock struct, encode and decode.
-- `crates/naedoko-xfs/src/write/ag.rs` — AGF, AGI, AGFL, each encode
+- `crates/naedoko-xfs/src/ag.rs` — AGF, AGI, AGFL, each encode
   with CRC, btree header with CRC.
-- `crates/naedoko-xfs/src/write/inode.rs` — dinode core layout
+- `crates/naedoko-xfs/src/inode.rs` — dinode core layout
   (`0x00` magic `IN`, `0x64` CRC LE, core `176` bytes, total `512`),
   attribute shortform, extent record, inode encode.
 
@@ -60,29 +60,33 @@ or `BadMagic` because bootc root filesystems are v5.
 ## CRC coverage rules
 
 Each metadata block class carries a CRC-32C over the whole block
-with the four CRC bytes zeroed before hashing (`xfs_format.go:31-38`).
+with the four CRC bytes zeroed before hashing
+(`crates/naedoko-xfs/src/format.rs` `seal` and `crc32c`).
 The stored field is little-endian; all other fields are big-endian.
 
-- Superblock CRC at `0xe0` LE (`xfs_format.go:244-245`).
-- AGF CRC at `0xd8` LE (`xfs_ag.go:64-65`), AGI at `0x138` LE
-  (`xfs_ag.go:150-151`), AGFL at `0x20` LE (`xfs_ag.go:209-210`).
-- Btree header CRC at `0x34` LE (`xfs_ag.go:271`), covering the
-  4096-byte block with CRC field zeroed.
-- Inode CRC at `0x64` LE (`xfs_inode.go:297-298`), covering the
-  512-byte inode with CRC field zeroed.
+- Superblock CRC at `0xe0` LE (`crates/naedoko-xfs/src/format.rs`
+  `Superblock.crc`).
+- AGF CRC at `0xd8` LE (`crates/naedoko-xfs/src/format.rs` `Agf.crc`),
+  AGI at `0x138` LE (`crates/naedoko-xfs/src/format.rs` `Agi.crc`),
+  AGFL at `0x20` LE (`crates/naedoko-xfs/src/format.rs` `Agfl.crc`).
+- Btree header CRC at `0x34` LE (`crates/naedoko-xfs/src/format.rs`
+  `BtreeHeader.crc`), covering the 4096-byte block with CRC field zeroed.
+- Inode CRC at `0x64` LE (`crates/naedoko-xfs/src/format.rs`
+  `Dinode.crc`), covering the 512-byte inode with CRC field zeroed.
 
-Seed is `0xFFFFFFFF` (`~0`) with final XOR `~0` (`xfs_format.go:42,
-`crc ^ 0xFFFFFFFF`), the standard CRC-32C/ISCSI (`crc::CRC_32_ISCSI`
-via workspace `crc` crate). Polynomial `0x82F63B78` is the reflected
-Castagnoli polynomial. Rust helper `crc32c` matches the Go table
-exactly; workspace `crc` crate is used directly without the ext4
-seed-continuation workaround because XFS blocks use the plain
-checksum over the zeroed block. A block whose stored CRC does not
-match the computed one fails verification with the `Crc` error.
+Seed is `0xFFFFFFFF` (`~0`) with final XOR `~0`
+(`crates/naedoko-xfs/src/format.rs` `CRC32C_ALG` via
+`crc::CRC_32_ISCSI`), the standard CRC-32C/ISCSI. Polynomial
+`0x82F63B78` is the reflected Castagnoli polynomial. Rust helper
+`crc32c` matches the original table exactly; workspace `crc` crate is
+used directly without the ext4 seed-continuation workaround because
+XFS blocks use the plain checksum over the zeroed block. A block whose
+stored CRC does not match the computed one fails verification with the
+`Crc` error.
 
 ## Determinism rules
 
-From `crates/naedoko-xfs/src/write/mod.rs` verbatim: log is zeros; inodes are
+From `crates/naedoko-xfs/src/write.rs` verbatim: log is zeros; inodes are
 assigned breadth-first from root; blocks come from a bump allocator;
 every timestamp is epoch; nothing depends on wall-clock time. Image is
 pure function of spec, size and UUID on a zeroed device; the writer
