@@ -1530,3 +1530,315 @@ fn regression_tar_long_symlink_pax_roundtrip() {
         "short target round-trip"
     );
 }
+
+// ---------------------------------------------------------------------------
+// NATIVE: composefs-native layout against bootc tmt expectations
+// ---------------------------------------------------------------------------
+
+const NATIVE_KVER: &str = "6.12.9-200.fc41.x86_64";
+const NATIVE_FILE_CONTEXTS: &str = "/.* system_u:object_r:usr_t:s0\n/etc(/.*)? system_u:object_r:etc_t:s0\n/ -d system_u:object_r:root_t:s0\n";
+const EXPECTED_NATIVE_DIGEST_TMT: &str = "a1c9ba04ca134465852685b7bbb17041409db96ddbb2890f37171854711687611000b7991c510438ff48489668d723c5db07c6a6d1f6851780c6cb0b1904a248";
+
+fn native_tmt_entries() -> BTreeMap<String, Vec<u8>> {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "usr/lib/composefs/setup-root-conf.toml".to_string(),
+        b"".to_vec(),
+    );
+    m.insert(
+        "usr/lib/os-release".to_string(),
+        b"PRETTY_NAME=\"Fedora Linux 41\"\nID=fedora\n".to_vec(),
+    );
+    m.insert(
+        format!("usr/lib/modules/{NATIVE_KVER}/vmlinuz"),
+        b"kernel-data".to_vec(),
+    );
+    m.insert(
+        format!("usr/lib/modules/{NATIVE_KVER}/initramfs.img"),
+        b"initramfs-data".to_vec(),
+    );
+    m.insert("etc/hostname".to_string(), b"test-host\n".to_vec());
+    m.insert(
+        "etc/selinux/targeted/contexts/files/file_contexts".to_string(),
+        NATIVE_FILE_CONTEXTS.as_bytes().to_vec(),
+    );
+    m.insert(
+        "usr/lib/efi/EFI/BOOT/BOOTX64.EFI".to_string(),
+        b"shim".to_vec(),
+    );
+    m.insert(
+        "usr/lib/efi/EFI/fedora/grubx64.efi".to_string(),
+        b"grub".to_vec(),
+    );
+    m
+}
+
+fn write_layer_tar_tmt(
+    dir: &Path,
+    name: &str,
+    entries: &BTreeMap<String, Vec<u8>>,
+) -> std::path::PathBuf {
+    let path = dir.join(name);
+    let file = std::fs::File::create(&path).unwrap();
+    let mut builder = tar::Builder::new(file);
+    let mut keys: Vec<&String> = entries.keys().collect();
+    keys.sort();
+    for k in keys {
+        let data = &entries[k.as_str()];
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Regular);
+        hdr.set_size(data.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_uid(0);
+        hdr.set_gid(0);
+        hdr.set_path(k).unwrap();
+        hdr.set_cksum();
+        builder.append(&hdr, data.as_slice()).unwrap();
+    }
+    builder.into_inner().unwrap();
+    path
+}
+
+#[test]
+fn e2e_native_layout_tmt_expectations() {
+    // Env-gated: set NAEDOKO_NATIVE_E2E=1 to run the full-disk variant;
+    // without the var the test still runs the in-memory tree checks and
+    // skips the heavy qcow2 assembly. This keeps CI green without the
+    // large fixture while the oracle stays available for the offline
+    // workflow.
+    let do_full_disk = std::env::var("NAEDOKO_NATIVE_E2E").is_ok();
+
+    let dir = tempfile::tempdir().unwrap();
+    let layer = write_layer_tar_tmt(dir.path(), "layer.tar", &native_tmt_entries());
+    let config_json = {
+        let json = serde_json::json!({
+            "created": "2026-12-19T00:00:00Z",
+            "config": {}
+        });
+        serde_json::to_vec(&json).unwrap()
+    };
+    let extraction = naedoko_oci_image::Extraction::for_test(
+        vec![layer],
+        config_json,
+        b"{\"layers\":[]}".to_vec(),
+        "sha256:abcd".to_string(),
+        "abcd".to_string(),
+        "quay.io/example/os:latest".to_string(),
+    );
+    let meta_inputs = naedoko::pipeline::MetaInputs {
+        rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+    };
+    let mut log = Vec::new();
+    let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        false,
+        &mut log,
+    )
+    .unwrap();
+    assert_eq!(meta.composefs_digest, EXPECTED_NATIVE_DIGEST_TMT);
+    assert_eq!(meta.kernel, NATIVE_KVER);
+
+    // meta.json: algorithm, erofs_formats, pretty-printed with trailing newline.
+    let meta_json = tree
+        .node("/sysroot/composefs/meta.json")
+        .expect("meta.json missing");
+    let meta_str = String::from_utf8_lossy(&meta_json.content);
+    assert!(
+        meta_str.contains("\"algorithm\": \"fsverity-sha512-12\""),
+        "meta.json algorithm"
+    );
+    assert!(meta_str.contains("\"default\": 1"), "meta.json default");
+    assert!(meta_str.contains("\"extra\""), "meta.json extra");
+    assert!(meta_str.contains("v1_erofs"), "meta.json v1_erofs");
+    assert!(meta_str.ends_with('\n'), "meta.json trailing newline");
+    assert!(
+        meta_json.xattrs.contains_key("security.selinux"),
+        "meta.json labeled"
+    );
+
+    // images/<128hex> symlink -> ../objects/<2>/<126>
+    let images_key = format!("images/{EXPECTED_NATIVE_DIGEST_TMT}");
+    let images_rel = format!("/sysroot/composefs/{images_key}");
+    let images_node = tree.node(&images_rel).expect("images entry missing");
+    assert_eq!(
+        images_node.kind,
+        naedoko_stage::NodeKind::Symlink,
+        "images entry must be symlink"
+    );
+    let digest_bytes = naedoko_erofs::digest::ImageDigest::from_hex(EXPECTED_NATIVE_DIGEST_TMT)
+        .unwrap()
+        .as_bytes()
+        .to_owned();
+    let expected_target = {
+        let first = format!("{:02x}", digest_bytes[0]);
+        let rest: String = digest_bytes[1..]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("../objects/{first}/{rest}")
+    };
+    assert_eq!(images_node.target, expected_target);
+    // No streams/
+    for p in tree.paths() {
+        assert!(
+            !p.starts_with("/sysroot/composefs/streams"),
+            "native must not have streams/: {p}"
+        );
+        assert!(
+            !p.contains("staged-deployment"),
+            "native must not have staged-deployment marker: {p}"
+        );
+    }
+    // No /ostree
+    assert!(!tree.has("/ostree"), "native must not have /ostree");
+
+    // state/deploy/<id>/ layout
+    let deploy_prefix = format!("/sysroot/state/deploy/{EXPECTED_NATIVE_DIGEST_TMT}");
+    assert!(tree.has(&deploy_prefix), "deploy dir missing");
+    assert!(
+        tree.has(&format!("{deploy_prefix}/etc")),
+        "deploy etc missing"
+    );
+    // etc content from fixture
+    let hostname = tree
+        .node(&format!("{deploy_prefix}/etc/hostname"))
+        .expect("deploy etc/hostname missing");
+    assert_eq!(hostname.content.as_ref(), b"test-host\n");
+    // var symlink
+    let var_node = tree
+        .node(&format!("{deploy_prefix}/var"))
+        .expect("deploy var missing");
+    assert_eq!(var_node.kind, naedoko_stage::NodeKind::Symlink);
+    assert_eq!(var_node.target, "../../os/default/var");
+    assert!(tree.has("/sysroot/state/os/default/var"));
+    // shared var empty
+    // .origin sections: [origin], [boot], [image] with expected keys
+    let origin_path = format!("{deploy_prefix}/{EXPECTED_NATIVE_DIGEST_TMT}.origin");
+    let origin = tree.node(&origin_path).expect(".origin missing");
+    let origin_str = String::from_utf8_lossy(&origin.content);
+    assert!(origin_str.contains("[origin]"), ".origin [origin]");
+    assert!(
+        origin_str.contains("container-image-reference"),
+        ".origin container-image-reference"
+    );
+    assert!(
+        origin_str.contains("ostree-unverified-image:docker://"),
+        ".origin ref prefix"
+    );
+    assert!(origin_str.contains("[boot]"), ".origin [boot]");
+    assert!(origin_str.contains("boot_type = bls"), ".origin boot_type");
+    assert!(origin_str.contains("digest = "), ".origin digest");
+    assert!(origin_str.contains("[image]"), ".origin [image]");
+    assert!(
+        origin_str.contains("manifest_digest = "),
+        ".origin manifest_digest"
+    );
+    // No [bootc] source-image for fresh install
+    assert!(
+        !origin_str.contains("[bootc]"),
+        ".origin must not have [bootc] for equal refs"
+    );
+
+    // Boot tail: BLS with composefs.digest, no ostree=
+    let bls = tree
+        .node("/boot/loader/entries/composefs-0.conf")
+        .expect("BLS missing");
+    let bls_str = String::from_utf8_lossy(&bls.content);
+    assert!(
+        bls_str.contains(&format!(
+            "composefs.digest=v1-sha512-12:{EXPECTED_NATIVE_DIGEST_TMT}"
+        )),
+        "BLS composefs.digest"
+    );
+    assert!(!bls_str.contains("ostree="), "BLS must not have ostree=");
+
+    // Storage skeleton: physical /sysroot/composefs/bootc/storage + compat symlink
+    assert!(tree.has("/sysroot/composefs/bootc/storage"));
+    assert!(tree.has("/sysroot/composefs/bootc/storage/.bootc_labeled"));
+    let compat = tree
+        .node("/sysroot/ostree/bootc")
+        .expect("compat symlink missing");
+    assert_eq!(compat.kind, naedoko_stage::NodeKind::Symlink);
+    assert_eq!(compat.target, "../composefs/bootc");
+
+    if !do_full_disk {
+        eprintln!("SKIP: set NAEDOKO_NATIVE_E2E=1 to run the full-disk oracle");
+        return;
+    }
+
+    // Full-disk oracle: assemble a 2 GiB qcow2 and verify the on-disk layout
+    // via the ext4 reader matches the in-memory tree expectations.
+    // This mirrors the tmt testutils mounted checks (bootc-src/crates/lib/src/testutils.rs).
+    let work = tempfile::tempdir().unwrap();
+    let esp_path = work.path().join("esp.img");
+    let root_path = work.path().join("root.img");
+    let raw_path = work.path().join("raw.img");
+    let qcow2_path = work.path().join("disk.qcow2");
+
+    naedoko::pipeline::emit::write_esp_image(&esp_path, &tree, &deploy_prefix, &meta.rootfs_uuid)
+        .unwrap();
+    // 2 GiB disk: root size from GPT layout (ESP at 1 MiB, 512 MiB, backup 33 sectors)
+    let disk_gib: i64 = 2;
+    let total_bytes = disk_gib as u64 * 1024 * 1024 * 1024;
+    let root_size = total_bytes
+        - (naedoko_gpt::ESP_START_LBA * 512 + naedoko_gpt::ESP_SIZE_SECTORS * 512)
+        - naedoko_gpt::BACKUP_SECTORS * 512;
+    naedoko::pipeline::emit::write_root_image(
+        &root_path,
+        &tree,
+        "ext4",
+        root_size,
+        &meta.rootfs_uuid,
+    )
+    .unwrap();
+    let root_type = naedoko_gpt::root_partition_type(&meta.architecture, &meta.kernel);
+    naedoko::pipeline::disk::assemble_disk(
+        &raw_path,
+        &esp_path,
+        &root_path,
+        disk_gib,
+        root_type,
+        false,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    naedoko::pipeline::disk::convert_to_qcow2(
+        &raw_path,
+        &qcow2_path,
+        disk_gib as u64 * 1024 * 1024 * 1024,
+        false,
+        &mut Vec::new(),
+    )
+    .unwrap();
+
+    // Open the qcow2 via the e2e helper that handles qcow2 magic and GPT,
+    // then read the root partition and verify the on-disk ext4 layout.
+    let fsys = open_root_ext4(&qcow2_path).unwrap_or_else(|e| panic!("open root ext4 {e}"));
+
+    // Verify the on-disk ext4 contains the same tmt-expected paths.
+    for p in [
+        "sysroot/composefs/meta.json",
+        &format!("sysroot/composefs/images/{EXPECTED_NATIVE_DIGEST_TMT}"),
+        &format!("sysroot/state/deploy/{EXPECTED_NATIVE_DIGEST_TMT}/etc/hostname"),
+        &format!(
+            "sysroot/state/deploy/{EXPECTED_NATIVE_DIGEST_TMT}/{EXPECTED_NATIVE_DIGEST_TMT}.origin"
+        ),
+    ] {
+        let ino = {
+            let mut cur = naedoko_ext4::Inode(2);
+            let clean = p.trim_start_matches('/');
+            for comp in clean.split('/').filter(|s| !s.is_empty()) {
+                cur = fsys.lookup(cur, comp.as_bytes()).unwrap();
+            }
+            cur
+        };
+        assert!(fsys.read_inode(ino).is_ok(), "on-disk ext4 missing {p}");
+        let _ = ino;
+    }
+    // No /ostree on disk
+    assert!(
+        fsys.lookup(naedoko_ext4::Inode(2), b"ostree").is_err(),
+        "on-disk must not have /ostree"
+    );
+}
