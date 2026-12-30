@@ -36,6 +36,8 @@ fn write_layer_tar(
     for k in keys {
         let data = &entries[k.as_str()];
         let mut hdr = tar::Header::new_gnu();
+        // Determinism: new_gnu() initializes mtime to 0; we keep the implicit
+        // 0 so the tar is bit-identical across runs (no wall-clock leakage).
         hdr.set_entry_type(tar::EntryType::Regular);
         hdr.set_size(data.len() as u64);
         hdr.set_mode(0o644);
