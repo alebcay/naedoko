@@ -87,6 +87,20 @@ dependencies = [
 [[package]]
 name = "naedoko-block"
 version = "0.1.0"
+dependencies = [
+ "naedoko-block-core",
+]
+
+[[package]]
+name = "naedoko-block-core"
+version = "0.1.0"
+
+[[package]]
+name = "naedoko-testutil"
+version = "0.1.0"
+dependencies = [
+ "naedoko-block-core",
+]
 
 [[package]]
 name = "naedoko-xfs"
@@ -105,6 +119,7 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "naedoko-block",
+ "naedoko-testutil",
  "naedoko-xfs",
 ]
 

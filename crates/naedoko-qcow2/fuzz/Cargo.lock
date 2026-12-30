@@ -107,6 +107,13 @@ dependencies = [
 [[package]]
 name = "naedoko-block"
 version = "0.1.0"
+dependencies = [
+ "naedoko-block-core",
+]
+
+[[package]]
+name = "naedoko-block-core"
+version = "0.1.0"
 
 [[package]]
 name = "naedoko-qcow2"
@@ -124,6 +131,14 @@ dependencies = [
  "libfuzzer-sys",
  "naedoko-block",
  "naedoko-qcow2",
+ "naedoko-testutil",
+]
+
+[[package]]
+name = "naedoko-testutil"
+version = "0.1.0"
+dependencies = [
+ "naedoko-block-core",
 ]
 
 [[package]]
