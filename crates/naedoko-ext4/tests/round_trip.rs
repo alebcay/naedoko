@@ -8,7 +8,7 @@
 mod harness;
 
 use harness::expected::expected_tree;
-use naedoko_block::InMemory;
+use naedoko_testutil::InMemory;
 use naedoko_ext4::{Ext4Error, ExtentMap, FileSystem, Inode, TreeEntry};
 
 /// The scenarios the phase has committed so far.

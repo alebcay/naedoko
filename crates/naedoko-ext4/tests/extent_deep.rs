@@ -5,7 +5,7 @@
 mod harness;
 
 use harness::kit::{SMOKE_SEED, extent_block_checksum, put, rechecksum, table_start};
-use naedoko_block::InMemory;
+use naedoko_testutil::InMemory;
 use naedoko_ext4::{Block, Ext4Error, ExtentMap, FileSystem, Inode};
 
 /// The block size of both fixtures: the manifests' `[fs]` block_size.

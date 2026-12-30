@@ -5,7 +5,7 @@
 mod harness;
 
 use harness::kit::{SMOKE_INODE_SIZE, le_u16, le_u32, put, rechecksum, smoke_record, table_start};
-use naedoko_block::InMemory;
+use naedoko_testutil::InMemory;
 use naedoko_ext4::{Block, Ext4Error, ExtentMap, FileSystem, Inode};
 
 /// The committed source tree's hello.txt: the content the fixture must

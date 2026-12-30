@@ -324,7 +324,7 @@ mod tests {
     use super::{WALK_BUDGET_CEILING, WALK_BUDGET_FLOOR, walk_budget};
     use crate::TreeKind;
     use crate::write::{DirSpec, FileContent, FileSpec, FormatParams, Writer};
-    use naedoko_block::InMemory;
+    use naedoko_testutil::InMemory;
 
     fn params(blocks: u64) -> FormatParams {
         FormatParams {

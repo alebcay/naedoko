@@ -6,7 +6,8 @@ mod harness;
 
 use harness::expected::expected_tree;
 use harness::writer_input::{Entry, writable_tree};
-use naedoko_block::{BlockDevice, InMemory};
+use naedoko_block::BlockDevice;
+use naedoko_testutil::InMemory;
 use naedoko_ext4::write::{DirSpec, FileContent, FileSpec, FormatParams, SymlinkSpec};
 use naedoko_ext4::{Ext4Error, FeaturesIncompat, FeaturesRoCompat, FileSystem, Inode};
 

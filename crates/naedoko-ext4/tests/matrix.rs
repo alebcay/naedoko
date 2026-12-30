@@ -6,7 +6,7 @@
 mod harness;
 
 use harness::expected::expected_tree;
-use naedoko_block::InMemory;
+use naedoko_testutil::InMemory;
 use naedoko_ext4::{
     Ext4Error, FeaturesIncompat, FeaturesRoCompat, FileSystem, Group, Inode, TreeEntry,
 };

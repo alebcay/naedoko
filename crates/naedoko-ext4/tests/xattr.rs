@@ -6,7 +6,7 @@
 mod harness;
 
 use harness::kit::{crc32c, le_u16, le_u32, put, rechecksum_with, xattr_block_checksum};
-use naedoko_block::InMemory;
+use naedoko_testutil::InMemory;
 use naedoko_ext4::{Ext4Error, FileSystem, Inode, XattrList};
 use std::path::PathBuf;
 
