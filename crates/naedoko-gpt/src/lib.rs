@@ -193,7 +193,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use naedoko_block::InMemory;
+    use naedoko_testutil::InMemory;
 
     /// Expands a canonical GUID string like `C12A7328-F81F-11D2-BA4B-00A0C93EC93B`
     /// to its on-disk mixed-endian byte array.
