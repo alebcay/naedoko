@@ -11,7 +11,8 @@ use std::sync::Mutex;
 use tempfile::tempdir;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
-// Serializes registry-touching tests within this binary; PATHS mutex prevents data races.
+// Audit 2026-12-29: every test in this binary that touches the
+// PATHS registry holds CLEANUP_LOCK (this file and cleanup.rs).
 static CLEANUP_LOCK: Mutex<()> = Mutex::new(());
 
 // Helper to create a minimal docker-save directory that resolves via oci-image.
@@ -110,6 +111,7 @@ fn pipeline_rejects_unknown_filesystem() {
 #[test]
 fn pipeline_work_dir_removed_on_error() {
     let _lock = ENV_LOCK.lock().unwrap();
+    let _guard = CLEANUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Ensure BCB_KEEP_WORK is not set for this test.
     unsafe { std::env::remove_var("BCB_KEEP_WORK") };
     let temp = tempdir().unwrap();
@@ -195,6 +197,7 @@ fn pipeline_bcb_keep_work_keeps_dir() {
 
 #[test]
 fn pipeline_verbose_uuid_line() {
+    let _guard = CLEANUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp = tempdir().unwrap();
     let image_dir = temp.path().join("image");
     create_minimal_image_dir(&image_dir);
@@ -220,6 +223,7 @@ fn pipeline_verbose_uuid_line() {
 
 #[test]
 fn convert_to_qcow2_failure_leaves_output_untouched() {
+    let _guard = CLEANUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir().unwrap();
     let raw_dir = dir.path().join("raw.d");
     fs::create_dir(&raw_dir).unwrap();
@@ -245,6 +249,7 @@ fn convert_to_qcow2_failure_leaves_output_untouched() {
 
 #[test]
 fn convert_to_qcow2_failure_does_not_create_output() {
+    let _guard = CLEANUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir().unwrap();
     let raw_dir = dir.path().join("raw.d");
     fs::create_dir(&raw_dir).unwrap();
