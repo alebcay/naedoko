@@ -3,6 +3,11 @@
 //! Ports `Parse`/`Validate`/`parseWalk`/`parseDirentBlock` (`erofs.go:49-412`)
 //! and `parseSuperblock`/`readInodeXattrs` (`xattr.go:63-196`), with the budget
 //! formula and depth cap from `composefs.go:167-194`.
+//!
+//! This module is public verification API. Its consumers are the
+//! pipeline integration tests in `naedoko/tests/pipeline_boot` and the
+//! crate's fuzz reader. The `pub` on its items is deliberate and not a
+//! demotion candidate.
 
 use std::collections::BTreeMap;
 
@@ -65,11 +70,17 @@ pub struct NodeInfo {
 }
 
 /// Validates the image's structural invariants.
+///
+/// Public verification API consumed by `naedoko/tests/pipeline_boot`
+/// and the crate's fuzz reader.
 pub fn validate(image: &[u8]) -> Result<(), ErofsError> {
     parse(image).map(|_| ())
 }
 
 /// Parses the image into an ordered map from path to node info.
+///
+/// Public verification API consumed by `naedoko/tests/pipeline_boot`
+/// and the crate's fuzz reader.
 pub fn parse(image: &[u8]) -> Result<BTreeMap<String, NodeInfo>, ErofsError> {
     let sb = check_header_and_superblock(image)?;
     parse_with_budget(image, &sb, walk_budget_for(sb.inos, image.len()))
