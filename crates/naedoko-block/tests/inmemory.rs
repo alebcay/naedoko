@@ -4,7 +4,8 @@
 
 use std::io;
 
-use naedoko_block::{BlockDevice, InMemory};
+use naedoko_block::BlockDevice;
+use naedoko_testutil::InMemory;
 
 #[test]
 fn roundtrip_write_read() {

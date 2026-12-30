@@ -1,8 +1,7 @@
 //! The block-device abstraction for the naedoko disk writers.
 //!
 //! Every format crate reads and writes a disk image through a
-//! [`BlockDevice`]. [`InMemory`] stores the image in a `Vec<u8>` and
-//! backs the tests. [`SparseFile`] stores the image in a host file
+//! [`BlockDevice`]. [`SparseFile`] stores the image in a host file
 //! and backs the produced disk images.
 
 /// Seekable cursor over a [`BlockDevice`].
@@ -10,7 +9,6 @@ pub(crate) mod cursor;
 
 pub use cursor::BlockCursor;
 
-use std::collections::TryReserveError;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 /// A random-access block device.
@@ -37,66 +35,6 @@ pub trait BlockDevice {
     /// is a no-op: it returns `Ok(())` without checking the offset, and
     /// it never extends the device.
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()>;
-}
-
-/// A [`BlockDevice`] that an in-memory buffer backs.
-pub struct InMemory {
-    data: Vec<u8>,
-}
-
-impl InMemory {
-    /// Creates a device of `size` bytes.
-    ///
-    /// Fails with [`io::ErrorKind::InvalidInput`] when `size` does not fit
-    /// in a `usize`, and with [`io::ErrorKind::OutOfMemory`] when the
-    /// allocation cannot be reserved.
-    pub fn new(size: u64) -> io::Result<InMemory> {
-        let n = usize_from_u64(size)?;
-        let mut data = Vec::new();
-        data.try_reserve(n).map_err(allocation_error)?;
-        data.resize(n, 0);
-        Ok(InMemory { data })
-    }
-
-    /// Creates a device that holds `data`.
-    pub fn with_data(data: Vec<u8>) -> InMemory {
-        InMemory { data }
-    }
-}
-
-impl BlockDevice for InMemory {
-    fn size(&self) -> u64 {
-        self.data.len() as u64
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        if buf.is_empty() {
-            return Ok(());
-        }
-        let end = read_end(self.size(), offset, buf.len())?;
-        let start = usize_from_u64(offset)?;
-        let end = usize_from_u64(end)?;
-        buf.copy_from_slice(&self.data[start..end]);
-        Ok(())
-    }
-
-    fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
-        if buf.is_empty() {
-            return Ok(());
-        }
-        let end = range_end(offset, buf.len())?;
-        let start = usize_from_u64(offset)?;
-        let end_usize = usize_from_u64(end)?;
-        if end > self.size() {
-            let additional = end_usize - self.data.len();
-            self.data
-                .try_reserve(additional)
-                .map_err(allocation_error)?;
-            self.data.resize(end_usize, 0);
-        }
-        self.data[start..end_usize].copy_from_slice(buf);
-        Ok(())
-    }
 }
 
 /// A [`BlockDevice`] that a sparse host file backs.
@@ -162,22 +100,6 @@ fn range_end(offset: u64, len: usize) -> io::Result<u64> {
             "offset plus length overflows u64",
         )
     })
-}
-
-fn usize_from_u64(value: u64) -> io::Result<usize> {
-    usize::try_from(value).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "device size does not fit the platform",
-        )
-    })
-}
-
-fn allocation_error(err: TryReserveError) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::OutOfMemory,
-        format!("device allocation failed: {err}"),
-    )
 }
 
 fn read_past_end(offset: u64, end: u64) -> io::Error {
