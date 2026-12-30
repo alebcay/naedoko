@@ -14,6 +14,15 @@ use naedoko_stage::NodeKind;
 const REPOPLESS_FILE_CONTEXTS: &str = "/.* system_u:object_r:usr_t:s0\n/etc(/.*)? system_u:object_r:etc_t:s0\n/ -d system_u:object_r:root_t:s0\n";
 const KVER: &str = "6.12.9-200.fc41.x86_64";
 
+/// Pinned digest for the minimal synthetic fixture.
+///
+/// Computed from `minimal_native_entries(None)` via the native emitter
+/// (`ImageDigest::of_image` over the `FsVerityObject` payloads). The value
+/// is deterministic because the fixture's file set, modes and xattrs are
+/// pinned; the pipeline's emission must reproduce it for both the
+/// Absent-compute and Present-verify paths.
+const EXPECTED_NATIVE_DIGEST: &str = "a1c9ba04ca134465852685b7bbb17041409db96ddbb2890f37171854711687611000b7991c510438ff48489668d723c5db07c6a6d1f6851780c6cb0b1904a248";
+
 fn write_layer_tar(
     dir: &std::path::Path,
     name: &str,
@@ -605,4 +614,92 @@ fn pipeline_native_storage_skeleton_no_classic_ostree() {
         "native must not have classic /ostree/bootc"
     );
     assert!(!tree.has("/ostree"), "native must not have /ostree at all");
+}
+
+#[test]
+fn native_fixture_both_variants_and_pinned_digest() {
+    // The synthetic fixture has two label variants: Absent (compute) and
+    // Present (verify). Both must yield the pinned digest.
+    let dir = tempfile::tempdir().unwrap();
+    let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));
+    let meta_inputs = MetaInputs {
+        rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+    };
+    // Absent: pipeline computes digest
+    let config_absent = config_with_digest(None);
+    let extraction_absent = extraction_for_native(dir.path(), config_absent, vec![layer.clone()]);
+    let mut log = Vec::new();
+    let (_tree, meta_absent) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction_absent,
+        &meta_inputs,
+        false,
+        &mut log,
+    )
+    .unwrap();
+    assert_eq!(
+        meta_absent.composefs_digest, EXPECTED_NATIVE_DIGEST,
+        "Absent-compute must reproduce pinned fixture digest"
+    );
+    // Present: pipeline verifies precomputed digest
+    let config_present = config_with_digest(Some(EXPECTED_NATIVE_DIGEST));
+    let extraction_present = extraction_for_native(dir.path(), config_present, vec![layer]);
+    let mut log2 = Vec::new();
+    let (_tree2, meta_present) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction_present,
+        &meta_inputs,
+        true,
+        &mut log2,
+    )
+    .unwrap();
+    assert_eq!(
+        meta_present.composefs_digest, EXPECTED_NATIVE_DIGEST,
+        "Present-verify must reproduce pinned fixture digest"
+    );
+    let log_str = String::from_utf8_lossy(&log2);
+    assert!(
+        log_str.contains("verified composefs digest"),
+        "Present path must log verified"
+    );
+}
+
+#[test]
+fn native_fixture_digest_mismatch_is_named_hard_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));
+    // Wrong digest: 128 hex but not the pinned one
+    let wrong = "ff".repeat(64);
+    let config = config_with_digest(Some(&wrong));
+    let extraction = extraction_for_native(dir.path(), config, vec![layer]);
+    let meta_inputs = MetaInputs {
+        rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+    };
+    let mut log = Vec::new();
+    let err = match naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        false,
+        &mut log,
+    ) {
+        Ok(_) => panic!("should have failed on digest mismatch"),
+        Err(e) => e,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("composefs digest mismatch"),
+        "mismatch must be named hard error, got {msg:?}"
+    );
+    assert!(
+        msg.contains(&wrong[..8]),
+        "error must carry expected hex prefix"
+    );
+    assert!(
+        msg.contains(
+            EXPECTED_NATIVE_DIGEST
+                .chars()
+                .take(8)
+                .collect::<String>()
+                .as_str()
+        ),
+        "error must carry computed hex prefix"
+    );
 }
