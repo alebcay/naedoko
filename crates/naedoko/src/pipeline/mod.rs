@@ -212,6 +212,23 @@ pub(crate) fn escape_for_ref(s: &str) -> Result<String, PipelineError> {
     Ok(out)
 }
 
+/// Validates the filesystem kind for the CLI dispatch.
+///
+/// The emit layer (`emit.rs`) handles the same ext4/xfs set via its own
+/// `UnknownFilesystem` variant; it also rejects btrfs but without the
+/// dedicated `BtrfsNotImplemented` message that lives here. The two
+/// error sites share this check so a reader cannot mistake the narrower
+/// emit message for drift.
+pub(crate) fn validate_fs_kind(filesystem: &str) -> Result<(), PipelineError> {
+    match filesystem {
+        "ext4" | "xfs" => Ok(()),
+        "btrfs" => Err(PipelineError::BtrfsNotImplemented),
+        other => Err(PipelineError::UnknownFilesystem {
+            filesystem: other.to_string(),
+        }),
+    }
+}
+
 /// Validates a kernel version string against `[A-Za-z0-9._+-]+`.
 ///
 /// Divergence: Go interpolates `kver` unescaped into BLS and boot paths
@@ -266,15 +283,7 @@ pub fn run_offline_bootable_fs(
     if disk_gib > 4096 {
         return Err(PipelineError::DiskTooLarge { size: disk_gib });
     }
-    match filesystem {
-        "ext4" | "xfs" => {}
-        "btrfs" => return Err(PipelineError::BtrfsNotImplemented),
-        other => {
-            return Err(PipelineError::UnknownFilesystem {
-                filesystem: other.to_string(),
-            });
-        }
-    }
+    validate_fs_kind(filesystem)?;
 
     // 1. Resolve the image.
     if verbose {
