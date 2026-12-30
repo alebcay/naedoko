@@ -241,24 +241,28 @@ impl Labeler {
     }
 
     /// Returns all entries in `(input, line)` descending order.
+    // Used only by this crate's inline tests to verify entry ordering and match behavior; kept out of the public surface per the demotion ruling.
     #[allow(dead_code)]
     pub(crate) fn entries(&self) -> &[Entry] {
         &self.entries
     }
 
     /// Returns the literals map: literal string to entry indices.
+    // Used only by this crate's inline tests to verify the literal fast-path map; kept out of the public surface per the demotion ruling.
     #[allow(dead_code)]
     pub(crate) fn literals(&self) -> &BTreeMap<String, Vec<usize>> {
         &self.literals
     }
 
     /// Returns the subs rules.
+    // Retained for inspection of parsed substitution rules in this crate's inline tests; kept out of the public surface per the demotion ruling.
     #[allow(dead_code)]
     pub(crate) fn subs(&self) -> &[Substitution] {
         &self.subs
     }
 
     /// Returns the dist subs rules.
+    // Retained for inspection of parsed dist substitution rules in this crate's inline tests; kept out of the public surface per the demotion ruling.
     #[allow(dead_code)]
     pub(crate) fn dist_subs(&self) -> &[Substitution] {
         &self.dist_subs
@@ -641,6 +645,7 @@ fn parse_subs_data(file: &str, data: &[u8]) -> Result<Vec<Substitution>, Selinux
 /// Parses substitution bytes with the Go file name `subs`.
 ///
 /// Convenience wrapper for callers that only need the subs list.
+// Used only by this crate's inline tests to exercise substitution parsing; kept out of the public surface per the demotion ruling.
 #[allow(dead_code)]
 pub(crate) fn parse_subs(data: &[u8]) -> Result<Vec<Substitution>, SelinuxError> {
     parse_subs_data("subs", data)
