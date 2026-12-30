@@ -13,5 +13,6 @@ naedoko-block = { path = "../naedoko-block" }
 thiserror.workspace = true
 
 [dev-dependencies]
+naedoko-testutil = { path = "../naedoko-testutil" }
 sha2.workspace = true
 tempfile.workspace = true

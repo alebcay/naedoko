@@ -8,7 +8,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use naedoko_block::{BlockDevice, InMemory};
+use naedoko_block::BlockDevice;
+use naedoko_testutil::InMemory;
 use naedoko_qcow2::read::Qcow2Reader;
 
 fuzz_target!(|data: &[u8]| {

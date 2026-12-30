@@ -64,7 +64,7 @@ fn sha256_file(path: &Path) -> String {
 
 fn build_qcow2(dir: &Path, virtual_size: u64, raw: &[u8]) -> PathBuf {
     let qcow2_path = dir.join("out.qcow2");
-    let src_mem = naedoko_block::InMemory::with_data(raw.to_vec());
+    let src_mem = naedoko_testutil::InMemory::with_data(raw.to_vec());
     let mut qcow2_file = SparseFile::create(&qcow2_path, 0).unwrap();
     naedoko_qcow2::write::convert_raw(
         &mut qcow2_file,
