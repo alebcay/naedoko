@@ -847,7 +847,10 @@ fn native_fsck_erofs_on_emitted_blob() {
     // Follow the symlink to the object store path (e2e pattern).
     let image_path = format!(
         "/sysroot/composefs/{}",
-        images_node.target.strip_prefix("../").unwrap_or(&images_node.target)
+        images_node
+            .target
+            .strip_prefix("../")
+            .unwrap_or(&images_node.target)
     );
     let image_node = tree
         .node(&image_path)

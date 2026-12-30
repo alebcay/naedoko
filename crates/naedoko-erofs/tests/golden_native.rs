@@ -263,7 +263,10 @@ fn dumpfile_native_structure_matches_expected() {
     let expected_redirect = format!("/{}", expected_pathname);
     assert_eq!(expected_pathname.len(), 129, "native pathname 2+1+126");
     assert_eq!(expected_redirect.len(), 130, "native redirect 1+129");
-    assert!(!expected_redirect.ends_with(".file"), "native bare, no .file");
+    assert!(
+        !expected_redirect.ends_with(".file"),
+        "native bare, no .file"
+    );
     assert_eq!(expected_redirect.chars().filter(|&c| c == '/').count(), 2);
     // Metacopy xattr shape: 68 bytes, version 0, len 68, flags 0, digest_algo 2.
     let mc = naedoko_erofs::metacopy::OverlayMetacopy::new(&od_hello);
@@ -340,9 +343,8 @@ fn dumpfile_native_structure_matches_expected() {
     // proves the redirect is bare (130 chars, no .file). This is the
     // documented-structure alternative to a live `mkcomposefs --dumpfile`
     // binary, disallowed by the pure-Rust gate.
-    let mut resolver = |_p: &str| -> Result<Vec<u8>, std::io::Error> {
-        Ok(b"hello world".to_vec())
-    };
+    let mut resolver =
+        |_p: &str| -> Result<Vec<u8>, std::io::Error> { Ok(b"hello world".to_vec()) };
     let err = naedoko_erofs::reader::walk(&img, "/", &mut resolver).unwrap_err();
     let msg = err.to_string();
     assert!(
