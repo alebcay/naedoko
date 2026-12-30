@@ -10,6 +10,11 @@
 //! reader rejects any bit outside the `SUPPORTED` sets of
 //! [`FeaturesCompat`], [`FeaturesIncompat`] and [`FeaturesRoCompat`],
 //! and those three consts form the single change point.
+//!
+//! This crate is public verification API. Its consumers are the crate's
+//! own test suite which checks the writer against this reader as oracle,
+//! and the readback tests in `naedoko/tests`. The `pub` on the reader
+//! and its types is deliberate and not a demotion candidate.
 // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
 #![allow(dead_code)]
 #![allow(unused_imports)] // demoted re-exports retained for internal use; unused after demotion but kept for documentation
@@ -95,6 +100,9 @@ const MAGIC_SIZE: usize = 2;
 ///
 /// The filesystem borrows the device it reads, and every structure it
 /// parses comes from that device.
+///
+/// Public verification API consumed by the crate's own test suite and
+/// the readback tests in `naedoko/tests`.
 pub struct FileSystem<'a> {
     device: &'a dyn BlockDevice,
     superblock: Superblock,
