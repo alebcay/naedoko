@@ -8,6 +8,11 @@
 //! first commit (the plan's find-bugs lessons). The reader reads via
 //! random access (`&dyn BlockDevice`) — never materializes the image.
 //! v4 (CRC-less) images fail with `UnsupportedFeature`.
+//!
+//! This module is public verification API. Its consumers are the
+//! pipeline integration tests in `naedoko/tests/{e2e,pipeline_emit}` and
+//! the crate's fuzz reader. The `pub` on its items is deliberate and
+//! not a demotion candidate.
 #![allow(dead_code)] // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -40,7 +45,11 @@ pub const MAX_WALK_ENTRIES: u64 = 1 << 20;
 /// Ceiling for the walk budget.
 pub const MAX_WALK_ENTRIES_CEILING: u64 = 1 << 23;
 
-/// Kind of a node.
+/// Kind of a node in the verified image.
+ ///
+ /// Part of the public verification API consumed by the pipeline
+ /// integration tests and the crate's fuzz reader alongside
+ /// [`verify_image`] and [`walk_image`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeKind {
     /// Directory.
@@ -2760,6 +2769,9 @@ fn build_walker(dev: &dyn BlockDevice) -> Result<Walker<'_>, XfsError> {
 /// inode chunks, extents disjointness, nlink consistency. A broken
 /// image fails the build. Reads via random access — XFS images are
 /// multi-GiB, so the reader never materializes the whole image.
+///
+/// Public verification API consumed by `naedoko/tests/{e2e,pipeline_emit}`
+/// and the crate's fuzz reader.
 pub fn verify_image(dev: &dyn BlockDevice) -> Result<(), XfsError> {
     let w = build_walker(dev)?;
     w.check_extents_disjoint()?;
@@ -2773,6 +2785,8 @@ pub fn verify_image(dev: &dyn BlockDevice) -> Result<(), XfsError> {
 }
 
 /// Walks the tree, extracting every node.
+///
+/// Public verification API consumed by the crate's fuzz reader.
 pub fn walk_image(dev: &dyn BlockDevice) -> Result<BTreeMap<String, NodeInfo>, XfsError> {
     let w = build_walker(dev)?;
     // walk_image returns extracted nodes; cross-inode checks belong to verify_image.
