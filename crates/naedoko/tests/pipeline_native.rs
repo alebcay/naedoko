@@ -703,3 +703,166 @@ fn native_fixture_digest_mismatch_is_named_hard_error() {
         "error must carry computed hex prefix"
     );
 }
+
+fn fsck_erofs_bin() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("NAEDOKO_EROFS_UTILS") {
+        let p = PathBuf::from(&dir).join("fsck.erofs");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(dir).join("fsck.erofs");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn podman_bin() -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(dir).join("podman");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for prefix in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        let p = PathBuf::from(prefix).join("podman");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn run_fsck(image_path: &std::path::Path) -> Option<std::process::Output> {
+    if let Some(bin) = fsck_erofs_bin() {
+        println!("oracle: fsck via {}", bin.display());
+        let out = match std::process::Command::new(&bin)
+            .args(["--no-sbcrc", image_path.to_str().unwrap()])
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                println!("skip: fsck.erofs not found at {}: {e}", bin.display());
+                return None;
+            }
+            Err(e) => panic!("spawn fsck.erofs {}: {e}", bin.display()),
+        };
+        return Some(out);
+    }
+    if let Some(podman) = podman_bin() {
+        println!("oracle: fsck via podman {}", podman.display());
+        let parent = image_path.parent().unwrap();
+        let file_name = image_path.file_name().unwrap().to_str().unwrap();
+        let out = match std::process::Command::new(&podman)
+            .args([
+                "run",
+                "--rm",
+                "--security-opt",
+                "label=disable",
+                "-v",
+                &format!("{}:/mnt:ro", parent.display()),
+                "fedora:41",
+                "sh",
+                "-c",
+                &format!(
+                    "dnf -y install erofs-utils >/dev/null 2>&1 && fsck.erofs --no-sbcrc /mnt/{file_name}"
+                ),
+            ])
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                println!("skip: podman not found at {}: {e}", podman.display());
+                return None;
+            }
+            Err(e) => panic!("spawn podman fsck: {e}"),
+        };
+        return Some(out);
+    }
+    println!("skip: fsck.erofs not found; install erofs-utils or podman to run this test");
+    None
+}
+
+#[test]
+fn native_fsck_erofs_on_emitted_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));
+    let config = config_with_digest(None);
+    let extraction = extraction_for_native(dir.path(), config, vec![layer]);
+    let meta_inputs = MetaInputs {
+        rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+    };
+    let mut log = Vec::new();
+    let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        false,
+        &mut log,
+    )
+    .unwrap();
+    assert_eq!(meta.composefs_digest, EXPECTED_NATIVE_DIGEST);
+    // Carve the EROFS image from the repository's object store.
+    // The image is stored at /sysroot/composefs/objects/<2>/<126> where
+    // <2>/<126> is the fs-verity pathname of the image digest.
+    let digest = naedoko_erofs::digest::ImageDigest::from_hex(&meta.composefs_digest).unwrap();
+    let object_pathname = {
+        let bytes = digest.as_bytes();
+        let mut s = String::with_capacity(129);
+        s.push_str(&format!("{:02x}", bytes[0]));
+        s.push('/');
+        for b in &bytes[1..] {
+            s.push_str(&format!("{b:02x}"));
+        }
+        s
+    };
+    let image_path = format!("/sysroot/composefs/objects/{object_pathname}");
+    let image_node = tree
+        .node(&image_path)
+        .unwrap_or_else(|| panic!("image object missing at {image_path}"));
+    assert_eq!(image_node.kind, NodeKind::File);
+    let image_bytes = image_node.content.to_vec();
+    // Verify the digest of the carved bytes matches the pinned digest.
+    let carved_digest = naedoko_erofs::digest::ImageDigest::of_image(&image_bytes);
+    assert_eq!(
+        carved_digest.to_hex(),
+        EXPECTED_NATIVE_DIGEST,
+        "carved image digest must match pinned digest"
+    );
+    // Write to temp file and run fsck.erofs.
+    let tmp = tempfile::tempdir().unwrap();
+    let img_path = tmp.path().join("native.img");
+    std::fs::write(&img_path, &image_bytes).unwrap();
+    let out = match run_fsck(&img_path) {
+        Some(o) => o,
+        None => return,
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        out.status.success(),
+        "fsck.erofs on native blob failed {} stdout: {stdout} stderr: {stderr}",
+        out.status
+    );
+    assert!(
+        !combined.contains("<E>"),
+        "fsck.erofs success must not contain '<E>': stdout: {stdout} stderr: {stderr}"
+    );
+    assert!(
+        !combined.contains("failed to read superblock"),
+        "fsck success must not contain failure wording: stdout: {stdout} stderr: {stderr}"
+    );
+}

@@ -31,6 +31,7 @@
 # crates/naedoko-oci-image/tests/tool_oracle.rs: env-gated podman/docker pull+save oracle, skip-if-absent; the crate itself stays pure (one Command in resolve.rs).
 # crates/naedoko/tests/cleanup.rs: mock save child via self-exec (current_exe + NAEDOKO_CLEANUP_CHILD), the D1 seam test; gated, no new production subprocess.
 # crates/naedoko/tests/e2e.rs: env-gated (UCORE_IMAGE/UCORE_IMAGE_REF) Phase 8c gate; streams the synthesized bare-split-xattrs repo tar into podman and runs the image's own ostree fsck/log/ls checks (five in-image validations), podman_available-guarded, skipped without podman.
+# crates/naedoko/tests/pipeline_native.rs: fsck.erofs oracle for the native blob, skip-if-absent with NAEDOKO_EROFS_UTILS/PATH/podman discovery; the crate itself stays pure.
 #
 # Exits non-zero and prints every offending call site.
 set -eu
@@ -46,6 +47,7 @@ rust_bad=$(grep -rnE 'std::process::Command|process::Command' --include='*.rs' c
 	          -e '^crates/naedoko-oci-image/tests/tool_oracle\.rs:' \
 	          -e '^crates/naedoko/tests/cleanup\.rs:' \
 	          -e '^crates/naedoko/tests/e2e\.rs:' \
+	          -e '^crates/naedoko/tests/pipeline_native\.rs:' \
 || true)
 
 if [ -n "$rust_bad" ]; then
