@@ -175,18 +175,15 @@ jobs:
           rest=$(printf '%s' "$digest" | cut -c3-)
           echo "digest=$digest  shard=$b0  rest chars=${#rest}"
           # Dump the images/<128> symlink target via debugfs.
-          debugfs -R "dump /sysroot/composefs/images/$digest link_target" "$WORK/root.img" 2>debugfs-images.err || true
-          cat debugfs-images.err || true
+          debugfs -R "dump /sysroot/composefs/images/$digest link_target" "$WORK/root.img" 2>debugfs-images.err
+          cat debugfs-images.err
           # Expected target is ../objects/<2>/<126>.
           expected="../objects/$b0/$rest"
-          if [ -f link_target ]; then
-            target=$(cat link_target)
-            echo "images symlink target: $target"
-            test "$target" = "$expected"
-            rm link_target
-          else
-            echo "debugfs dump of images symlink did not produce a file; trying direct carve"
-          fi
+          test -f link_target
+          target=$(cat link_target)
+          echo "images symlink target: $target"
+          test "$target" = "$expected"
+          rm link_target
           # Dump the EROFS image payload from objects/<2>/<126>.
           debugfs -R "dump /sysroot/composefs/objects/$b0/$rest native.cfs" "$WORK/root.img" 2>debugfs-object.err
           cat debugfs-object.err
@@ -272,7 +269,8 @@ jobs:
           ! grep -q 'NAEDOKO_EROFS_UTILS not set' cargo-fsck-native.out || true
           cargo test --release -p naedoko --test e2e e2e_native_layout_tmt_expectations -- --nocapture --test-threads=1 2>&1 | tee cargo-e2e-native.out
           cargo test --release -p naedoko-erofs --test golden_native -- --nocapture --test-threads=1 2>&1 | tee cargo-golden-native.out
-          NAEDOKO_NATIVE_E2E=1 cargo test --release -p naedoko --test e2e e2e_native_layout_tmt_expectations -- --nocapture --test-threads=1 2>&1 | tee cargo-e2e-native-full.out || true
+          NAEDOKO_NATIVE_E2E=1 cargo test --release -p naedoko --test e2e e2e_native_layout_tmt_expectations -- --nocapture --test-threads=1 2>&1 | tee cargo-e2e-native-full.out
+          ! grep -q 'SKIP: set NAEDOKO_NATIVE_E2E' cargo-e2e-native-full.out
 
       - name: Clean up
         if: always()
