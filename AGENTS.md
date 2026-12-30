@@ -39,6 +39,7 @@ cargo deny check
 sh hack/check-exec-command.sh    # exec-purity gate, Go and Rust call sites
 sh hack/check-ordered-collections.sh
 sh hack/check-pure-rust.sh
+sh hack/check-fuzz-builds.sh       # fuzz-workspace compile gate
 ```
 
 ## Hard rules

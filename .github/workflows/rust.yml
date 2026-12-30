@@ -76,6 +76,10 @@ jobs:
     - name: Pure Rust
       run: sh hack/check-pure-rust.sh
 
+    - name: Fuzz builds
+      if: runner.os == 'Linux'
+      run: sh hack/check-fuzz-builds.sh
+
     - name: Cargo deny
       # Bash on every runner: under the Windows default PowerShell the
       # script gates only the last command's exit code, so a failed
