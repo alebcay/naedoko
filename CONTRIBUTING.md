@@ -16,7 +16,7 @@ Use the GitHub issue tracker. Include:
 - Steps to reproduce the issue
 - Expected behavior
 - Actual behavior
-- Environment details (OS, Go version, qemu-img version)
+- Environment details (OS, Rust version, qemu-img version)
 - Full error output
 
 ## Submitting changes
@@ -26,7 +26,7 @@ Use the GitHub issue tracker. Include:
 3. Make your changes
 4. Run tests:
    ```bash
-   go test ./...
+   cargo test --workspace
    ```
 5. Commit with a conventional commit subject; see "Commit messages"
    in `AGENTS.md`
@@ -36,38 +36,28 @@ Use the GitHub issue tracker. Include:
 
 ### Prerequisites
 
-- Go 1.25+
+- Rust 1.100.1+ (pinned in `rust-toolchain.toml`)
 - `qemu-img` (optional — used by round-trip integration tests; tests skip if absent)
 - `podman` or `docker` (optional — used for pulling images from registries)
 
-### The ext4 writer (internal/ext4)
+### The ext4 writer (crates/naedoko-ext4)
 
 The ext4 writer is first-party: it lives in
-[`internal/ext4/`](internal/ext4), ported from the `filesystem/ext4`
-subtree of upstream go-diskfs with six local changes inlined.
+[`crates/naedoko-ext4/`](crates/naedoko-ext4).
 [`docs/ext4-writer.md`](docs/ext4-writer.md) records the origin, the
-license notice for the copied subtree, the inlined patch semantics,
-and the determinism guarantee. The module requires plain upstream
-`github.com/diskfs/go-diskfs` — a fresh clone builds in plain module
-mode, with no workspace setup.
-
-Upstream tracking is by manual cherry-pick: when upstream go-diskfs
-lands an ext4 fix worth having, apply it to `internal/ext4` by hand
-and run `go test ./...`. The format target is stable, so this is
-expected to stay rare. The plan to offer the four upstreamable
-semantics to upstream as PRs (and drop the port if they land) is
-recorded in the provenance doc.
+format references, the inlined semantics, and the determinism guarantee.
+Upstream tracking is by manual cherry-pick as described there.
 
 ### Build
 
 ```bash
-go build -o naedoko ./cmd/naedoko
+cargo build --release
 ```
 
 ### Test
 
 ```bash
-go test ./...
+cargo test --workspace
 ```
 
 Run the tests with `-v` to see per-test output. The qemu-img round-trip tests
@@ -77,62 +67,67 @@ skip gracefully if `qemu-img` is not available.
 
 ### Before you push
 
-All of these must pass. During the migration the Go gates govern the Go
-tool and the Rust gates govern the workspace under `crates/`; CI enforces
-both sets on every push:
+All of these must pass. CI enforces them on every push:
 
 ```bash
-gofmt -l .                  # no output
-go vet ./...
-go test ./...               # everything
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+RUSTUP_TOOLCHAIN=1.100.1 cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 cargo test --workspace
 cargo deny check
-sh hack/check-exec-command.sh   # no unexpected subprocess call sites, Go or Rust
+sh hack/check-exec-command.sh   # no unexpected subprocess call sites
 sh hack/check-ordered-collections.sh
 sh hack/check-pure-rust.sh
+sh hack/check-fuzz-builds.sh    # fuzz-workspace compile gate
 ```
 
-### Go style
+The zizmor workflow lints `.github/workflows/*.yml` on pull requests.
+
+### Rust style
 
 - Keep changes small and focused
 - Add tests for new behavior
-- Follow the existing package layout (`internal/ostree/`, `internal/disk/`)
 - Keep tests memory-backed: unit tests must not touch the host filesystem
-  (no `os.Symlink`, `os.Link`, host xattrs, or case-sensitive paths);
-  the Windows CI job (`windows-latest`) runs `go build ./...` and
-  `go test ./...` and will fail otherwise
-- No new `os/exec` call sites. The only permitted subprocesses are the
-  documented `podman`/`docker save` registry pull
-  (`internal/image/extract.go`) and feature-gated, skip-if-absent host
-  tool checks in tests. `hack/check-exec-command.sh` fails CI on
-  anything else
+  (no symlinks, no hard links, host xattrs, or case-sensitive paths);
+  the Windows CI job (`windows-latest`) runs `cargo test --workspace`
+  and will fail otherwise
+- No new `std::process::Command` call sites. The only permitted
+  production subprocess is the documented `podman`/`docker save`
+  registry pull (`crates/naedoko-oci-image/src/resolve.rs`) and
+  feature-gated, skip-if-absent host tool checks in tests.
+  `hack/check-exec-command.sh` fails CI on anything else
 - Update documentation in `docs/` when behavior changes
 
 ### Project structure
 
 ```
 naedoko/
-├── cmd/naedoko/   # thin main; CLI wiring lives in internal/cli
-├── internal/
-│   ├── cli/         # flags, dispatch, usage
-│   ├── image/       # image resolution (docker-save, OCI layout, podman/docker)
-│   ├── ostree/      # OSTree object store loader, parser, GVariant decoder, walker
-│   ├── pipeline/    # offline bootable orchestration
-│   ├── esp/         # FAT32 writer + ESP assembly
-│   ├── disk/        # ext4/qcow2/GPT/XFS writers (+ Btrfs placeholder)
-│   ├── ext4/        # first-party ext4 writer (see docs/ext4-writer.md)
-│   └── testutil/    # golden fixtures, test helpers
-├── docs/                # architecture, format reference, seed manifest, troubleshooting
-├── bin/                 # deprecated shell-era (do not re-add scripts)
-├── tests/               # deprecated shell-era scripts
-├── hack/                # development tooling (the exec-command purity gate)
+├── crates/
+│   ├── naedoko/             # binary crate; CLI, pipeline, version
+│   ├── naedoko-oci-image/   # image resolution (docker-save, OCI layout, podman/docker)
+│   ├── naedoko-ostree/      # OSTree reader, GVariant, flattening, synthesis
+│   ├── naedoko-gvariant/    # GVariant type-string parser and decoder
+│   ├── naedoko-stage/       # in-memory filesystem tree
+│   ├── naedoko-selinux/     # file_contexts labeler
+│   ├── naedoko-seed/        # seed manifest loader
+│   ├── naedoko-ext4/        # first-party ext4 writer and reader
+│   ├── naedoko-xfs/         # first-party XFS writer and verifier
+│   ├── naedoko-erofs/       # EROFS/composefs reader and emitter
+│   ├── naedoko-fat/         # FAT32 writer (ESP)
+│   ├── naedoko-gpt/         # GPT partition writer
+│   ├── naedoko-qcow2/       # qcow2 writer and reader
+│   ├── naedoko-block/       # block-device abstraction (host file)
+│   ├── naedoko-block-core/  # BlockDevice trait
+│   ├── naedoko-util/        # shared helpers
+│   ├── naedoko-testutil/    # memory-backed block device and test fixtures
+│   └── naedoko-compose-tests/ # disk composition tests
+├── docs/                # architecture, format references, seed manifest, troubleshooting
+├── docs/specs/          # design specifications
+├── docs/plans/          # implementation plans
+├── hack/                # development tooling
 ├── examples/            # the seed-manifest example
-├── .github/workflows/   # CI: build/test matrix, lint, commitlint and zizmor pull request gates
-├── Makefile             # convenience targets — use `go build`/`go test` at the repo root
-├── README.md
-└── CONTRIBUTING.md
+├── .github/workflows/   # CI: build/test matrix, lint, commitlint, zizmor, oracle, boot, canary, release
+└── rust-toolchain.toml  # pinned toolchain (1.100.1)
 ```
 
 See `docs/architecture.md` for the full diagram.
@@ -150,6 +145,11 @@ See `docs/architecture.md` for the full diagram.
 
 Releases are tagged from `main`. To prepare a release:
 
-1. Update `Version` in `internal/cli/cli.go`
+1. Update `VERSION` in `crates/naedoko/src/lib.rs`
 2. Tag with `vX.Y.Z`
 3. Push: `git push origin vX.Y.Z`
+
+The `release` workflow builds prebuilt binaries for Linux, macOS, and
+Windows on the tag push. The version in the binary must match the tag
+(the workflow verifies this before packaging). The tag and the release
+are the owner's decision.

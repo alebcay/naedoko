@@ -14,7 +14,7 @@ A manifest holds one or more machines. `--node` selects one machine
 when the manifest holds several. A manifest with one machine needs no
 `--node`.
 
-The parser (`internal/seed`, `Load`) validates the whole manifest
+The parser (`crates/naedoko-seed`) validates the whole manifest
 before the build starts. It rejects every key the schema does not
 know, at every level. A typo cannot silently change a build.
 

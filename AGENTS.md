@@ -5,56 +5,51 @@ Guidelines for AI coding agents that work in this repository.
 ## What this is
 
 naedoko converts bootc container images into QCOW2 disk images.
-The tool is pure Go. It does not use root, loop devices, or mounts.
+The tool is pure Rust. It does not use root, loop devices, or mounts.
 Read `README.md` for an overview. Read `docs/architecture.md` for the
 full design.
 
-You need Go 1.25 or newer. The tools `qemu-img`, `podman`, and
-`docker` are optional. Tests that need them skip when they are absent.
+You need Rust 1.100.1 or newer as pinned in `rust-toolchain.toml`.
+The tools `qemu-img`, `podman`, and `docker` are optional. Tests that
+need them skip when they are absent.
 
 ## Commands
 
 ```bash
-go build -o naedoko ./cmd/naedoko   # build
-go test ./...                       # test all packages
+cargo build --release              # build
+cargo test --workspace             # test all crates
 ```
-
-CI runs `go test -short ./...`. The `-short` flag skips the
-multi-GB ext4 regression tests.
 
 ## Before you push
 
-All of these must pass. During the migration the Go gates govern the
-Go tool and the Rust gates govern the workspace under `crates/`. CI
-enforces them on every push:
+All of these must pass. CI enforces them on every push:
 
 ```bash
-gofmt -l .                       # must print nothing
-go vet ./...
-go test ./...
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+RUSTUP_TOOLCHAIN=1.100.1 cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 cargo test --workspace
 cargo deny check
-sh hack/check-exec-command.sh    # exec-purity gate, Go and Rust call sites
+sh hack/check-exec-command.sh       # exec-purity gate
 sh hack/check-ordered-collections.sh
 sh hack/check-pure-rust.sh
-sh hack/check-fuzz-builds.sh       # fuzz-workspace compile gate
+sh hack/check-fuzz-builds.sh        # fuzz-workspace compile gate
 ```
+
+The zizmor workflow lints `.github/workflows/*.yml` on pull requests.
 
 ## Hard rules
 
-- Do not add new `os/exec` call sites. The only permitted subprocesses
-  are the `podman`/`docker` pull in `internal/image/extract.go` and
-  feature-gated, skip-if-absent tool checks in tests.
+- Do not add new `std::process::Command` call sites. The only
+  permitted production subprocess is the `podman`/`docker save` in
+  `crates/naedoko-oci-image/src/resolve.rs` and feature-gated,
+  skip-if-absent tool checks in tests.
 - Keep tests memory-backed. Unit tests must not touch the host
-  filesystem: no `os.Symlink`, no `os.Link`, no host xattrs, no
+  filesystem: no symlinks, no hard links, no host xattrs, no
   case-sensitive paths.
-- Do not add scripts to `bin/` or `tests/`. These directories are
-  deprecated shell-era leftovers.
-- The ext4 writer in `internal/ext4` is first-party code. Read
-  `docs/ext4-writer.md` before you change it. Apply upstream go-diskfs
-  fixes by hand, under the provenance rules in that document.
+- The ext4 writer in `crates/naedoko-ext4` is first-party code. Read
+  `docs/ext4-writer.md` before you change it. See that document for
+  upstream tracking.
 - Update `docs/` when behavior changes.
 
 ## Code comments
@@ -107,15 +102,24 @@ the pull request title against this format with commitlint.
 
 ## Layout
 
-- `cmd/naedoko/`: thin main; the CLI wiring is in `internal/cli`
-- `internal/cli/`: flags, dispatch, usage
-- `internal/image/`: image resolution (docker-save, OCI layout, registry pull)
-- `internal/ostree/`: OSTree loader, parser, GVariant decoder, tree walker
-- `internal/pipeline/`: offline bootable orchestration
-- `internal/esp/`: FAT32 writer and ESP assembly
-- `internal/disk/`: ext4/qcow2/GPT/XFS writers
-- `internal/ext4/`: first-party ext4 writer
-- `internal/testutil/`: golden fixtures and test helpers
+- `crates/naedoko/`: binary crate; CLI wiring in `src/cli.rs`, pipeline orchestration in `src/pipeline/`, version in `src/lib.rs`
+- `crates/naedoko-oci-image/`: image resolution (docker-save, OCI layout, registry pull)
+- `crates/naedoko-ostree/`: OSTree reader, GVariant handling, container filesystem flattening, object synthesis, repo detection
+- `crates/naedoko-gvariant/`: GVariant type-string parser and value decoder
+- `crates/naedoko-stage/`: in-memory filesystem tree
+- `crates/naedoko-selinux/`: SELinux `selabel_file` port
+- `crates/naedoko-seed/`: seed manifest loader
+- `crates/naedoko-ext4/`: first-party ext4 writer and reader
+- `crates/naedoko-xfs/`: first-party XFS writer and verifier
+- `crates/naedoko-erofs/`: EROFS/composefs reader and emitter
+- `crates/naedoko-fat/`: FAT32 writer for the ESP
+- `crates/naedoko-gpt/`: GPT partition writer
+- `crates/naedoko-qcow2/`: qcow2 writer and reader
+- `crates/naedoko-block/`: block-device abstraction over a host file
+- `crates/naedoko-block-core/`: `BlockDevice` trait shared by `naedoko-block` and `naedoko-testutil`
+- `crates/naedoko-util/`: shared helpers (hex policies, path checks)
+- `crates/naedoko-compose-tests/`: disk composition integration tests
+- `crates/naedoko-testutil/`: memory-backed block device and test fixtures
 - `docs/`: architecture, format references, troubleshooting
 - `docs/specs/`: design specifications
 - `docs/plans/`: implementation plans
@@ -127,7 +131,7 @@ the pull request title against this format with commitlint.
 - Keep changes small. Add a test for each new behavior.
 - CI runs on Linux, macOS, and Windows. The Linux job is the
   authority for changes that affect emitted images.
-- Releases: update `Version` in `internal/cli/cli.go`, tag `vX.Y.Z`,
-  then push the tag.
+- Releases: update `VERSION` in `crates/naedoko/src/lib.rs`, tag
+  `vX.Y.Z`, then push the tag. The tag is the owner's decision.
 
 See `CONTRIBUTING.md` for the full contribution guide.

@@ -1,38 +1,35 @@
 # XFS format note
 
-The XFS on-disk layout is defined in the first-party Go writer at
-`internal/disk/xfs_format.go`, `xfs_ag.go`, `xfs_inode.go` and the
-Linux kernel headers as a facts-only reference. This document records
-the facts the `naedoko-xfs` crate relies on.
+The XFS on-disk layout is defined in the first-party writer in
+`crates/naedoko-xfs` and the Linux kernel headers as a facts-only
+reference. This document records the facts the `naedoko-xfs` crate
+relies on.
 
 ## Provenance
 
-Primary format reference is the Go writer in this repository:
+Primary format reference is the writer in this repository:
 
-- `internal/disk/xfs_format.go:8-47` — CRC-32C table with polynomial
-  `0x82F63B78` and `crc32c` with seed `0xFFFFFFFF` and final XOR
-  `0xFFFFFFFF` (`xfs_format.go:41-47`), `verifyCRC` zeroing four
-  bytes at the stored offset (`xfs_format.go:31-38`), constants at
-  `60-118`, superblock struct at `120-180`, encode at `182-247`,
-  decode at `249-316`.
-- `internal/disk/xfs_ag.go:13-38` AGF, `108-127` AGI, `191-198` AGFL,
-  each encode at `40-68`, `129-154`, `200-213` with CRC at `0xd8`,
-  `0x138`, `0x20` respectively, btree header at `240-251` and
-  `257-273` with CRC at `0x34`.
-- `internal/disk/xfs_inode.go:9-34` dinode core layout (`0x00` magic
-  `IN`, `0x64` CRC LE, core `176` bytes, total `512`), attribute
-  shortform at `73-138`, extent record at `169-201`, inode encode at
-  `224-309`.
+- `crates/naedoko-xfs/src/write/format.rs` — CRC-32C table with
+  polynomial `0x82F63B78` and `crc32c` with seed `0xFFFFFFFF` and final
+  XOR `0xFFFFFFFF`, `verifyCRC` zeroing four bytes at the stored
+  offset, constants, superblock struct, encode and decode.
+- `crates/naedoko-xfs/src/write/ag.rs` — AGF, AGI, AGFL, each encode
+  with CRC, btree header with CRC.
+- `crates/naedoko-xfs/src/write/inode.rs` — dinode core layout
+  (`0x00` magic `IN`, `0x64` CRC LE, core `176` bytes, total `512`),
+  attribute shortform, extent record, inode encode.
 
 Kernel cross-check is `fs/xfs/libxfs/xfs_format.h` (torvalds/linux):
 `struct xfs_dsb` for the superblock, `struct xfs_agf` at line 344,
 `struct xfs_agi` at line 381, `struct xfs_agfl` at line 412,
-`struct xfs_btree_block` at line 600. Kernel lines drift; Go lines
-are authoritative for offsets.
+`struct xfs_btree_block` at line 600. Kernel lines drift; the Rust
+writer's source is authoritative for offsets in this tree. The original
+Go writer that defined these layouts lives in git history under
+`internal/disk/`.
 
 ## Pinned writer geometry
 
-From `xfs_format.go:60-72` and the plan Global Constraints:
+From the writer constants and the plan Global Constraints:
 
 - Block size 4096 (`xfsBlockSize`). Inodes 512 bytes, 8 per block
   (`xfsInodesPerBlock`), 64 per chunk (`xfsInodesPerChunk`).
@@ -85,7 +82,7 @@ match the computed one fails verification with the `Crc` error.
 
 ## Determinism rules
 
-From `internal/disk/xfs.go:1-18` verbatim: log is zeros; inodes are
+From `crates/naedoko-xfs/src/write/mod.rs` verbatim: log is zeros; inodes are
 assigned breadth-first from root; blocks come from a bump allocator;
 every timestamp is epoch; nothing depends on wall-clock time. Image is
 pure function of spec, size and UUID on a zeroed device; the writer
