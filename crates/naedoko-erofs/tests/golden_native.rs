@@ -8,9 +8,28 @@ use naedoko_erofs::{
 };
 use std::collections::BTreeMap;
 
-// From `FsVerityHasher::hash` (SHA512, 4096) for known inputs.
-// These pin the userspace Merkle so a change in the hasher is loud.
-// Values computed once via `FsVerityHasher::hash` and recorded here.
+// Fs-verity object digests (SHA-512, 4096) — external ground truth where available.
+// HELLO is from composefs-rs `cfsrs-src/crates/composefs/src/fsverity/digest.rs:237-246`
+// (test_digest: FsVerityHasher::<Sha512HashValue, 12>::hash(b"hello world") == 1843…).
+// Our implementation must reproduce that digest; the value is reproduced exactly here
+// and also asserted in `naedoko-erofs/src/fsverity.rs:276-289` (golden_hello_world_sha512)
+// which cites the same upstream file:line.
+// EMPTY has no published hex in composefs-rs: test_digest only covers hello world;
+// the kernel crosscheck at `cfsrs-src/crates/composefs/src/fsverity/mod.rs:689-732`
+// validates the Merkle against the kernel for many sizes including 0 (empty) but
+// does not publish a hex. We keep the self-computed empty pin as a determinism
+// gate and note the absence of external hex.
+// KERNEL and INITRAMFS are fixture-local pins for synthetic content
+// (b"kernel-data", b"initramfs-data") — no upstream vector exists for those
+// inputs; they pin determinism of the hasher for the fixture.
+// Dropped external vectors: `cfsrs-src/crates/composefs-integration-tests/src/tests/digest_stability.rs:42-52`
+// (UBI10 ff8dad03…, CENTOS_BOOTC ad575e…, etc.) are image digests over the
+// full EROFS V2 writer output for real OCI images (ubi10, centos-bootc …).
+// Their inputs are not single byte slices but the whole OCI pipeline
+// (layers, mtimes, xattrs, EROFS layout); they cannot be reconstructed from
+// source without a live `cfsctl oci pull` and are therefore not usable as
+// byte-level fs-verity goldens here. The same applies to the V1 EROFS pins
+// in that file.
 const EMPTY_OBJECT_DIGEST: &str = "ccf9e5aea1c2a64efa2f2354a6024b90dffde6bbc017825045dce374474e13d10adb9dadcc6ca8e17a3c075fbd31336e8f266ae6fa93a6c3bed66f9e784e5abf";
 const HELLO_OBJECT_DIGEST: &str = "18430270729d162d4e469daca123ae61893db4b0583d8f7081e3bf4f92b88ba514e7982f10733fb6aa895195c5ae8fd2eb2c47a8be05513ce5a0c51a6f570409";
 const KERNEL_OBJECT_DIGEST: &str = "62b4596ccf18a1fdd76c6224683771d032c9464c6dfc09d3930f04a5439b085508024c36cf54717649d96cfdf5fa856bc7c21218044a846627d81f7cfb19431f";
