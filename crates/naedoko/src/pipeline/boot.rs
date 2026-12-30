@@ -569,15 +569,37 @@ pub fn write_bootc_storage_skeleton_tree_native(tree: &mut Tree) -> Result<(), P
     Ok(())
 }
 
+/// Normalizes an OCI architecture name to the Rust-style name bootc compares against.
+///
+/// Bootc's `bootc_kargs.rs:250-253` compares `match-architectures` entries against
+/// `std::env::consts::ARCH` (Rust names like `x86_64`, `aarch64`, `powerpc64`), but the
+/// image config carries OCI names (`amd64`, `arm64`, `ppc64le`). See
+/// `docs/src/building/bootc-kernel-arguments.7.md:36-44` for the documented discrepancy
+/// (`amd64` vs `x86_64`, `ppc64le` vs `powerpc64`). This maps the OCI side to the Rust
+/// side so a kargs.d filter on `x86_64` matches an `amd64` image.
+#[must_use]
+fn normalize_arch(arch: &str) -> &str {
+    match arch {
+        "amd64" => "x86_64",
+        "arm64" => "aarch64",
+        "arm" => "arm",
+        "386" => "x86",
+        "ppc64le" => "powerpc64",
+        "ppc64" => "powerpc64",
+        "riscv64" => "riscv64gc",
+        _ => arch,
+    }
+}
+
 /// Collects kernel arguments from `usr/lib/bootc/kargs.d` in the flat tree.
 ///
 /// Mirrors `bootc-src/crates/lib/src/bootc_kargs.rs:110-126`
 /// (`get_kargs_in_root`) and `install.rs:844-850` (`install_kargs`):
 /// bootc's native install reads `usr/lib/bootc/kargs.d/*.toml` (sorted by
 /// filename, `.toml` only), parses `kargs = [...]` with optional
-/// `match-architectures` arch filter, and appends the resulting kargs to
-/// the BLS `options` line after `root=UUID=... rw` and the
-/// `composefs.digest=...` karg (`boot.rs:841-847`).
+/// `match-architectures` arch filter, and inserts the resulting kargs into
+/// the BLS `options` line after `root=UUID=... rw` but before the
+/// `composefs.digest=...` karg (`boot.rs:841-847`; `install.rs:1457-1489`).
 fn collect_kargs_d(flat: &Tree, arch: &str) -> Vec<String> {
     let prefix = "/usr/lib/bootc/kargs.d/";
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
@@ -599,6 +621,7 @@ fn collect_kargs_d(flat: &Tree, arch: &str) -> Vec<String> {
         }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let normalized_arch = normalize_arch(arch);
     let mut kargs = Vec::new();
     for (_name, content) in entries {
         let text = String::from_utf8_lossy(&content);
@@ -609,7 +632,7 @@ fn collect_kargs_d(flat: &Tree, arch: &str) -> Vec<String> {
         if cfg
             .match_architectures
             .as_ref()
-            .is_some_and(|arches| !arches.iter().any(|a| a == arch))
+            .is_some_and(|arches| !arches.iter().any(|a| a == normalized_arch))
         {
             continue;
         }
@@ -628,8 +651,8 @@ struct KargsConfig {
 /// Renders the kernel arguments for the composefs-native BLS entry.
 ///
 /// Mirrors bootc's `build_composefs_karg` V1 form:
-/// `root=UUID=<uuid> rw composefs.digest=v1-sha512-12:<hex>` plus
-/// image kargs from `usr/lib/bootc/kargs.d` (sorted, arch-filtered) and
+/// `root=UUID=<uuid> rw` plus image kargs from `usr/lib/bootc/kargs.d`
+/// (sorted, arch-filtered), `composefs.digest=v1-sha512-12:<hex>`, and
 /// the x86 console pair when `arch == "amd64"` or `kver` ends with `.x86_64`.
 ///
 /// Image kargs come from `bootc-src/crates/lib/src/bootc_kargs.rs:110-126`
@@ -640,12 +663,13 @@ pub fn bls_options_native(uuid: &str, digest_hex: &str, arch: &str, kver: &str) 
     bls_options_native_with_kargs(uuid, digest_hex, arch, kver, &[])
 }
 
-/// Renders the native BLS options with explicit extra kargs appended.
+/// Renders the native BLS options with explicit extra kargs prepended before digest.
 ///
 /// The extra kargs are the image's `kargs.d` entries (from
-/// `collect_kargs_d`). They are appended after the `composefs.digest` karg
-/// and before the console pair, mirroring bootc's `install_kargs` ordering
-/// at `bootc-src/crates/lib/src/bootc_composefs/boot.rs:842-847`.
+/// `collect_kargs_d`). They are inserted after `root=UUID=... rw` and before
+/// the `composefs.digest` karg, mirroring bootc's `install_kargs` ordering
+/// at `bootc-src/crates/lib/src/bootc_composefs/boot.rs:842-847`
+/// (`root_kargs` + `kargsd` + `composefs.digest`).
 #[must_use]
 pub fn bls_options_native_with_kargs(
     uuid: &str,
@@ -654,11 +678,12 @@ pub fn bls_options_native_with_kargs(
     kver: &str,
     extra_kargs: &[String],
 ) -> String {
-    let mut options = format!("root=UUID={uuid} rw composefs.digest=v1-sha512-12:{digest_hex}");
+    let mut options = format!("root=UUID={uuid} rw");
     for karg in extra_kargs {
         options.push(' ');
         options.push_str(karg);
     }
+    options.push_str(&format!(" composefs.digest=v1-sha512-12:{digest_hex}"));
     if arch == "amd64" || kver.ends_with(".x86_64") {
         options.push_str(" console=tty0 console=ttyS0,115200n8");
     }
@@ -1510,10 +1535,12 @@ mod tests {
         assert!(opts.contains("console=ttyAMA0,115200"));
         // arm64 no default console, so only kargs.d consoles appear
         assert!(!opts.contains("console=ttyS0,115200n8"));
-        // Shape pins: kargs.d appended after digest, arch guard still applies
+        // Shape pins: kargs.d before digest, matching bootc's install_kargs + composefs.digest order
         let digest_idx = opts.find("composefs.digest").unwrap();
         let mit_idx = opts.find("mitigations=off").unwrap();
-        assert!(digest_idx < mit_idx);
+        let ama_idx = opts.find("console=ttyAMA0,115200").unwrap();
+        assert!(mit_idx < digest_idx);
+        assert!(ama_idx < digest_idx);
     }
 
     #[test]
@@ -1600,11 +1627,13 @@ match-architectures = ["aarch64"]"#
             &kargs,
         );
         assert!(opts.contains("console=ttyAMA0 quiet"));
-        // console pair from arch guard after kargs.d
+        // kargs.d before digest, digest before console pair
         assert!(opts.contains("console=tty0 console=ttyS0,115200n8"));
         let quiet_idx = opts.find("quiet").unwrap();
+        let digest_idx = opts.find("composefs.digest").unwrap();
         let tty0_idx = opts.find("console=tty0").unwrap();
-        assert!(quiet_idx < tty0_idx);
+        assert!(quiet_idx < digest_idx);
+        assert!(digest_idx < tty0_idx);
     }
 
     #[test]
@@ -1612,6 +1641,39 @@ match-architectures = ["aarch64"]"#
         let flat = Tree::new();
         let kargs = collect_kargs_d(&flat, "amd64");
         assert!(kargs.is_empty());
+    }
+
+    #[test]
+    fn collect_kargs_d_normalizes_oci_arch() {
+        let mut flat = Tree::new();
+        flat.add_directory("/usr/lib/bootc/kargs.d", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        flat.add_file(
+            "/usr/lib/bootc/kargs.d/10-x86-only.toml",
+            Arc::from(
+                br#"kargs = ["mitigations=off"]
+match-architectures = ["x86_64"]"#
+                    .as_slice(),
+            ),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        // amd64 (OCI) must match x86_64 (Rust) filter
+        let kargs = collect_kargs_d(&flat, "amd64");
+        assert_eq!(kargs, vec!["mitigations=off"]);
+        // arm64 (OCI) must not match x86_64
+        let kargs_arm = collect_kargs_d(&flat, "arm64");
+        assert!(kargs_arm.is_empty());
+        // aarch64 (Rust) must not match x86_64 either
+        let kargs_aarch = collect_kargs_d(&flat, "aarch64");
+        assert!(kargs_aarch.is_empty());
+        // Direct x86_64 also matches (idempotent)
+        let kargs_x86 = collect_kargs_d(&flat, "x86_64");
+        assert_eq!(kargs_x86, vec!["mitigations=off"]);
     }
 
     #[test]

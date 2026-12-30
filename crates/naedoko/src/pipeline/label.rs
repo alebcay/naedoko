@@ -393,7 +393,7 @@ pub fn apply_native_sysroot_labels(
         } else {
             "system_u:object_r:container_var_lib_t:s0"
         };
-        skipped += apply_paths(tree, &[p.clone()], label)?;
+        skipped += apply_paths(tree, std::slice::from_ref(p), label)?;
     }
 
     // Compat symlink itself.

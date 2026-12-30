@@ -1106,24 +1106,25 @@ pub fn assemble_native_sysroot_tree(
 
     // Helper to ensure parent directories for a path.
     let ensure_parents = |tree: &mut Tree, path: &str| -> Result<(), PipelineError> {
-        if let Some(parent) = naedoko_util::parent_of(path) {
-            if parent != "/" && !tree.has(&parent) {
-                // Recursively ensure grandparents.
-                let mut to_create: Vec<String> = Vec::new();
-                let mut cur = parent.clone();
-                while cur != "/" && !tree.has(&cur) {
-                    to_create.push(cur.clone());
-                    if let Some(p) = naedoko_util::parent_of(&cur) {
-                        cur = p;
-                    } else {
-                        break;
-                    }
+        if let Some(parent) = naedoko_util::parent_of(path)
+            && parent != "/"
+            && !tree.has(&parent)
+        {
+            // Recursively ensure grandparents.
+            let mut to_create: Vec<String> = Vec::new();
+            let mut cur = parent.clone();
+            while cur != "/" && !tree.has(&cur) {
+                to_create.push(cur.clone());
+                if let Some(p) = naedoko_util::parent_of(&cur) {
+                    cur = p;
+                } else {
+                    break;
                 }
-                to_create.reverse();
-                for d in to_create {
-                    tree.add_directory(&d, 0o755, 0, 0, BTreeMap::new())
-                        .map_err(PipelineError::Stage)?;
-                }
+            }
+            to_create.reverse();
+            for d in to_create {
+                tree.add_directory(&d, 0o755, 0, 0, BTreeMap::new())
+                    .map_err(PipelineError::Stage)?;
             }
         }
         Ok(())
@@ -1482,12 +1483,11 @@ fn sync_kernel_to_tree_native(
                 let Some(node) = flat.node(&p).cloned() else {
                     continue;
                 };
-                if !tree.has(&naedoko_util::parent_of(&dst).unwrap_or("/".to_string())) {
-                    let parent = naedoko_util::parent_of(&dst).unwrap();
-                    if !tree.has(&parent) {
-                        tree.add_directory(&parent, 0o755, 0, 0, BTreeMap::new())
-                            .map_err(PipelineError::Stage)?;
-                    }
+                if let Some(parent) = naedoko_util::parent_of(&dst)
+                    && !tree.has(&parent)
+                {
+                    tree.add_directory(&parent, 0o755, 0, 0, BTreeMap::new())
+                        .map_err(PipelineError::Stage)?;
                 }
                 match node.kind {
                     NodeKind::Directory => {

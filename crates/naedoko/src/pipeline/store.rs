@@ -934,7 +934,7 @@ pub fn build_offline_tree_from_layers(
     if backend == Backend::ComposefsNative {
         return build_native_offline_tree(
             extraction,
-            &meta_inputs,
+            meta_inputs,
             verbose,
             w,
             &labels,

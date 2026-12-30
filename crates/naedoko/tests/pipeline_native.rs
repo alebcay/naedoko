@@ -5,13 +5,11 @@
 //! boot tail shape, staging line pin, sysroot layout, labeling.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use naedoko::pipeline::{MetaInputs, OfflineImageMeta};
-use naedoko_oci_image::{Backend, ComposefsDigest, detect, read_composefs_digest};
-use naedoko_stage::{NodeKind, Tree};
+use naedoko::pipeline::MetaInputs;
+use naedoko_oci_image::{Backend, detect};
+use naedoko_stage::NodeKind;
 
 const REPOPLESS_FILE_CONTEXTS: &str = "/.* system_u:object_r:usr_t:s0\n/etc(/.*)? system_u:object_r:etc_t:s0\n/ -d system_u:object_r:root_t:s0\n";
 const KVER: &str = "6.12.9-200.fc41.x86_64";
@@ -499,17 +497,18 @@ fn pipeline_native_kargs_d_propagated_to_bls() {
         options_line.contains("mitigations=off"),
         "missing kargs.d mitigations"
     );
-    // Shape pins: kargs.d after digest, console pair after kargs.d (arch=amd64 from .x86_64 kver)
+    // Shape pins: kargs.d before digest, digest before console pair (arch=amd64 from .x86_64 kver)
     let digest_idx = options_line.find("composefs.digest").unwrap();
     let ama_idx = options_line.find("console=ttyAMA0").unwrap();
+    let mit_idx = options_line.find("mitigations=off").unwrap();
     let tty0_idx = options_line.find("console=tty0").unwrap();
-    assert!(digest_idx < ama_idx, "kargs.d must be after digest");
+    assert!(ama_idx < digest_idx, "kargs.d must be before digest");
+    assert!(mit_idx < digest_idx, "kargs.d must be before digest");
     assert!(
-        ama_idx < tty0_idx,
-        "arch console pair must be after kargs.d"
+        digest_idx < tty0_idx,
+        "arch console pair must be after digest"
     );
     // Ordering within kargs.d is sorted by filename: 10-console before 20-mitigations
-    let mit_idx = options_line.find("mitigations=off").unwrap();
     assert!(ama_idx < mit_idx, "kargs.d must be sorted by filename");
 }
 
