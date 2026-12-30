@@ -4,6 +4,9 @@
 //! `internal/selinux/selinux.go`.
 //! Divergence from Go: Go carries raw bytes, Rust fails loudly on invalid
 //! UTF-8 at strict parse boundaries.
+//!
+//! The public surface is the consumed surface. Port-internal entry points are
+//! `pub(crate)` and re-promote on the first external consumer.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -52,7 +55,7 @@ impl FromStr for Kind {
 /// exactly two bytes, starting with `-`, with the second byte in
 /// `{b,c,d,p,l,s,-}`. Returns `None` for anything else, including
 /// strings that would map to `Kind::Any` (there is no spelling for it).
-pub fn parse_kind(s: &str) -> Option<Kind> {
+pub(crate) fn parse_kind(s: &str) -> Option<Kind> {
     let bytes = s.as_bytes();
     if bytes.len() != 2 || bytes[0] != b'-' {
         return None;
@@ -71,7 +74,7 @@ pub fn parse_kind(s: &str) -> Option<Kind> {
 
 /// Pattern for an entry: either a literal exact-match key or a compiled regex.
 #[derive(Debug)]
-pub enum Pattern {
+pub(crate) enum Pattern {
     /// Exact literal match; fast path.
     Literal(String),
     /// Anchored regex `(?s)^(?:pattern)$`.
@@ -80,27 +83,27 @@ pub enum Pattern {
 
 /// One file_contexts line.
 #[derive(Debug)]
-pub struct Entry {
+pub(crate) struct Entry {
     /// Pattern (literal or regex, never both).
-    pub pattern: Pattern,
+    pub(crate) pattern: Pattern,
     /// Kind restriction.
-    pub kind: Kind,
+    pub(crate) kind: Kind,
     /// SELinux context string; `<<none>>` means no label.
-    pub context: String,
+    pub(crate) context: String,
     /// Input file ordinal: 0=file_contexts, 1=homedirs, 2=local.
-    pub input: usize,
+    pub(crate) input: usize,
     /// Line number within the input file (1-indexed).
-    pub line: usize,
+    pub(crate) line: usize,
 }
 
 impl Entry {
     /// Returns whether the entry is a literal.
-    pub fn is_literal(&self) -> bool {
+    pub(crate) fn is_literal(&self) -> bool {
         matches!(self.pattern, Pattern::Literal(_))
     }
 
     /// Returns the literal key if the entry is a literal.
-    pub fn literal_key(&self) -> Option<&str> {
+    pub(crate) fn literal_key(&self) -> Option<&str> {
         match &self.pattern {
             Pattern::Literal(s) => Some(s.as_str()),
             Pattern::Regex(_) => None,
@@ -108,7 +111,7 @@ impl Entry {
     }
 
     /// Returns the compiled regex if the entry is a regex.
-    pub fn regex(&self) -> Option<&regex::Regex> {
+    pub(crate) fn regex(&self) -> Option<&regex::Regex> {
         match &self.pattern {
             Pattern::Regex(re) => Some(re),
             Pattern::Literal(_) => None,
@@ -118,15 +121,15 @@ impl Entry {
 
 /// One substitution rule from `.subs` / `.subs_dist`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Substitution {
+pub(crate) struct Substitution {
     /// Aliased path presented by lookups.
-    pub src: String,
+    pub(crate) src: String,
     /// Path as configured in file_contexts.
-    pub dst: String,
+    pub(crate) dst: String,
     /// Whether `src` contains a whole-component `*`.
-    pub has_wild: bool,
+    pub(crate) has_wild: bool,
     /// Literal prefix before the `*`.
-    pub prefix: String,
+    pub(crate) prefix: String,
 }
 
 /// Labeler holds parsed policy entries and substitution rules.
@@ -238,22 +241,26 @@ impl Labeler {
     }
 
     /// Returns all entries in `(input, line)` descending order.
-    pub fn entries(&self) -> &[Entry] {
+    #[allow(dead_code)]
+    pub(crate) fn entries(&self) -> &[Entry] {
         &self.entries
     }
 
     /// Returns the literals map: literal string to entry indices.
-    pub fn literals(&self) -> &BTreeMap<String, Vec<usize>> {
+    #[allow(dead_code)]
+    pub(crate) fn literals(&self) -> &BTreeMap<String, Vec<usize>> {
         &self.literals
     }
 
     /// Returns the subs rules.
-    pub fn subs(&self) -> &[Substitution] {
+    #[allow(dead_code)]
+    pub(crate) fn subs(&self) -> &[Substitution] {
         &self.subs
     }
 
     /// Returns the dist subs rules.
-    pub fn dist_subs(&self) -> &[Substitution] {
+    #[allow(dead_code)]
+    pub(crate) fn dist_subs(&self) -> &[Substitution] {
         &self.dist_subs
     }
 
@@ -421,7 +428,7 @@ impl Substitution {
 /// escape set verbatim. Bytes above 127 copy into the literal the way
 /// Go copies raw bytes: multi-byte UTF-8 holds no ASCII metacharacter,
 /// so the scan stays correct on char boundaries.
-pub fn simplify_regex(pattern: &str) -> Option<String> {
+pub(crate) fn simplify_regex(pattern: &str) -> Option<String> {
     // Curated escapes: the set that may be unescaped and still count as literal.
     // Verbose per spec: curatedEscapes variable at :194-200.
     let curated = |b: u8| {
@@ -634,7 +641,8 @@ fn parse_subs_data(file: &str, data: &[u8]) -> Result<Vec<Substitution>, Selinux
 /// Parses substitution bytes with the Go file name `subs`.
 ///
 /// Convenience wrapper for callers that only need the subs list.
-pub fn parse_subs(data: &[u8]) -> Result<Vec<Substitution>, SelinuxError> {
+#[allow(dead_code)]
+pub(crate) fn parse_subs(data: &[u8]) -> Result<Vec<Substitution>, SelinuxError> {
     parse_subs_data("subs", data)
 }
 
