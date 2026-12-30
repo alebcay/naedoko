@@ -587,4 +587,37 @@ mod tests {
             other => panic!("want ComposefsWithoutRepo, got {other:?}"),
         }
     }
+
+    #[test]
+    fn detect_composefs_native_marker_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[("usr/lib/composefs/setup-root-conf.toml", b"")]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got, Backend::ComposefsNative);
+    }
+
+    #[test]
+    fn detect_composefs_native_marker_with_repo_config_prefers_ostree() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[
+                (
+                    "sysroot/ostree/repo/config",
+                    b"[core]\nrepo_version=1\nmode=bare\n",
+                ),
+                ("usr/lib/composefs/setup-root-conf.toml", b""),
+            ]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        // Repo config takes precedence over native marker (priority ordering).
+        assert_eq!(got, Backend::Ostree);
+    }
 }
