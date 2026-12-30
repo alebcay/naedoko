@@ -670,12 +670,14 @@ impl Tree {
     }
 
     /// Returns the number of nodes in the tree.
+    // is_empty is test-only, so len_without_is_empty does not apply to the public API.
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
 
     /// Returns whether the tree is empty.
+    // Used only by this crate's inline tests; kept out of the public surface.
     #[allow(dead_code)]
     pub(crate) fn is_empty(&self) -> bool {
         self.nodes.is_empty()
