@@ -722,12 +722,6 @@ pub fn write_loader_entries_tree_native(
         tree.add_directory("/boot/loader.0/entries", 0o755, 0, 0, BTreeMap::new())
             .map_err(PipelineError::Stage)?;
     }
-    // Also keep the classic symlink for tools that expect /boot/loader -> loader.0.
-    // Do not overwrite the directory we just created; create the symlink only
-    // if neither exists (in practice both now exist as dirs, so skip).
-    if !tree.has("/boot/loader") {
-        // Already created as directory above.
-    }
     tree.add_directory("/boot/efi", 0o755, 0, 0, BTreeMap::new())
         .map_err(PipelineError::Stage)?;
 
