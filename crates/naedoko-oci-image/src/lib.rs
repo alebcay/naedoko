@@ -23,7 +23,8 @@ use thiserror::Error;
 pub use detect::{Backend, NotBootcReason, detect};
 pub(crate) use extract::extract_tar;
 pub(crate) use extract::maybe_gzip;
-pub(crate) use extract::validate_tar;
+/// Tar-entry validation surface for the fuzz target at `crates/naedoko-oci-image/fuzz/fuzz_targets/extract.rs`, which exercises the validator over arbitrary bytes.
+pub use extract::validate_tar;
 pub use manifest::DockerSaveManifest;
 pub use manifest::canonical_ref_from_repo_tags;
 pub use manifest::docker_save_manifest_json;
