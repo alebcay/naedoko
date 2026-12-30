@@ -358,38 +358,55 @@ pub fn apply_native_sysroot_labels(
     skipped += apply_paths(tree, &sysroot_paths, "system_u:object_r:system_conf_t:s0")?;
 
     // Repository objects: meta.json and per-object files already covered; label objects dir.
-    skipped += apply_paths(tree, &["/sysroot/composefs/objects".to_string()], "system_u:object_r:system_conf_t:s0")?;
-    skipped += apply_paths(tree, &["/sysroot/composefs/images".to_string()], "system_u:object_r:system_conf_t:s0")?;
+    skipped += apply_paths(
+        tree,
+        &["/sysroot/composefs/objects".to_string()],
+        "system_u:object_r:system_conf_t:s0",
+    )?;
+    skipped += apply_paths(
+        tree,
+        &["/sysroot/composefs/images".to_string()],
+        "system_u:object_r:system_conf_t:s0",
+    )?;
 
-    // Bootc storage (native physical location + compat symlink).
+    // Bootc storage (native physical location only; classic path is via
+    // /sysroot/ostree/bootc -> ../composefs/bootc compat symlink, not a
+    // duplicate directory tree — see bootc-src store/mod.rs:195-234).
     let storage = "/sysroot/composefs/bootc/storage";
-    let classic = "/ostree/bootc/storage";
-    for base in [storage, classic] {
-        let paths: Vec<String> = vec![
-            base.to_string(),
-            format!("{base}/libpod"),
-            format!("{base}/volumes"),
-            format!("{base}/overlay"),
-            format!("{base}/overlay-images"),
-            format!("{base}/overlay-containers"),
-            format!("{base}/overlay-layers"),
-            format!("{base}/tmp"),
-            format!("{base}/.bootc_labeled"),
-        ];
-        // Label storage dirs with container contexts similar to ostree path.
-        for p in &paths {
-            let label = if p.ends_with("/overlay") || p.ends_with("/overlay-images") || p.ends_with("/overlay-layers") {
-                "system_u:object_r:container_ro_file_t:s0"
-            } else {
-                "system_u:object_r:container_var_lib_t:s0"
-            };
-            skipped += apply_paths(tree, &[p.clone()], label)?;
-        }
+    let paths: Vec<String> = vec![
+        storage.to_string(),
+        format!("{storage}/libpod"),
+        format!("{storage}/volumes"),
+        format!("{storage}/overlay"),
+        format!("{storage}/overlay-images"),
+        format!("{storage}/overlay-containers"),
+        format!("{storage}/overlay-layers"),
+        format!("{storage}/tmp"),
+        format!("{storage}/.bootc_labeled"),
+    ];
+    for p in &paths {
+        let label = if p.ends_with("/overlay")
+            || p.ends_with("/overlay-images")
+            || p.ends_with("/overlay-layers")
+        {
+            "system_u:object_r:container_ro_file_t:s0"
+        } else {
+            "system_u:object_r:container_var_lib_t:s0"
+        };
+        skipped += apply_paths(tree, &[p.clone()], label)?;
     }
 
     // Compat symlink itself.
-    skipped += apply_paths(tree, &["/sysroot/ostree/bootc".to_string()], "system_u:object_r:usr_t:s0")?;
-    skipped += apply_paths(tree, &["/sysroot/ostree".to_string()], "system_u:object_r:usr_t:s0")?;
+    skipped += apply_paths(
+        tree,
+        &["/sysroot/ostree/bootc".to_string()],
+        "system_u:object_r:usr_t:s0",
+    )?;
+    skipped += apply_paths(
+        tree,
+        &["/sysroot/ostree".to_string()],
+        "system_u:object_r:usr_t:s0",
+    )?;
 
     // Deployment etc/var are already labeled via skeleton; ensure any extra boot paths.
     if verbose && skipped > 0 {
