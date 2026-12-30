@@ -13,11 +13,14 @@ use naedoko::pipeline::{MetaInputs, OfflineImageMeta};
 use naedoko_oci_image::{Backend, ComposefsDigest, detect, read_composefs_digest};
 use naedoko_stage::{NodeKind, Tree};
 
-const REPOPLESS_FILE_CONTEXTS: &str =
-    "/.* system_u:object_r:usr_t:s0\n/etc(/.*)? system_u:object_r:etc_t:s0\n/ -d system_u:object_r:root_t:s0\n";
+const REPOPLESS_FILE_CONTEXTS: &str = "/.* system_u:object_r:usr_t:s0\n/etc(/.*)? system_u:object_r:etc_t:s0\n/ -d system_u:object_r:root_t:s0\n";
 const KVER: &str = "6.12.9-200.fc41.x86_64";
 
-fn write_layer_tar(dir: &std::path::Path, name: &str, entries: &BTreeMap<String, Vec<u8>>) -> PathBuf {
+fn write_layer_tar(
+    dir: &std::path::Path,
+    name: &str,
+    entries: &BTreeMap<String, Vec<u8>>,
+) -> PathBuf {
     let path = dir.join(name);
     let file = std::fs::File::create(&path).unwrap();
     let mut builder = tar::Builder::new(file);
@@ -57,10 +60,7 @@ fn minimal_native_entries(extra: Option<(&str, &str)>) -> BTreeMap<String, Vec<u
         format!("usr/lib/modules/{KVER}/initramfs.img"),
         b"initramfs-data".to_vec(),
     );
-    m.insert(
-        "etc/hostname".to_string(),
-        b"test-host\n".to_vec(),
-    );
+    m.insert("etc/hostname".to_string(), b"test-host\n".to_vec());
     m.insert(
         "etc/selinux/targeted/contexts/files/file_contexts".to_string(),
         REPOPLESS_FILE_CONTEXTS.as_bytes().to_vec(),
@@ -99,7 +99,11 @@ fn config_with_digest(hex: Option<&str>) -> Vec<u8> {
     }
 }
 
-fn extraction_for_native(_dir: &std::path::Path, config_json: Vec<u8>, layer_paths: Vec<PathBuf>) -> naedoko_oci_image::Extraction {
+fn extraction_for_native(
+    _dir: &std::path::Path,
+    config_json: Vec<u8>,
+    layer_paths: Vec<PathBuf>,
+) -> naedoko_oci_image::Extraction {
     naedoko_oci_image::Extraction::for_test(
         layer_paths,
         config_json,
@@ -113,11 +117,7 @@ fn extraction_for_native(_dir: &std::path::Path, config_json: Vec<u8>, layer_pat
 #[test]
 fn detect_composefs_native() {
     let dir = tempfile::tempdir().unwrap();
-    let layer = write_layer_tar(
-        dir.path(),
-        "layer.tar",
-        &minimal_native_entries(None),
-    );
+    let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));
     let backend = detect(&[layer]).unwrap();
     assert_eq!(backend, Backend::ComposefsNative);
 }
@@ -149,34 +149,47 @@ fn detect_native_requires_no_prepare_root() {
 #[test]
 fn pipeline_native_absent_computes_digest() {
     let dir = tempfile::tempdir().unwrap();
-    let layer = write_layer_tar(
-        dir.path(),
-        "layer.tar",
-        &minimal_native_entries(None),
-    );
+    let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));
     let config = config_with_digest(None);
     let extraction = extraction_for_native(dir.path(), config, vec![layer]);
     let meta_inputs = MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
     };
     let mut log = Vec::new();
-    let (tree, meta) =
-        naedoko::pipeline::store::build_offline_tree_from_layers(&extraction, &meta_inputs, true, &mut log).unwrap();
-    assert!(!meta.composefs_digest.is_empty(), "Absent should compute digest");
+    let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        true,
+        &mut log,
+    )
+    .unwrap();
+    assert!(
+        !meta.composefs_digest.is_empty(),
+        "Absent should compute digest"
+    );
     assert_eq!(meta.composefs_digest.len(), 128);
     assert!(meta.commit.is_empty());
     // Check sysroot layout: /sysroot/composefs/meta.json
-    assert!(tree.has("/sysroot/composefs/meta.json"), "meta.json missing");
+    assert!(
+        tree.has("/sysroot/composefs/meta.json"),
+        "meta.json missing"
+    );
     let node = tree.node("/sysroot/composefs/meta.json").unwrap();
     let content = String::from_utf8_lossy(&node.content);
     assert!(content.contains("\"algorithm\": \"fsverity-sha512-12\""));
     // Objects should exist (at least one file)
-    let has_object = tree.paths().iter().any(|p| p.starts_with("/sysroot/composefs/objects/"));
+    let has_object = tree
+        .paths()
+        .iter()
+        .any(|p| p.starts_with("/sysroot/composefs/objects/"));
     assert!(has_object, "objects missing");
     // Deployment dir
     let deploy_prefix = format!("/sysroot/state/deploy/{}", meta.composefs_digest);
     assert!(tree.has(&deploy_prefix), "deployment dir missing");
-    assert!(tree.has(&format!("{deploy_prefix}/etc")), "deployment etc missing");
+    assert!(
+        tree.has(&format!("{deploy_prefix}/etc")),
+        "deployment etc missing"
+    );
     // var symlink
     let var_path = format!("{deploy_prefix}/var");
     let var_node = tree.node(&var_path).expect("var symlink missing");
@@ -185,12 +198,20 @@ fn pipeline_native_absent_computes_digest() {
     // shared var
     assert!(tree.has("/sysroot/state/os/default/var"));
     // No /ostree repo
-    assert!(!tree.has("/ostree/repo"), "native should not have /ostree/repo");
+    assert!(
+        !tree.has("/ostree/repo"),
+        "native should not have /ostree/repo"
+    );
     // Boot tail: BLS with composefs.digest
-    let bls = tree.node("/boot/loader/entries/composefs-0.conf").expect("BLS missing");
+    let bls = tree
+        .node("/boot/loader/entries/composefs-0.conf")
+        .expect("BLS missing");
     let bls_content = String::from_utf8_lossy(&bls.content);
     assert!(
-        bls_content.contains(&format!("composefs.digest=v1-sha512-12:{}", meta.composefs_digest)),
+        bls_content.contains(&format!(
+            "composefs.digest=v1-sha512-12:{}",
+            meta.composefs_digest
+        )),
         "BLS missing composefs.digest karg: {bls_content}"
     );
     assert!(
@@ -202,9 +223,15 @@ fn pipeline_native_absent_computes_digest() {
     let origin = tree.node(&origin_path).expect("origin missing");
     let origin_str = String::from_utf8_lossy(&origin.content);
     assert!(origin_str.contains("[origin]"), "origin missing [origin]");
-    assert!(origin_str.contains("container-image-reference"), "origin missing ref");
+    assert!(
+        origin_str.contains("container-image-reference"),
+        "origin missing ref"
+    );
     assert!(origin_str.contains("[boot]"), "origin missing [boot]");
-    assert!(origin_str.contains("boot_type = bls"), "origin missing boot_type");
+    assert!(
+        origin_str.contains("boot_type = bls"),
+        "origin missing boot_type"
+    );
     assert!(origin_str.contains("[image]"), "origin missing [image]");
     // Staging line pin: the pipeline's verbose staging line for native is
     // pinned as "staged composefs-native deployment <128hex> (kernel <kver>)".
@@ -249,30 +276,39 @@ fn pipeline_native_absent_computes_digest() {
 fn pipeline_native_present_verifies() {
     let dir = tempfile::tempdir().unwrap();
     // First build without digest to compute expected
-    let layer = write_layer_tar(
-        dir.path(),
-        "layer.tar",
-        &minimal_native_entries(None),
-    );
+    let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));
     let config_absent = config_with_digest(None);
     let extraction_absent = extraction_for_native(dir.path(), config_absent, vec![layer.clone()]);
     let meta_inputs = MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
     };
     let mut log = Vec::new();
-    let (_tree, meta) =
-        naedoko::pipeline::store::build_offline_tree_from_layers(&extraction_absent, &meta_inputs, false, &mut log).unwrap();
+    let (_tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction_absent,
+        &meta_inputs,
+        false,
+        &mut log,
+    )
+    .unwrap();
     let computed_hex = meta.composefs_digest.clone();
 
     // Now build with Present matching
     let config_present = config_with_digest(Some(&computed_hex));
     let extraction_present = extraction_for_native(dir.path(), config_present, vec![layer.clone()]);
     let mut log2 = Vec::new();
-    let (tree2, meta2) =
-        naedoko::pipeline::store::build_offline_tree_from_layers(&extraction_present, &meta_inputs, true, &mut log2).unwrap();
+    let (tree2, meta2) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction_present,
+        &meta_inputs,
+        true,
+        &mut log2,
+    )
+    .unwrap();
     assert_eq!(meta2.composefs_digest, computed_hex);
     let log_str = String::from_utf8_lossy(&log2);
-    assert!(log_str.contains("verified composefs digest"), "should verify digest");
+    assert!(
+        log_str.contains("verified composefs digest"),
+        "should verify digest"
+    );
 
     // Check BLS still correct
     let bls = tree2.node("/boot/loader/entries/composefs-0.conf").unwrap();
@@ -283,11 +319,7 @@ fn pipeline_native_present_verifies() {
 #[test]
 fn pipeline_native_present_mismatch_hard_fails() {
     let dir = tempfile::tempdir().unwrap();
-    let layer = write_layer_tar(
-        dir.path(),
-        "layer.tar",
-        &minimal_native_entries(None),
-    );
+    let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));
     let wrong_hex = "00".repeat(64); // 128 hex but wrong
     let config = config_with_digest(Some(&wrong_hex));
     let extraction = extraction_for_native(dir.path(), config, vec![layer]);
@@ -295,7 +327,12 @@ fn pipeline_native_present_mismatch_hard_fails() {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
     };
     let mut log = Vec::new();
-    let err = match naedoko::pipeline::store::build_offline_tree_from_layers(&extraction, &meta_inputs, false, &mut log) {
+    let err = match naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        false,
+        &mut log,
+    ) {
         Ok(_) => panic!("should have failed on digest mismatch"),
         Err(e) => e,
     };
@@ -309,19 +346,20 @@ fn pipeline_native_present_mismatch_hard_fails() {
 #[test]
 fn pipeline_native_boot_tail_no_ostree_refs() {
     let dir = tempfile::tempdir().unwrap();
-    let layer = write_layer_tar(
-        dir.path(),
-        "layer.tar",
-        &minimal_native_entries(None),
-    );
+    let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));
     let config = config_with_digest(None);
     let extraction = extraction_for_native(dir.path(), config, vec![layer]);
     let meta_inputs = MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
     };
     let mut log = Vec::new();
-    let (tree, _meta) =
-        naedoko::pipeline::store::build_offline_tree_from_layers(&extraction, &meta_inputs, false, &mut log).unwrap();
+    let (tree, _meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        false,
+        &mut log,
+    )
+    .unwrap();
     // No ostree refs
     for p in tree.paths() {
         assert!(
@@ -340,19 +378,20 @@ fn pipeline_native_boot_tail_no_ostree_refs() {
 #[test]
 fn pipeline_native_esp_uses_native_deploy_prefix() {
     let dir = tempfile::tempdir().unwrap();
-    let layer = write_layer_tar(
-        dir.path(),
-        "layer.tar",
-        &minimal_native_entries(None),
-    );
+    let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));
     let config = config_with_digest(None);
     let extraction = extraction_for_native(dir.path(), config, vec![layer]);
     let meta_inputs = MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
     };
     let mut log = Vec::new();
-    let (tree, meta) =
-        naedoko::pipeline::store::build_offline_tree_from_layers(&extraction, &meta_inputs, false, &mut log).unwrap();
+    let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        false,
+        &mut log,
+    )
+    .unwrap();
     let deploy_prefix = format!("/sysroot/state/deploy/{}", meta.composefs_digest);
     // ESP helper should find EFI files at deploy_prefix/usr/lib/efi
     let esp_files = naedoko::pipeline::boot::esp_files_from_tree(&tree, &deploy_prefix);
@@ -365,11 +404,7 @@ fn pipeline_native_esp_uses_native_deploy_prefix() {
 #[test]
 fn pipeline_native_full_disk_staging_line_pinned() {
     let dir = tempfile::tempdir().unwrap();
-    let layer = write_layer_tar(
-        dir.path(),
-        "layer.tar",
-        &minimal_native_entries(None),
-    );
+    let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));
     let config = config_with_digest(None);
     // Build extraction via for_test helper and then run the full offline pipeline
     // through the crate's public entry point that assembles the disk.
@@ -383,8 +418,13 @@ fn pipeline_native_full_disk_staging_line_pinned() {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
     };
     let mut log = Vec::new();
-    let (_tree, meta) =
-        naedoko::pipeline::store::build_offline_tree_from_layers(&extraction, &meta_inputs, false, &mut log).unwrap();
+    let (_tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        false,
+        &mut log,
+    )
+    .unwrap();
     let staging_line = format!(
         "staged composefs-native deployment {} (kernel {})",
         meta.composefs_digest, meta.kernel
@@ -398,6 +438,172 @@ fn pipeline_native_full_disk_staging_line_pinned() {
         )
     );
     assert_eq!(meta.composefs_digest.len(), 128);
-    assert!(meta.composefs_digest.chars().all(|c| c.is_ascii_hexdigit() && c.is_ascii_lowercase() || c.is_ascii_digit()));
+    assert!(
+        meta.composefs_digest
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && c.is_ascii_lowercase() || c.is_ascii_digit())
+    );
     assert!(!meta.kernel.is_empty());
+}
+
+#[test]
+fn pipeline_native_kargs_d_propagated_to_bls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut entries = minimal_native_entries(None);
+    entries.insert(
+        "usr/lib/bootc/kargs.d/10-console.toml".to_string(),
+        br#"kargs = ["console=ttyAMA0,115200"]"#.to_vec(),
+    );
+    entries.insert(
+        "usr/lib/bootc/kargs.d/20-mitigations.toml".to_string(),
+        br#"kargs = ["mitigations=off"]"#.to_vec(),
+    );
+    // Arch-filtered file: only for aarch64, should be included when arch is amd64? No,
+    // but we test that common entries appear regardless. The test default arch is
+    // derived from KVER suffix .x86_64 (which triggers console pair) and host arch.
+    // We just verify sorted kargs appear after digest and before console pair.
+    let layer = write_layer_tar(dir.path(), "layer.tar", &entries);
+    let config = config_with_digest(None);
+    let extraction = extraction_for_native(dir.path(), config, vec![layer]);
+    let meta_inputs = MetaInputs {
+        rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+    };
+    let mut log = Vec::new();
+    let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        false,
+        &mut log,
+    )
+    .unwrap();
+    let bls = tree
+        .node("/boot/loader/entries/composefs-0.conf")
+        .expect("BLS missing");
+    let bls_str = String::from_utf8_lossy(&bls.content);
+    let options_line = bls_str
+        .lines()
+        .find(|l| l.starts_with("options "))
+        .expect("options line missing");
+    assert!(
+        options_line.contains(&format!(
+            "composefs.digest=v1-sha512-12:{}",
+            meta.composefs_digest
+        )),
+        "missing digest"
+    );
+    assert!(
+        options_line.contains("console=ttyAMA0,115200"),
+        "missing kargs.d console"
+    );
+    assert!(
+        options_line.contains("mitigations=off"),
+        "missing kargs.d mitigations"
+    );
+    // Shape pins: kargs.d after digest, console pair after kargs.d (arch=amd64 from .x86_64 kver)
+    let digest_idx = options_line.find("composefs.digest").unwrap();
+    let ama_idx = options_line.find("console=ttyAMA0").unwrap();
+    let tty0_idx = options_line.find("console=tty0").unwrap();
+    assert!(digest_idx < ama_idx, "kargs.d must be after digest");
+    assert!(
+        ama_idx < tty0_idx,
+        "arch console pair must be after kargs.d"
+    );
+    // Ordering within kargs.d is sorted by filename: 10-console before 20-mitigations
+    let mit_idx = options_line.find("mitigations=off").unwrap();
+    assert!(ama_idx < mit_idx, "kargs.d must be sorted by filename");
+}
+
+#[test]
+fn pipeline_native_kargs_d_arch_filtering() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut entries = minimal_native_entries(None);
+    entries.insert(
+        "usr/lib/bootc/kargs.d/10-common.toml".to_string(),
+        br#"kargs = ["console=ttyAMA0,115200"]"#.to_vec(),
+    );
+    // Only for aarch64, should be skipped on amd64-host (x86_64 kver triggers amd64 console but not kargs filter)
+    // The filter uses host arch (x86_64 in CI) so aarch64-only should be omitted.
+    entries.insert(
+        "usr/lib/bootc/kargs.d/20-arm-only.toml".to_string(),
+        "kargs = [\"console=ttyAMA1\"]\nmatch-architectures = [\"aarch64\"]"
+            .as_bytes()
+            .to_vec(),
+    );
+    let layer = write_layer_tar(dir.path(), "layer.tar", &entries);
+    let config = config_with_digest(None);
+    let extraction = extraction_for_native(dir.path(), config, vec![layer]);
+    let meta_inputs = MetaInputs {
+        rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+    };
+    let mut log = Vec::new();
+    let (tree, _meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        false,
+        &mut log,
+    )
+    .unwrap();
+    let bls = tree.node("/boot/loader/entries/composefs-0.conf").unwrap();
+    let bls_str = String::from_utf8_lossy(&bls.content);
+    assert!(
+        bls_str.contains("console=ttyAMA0,115200"),
+        "common kargs missing"
+    );
+    // On x86_64 host, aarch64-only should be filtered
+    // (CI runs on x86_64; if running on aarch64 host this would be present, so gate
+    //  the assertion on host arch to keep test portable)
+    if std::env::consts::ARCH == "x86_64" {
+        assert!(
+            !bls_str.contains("ttyAMA1"),
+            "arch-filtered kargs should be omitted on x86_64"
+        );
+    }
+}
+
+#[test]
+fn pipeline_native_storage_skeleton_no_classic_ostree() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));
+    let config = config_with_digest(None);
+    let extraction = extraction_for_native(dir.path(), config, vec![layer]);
+    let meta_inputs = MetaInputs {
+        rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+    };
+    let mut log = Vec::new();
+    let (tree, _meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        false,
+        &mut log,
+    )
+    .unwrap();
+    // Physical location must exist
+    assert!(
+        tree.has("/sysroot/composefs/bootc/storage"),
+        "physical storage missing"
+    );
+    assert!(
+        tree.has("/sysroot/composefs/bootc/storage/libpod"),
+        "physical libpod missing"
+    );
+    assert!(
+        tree.has("/sysroot/composefs/bootc/storage/.bootc_labeled"),
+        "physical marker missing"
+    );
+    // Compat symlink must exist
+    let link = tree
+        .node("/sysroot/ostree/bootc")
+        .expect("compat symlink missing");
+    assert_eq!(link.kind, NodeKind::Symlink);
+    assert_eq!(link.target, "../composefs/bootc");
+    // Classic /ostree/bootc/storage must NOT exist on native
+    assert!(
+        !tree.has("/ostree/bootc/storage"),
+        "native must not have classic /ostree/bootc/storage"
+    );
+    assert!(
+        !tree.has("/ostree/bootc"),
+        "native must not have classic /ostree/bootc"
+    );
+    assert!(!tree.has("/ostree"), "native must not have /ostree at all");
 }

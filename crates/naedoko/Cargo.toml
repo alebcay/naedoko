@@ -24,9 +24,11 @@ naedoko-qcow2 = { path = "../naedoko-qcow2" }
 naedoko-selinux = { path = "../naedoko-selinux" }
 naedoko-stage = { path = "../naedoko-stage" }
 naedoko-seed = { path = "../naedoko-seed" }
+serde.workspace = true
 serde_json.workspace = true
 tar.workspace = true
 thiserror.workspace = true
+toml.workspace = true
 uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]

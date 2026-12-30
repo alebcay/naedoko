@@ -558,50 +558,107 @@ pub fn write_bootc_storage_skeleton_tree_native(tree: &mut Tree) -> Result<(), P
         )
         .map_err(PipelineError::Stage)?;
     }
-    // Also create the classic /ostree/bootc/storage symlink for tools that
-    // reference the ostree path directly (the Go pipeline's skeleton is at
-    // /ostree/bootc/storage; the native disk keeps a compat copy there too
-    // so e2e checks that look for /ostree/bootc/storage still pass).
-    let classic_base = "/ostree/bootc/storage";
-    for d in [
-        "",
-        "/libpod",
-        "/volumes",
-        "/overlay",
-        "/overlay-images",
-        "/overlay-containers",
-        "/overlay-layers",
-        "/tmp",
-    ] {
-        let p = format!("{classic_base}{d}");
-        if !tree.has(&p) {
-            tree.add_directory(&p, 0o755, 0, 0, BTreeMap::new())
-                .map_err(PipelineError::Stage)?;
+    // No classic /ostree/bootc/storage skeleton: bootc-native's staging
+    // carries only the physical /sysroot/composefs/bootc/storage layout
+    // with the /sysroot/ostree/bootc -> ../composefs/bootc compat symlink
+    // (bootc-src crates/lib/src/store/mod.rs:195-234, ensure_composefs_bootc_link;
+    // crates/lib/src/podstorage.rs:7-10). The compat symlink makes the
+    // storage reachable at the legacy ostree path without duplicating
+    // directories. The offline disk therefore has no /ostree payload at all
+    // for native, matching the brief's "No /ostree anything" ruling.
+    Ok(())
+}
+
+/// Collects kernel arguments from `usr/lib/bootc/kargs.d` in the flat tree.
+///
+/// Mirrors `bootc-src/crates/lib/src/bootc_kargs.rs:110-126`
+/// (`get_kargs_in_root`) and `install.rs:844-850` (`install_kargs`):
+/// bootc's native install reads `usr/lib/bootc/kargs.d/*.toml` (sorted by
+/// filename, `.toml` only), parses `kargs = [...]` with optional
+/// `match-architectures` arch filter, and appends the resulting kargs to
+/// the BLS `options` line after `root=UUID=... rw` and the
+/// `composefs.digest=...` karg (`boot.rs:841-847`).
+fn collect_kargs_d(flat: &Tree, arch: &str) -> Vec<String> {
+    let prefix = "/usr/lib/bootc/kargs.d/";
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for p in flat.paths() {
+        if !p.starts_with(prefix) {
+            continue;
+        }
+        let name = &p[prefix.len()..];
+        if name.is_empty() || name.contains('/') {
+            continue;
+        }
+        if !name.ends_with(".toml") {
+            continue;
+        }
+        if let Some(node) = flat.node(&p)
+            && node.kind == NodeKind::File
+        {
+            entries.push((name.to_string(), node.content.to_vec()));
         }
     }
-    if !tree.has(&format!("{classic_base}/.bootc_labeled")) {
-        tree.add_file(
-            &format!("{classic_base}/.bootc_labeled"),
-            Arc::from(Vec::<u8>::new()),
-            0o644,
-            0,
-            0,
-            BTreeMap::new(),
-            None,
-        )
-        .map_err(PipelineError::Stage)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut kargs = Vec::new();
+    for (_name, content) in entries {
+        let text = String::from_utf8_lossy(&content);
+        let parsed: Result<KargsConfig, _> = toml::from_str(&text);
+        let Ok(cfg) = parsed else {
+            continue;
+        };
+        if cfg
+            .match_architectures
+            .as_ref()
+            .is_some_and(|arches| !arches.iter().any(|a| a == arch))
+        {
+            continue;
+        }
+        kargs.extend(cfg.kargs);
     }
-    Ok(())
+    kargs
+}
+
+#[derive(serde::Deserialize)]
+struct KargsConfig {
+    kargs: Vec<String>,
+    #[serde(rename = "match-architectures")]
+    match_architectures: Option<Vec<String>>,
 }
 
 /// Renders the kernel arguments for the composefs-native BLS entry.
 ///
 /// Mirrors bootc's `build_composefs_karg` V1 form:
-/// `root=UUID=<uuid> rw composefs.digest=v1-sha512-12:<hex>` plus the x86
-/// console pair when `arch == "amd64"` or `kver` ends with `.x86_64`.
+/// `root=UUID=<uuid> rw composefs.digest=v1-sha512-12:<hex>` plus
+/// image kargs from `usr/lib/bootc/kargs.d` (sorted, arch-filtered) and
+/// the x86 console pair when `arch == "amd64"` or `kver` ends with `.x86_64`.
+///
+/// Image kargs come from `bootc-src/crates/lib/src/bootc_kargs.rs:110-126`
+/// (`get_kargs_in_root`) via `install_kargs` at `boot.rs:841-843`:
+/// bootc's native staging carries `kargs.d` into the BLS `options` line.
 #[must_use]
 pub fn bls_options_native(uuid: &str, digest_hex: &str, arch: &str, kver: &str) -> String {
+    bls_options_native_with_kargs(uuid, digest_hex, arch, kver, &[])
+}
+
+/// Renders the native BLS options with explicit extra kargs appended.
+///
+/// The extra kargs are the image's `kargs.d` entries (from
+/// `collect_kargs_d`). They are appended after the `composefs.digest` karg
+/// and before the console pair, mirroring bootc's `install_kargs` ordering
+/// at `bootc-src/crates/lib/src/bootc_composefs/boot.rs:842-847`.
+#[must_use]
+pub fn bls_options_native_with_kargs(
+    uuid: &str,
+    digest_hex: &str,
+    arch: &str,
+    kver: &str,
+    extra_kargs: &[String],
+) -> String {
     let mut options = format!("root=UUID={uuid} rw composefs.digest=v1-sha512-12:{digest_hex}");
+    for karg in extra_kargs {
+        options.push(' ');
+        options.push_str(karg);
+    }
     if arch == "amd64" || kver.ends_with(".x86_64") {
         options.push_str(" console=tty0 console=ttyS0,115200n8");
     }
@@ -653,10 +710,14 @@ pub fn write_loader_entries_tree_native(
     let pretty = if let Some(node) = flat.node("/usr/lib/os-release") {
         let p = pretty_name_from_os_release(&String::from_utf8_lossy(&node.content));
         // Validate but fallback to digest on error? Use "Linux" on missing.
-        validate_pretty_name(&p).map(|_| p).unwrap_or_else(|_| deployment_id.to_string())
+        validate_pretty_name(&p)
+            .map(|_| p)
+            .unwrap_or_else(|_| deployment_id.to_string())
     } else if let Some(node) = tree.node(&format!("{deploy_prefix}/usr/lib/os-release")) {
         let p = pretty_name_from_os_release(&String::from_utf8_lossy(&node.content));
-        validate_pretty_name(&p).map(|_| p).unwrap_or_else(|_| deployment_id.to_string())
+        validate_pretty_name(&p)
+            .map(|_| p)
+            .unwrap_or_else(|_| deployment_id.to_string())
     } else {
         "Linux".to_string()
     };
@@ -677,12 +738,15 @@ pub fn write_loader_entries_tree_native(
         )));
     }
 
-    let options = bls_options_native(uuid, deployment_id, arch, kver);
+    let extra_kargs = collect_kargs_d(flat, arch);
+    let options = bls_options_native_with_kargs(uuid, deployment_id, arch, kver, &extra_kargs);
     let mut bls = format!(
         "title {pretty} (composefs:0)\nversion 0\noptions {options}\nlinux {k_vmlinuz}\ninitrd {k_initramfs}\n"
     );
     if tree.has(&format!("/boot/bootc_composefs-{deployment_id}/dtb")) {
-        bls.push_str(&format!("fdtdir /boot/bootc_composefs-{deployment_id}/dtb\n"));
+        bls.push_str(&format!(
+            "fdtdir /boot/bootc_composefs-{deployment_id}/dtb\n"
+        ));
     }
     // Primary BLS entry.
     tree.add_file(
@@ -1405,6 +1469,173 @@ mod tests {
         assert_eq!(
             content,
             "[origin]\ncontainer-image-reference=ostree-unverified-registry:quay.io/fedora/fedora-bootc:45\n"
+        );
+    }
+
+    #[test]
+    fn bls_options_native_without_kargsd() {
+        let opts = bls_options_native(
+            "uuid-1",
+            &"a".repeat(128),
+            "amd64",
+            "6.12.9-200.fc41.x86_64",
+        );
+        assert!(opts.contains("root=UUID=uuid-1 rw"));
+        assert!(opts.contains(&format!(
+            "composefs.digest=v1-sha512-12:{}",
+            "a".repeat(128)
+        )));
+        assert!(opts.contains("console=tty0"));
+        // Shape pins: composefs.digest comes before console when no kargs.d
+        let digest_idx = opts.find("composefs.digest").unwrap();
+        let console_idx = opts.find("console=tty0").unwrap();
+        assert!(digest_idx < console_idx);
+        assert!(!opts.contains("mitigations="));
+    }
+
+    #[test]
+    fn bls_options_native_with_kargsd_pinned() {
+        let extra = vec![
+            "mitigations=off".to_string(),
+            "console=ttyAMA0,115200".to_string(),
+        ];
+        let opts = bls_options_native_with_kargs(
+            "uuid-2",
+            &"b".repeat(128),
+            "arm64",
+            "6.12.9-200.fc41.aarch64",
+            &extra,
+        );
+        assert!(opts.contains("mitigations=off"));
+        assert!(opts.contains("console=ttyAMA0,115200"));
+        // arm64 no default console, so only kargs.d consoles appear
+        assert!(!opts.contains("console=ttyS0,115200n8"));
+        // Shape pins: kargs.d appended after digest, arch guard still applies
+        let digest_idx = opts.find("composefs.digest").unwrap();
+        let mit_idx = opts.find("mitigations=off").unwrap();
+        assert!(digest_idx < mit_idx);
+    }
+
+    #[test]
+    fn bls_options_native_with_kargsd_respects_arch_filter() {
+        let mut flat = Tree::new();
+        flat.add_directory("/usr/lib/bootc/kargs.d", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        flat.add_file(
+            "/usr/lib/bootc/kargs.d/10-common.toml",
+            Arc::from(br#"kargs = ["mitigations=off"]"#.as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        flat.add_file(
+            "/usr/lib/bootc/kargs.d/20-arm-only.toml",
+            Arc::from(
+                br#"kargs = ["console=ttyAMA0"]
+match-architectures = ["aarch64"]"#
+                    .as_slice(),
+            ),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        // amd64 should skip the aarch64-only file
+        let amd_kargs = collect_kargs_d(&flat, "amd64");
+        assert_eq!(amd_kargs, vec!["mitigations=off"]);
+        // aarch64 should include both
+        let arm_kargs = collect_kargs_d(&flat, "aarch64");
+        assert_eq!(arm_kargs, vec!["mitigations=off", "console=ttyAMA0"]);
+    }
+
+    #[test]
+    fn bls_options_native_kargsd_sorted_and_arch_filtered() {
+        let mut flat = Tree::new();
+        flat.add_directory("/usr/lib/bootc/kargs.d", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        // Insert out-of-order to verify sorting by filename
+        flat.add_file(
+            "/usr/lib/bootc/kargs.d/20-second.toml",
+            Arc::from(br#"kargs = ["quiet"]"#.as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        flat.add_file(
+            "/usr/lib/bootc/kargs.d/10-first.toml",
+            Arc::from(br#"kargs = ["console=ttyAMA0"]"#.as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        // Non-toml file ignored
+        flat.add_file(
+            "/usr/lib/bootc/kargs.d/README",
+            Arc::from(br#"kargs = ["ignored"]"#.as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let kargs = collect_kargs_d(&flat, "amd64");
+        assert_eq!(kargs, vec!["console=ttyAMA0", "quiet"]);
+        let opts = bls_options_native_with_kargs(
+            "u",
+            &"c".repeat(128),
+            "amd64",
+            "6.12.9-200.fc41.x86_64",
+            &kargs,
+        );
+        assert!(opts.contains("console=ttyAMA0 quiet"));
+        // console pair from arch guard after kargs.d
+        assert!(opts.contains("console=tty0 console=ttyS0,115200n8"));
+        let quiet_idx = opts.find("quiet").unwrap();
+        let tty0_idx = opts.find("console=tty0").unwrap();
+        assert!(quiet_idx < tty0_idx);
+    }
+
+    #[test]
+    fn collect_kargs_d_absent_returns_empty() {
+        let flat = Tree::new();
+        let kargs = collect_kargs_d(&flat, "amd64");
+        assert!(kargs.is_empty());
+    }
+
+    #[test]
+    fn native_storage_skeleton_has_no_classic_ostree_path() {
+        let mut tree = Tree::new();
+        write_bootc_storage_skeleton_tree_native(&mut tree).unwrap();
+        // Physical location must exist
+        assert!(tree.has("/sysroot/composefs/bootc/storage"));
+        assert!(tree.has("/sysroot/composefs/bootc/storage/libpod"));
+        assert!(tree.has("/sysroot/composefs/bootc/storage/.bootc_labeled"));
+        // Compat symlink
+        let link = tree
+            .node("/sysroot/ostree/bootc")
+            .expect("compat symlink missing");
+        assert_eq!(link.kind, NodeKind::Symlink);
+        assert_eq!(link.target, "../composefs/bootc");
+        // Classic /ostree/bootc/storage must NOT exist (brief's "No /ostree anything")
+        assert!(
+            !tree.has("/ostree/bootc/storage"),
+            "native must not have classic /ostree/bootc/storage"
+        );
+        assert!(
+            !tree.has("/ostree/bootc"),
+            "native must not have classic /ostree/bootc dir"
         );
     }
 }

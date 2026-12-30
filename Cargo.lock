@@ -518,12 +518,14 @@ dependencies = [
  "naedoko-testutil",
  "naedoko-util",
  "naedoko-xfs",
+ "serde",
  "serde_json",
  "sha2",
  "signal-hook",
  "tar",
  "tempfile",
  "thiserror",
+ "toml",
  "uuid",
 ]
 
