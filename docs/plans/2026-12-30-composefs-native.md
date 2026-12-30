@@ -77,10 +77,10 @@ adopter):
    reads it, emits the blob, verifies its computed digest matches,
    and fails hard on mismatch. The subject image is a built-in
    oracle; no external pin is stronger.
-3. **V1 only in wave one.** Our emitter's format is already
-   V1-class; V2/Epoch2 (extended inodes) is a follow-up if bootc
-   requires it. `meta.json` still declares the
-   `erofs_formats.default: 1` shape.
+3. **V1 only.** Our emitter's format is already V1-class;
+   V2/Epoch2 (extended inodes) is out of scope — it is the legacy
+   composefs-rs format, kept upstream only as a fallback. `meta.json`
+   still declares the `erofs_formats.default: 1` shape.
 4. **Unsealed BLS path in wave one; UKI/sealed boot is a follow-up.**
    The core chain is BLS entries + `composefs.digest=` kargs + the
    subject's own initramfs. systemd-stub/PCR-12 sealing is a separate
@@ -173,7 +173,8 @@ adopter):
 ## Out of scope (follow-ups)
 
 - UKI/sealed boot (systemd-stub, PCR 12, ukify).
-- V2/Epoch2 extended-inode emission.
+- V2/Epoch2 extended-inode emission (legacy; permanently out of
+  scope per the owner ruling).
 - A QEMU boot cell for the native mode (needs a subject initramfs
   with the `51bootc` dracut module; reassess when a registry image
   adopts the backend or the fixture grows dracut).
