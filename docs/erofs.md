@@ -14,10 +14,10 @@ line 54, `struct erofs_inode_compact` at line 161,
 `struct erofs_inode_extended` at line 177,
 `struct erofs_xattr_ibody_header` at line 205,
 `struct erofs_xattr_entry` at line 232, `struct erofs_dirent` at
-line 281. The Go code in `internal/composefs/xattr.go` lines 8-48
-and `internal/composefs/erofs.go` already cite this header for the
-same facts; those comments were used as the first-pass anchor and
-checked against the header source.
+line 281. The crate's `format.rs` and the reader cite this header for the
+same facts; the comments were used as the first-pass anchor and
+checked against the header source. The Go implementation that carried
+the same citations lives in git history under `internal/composefs/`.
 
 The header drifts on master, so every line citation in this
 document, in `format.rs` and in `reader.rs` refers to the pinned

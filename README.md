@@ -35,7 +35,7 @@ The tool ships a single output mode:
 OCI image (already-extracted docker-save directory, or ./archive.tar)
                   │
                   ▼
-OSTree object store  (pure-Go parser)
+OSTree object store  (pure-Rust parser)
   commit / dirtree / dirmeta / .file / .file-xattrs-link
                   │
                   ▼
@@ -43,12 +43,12 @@ Recursive tree walk
   files (content, mode, uid, gid) / directories / symlinks
                   │
                   ▼
-raw GPT + ext4 image  (first-party ext4 writer + upstream go-diskfs)
+raw GPT + ext4 image  (first-party ext4 writer)
     │            \\
-    │             `--filesystem=xfs` → pure-Go XFS image (Phase 6c)
+    │             `--filesystem=xfs` → first-party XFS writer
                   │
                   ▼
-qcow2 container       (pure-Go v2 writer, big-endian)
+qcow2 container       (pure-Rust v2 writer, big-endian)
 ```
 
 The tool does **not** build bootc images itself. Build those first with
@@ -61,30 +61,30 @@ The tool does **not** build bootc images itself. Build those first with
 | OSTree LZMA/zlib/raw decompression | ✅ Complete, tested |
 | GVariant decoder (commit / dirtree / dirmeta / xattrs-link) | ✅ Complete, verified against GLib 2.90 golden fixtures |
 | Real OSTree object parsing (big-endian uints) | ✅ Complete, golden-fixture tested |
-| Recursive tree walk (`parser/tree_walk.go`) | ✅ Complete, tested |
-| Image layer loading and object extraction (`internal/ostree/loader.go`) | ✅ Complete, tested (incl. gzip layers, `objects/` confinement) |
-| GPT + ext4 creation (first-party ext4 writer + upstream go-diskfs) | ✅ Complete |
-| XFS root creation (pure Go, `--filesystem=xfs`) | ✅ Complete — booted to login on the real Fedora 45 image; SELinux enforcing; `xfs_repair -n` clean |
+| Recursive tree walk (`crates/naedoko-ostree/src/tree_walk.rs`) | ✅ Complete, tested |
+| Image layer loading and object extraction (`crates/naedoko-ostree/src/loader.rs`) | ✅ Complete, tested (incl. gzip layers, `objects/` confinement) |
+| GPT + ext4 creation (first-party ext4 writer) | ✅ Complete |
+| XFS root creation (first-party XFS writer, `--filesystem=xfs`) | ✅ Complete — booted to login on the real Fedora 45 image; SELinux enforcing; `xfs_repair -n` clean |
 | Btrfs root | ❌ Descoped (fails loudly) |
 | Symlink creation | ✅ Complete |
 | Owned file writing (uid/gid/mode) | ✅ Complete — verified by read-back in tests |
 | Directory creation with mode/uid/gid (incl. empty directories) | ✅ Complete |
-| Pure-Go qcow2 v2 writer (header/refcount/L1/L2/data) | ✅ Complete — `qemu-img check` reports no errors |
-| Test suite (`go test ./...`) | ✅ Passing, incl. end-to-end and qemu-img round-trip tests |
+| Pure-Rust qcow2 v2 writer (header/refcount/L1/L2/data) | ✅ Complete — `qemu-img check` reports no errors |
+| Test suite (`cargo test --workspace`) | ✅ Passing, incl. end-to-end and qemu-img round-trip tests |
 | CLI end-to-end wiring (image → qcow2) | ✅ Complete — docker-save dir/archive, `oci://` layout, `docker://` via podman/docker |
 | SELinux/extended-attribute preservation | ✅ Byte-exact on the ext4 root |
-| Bootable image, offline & unprivileged | ✅ Implemented and booted to a login prompt (arm64 and x86_64, QEMU) |
+| Bootable image, offline and unprivileged | ✅ Implemented and booted to a login prompt (arm64 and x86_64, QEMU) |
 | Composefs backend | ✅ Complete — emits `.ostree.cfs` next to the classic deployment; boot gate passed |
 
 ## Requirements
 
 | Tool | Purpose | Notes |
 |------|---------|-------|
-| Go 1.25+ | Building the tool | Required |
+| Rust 1.100.1+ | Building the tool | Required, pinned in `rust-toolchain.toml` |
 | `podman` or `docker` | Pulling images from registries | Optional — only needed to pull from registries |
 | `qemu-img` | Validating output | Optional — used by round-trip tests |
 
-No external tools are required at runtime (pure Go). You need `podman` or
+No external tools are required at runtime. You need `podman` or
 `docker` only when pulling an image from a registry.
 
 ## Platform support
@@ -93,41 +93,44 @@ No external tools are required at runtime (pure Go). You need `podman` or
 |----------|---------------|-----------|-------|
 | Linux    | ✅ CI `ubuntu-latest` | ✅ `Boot` workflow, nightly | QEMU TCG + UEFI (OVMF, AAVMF); the matrix covers x86_64 and arm64 with ext4 and XFS roots; `xfs_repair -n` available for XFS verification |
 | macOS    | ✅ CI `macos-latest` | manual (QEMU + HVF) | development platform; whichever image is emitted is verified on Linux CI |
-| Windows  | ✅ CI `windows-latest` | ❌ no boot test | CI runs the full suite except the `internal/pipeline` package, which exceeds the hosted runner's IO budget; ubuntu and macOS cover it; registry pull needs podman/docker |
+| Windows  | ✅ CI `windows-latest` | ❌ no boot test | CI runs the full suite; the Linux job is the authority for emitted images; registry pull needs podman/docker |
 
-The tool is pure Go and does not require Linux for building or testing.
+The tool is pure Rust and does not require Linux for building or testing.
 The Linux CI jobs are the authority for anything that changes the
 emitted images: the `oracle` workflow checks the emitted formats with
 external tools, and the `boot` workflow
 ([`.github/workflows/boot.yml`](.github/workflows/boot.yml)) boots the
 emitted disks under QEMU to a completed userspace, with kernel and
-systemd output on the serial console. Windows runs the same
-suite except the `internal/pipeline`
-package, which builds multi-GiB disks and exceeds the hosted runner's
-IO budget; ubuntu and macOS cover it.
+systemd output on the serial console.
 
 ## Installing
 
-Clone and build:
+Prebuilt binaries for Linux, macOS, and Windows are attached to each
+release tag. Download the archive for your platform from the
+[releases page](https://github.com/alebcay/naedoko/releases) and
+unpack the `naedoko` binary.
+
+To install from source without a checkout:
+
+```bash
+cargo install --git https://github.com/alebcay/naedoko --tag v0.1.0
+```
+
+The install line also takes a commit SHA or `--branch main`.
+
+To build from a checkout:
 
 ```bash
 git clone https://github.com/alebcay/naedoko
 cd naedoko
-go build -o naedoko ./cmd/naedoko
+cargo build --release
 ```
 
-The resulting binary is self-contained. A fresh clone builds in plain
-module mode with no local setup: the ext4 writer is first-party
-([`internal/ext4`](internal/ext4); provenance in
-[`docs/ext4-writer.md`](docs/ext4-writer.md)), and everything it uses
-from go-diskfs comes from plain upstream modules. To install a release
-without a checkout:
-
-```bash
-go install github.com/alebcay/naedoko/cmd/naedoko@v0.1.0
-```
-
-The install line also takes a commit SHA (`@<sha>`) or `@main`.
+The binary at `target/release/naedoko` is self-contained. A fresh clone
+builds with no local setup: the ext4 writer is first-party
+([`crates/naedoko-ext4`](crates/naedoko-ext4); provenance in
+[`docs/ext4-writer.md`](docs/ext4-writer.md)), and every dependency
+comes from crates.io.
 
 ## Usage
 
@@ -153,7 +156,7 @@ Options (may appear anywhere on the command line):
 - `-v, --verbose` — verbose output
 - `--disk-size=N` — size of the disk in GiB (default 10)
 - `--filesystem=FS` — root filesystem: `ext4` (default), `xfs`
-  (pure-Go XFS root; verified boot to `fedora login:` on the real Fedora 45
+  (first-party XFS root; verified boot to `fedora login:` on the real Fedora 45
   image; `xfs_repair -n` clean) or `btrfs` (descoped: fails loudly)
 - `--seed=PATH` — seed the machine identity from a seed manifest (TOML).
   [`examples/seed/basic.toml`](examples/seed/basic.toml) is a minimal
@@ -176,13 +179,8 @@ The image is materialized in a temporary directory and removed on exit. See
 ## Testing
 
 ```bash
-go test ./...
+cargo test --workspace
 ```
-
-CI runs `go test -short ./...`: the multi-GB ext4 regression tests skip
-in short mode, because they exhaust hosted-runner resources. On
-Windows, CI runs every package except `internal/pipeline` (see
-Platform support). Run the full suite without `-short` locally.
 
 Tests cover the parser (against GLib-produced golden fixtures), the tree walker,
 the layer loader, and the full offline pipeline: the end-to-end tests build a
@@ -190,11 +188,11 @@ synthetic image and verify the qcow2 output, including an ext4 read-back of the
 deployment tree (file contents, modes, ownership, symlinks, SELinux xattrs).
 
 Tests that need `qemu-img` skip gracefully if it is not available. The
-ported ext4 suite behaves the same way: tests that need generated
-fixtures or the e2fsprogs tools skip with reasons on hosts without
-them (see [`docs/ext4-writer.md`](docs/ext4-writer.md)).
+first-party ext4 writer's tests behave the same way: tests that need external
+tools or fixtures skip with reasons on hosts without them (see
+[`docs/ext4-writer.md`](docs/ext4-writer.md)).
 
-The golden GVariant fixtures are generated by `tests/fixtures/gen_golden.c`
+The golden GVariant fixtures are generated by `crates/naedoko-testutil/fixtures/gen_golden.c`
 (requires GLib, e.g. `pkg-config --modversion glib-2.0`).
 
 ## Bootable images (offline, unprivileged)
@@ -316,9 +314,10 @@ and the run summary records the digest the run used.
 
 See [`docs/architecture.md`](docs/architecture.md) for the detailed pipeline,
 [`docs/ostree-format-reference.md`](docs/ostree-format-reference.md) for the OSTree object formats, and [`docs/troubleshooting.md`](docs/troubleshooting.md) for common errors.
-The ext4 writer is first-party ([`internal/ext4`](internal/ext4));
-[`docs/ext4-writer.md`](docs/ext4-writer.md) records its origin, and
-upstream go-diskfs supplies the erofs reader, GPT, and the backends.
+The ext4 writer is first-party ([`crates/naedoko-ext4`](crates/naedoko-ext4));
+[`docs/ext4-writer.md`](docs/ext4-writer.md) records its origin.
+Upstream `gptman` supplies the GPT partition code; the EROFS reader,
+the block-device backends, and other format helpers come from crates.io.
 
 ## Composefs
 

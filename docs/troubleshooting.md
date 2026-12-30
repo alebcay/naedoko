@@ -255,8 +255,8 @@ available, the tests skip gracefully.
 
 ## Getting help
 
-1. Run `go test ./...` to confirm the test suite passes.
+1. Run `cargo test --workspace` to confirm the test suite passes.
 2. Quote the full error output.
-3. Include the image reference and digest, the Go version, the OS and
+3. Include the image reference and digest, the Rust version, the OS and
    the qemu-img version.
 4. Open an issue at https://github.com/alebcay/naedoko/issues.

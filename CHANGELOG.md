@@ -1,5 +1,17 @@
 # Devlog
 
+### Changed — Rust cutover (2026-12-29)
+
+- The Go module is deleted. The Rust workspace under `crates/` is the
+  sole implementation. CI now runs the Rust gates only: `cargo test
+  --workspace`, `cargo fmt --all --check`, `cargo clippy` (native and
+  windows-target), `cargo deny check`, `hack/check-exec-command.sh`,
+  `hack/check-ordered-collections.sh`, `hack/check-pure-rust.sh`,
+  `hack/check-fuzz-builds.sh`, and zizmor. The Go workflow cells are
+  deleted and the Rust cells are renamed to unsuffixed names. The
+  pre-cutover Go history remains in git history. The living
+  documentation is rewritten for the Rust tree.
+
 ### Fixed — the flatten resolves hardlinks that name a symlink inode (2026-12-23)
 
 - The Tier 2 oracle bring-up found that the current
@@ -754,7 +766,7 @@ bootc images get an actionable error (2026-12-19)
   Engagement is determined by the initrd's `prepare-root.conf` (Fedora's
   enables it); if composefs cannot engage, ostree silently falls back to
   the classic checkout — boot-to-login alone does not prove engagement;
-  the positive signal is the kernel line `erofs (device …): mounted with
+  the positive signal is the kernel line `erofs (device ...): mounted with
   root inode @ nid N` in the boot console.
 - Verified in-tree: emitted image parses with kernel on-disk rules; every
   redirect references a repository object present in the image; the
@@ -820,7 +832,7 @@ bootc images get an actionable error (2026-12-19)
 ### Removed — Scope reduction: `--bootable-offline` is the only mode (2026-12-18)
 
 - The tool is reduced to a single mode with no mode flags at all: the
-  command line is just `bootc-qcow2-builder <image> <out.qcow2>`.
+  command line is just `bootc-qcow2-builder < image> <out.qcow2>`.
   Removed: `internal/bootable/` (podman/BIB runner), the default/CI
   appliance mode (`internal/pipeline/run.go` and `RunDefault`), the
   `--bootable`, `--bootable-offline` and `--filesystem` CLI flags,
