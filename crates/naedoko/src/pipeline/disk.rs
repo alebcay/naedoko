@@ -398,7 +398,7 @@ mod tests {
             pos: 0,
             limit: 11,
         };
-        let mut dst = naedoko_block::InMemory::new(100).unwrap();
+        let mut dst = naedoko_testutil::InMemory::new(100).unwrap();
         // len 20 promised but reader delivers 11 then EOF -> copy_at_from_reader must error.
         let err = copy_at_from_reader(&mut dst, &mut short, 20, &src_path, 0).unwrap_err();
         match &err {
@@ -419,7 +419,7 @@ mod tests {
         // Real file via public copy_at succeeds end-to-end.
         let real_src = tmp.path().join("real.bin");
         std::fs::write(&real_src, b"test data").unwrap();
-        let mut dst2 = naedoko_block::InMemory::new(100).unwrap();
+        let mut dst2 = naedoko_testutil::InMemory::new(100).unwrap();
         copy_at(&mut dst2, &real_src, 0).unwrap();
         let mut out = vec![0u8; 9];
         dst2.read_at(0, &mut out).unwrap();

@@ -16,7 +16,8 @@ use naedoko::pipeline::emit::{
     build_esp_image, tree_to_xfs_spec, write_ext4_image, write_root_image_to_device,
     write_xfs_image,
 };
-use naedoko_block::{BlockDevice, InMemory};
+use naedoko_block::BlockDevice;
+use naedoko_testutil::InMemory;
 use naedoko_stage::Tree;
 
 // ---------------------------------------------------------------------------

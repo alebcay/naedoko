@@ -14,7 +14,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Mutex;
 
-use naedoko_block::{BlockDevice, InMemory};
+use naedoko_block::BlockDevice;
+use naedoko_testutil::InMemory;
 
 // ---------------------------------------------------------------------------
 // Helpers
