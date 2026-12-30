@@ -80,7 +80,10 @@ fn journal_i_blocks_counts_index_nodes() {
     // (`j_bytes / 512`); the fixed code counts data plus nodes via
     // `extent::blocks_512`. This diverges from the Go anchor at
     // `internal/ext4/ext4.go:2783` which omits the nodes, and is
-    // documented at the divergence site in `write/mod.rs`.
+    // documented at the divergence site in `write/mod.rs`. A focused
+    // unit test in `write/extent.rs` pins the same i_blocks wiring
+    // with a small custom runs set; this device test is the
+    // end-to-end path.
     //
     // Geometry: 606208 blocks of 1024 bytes = 592 MiB (74 groups of
     // 8192). The journal for this size is 18944 blocks (blocks/32)
@@ -90,6 +93,20 @@ fn journal_i_blocks_counts_index_nodes() {
     // journal never exceeds 2 extents, so the golden digest is
     // unchanged. Blocks is a multiple of blocks_per_group to avoid a
     // short last group whose inode table would not fit.
+    //
+    // Why 592 MiB is the floor: with 1024-byte blocks every non-backup
+    // group's metadata is 2 bitmap blocks + a 4096-block inode table
+    // (8192 inodes × 512 bytes), leaving 8192 − 4098 = 4094 usable
+    // blocks per group. Four contiguous 4094-block runs hold 16376
+    // blocks; the journal needs >16376 to spill into a fifth extent
+    // and trigger an index node. Journal blocks are blocks/32 in the
+    // [4 MiB, 128 MiB] clamp, so the floor is 16377 × 32 ≈ 524064
+    // blocks ≈ 512 MiB of geometry; 592 MiB is the first multiple of
+    // 8192 past that which keeps the last group full. Shrinking by
+    // forcing fragmentation on a smaller device does not help because
+    // the first-fit allocator already fragments at the group boundary;
+    // the geometry is the binding constraint. The unit test in
+    // `write/extent.rs` covers the wiring at small scale.
     let blocks: u64 = 606_208;
     let block_size: u32 = 1024;
     let groups = blocks.div_ceil(u64::from(block_size * 8));
