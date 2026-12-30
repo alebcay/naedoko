@@ -12,6 +12,7 @@
 #![allow(dead_code)]
 #![allow(unused_imports)] // demoted re-exports retained for internal use; unused after demotion but kept for documentation
 
+mod composefs_digest;
 mod detect;
 mod extract;
 mod manifest;
@@ -20,6 +21,7 @@ mod safe_entry;
 
 use thiserror::Error;
 
+pub use composefs_digest::{COMPOSEFS_DIGEST_LABEL, ComposefsDigest, read_composefs_digest};
 pub use detect::{Backend, NotBootcReason, detect};
 pub(crate) use extract::extract_tar;
 pub(crate) use extract::maybe_gzip;

@@ -18,6 +18,10 @@ pub enum Backend {
     /// Bootc container image that ships no OSTree repository; the pipeline
     /// synthesizes the repository from the flattened container filesystem.
     Repoless,
+    /// Composefs-native image: ships `usr/lib/composefs/setup-root-conf.toml`
+    /// and no OSTree repository. The pipeline emits the composefs repository
+    /// directly from the flattened filesystem.
+    ComposefsNative,
 }
 
 impl std::fmt::Display for Backend {
@@ -26,6 +30,7 @@ impl std::fmt::Display for Backend {
             Backend::Ostree => write!(f, "ostree"),
             Backend::Composefs => write!(f, "composefs"),
             Backend::Repoless => write!(f, "repoless"),
+            Backend::ComposefsNative => write!(f, "composefs-native"),
         }
     }
 }
@@ -75,6 +80,8 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
     let mut found_config = false;
     let mut found_composefs = false;
     let mut found_bootc = false;
+    let mut found_composefs_native_marker = false;
+    let mut found_prepare_root = false;
 
     for path in layer_paths {
         let mut file = std::fs::File::open(path).map_err(|err| layer_io(path, "open", err))?;
@@ -108,6 +115,12 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
             if entry.header().entry_type().is_file() && is_composefs_artifact(name) {
                 found_composefs = true;
             }
+            if is_composefs_native_marker(name) {
+                found_composefs_native_marker = true;
+            }
+            if is_prepare_root_conf(name) {
+                found_prepare_root = true;
+            }
         }
     }
 
@@ -121,6 +134,13 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
     }
     if found_config {
         return Ok(Backend::Ostree);
+    }
+    // Composefs-native: marker present, no repo, no prepare-root.conf,
+    // no composefs artifact. An artifact without a repo is already
+    // handled above as ComposefsWithoutRepo; a native image has no
+    // artifact so that error stands unchanged.
+    if found_composefs_native_marker && !found_prepare_root {
+        return Ok(Backend::ComposefsNative);
     }
     if found_bootc {
         return Ok(Backend::Repoless);
@@ -166,6 +186,18 @@ fn is_bootc_marker(name: &str) -> bool {
     name == "usr/bin/bootc"
         || name == "usr/libexec/bootc"
         || name.starts_with("usr/lib/bootc/install/")
+}
+
+fn is_composefs_native_marker(name: &str) -> bool {
+    name == "usr/lib/composefs/setup-root-conf.toml"
+        || name.ends_with("/usr/lib/composefs/setup-root-conf.toml")
+}
+
+fn is_prepare_root_conf(name: &str) -> bool {
+    name == "usr/lib/ostree/prepare-root.conf"
+        || name.ends_with("/usr/lib/ostree/prepare-root.conf")
+        || name == "etc/ostree/prepare-root.conf"
+        || name.ends_with("/etc/ostree/prepare-root.conf")
 }
 
 #[cfg(test)]
