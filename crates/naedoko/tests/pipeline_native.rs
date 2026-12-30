@@ -247,9 +247,11 @@ fn pipeline_native_absent_computes_digest() {
     // the tautological self-format assertion was removed and the
     // workflow remains the authority. Keep local shape checks on meta.
     assert_eq!(meta.composefs_digest.len(), 128);
-    assert!(meta.composefs_digest
-        .chars()
-        .all(|c| c.is_ascii_hexdigit() && c.is_ascii_lowercase() || c.is_ascii_digit()));
+    assert!(
+        meta.composefs_digest
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && c.is_ascii_lowercase() || c.is_ascii_digit())
+    );
     assert!(!meta.kernel.is_empty());
     // Labeling: check /sysroot/composefs/meta.json has selinux xattr
     let meta_node = tree.node("/sysroot/composefs/meta.json").unwrap();
