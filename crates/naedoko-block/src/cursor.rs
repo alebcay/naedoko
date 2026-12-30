@@ -107,7 +107,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::InMemory;
+    use naedoko_testutil::InMemory;
     use std::io::{Read, Seek, SeekFrom, Write};
 
     #[test]

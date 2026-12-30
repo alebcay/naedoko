@@ -8,4 +8,5 @@ license.workspace = true
 workspace = true
 
 [dev-dependencies]
+naedoko-testutil = { path = "../naedoko-testutil" }
 tempfile = "3"
