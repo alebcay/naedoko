@@ -434,9 +434,7 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
             "/boot/loader.0/entries/ostree-0.conf"
         };
         // For native we also need to inject into the compat path; seed only needs one.
-        if let Err(e) =
-            naedoko_seed::inject_machine_id_karg(&mut tree, &machine_id, bls_path)
-        {
+        if let Err(e) = naedoko_seed::inject_machine_id_karg(&mut tree, &machine_id, bls_path) {
             // For native, also try the compat path if primary fails (e.g. seed expects both).
             if !meta.composefs_digest.is_empty() {
                 let compat = "/boot/loader.0/entries/composefs-0.conf";
