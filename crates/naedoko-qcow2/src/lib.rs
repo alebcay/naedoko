@@ -9,7 +9,7 @@ pub mod read;
 use thiserror::Error;
 
 /// Magic bytes at the start of every qcow2 file.
-pub const MAGIC: [u8; 4] = *b"QFI\xfb";
+pub(crate) const MAGIC: [u8; 4] = *b"QFI\xfb";
 
 /// Default cluster bits: 16 means 64 KiB clusters.
 pub const DEFAULT_CLUSTER_BITS: u32 = 16;

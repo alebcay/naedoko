@@ -12,7 +12,7 @@ use naedoko_block::{BlockCursor, BlockDevice};
 use thiserror::Error;
 
 /// Sector size in bytes.
-pub const SECTOR_SIZE: u64 = 512;
+pub(crate) const SECTOR_SIZE: u64 = 512;
 
 /// Starting LBA of the ESP.
 pub const ESP_START_LBA: u64 = 2048;
@@ -30,27 +30,27 @@ pub(crate) const ESP_LABEL: &str = "EFI System Partition";
 pub(crate) const ROOT_LABEL: &str = "root";
 
 /// GPT partition-type GUIDs on disk, in mixed-endian byte order.
-pub mod type_guid {
+pub(crate) mod type_guid {
     /// EFI System Partition (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`).
-    pub const EFI_SYSTEM_PARTITION: [u8; 16] = [
+    pub(crate) const EFI_SYSTEM_PARTITION: [u8; 16] = [
         0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9,
         0x3b,
     ];
 
     /// Linux filesystem (`0FC63DAF-8483-4772-8E79-3D69D8477DE4`).
-    pub const LINUX_FILESYSTEM: [u8; 16] = [
+    pub(crate) const LINUX_FILESYSTEM: [u8; 16] = [
         0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d,
         0xe4,
     ];
 
     /// Linux root on x86-64 (`4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709`).
-    pub const LINUX_ROOT_X86_64: [u8; 16] = [
+    pub(crate) const LINUX_ROOT_X86_64: [u8; 16] = [
         0xe3, 0xbc, 0x68, 0x4f, 0xcd, 0xe8, 0xb1, 0x4d, 0x96, 0xe7, 0xfb, 0xca, 0xf9, 0x84, 0xb7,
         0x09,
     ];
 
     /// Linux root on ARM64 (`B921B045-1DF0-41C3-AF44-4C6F280D3FAE`).
-    pub const LINUX_ROOT_ARM64: [u8; 16] = [
+    pub(crate) const LINUX_ROOT_ARM64: [u8; 16] = [
         0x45, 0xb0, 0x21, 0xb9, 0xf0, 0x1d, 0xc3, 0x41, 0xaf, 0x44, 0x4c, 0x6f, 0x28, 0x0d, 0x3f,
         0xae,
     ];

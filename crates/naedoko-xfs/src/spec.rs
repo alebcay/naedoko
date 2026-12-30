@@ -125,20 +125,8 @@ impl EntrySpec {
 
     /// Returns true if this entry is a directory.
     #[must_use]
-    pub fn is_dir(&self) -> bool {
+    pub(crate) fn is_dir(&self) -> bool {
         matches!(self, Self::Dir(_))
-    }
-
-    /// Returns true if this entry is a regular file.
-    #[must_use]
-    pub fn is_file(&self) -> bool {
-        matches!(self, Self::File(_))
-    }
-
-    /// Returns true if this entry is a symlink.
-    #[must_use]
-    pub fn is_symlink(&self) -> bool {
-        matches!(self, Self::Symlink(_))
     }
 
     /// Returns the hardlink representative index, if any.
