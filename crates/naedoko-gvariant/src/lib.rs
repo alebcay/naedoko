@@ -32,6 +32,13 @@
 //! [`EncodeError::TypeMismatch`], because a `Nothing` keeps no
 //! element type to infer the child type from. GLib round-trips such
 //! a value.
+//!
+//! This crate exposes an introspection surface for testing: [`Type`]
+//! methods, [`Kind`], [`TypeError`], [`MAX_DEPTH`] and
+//! [`Value::print`]. They are consumed by the crate's own
+//! decoder, type and depth test suites. [`Kind`] and [`TypeError`]
+//! also appear in public function signatures, which locks their
+//! visibility regardless. The `pub` on these items is deliberate.
 
 /// The maximum nesting depth of a GVariant type.
 ///
@@ -39,6 +46,9 @@
 /// a hostile string can nest deeper than the stack can handle. The
 /// parser returns [`TypeError::TooDeep`] when a type nests deeper than
 /// this.
+///
+/// Introspection surface consumed by the crate's own depth test suite
+/// alongside [`Type`] and [`Value::print`].
 pub const MAX_DEPTH: usize = 128;
 
 /// The maximum number of members in a single tuple or dictionary entry.
