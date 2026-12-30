@@ -12,8 +12,8 @@ pub(crate) mod xattrs;
 
 pub use model::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec, SymlinkSpec};
 
-use crate::emit::collect::collect;
 use crate::ErofsError;
+use crate::emit::collect::collect;
 
 /// Emits the composefs/EROFS image for the spec. Deterministic: the
 /// output is a pure function of the spec. The image carries the
