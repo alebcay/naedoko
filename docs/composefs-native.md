@@ -11,10 +11,10 @@ since bootc v1.16.0. See `bootc-composefs(7)` and the
 `bootc_composefs` module in the bootc tree for the canonical account.
 
 Naedoko's emitter follows the first-party pattern: it produces
-byte-identical EROFS images to `mkcomposefs --min-version=1` (the
-V1 format), uses composefs-rs as a skip-if-absent oracle, and does
-not link against it. V1 is the only format emitted; see below for
-the rationale.
+V1-format-compatible, fsck.erofs-verified EROFS images (lineage:
+`mkcomposefs --min-version=1` V1 format), uses composefs-rs as a
+skip-if-absent oracle, and does not link against it. V1 is the only
+format emitted; see below for the rationale.
 
 ## Detection
 
