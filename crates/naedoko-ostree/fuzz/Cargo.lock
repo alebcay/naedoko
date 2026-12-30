@@ -198,6 +198,7 @@ dependencies = [
  "lzma-rust2",
  "naedoko-gvariant",
  "naedoko-stage",
+ "naedoko-util",
  "sha2",
  "tar",
  "thiserror",
@@ -215,7 +216,16 @@ dependencies = [
 name = "naedoko-stage"
 version = "0.1.0"
 dependencies = [
+ "naedoko-util",
  "thiserror",
+]
+
+[[package]]
+name = "naedoko-util"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "sha2",
 ]
 
 [[package]]
