@@ -231,6 +231,11 @@ impl ComposefsKarg {
 
     /// Parses from a cmdline string (first matching token wins; V1 checked
     /// before V2, matching `cmdline.rs:145-198`).
+    ///
+    /// Parse accepts both `v1-sha512-12:<hex>` and `v2-sha512-12:<hex>` on the
+    /// `composefs.digest` key for compatibility with bootc's ukify writing
+    /// both args (upstream `ComposefsCmdline::V2` parity); emission is
+    /// V1-only per the plan's ruling 3.
     pub fn parse(cmdline: &str) -> Result<Option<Self>, DigestError> {
         // V1 scan
         let v1_prefix = format!("{KARG_COMPOSEFS_DIGEST}=");
