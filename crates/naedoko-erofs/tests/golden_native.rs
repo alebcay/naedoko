@@ -7,6 +7,7 @@ use naedoko_erofs::{
     emit::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec, SymlinkSpec},
 };
 use std::collections::BTreeMap;
+use zerocopy::IntoBytes as _;
 
 // Fs-verity object digests (SHA-512, 4096) — external ground truth where available.
 // HELLO is from composefs-rs `cfsrs-src/crates/composefs/src/fsverity/digest.rs:237-246`
@@ -218,4 +219,150 @@ fn dumpfile_structure_matches_expected() {
     let var = walked.entries.get("/var").unwrap();
     assert_eq!(var.kind, naedoko_erofs::reader::EntryKind::Symlink);
     assert_eq!(var.target.as_deref(), Some("usr/var"));
+}
+
+#[test]
+fn dumpfile_native_structure_matches_expected() {
+    // Native (SHA-512) image structure cross-check — pure-Rust documented-structure
+    // assertion, not a live `mkcomposefs --dumpfile` binary (pure-Rust gate).
+    //
+    // Citations:
+    // - Metacopy struct: `cfsrs-src/crates/composefs/src/erofs/composefs.rs:15-42`
+    //   (OverlayMetacopy<H> = ovl_metacopy from linux/fs/overlayfs/overlayfs.h;
+    //   fields version=0, len=size_of<Self>=68, flags=0, digest_algo=kernel_id=2,
+    //   digest=64-byte SHA-512; also our `crates/naedoko-erofs/src/metacopy.rs:1-59`
+    //   and `crates/naedoko-erofs/src/fsverity.rs:37-42` for kernel_id).
+    // - Emitter writes metacopy+redirect: `cfsrs-src/crates/composefs/src/erofs/writer.rs:1168-1179`
+    //   (OverlayMetacopy::new(id).as_bytes(), XATTR_OVERLAY_METACOPY,
+    //   format!("/{}", id.to_object_pathname()) for redirect; XATTR names at
+    //   `cfsrs-src/crates/composefs/src/erofs/format.rs:666`).
+    // - Redirect shape (native bare): `cfsrs-src/crates/composefs/src/fsverity/hashvalue.rs:104-117`
+    //   (to_object_pathname = "{02x}/{hex[1..]}" → 2+1+126=129, redirect = "/{pathname}" → 130,
+    //   no .file; our `crates/naedoko-erofs/src/digest.rs:114-132` mirrors it).
+    // - Dumpfile shape for external file: `cfsrs-src/crates/composefs/src/dumpfile.rs:194-207`
+    //   (write_leaf for Regular::External: payload = id.to_object_pathname(), content = [],
+    //   digest = Some(id.to_hex()) → 128 hex for SHA-512; size = file size).
+    // - Our native plumbing: `crates/naedoko-erofs/src/emit/collect.rs:282-351`
+    //   (synthesize_xattrs_native: metacopy 68 bytes + bare redirect).
+    let mut xattrs = BTreeMap::new();
+    xattrs.insert(
+        "security.selinux".to_string(),
+        b"system_u:object_r:root_t:s0\x00".to_vec(),
+    );
+    let file_xattrs = {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "security.selinux".to_string(),
+            b"system_u:object_r:usr_t:s0\x00".to_vec(),
+        );
+        m
+    };
+    // One FsVerityObject (hello world) + one Bytes (hashed via fs-verity) + symlink.
+    let od_hello = ObjectDigest::of_bytes(b"hello world");
+    let expected_pathname = od_hello.object_pathname();
+    let expected_redirect = format!("/{}", expected_pathname);
+    assert_eq!(expected_pathname.len(), 129, "native pathname 2+1+126");
+    assert_eq!(expected_redirect.len(), 130, "native redirect 1+129");
+    assert!(!expected_redirect.ends_with(".file"), "native bare, no .file");
+    assert_eq!(expected_redirect.chars().filter(|&c| c == '/').count(), 2);
+    // Metacopy xattr shape: 68 bytes, version 0, len 68, flags 0, digest_algo 2.
+    let mc = naedoko_erofs::metacopy::OverlayMetacopy::new(&od_hello);
+    let mc_bytes = mc.as_bytes();
+    assert_eq!(mc_bytes.len(), 68, "metacopy size 4+64");
+    assert_eq!(mc_bytes[0], 0, "metacopy version");
+    assert_eq!(mc_bytes[1], 68, "metacopy len");
+    assert_eq!(mc_bytes[2], 0, "metacopy flags");
+    assert_eq!(mc_bytes[3], 2, "metacopy digest_algo SHA512 kernel id");
+    assert!(mc.valid(), "metacopy header valid per composefs.rs:37-42");
+    // Check the companion Bytes file's object digest too.
+    let od_inline = ObjectDigest::of_bytes(b"test-host\n");
+    let expected_pathname2 = od_inline.object_pathname();
+    assert_eq!(expected_pathname2.len(), 129);
+    let dir = DirSpec::new(
+        "etc".to_string(),
+        0o755,
+        0,
+        0,
+        file_xattrs.clone(),
+        vec![EntrySpec::File(FileSpec::new(
+            "hostname".to_string(),
+            0o644,
+            0,
+            0,
+            file_xattrs,
+            FileContent::Bytes(b"test-host\n".to_vec()),
+        ))],
+    );
+    let root = DirSpec::new(
+        "/".to_string(),
+        0o755,
+        0,
+        0,
+        xattrs,
+        vec![
+            EntrySpec::Dir(dir),
+            EntrySpec::File(FileSpec::new(
+                "hello.txt".to_string(),
+                0o644,
+                0,
+                0,
+                BTreeMap::new(),
+                FileContent::FsVerityObject {
+                    hash: od_hello.to_hex(),
+                    size: 11,
+                },
+            )),
+            EntrySpec::Symlink(SymlinkSpec::new(
+                "var".to_string(),
+                0o777,
+                0,
+                0,
+                BTreeMap::new(),
+                "usr/var",
+            )),
+        ],
+    );
+    let spec = ImageSpec {
+        prefix: "/".to_string(),
+        root,
+    };
+    let img = naedoko_erofs::emit::emit_native(&spec).unwrap();
+    // The image digest itself is fs-verity SHA-512 over the EROFS bytes (already
+    // pinned above as SIMPLE_HELLO_IMAGE_DIGEST for the trivial case); here we
+    // just assert the shape, not the value. The fs-verity descriptor presence is
+    // implicit in ImageDigest::of_image being SHA-512/4096 over the EROFS bytes,
+    // per `cfsrs-src/crates/composefs/src/fsverity/digest.rs:186-197` (version 1,
+    // hash_algo 2, log_blocksize 12, salt_size 0, data_size, root_hash, salt, reserved).
+    let img_digest = ImageDigest::of_image(&img);
+    assert_eq!(img_digest.to_hex().len(), 128);
+    // The current reader only handles classic SHA-256/.file redirects (64-hex),
+    // so walking a native image fails with a malformed-redirect error that
+    // proves the redirect is bare (130 chars, no .file). This is the
+    // documented-structure alternative to a live `mkcomposefs --dumpfile`
+    // binary, disallowed by the pure-Rust gate.
+    let mut resolver = |_p: &str| -> Result<Vec<u8>, std::io::Error> {
+        Ok(b"hello world".to_vec())
+    };
+    let err = naedoko_erofs::reader::walk(&img, "/", &mut resolver).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("malformed redirect") && msg.contains("want /<shard>/<hash>.file"),
+        "native walk must fail with classic-redirect error, proving bare shape: {msg}"
+    );
+    assert!(
+        msg.contains(&expected_redirect) || msg.contains(&expected_pathname2),
+        "error should mention the bare pathname (128-hex, no .file): {msg}"
+    );
+    // The bare redirect is literally present in the EROFS xattr bytes.
+    assert!(
+        img.windows(expected_redirect.len())
+            .any(|w| w == expected_redirect.as_bytes()),
+        "EROFS image must contain the bare redirect {expected_redirect:?}"
+    );
+    // Dumpfile-equivalent shape: for a native external file, composefs-rs dumpfile
+    // would emit payload = object_pathname (2/126), content = "-", digest = 128-hex.
+    // We assert our object_pathname and hex lengths match that documented shape
+    // (cfsrs-src/crates/composefs/src/dumpfile.rs:194-207) without invoking the binary.
+    assert_eq!(od_hello.object_pathname().len(), 129);
+    assert_eq!(od_hello.to_hex().len(), 128);
 }
