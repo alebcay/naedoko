@@ -306,28 +306,56 @@ fn convert_to_qcow2_success_lands_file_with_mode_0644() {
 
 #[test]
 fn root_partition_type_table() {
-    use naedoko_gpt::type_guid;
+    // Linux GUID registry: independent spec values for partition type GUIDs.
     let cases = [
         (
             "amd64",
             "6.12.0-1.fc45.x86_64",
-            type_guid::LINUX_ROOT_X86_64,
+            // Linux GUID registry: Linux root x86-64 GUID 4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709.
+            [0xe3, 0xbc, 0x68, 0x4f, 0xcd, 0xe8, 0xb1, 0x4d, 0x96, 0xe7, 0xfb, 0xca, 0xf9, 0x84, 0xb7, 0x09],
         ),
-        ("", "6.12.0-1.fc45.x86_64", type_guid::LINUX_ROOT_X86_64),
+        (
+            "",
+            "6.12.0-1.fc45.x86_64",
+            // Linux GUID registry: Linux root x86-64 GUID 4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709.
+            [0xe3, 0xbc, 0x68, 0x4f, 0xcd, 0xe8, 0xb1, 0x4d, 0x96, 0xe7, 0xfb, 0xca, 0xf9, 0x84, 0xb7, 0x09],
+        ),
         (
             "arm64",
             "7.3.9-300.fc45.aarch64",
-            type_guid::LINUX_ROOT_ARM64,
+            // Linux GUID registry: Linux root ARM64 GUID B921B045-1DF0-41C3-AF44-4C6F280D3FAE.
+            [0x45, 0xb0, 0x21, 0xb9, 0xf0, 0x1d, 0xc3, 0x41, 0xaf, 0x44, 0x4c, 0x6f, 0x28, 0x0d, 0x3f, 0xae],
         ),
-        ("", "7.3.9-300.fc45.aarch64", type_guid::LINUX_ROOT_ARM64),
+        (
+            "",
+            "7.3.9-300.fc45.aarch64",
+            // Linux GUID registry: Linux root ARM64 GUID B921B045-1DF0-41C3-AF44-4C6F280D3FAE.
+            [0x45, 0xb0, 0x21, 0xb9, 0xf0, 0x1d, 0xc3, 0x41, 0xaf, 0x44, 0x4c, 0x6f, 0x28, 0x0d, 0x3f, 0xae],
+        ),
         (
             "aarch64",
             "7.3.9-300.fc45.aarch64",
-            type_guid::LINUX_ROOT_ARM64,
+            // Linux GUID registry: Linux root ARM64 GUID B921B045-1DF0-41C3-AF44-4C6F280D3FAE.
+            [0x45, 0xb0, 0x21, 0xb9, 0xf0, 0x1d, 0xc3, 0x41, 0xaf, 0x44, 0x4c, 0x6f, 0x28, 0x0d, 0x3f, 0xae],
         ),
-        ("riscv64", "6.6.0", type_guid::LINUX_FILESYSTEM),
-        ("", "6.1.0", type_guid::LINUX_FILESYSTEM),
-        ("arm64", "6.12.0-1.fc45.x86_64", type_guid::LINUX_ROOT_ARM64),
+        (
+            "riscv64",
+            "6.6.0",
+            // UEFI spec: Linux filesystem GUID 0FC63DAF-8483-4772-8E79-3D69D8477DE4.
+            [0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4],
+        ),
+        (
+            "",
+            "6.1.0",
+            // UEFI spec: Linux filesystem GUID 0FC63DAF-8483-4772-8E79-3D69D8477DE4.
+            [0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4],
+        ),
+        (
+            "arm64",
+            "6.12.0-1.fc45.x86_64",
+            // Linux GUID registry: Linux root ARM64 GUID B921B045-1DF0-41C3-AF44-4C6F280D3FAE.
+            [0x45, 0xb0, 0x21, 0xb9, 0xf0, 0x1d, 0xc3, 0x41, 0xaf, 0x44, 0x4c, 0x6f, 0x28, 0x0d, 0x3f, 0xae],
+        ),
     ];
     for (arch, kver, want) in cases {
         let got = naedoko_gpt::root_partition_type(arch, kver);
@@ -365,7 +393,7 @@ fn assemble_disk_padding_rule() {
     fs::write(&root_path, &small_root).unwrap();
 
     let mut log = Vec::new();
-    let root_type = naedoko_gpt::type_guid::LINUX_FILESYSTEM;
+    let root_type = naedoko_gpt::root_partition_type("", "");
     naedoko::pipeline::disk::assemble_disk(
         &raw_path, &esp_path, &root_path, disk_gib, root_type, false, &mut log,
     )

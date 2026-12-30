@@ -4,16 +4,19 @@
 
 use naedoko_block::{BlockCursor, BlockDevice, SparseFile};
 use naedoko_fat::Fat32Image;
-use naedoko_gpt::{BACKUP_SECTORS, DiskLayout, ESP_SIZE_SECTORS, ESP_START_LBA, SECTOR_SIZE};
+use naedoko_gpt::{BACKUP_SECTORS, DiskLayout, ESP_SIZE_SECTORS, ESP_START_LBA};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 const DISK_SIZE: u64 = 1024 * 1024 * 1024;
 const ESP_SIZE: u64 = 512 * 1024 * 1024;
-const ESP_OFFSET: u64 = ESP_START_LBA * SECTOR_SIZE;
+// UEFI spec: GPT sector size is 512 bytes.
+const ESP_OFFSET: u64 = ESP_START_LBA * 512;
 const ROOT_START_LBA: u64 = ESP_START_LBA + ESP_SIZE_SECTORS;
-const ROOT_OFFSET: u64 = ROOT_START_LBA * SECTOR_SIZE;
-const ROOT_SIZE: u64 = DISK_SIZE - ROOT_OFFSET - BACKUP_SECTORS * SECTOR_SIZE;
+// UEFI spec: GPT sector size is 512 bytes.
+const ROOT_OFFSET: u64 = ROOT_START_LBA * 512;
+// UEFI spec: GPT sector size is 512 bytes.
+const ROOT_SIZE: u64 = DISK_SIZE - ROOT_OFFSET - BACKUP_SECTORS * 512;
 
 const DISK_GUID: [u8; 16] = [
     0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
@@ -180,7 +183,7 @@ fn build_full(dir: &Path) -> (PathBuf, PathBuf) {
         disk_guid: DISK_GUID,
         esp_guid: ESP_GUID,
         root_guid: ROOT_GUID,
-        root_type_guid: naedoko_gpt::type_guid::LINUX_ROOT_X86_64,
+        root_type_guid: naedoko_gpt::root_partition_type("amd64", ""),
     };
     naedoko_gpt::write_gpt(&mut raw_sparse, &layout).unwrap();
 
@@ -253,18 +256,21 @@ fn composed_disk_is_deterministic_and_clean() {
         let gpt = gptman::GPT::find_from(&mut cursor).unwrap();
         assert_eq!(gpt[1].starting_lba, ESP_START_LBA);
         assert_eq!(gpt[1].ending_lba, ESP_START_LBA + ESP_SIZE_SECTORS - 1);
+        // UEFI spec: EFI System Partition GUID C12A7328-F81F-11D2-BA4B-00A0C93EC93B.
         assert_eq!(
             gpt[1].partition_type_guid,
-            naedoko_gpt::type_guid::EFI_SYSTEM_PARTITION
+            [0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b]
         );
         let root_start = ESP_START_LBA + ESP_SIZE_SECTORS;
-        let total_sectors = DISK_SIZE / SECTOR_SIZE;
+        // UEFI spec: GPT sector size is 512 bytes.
+        let total_sectors = DISK_SIZE / 512;
         let root_sectors = total_sectors - root_start - BACKUP_SECTORS;
         assert_eq!(gpt[2].starting_lba, root_start);
         assert_eq!(gpt[2].ending_lba, root_start + root_sectors - 1);
+        // Linux GUID registry: Linux root x86-64 GUID 4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709.
         assert_eq!(
             gpt[2].partition_type_guid,
-            naedoko_gpt::type_guid::LINUX_ROOT_X86_64
+            [0xe3, 0xbc, 0x68, 0x4f, 0xcd, 0xe8, 0xb1, 0x4d, 0x96, 0xe7, 0xfb, 0xca, 0xf9, 0x84, 0xb7, 0x09]
         );
         assert_eq!(gpt.header.primary_lba, 1);
         assert_eq!(gpt.header.backup_lba, total_sectors - 1);

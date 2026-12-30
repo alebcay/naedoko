@@ -101,7 +101,7 @@ fn adaptation_preserves_directories() {
     let dir_paths: Vec<&str> = spec
         .entries
         .iter()
-        .filter(|e| e.is_dir())
+        .filter(|e| matches!(e, naedoko_xfs::spec::EntrySpec::Dir(_)))
         .map(|e| e.path())
         .collect();
     assert!(dir_paths.contains(&"/"), "root dir must exist");
@@ -732,7 +732,7 @@ fn synthetic_composed_disk_gpt_layout() {
         disk_guid,
         esp_guid,
         root_guid,
-        root_type_guid: naedoko_gpt::type_guid::LINUX_FILESYSTEM,
+        root_type_guid: naedoko_gpt::root_partition_type("", ""),
     };
     naedoko_gpt::write_gpt(&mut disk_dev, &layout).unwrap();
 
@@ -753,9 +753,10 @@ fn synthetic_composed_disk_gpt_layout() {
     let gpt = gptman::GPT::find_from(&mut cursor).unwrap();
     let _ = &gpt;
     assert_eq!(gpt[1].starting_lba, naedoko_gpt::ESP_START_LBA);
+    // UEFI spec: EFI System Partition GUID C12A7328-F81F-11D2-BA4B-00A0C93EC93B.
     assert_eq!(
         gpt[1].partition_type_guid,
-        naedoko_gpt::type_guid::EFI_SYSTEM_PARTITION
+        [0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b]
     );
     let root_start_lba = naedoko_gpt::ESP_START_LBA + naedoko_gpt::ESP_SIZE_SECTORS;
     assert_eq!(gpt[2].starting_lba, root_start_lba);
@@ -789,7 +790,8 @@ fn synthetic_composed_disk_gpt_layout() {
     // Verify qcow2 magic.
     let mut magic = [0u8; 4];
     qcow2_dev.read_at(0, &mut magic).unwrap();
-    assert_eq!(magic, naedoko_qcow2::MAGIC);
+    // QCOW2 spec: header magic is b"QFI\xfb" (QCOW2 format specification, header magic field).
+    assert_eq!(magic, *b"QFI\xfb");
     let _ = layout;
 }
 

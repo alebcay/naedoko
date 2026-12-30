@@ -124,7 +124,7 @@ fn build_canonical_disk_inner() -> InMemory {
         disk_guid: uuid_to_guid_bytes(uuid::Uuid::new_v4()),
         esp_guid: uuid_to_guid_bytes(uuid::Uuid::new_v4()),
         root_guid: uuid_to_guid_bytes(uuid::Uuid::new_v4()),
-        root_type_guid: naedoko_gpt::type_guid::LINUX_FILESYSTEM,
+        root_type_guid: naedoko_gpt::root_partition_type("", ""),
     };
     naedoko_gpt::write_gpt(&mut disk_dev, &layout).unwrap();
 
@@ -177,9 +177,10 @@ fn canary_gpt_layout_pins() {
     let esp_sectors = gpt[1].size().unwrap();
     assert_eq!(esp_sectors, naedoko_gpt::ESP_SIZE_SECTORS, "ESP size");
     assert_eq!(esp_sectors, 1_048_576, "ESP size must be 1048576 sectors");
+    // UEFI spec: EFI System Partition GUID C12A7328-F81F-11D2-BA4B-00A0C93EC93B.
     assert_eq!(
         gpt[1].partition_type_guid,
-        naedoko_gpt::type_guid::EFI_SYSTEM_PARTITION
+        [0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b]
     );
 
     // Root geometry.
