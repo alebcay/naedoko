@@ -4,6 +4,13 @@
 //! onto a [`naedoko_stage::Tree`] with normalisation, PAX xattr extraction,
 //! type-transition handling and stats accounting. The loader's gzip sniff is
 //! reused via the shared `maybe_wrap_gzip` helper.
+//!
+//! This module exposes a fuzz entry surface. [`flatten`] and
+//! [`LayerSource`] are `pub` because fuzz harnesses are separate crates
+//! and cannot see `pub(crate)`. Production enters through
+//! [`load_object_store_paths`](crate::load::load_object_store_paths).
+//! Direct consumers are the crate's `flatten` fuzz target and its own
+//! roundtrip test suite.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -40,6 +47,9 @@ pub struct FlattenStats {
 ///
 /// Repeated `./` prefixes and one trailing `/` are stripped; `.` alone becomes
 /// empty; `/.`-segments and `//` collapse only when present.
+///
+/// Loader-store surface consumed by the crate's own oracle and
+/// roundtrip suites.
 #[must_use]
 pub fn normalize_entry_name(name: &str) -> String {
     let mut start = 0;
@@ -74,6 +84,9 @@ pub fn normalize_entry_name(name: &str) -> String {
 ///
 /// Absolute paths, the empty path, and `.`, `..` or empty segments are
 /// rejected.
+///
+/// Loader-store surface consumed by the crate's own oracle and
+/// roundtrip suites.
 #[must_use]
 pub fn valid_rel_path(p: &str) -> bool {
     if p.is_empty() || p.starts_with('/') {
@@ -419,6 +432,10 @@ fn apply_layer(
 /// rules. Type transitions remove the existing node of differing kind before
 /// upsert. Entry names that are not valid UTF-8 fail with
 /// [`OstreeError::NonUtf8EntryName`].
+///
+/// Fuzz entry surface consumed by the crate's `flatten` fuzz target and
+/// its own roundtrip tests. Production enters through
+/// [`load_object_store_paths`](crate::load::load_object_store_paths).
 ///
 /// # tar-rs PAX edges
 ///

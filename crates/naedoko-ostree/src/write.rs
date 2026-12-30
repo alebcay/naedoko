@@ -94,6 +94,9 @@ impl Drop for UmaskGuard {
 /// `UMASK_MUTEX` that `write_repo` uses, preventing a concurrent
 /// `write_repo` from interleaving. Both guards share one nesting
 /// protocol, so any acquisition order is safe.
+///
+/// Loader-store surface consumed by the crate's own oracle and
+/// roundtrip suites.
 #[cfg(unix)]
 #[doc(hidden)]
 pub struct UmaskHoldGuard {
@@ -104,6 +107,9 @@ pub struct UmaskHoldGuard {
 impl UmaskHoldGuard {
     /// Acquires the process-wide umask mutex for manual umask
     /// manipulation in tests.
+    ///
+    /// Loader-store surface consumed by the crate's own oracle and
+    /// roundtrip suites alongside [`UmaskHoldGuard`].
     #[doc(hidden)]
     pub fn acquire() -> Self {
         Self {
@@ -186,6 +192,9 @@ impl SynthRepo {
     /// repository config into `dir`. Ownership is never set (an
     /// unprivileged process cannot chown); modes carry the object's
     /// recorded permission word including setuid/setgid/sticky.
+    ///
+    /// Loader-store surface consumed by the crate's own oracle and
+    /// roundtrip suites.
     ///
     /// # Errors
     ///

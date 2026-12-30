@@ -18,6 +18,10 @@ use crate::OstreeError;
 use crate::store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};
 
 /// A layer source: a name for diagnostics and a reader for the tar.
+///
+/// Fuzz entry surface consumed by the crate's `flatten` fuzz target and
+/// its own roundtrip tests. Production enters through
+/// [`load_object_store_paths`].
 pub struct LayerSource {
     /// Layer name used in error messages.
     pub name: String,
@@ -27,6 +31,8 @@ pub struct LayerSource {
 
 impl LayerSource {
     /// Creates a new layer source.
+    ///
+    /// Fuzz entry surface alongside [`LayerSource`] itself.
     pub fn new(name: impl Into<String>, reader: Box<dyn Read>) -> Self {
         Self {
             name: name.into(),
@@ -231,6 +237,9 @@ fn load_layer_into(store: &mut ObjectStore, source: LayerSource) -> Result<(), O
 /// Later layers overwrite earlier entries with the same identity.
 /// Gzip layers are detected by the `1f 8b` magic and decompressed
 /// transparently.
+///
+/// Loader-store surface consumed by the crate's own oracle and
+/// roundtrip suites.
 ///
 /// # tar-rs PAX edges
 ///
