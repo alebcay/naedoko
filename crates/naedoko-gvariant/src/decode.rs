@@ -3,7 +3,7 @@
 use crate::framing::{read_offset, read_slot, table_start, takes_tail_slot, width_for_total};
 use crate::ty::{Kind, Type, TypeError, align_up};
 use crate::value::Value;
-use crate::{MAX_DEPTH, MAX_ELEMENTS, MAX_TYPE_LEN};
+use crate::{MAX_DEPTH, MAX_ELEMENTS, MAX_MEMBERS, MAX_TYPE_LEN};
 use thiserror::Error;
 
 /// An error from decoding a GVariant value.
@@ -447,6 +447,10 @@ struct MemberInfo {
 /// arithmetic matches the Go decoder's `uint64` math on absurd
 /// types.
 fn member_infos(members: &[Type]) -> Vec<MemberInfo> {
+    // Wrapping arithmetic mirrors Go's uint64 decoder; the parser's
+    // MAX_MEMBERS (4096) cap keeps running offsets far below u64::MAX,
+    // so wrapping is unreachable on any type the parser builds.
+    debug_assert!(members.len() <= MAX_MEMBERS);
     let mut nvar = 0;
     let mut a: u64 = 0;
     let mut b: u64 = 0;
