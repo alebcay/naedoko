@@ -5,10 +5,10 @@
 mod harness;
 
 use harness::kit::{SMOKE_SEED, crc32c, descriptor_checksum, le_u16, le_u32, reseal_superblock};
-use naedoko_testutil::InMemory;
 use naedoko_ext4::{
     Block, Ext4Error, FeaturesIncompat, FeaturesRoCompat, FileSystem, Group, Superblock,
 };
+use naedoko_testutil::InMemory;
 
 /// The byte offset of the smoke fixture's descriptor table: the
 /// superblock starts at byte 1024 inside block 0, and the descriptor

@@ -9,8 +9,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use naedoko_block::BlockDevice;
-use naedoko_testutil::InMemory;
 use naedoko_ext4::write::{DirSpec, FileContent, FileSpec, FormatParams, SymlinkSpec};
+use naedoko_testutil::InMemory;
 
 // The pinned digest: SHA-256 of the full 16 MiB image built with the
 // parameters derived from `FileEXT4Image` at that size. The image is

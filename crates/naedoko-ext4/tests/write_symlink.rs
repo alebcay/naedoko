@@ -5,9 +5,9 @@
 mod harness;
 
 use harness::expected::expected_tree;
-use naedoko_testutil::InMemory;
 use naedoko_ext4::write::{DirSpec, FormatParams, SymlinkSpec};
 use naedoko_ext4::{FileSystem, Inode};
+use naedoko_testutil::InMemory;
 
 fn smoke_params() -> FormatParams {
     FormatParams {

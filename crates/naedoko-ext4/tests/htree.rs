@@ -6,8 +6,8 @@
 mod harness;
 
 use harness::kit::{self, le_u16, le_u32, put};
-use naedoko_testutil::InMemory;
 use naedoko_ext4::{Ext4Error, ExtentMap, FileSystem, Inode, RawDirEntry};
+use naedoko_testutil::InMemory;
 use std::path::PathBuf;
 
 /// The many-files fixture's block size: the manifest's `[fs]` block_size.

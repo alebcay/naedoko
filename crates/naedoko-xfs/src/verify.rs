@@ -46,10 +46,10 @@ pub const MAX_WALK_ENTRIES: u64 = 1 << 20;
 pub const MAX_WALK_ENTRIES_CEILING: u64 = 1 << 23;
 
 /// Kind of a node in the verified image.
- ///
- /// Part of the public verification API consumed by the pipeline
- /// integration tests and the crate's fuzz reader alongside
- /// [`verify_image`] and [`walk_image`].
+///
+/// Part of the public verification API consumed by the pipeline
+/// integration tests and the crate's fuzz reader alongside
+/// [`verify_image`] and [`walk_image`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeKind {
     /// Directory.

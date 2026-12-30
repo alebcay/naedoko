@@ -247,7 +247,7 @@ mod tests {
     use crate::write::{DirSpec, FormatParams};
     use crate::{FileSystem, Group, Inode};
     use naedoko_block::BlockDevice;
-use naedoko_testutil::InMemory;
+    use naedoko_testutil::InMemory;
 
     fn smoke_params() -> FormatParams {
         FormatParams {

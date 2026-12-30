@@ -6,9 +6,9 @@ mod harness;
 
 use harness::kit::{crc32c, descriptor_checksum, le_u16, le_u32, popcount_bits};
 use naedoko_block::BlockDevice;
-use naedoko_testutil::InMemory;
 use naedoko_ext4::write::{DirSpec, FileContent, FileSpec, FormatParams, Writer};
 use naedoko_ext4::{Ext4Error, FileSystem, Group, Inode};
+use naedoko_testutil::InMemory;
 
 fn smoke_params() -> FormatParams {
     FormatParams {

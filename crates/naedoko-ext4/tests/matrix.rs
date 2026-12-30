@@ -6,10 +6,10 @@
 mod harness;
 
 use harness::expected::expected_tree;
-use naedoko_testutil::InMemory;
 use naedoko_ext4::{
     Ext4Error, FeaturesIncompat, FeaturesRoCompat, FileSystem, Group, Inode, TreeEntry,
 };
+use naedoko_testutil::InMemory;
 
 /// The five geometry variants.
 const VARIANTS: [&str; 5] = ["bs-1k", "bs-2k", "inode-256", "no-64bit", "no-metacsum"];

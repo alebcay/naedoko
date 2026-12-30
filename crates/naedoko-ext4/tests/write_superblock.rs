@@ -6,9 +6,9 @@ mod harness;
 
 use harness::kit;
 use naedoko_block::BlockDevice;
-use naedoko_testutil::InMemory;
 use naedoko_ext4::write::{DirSpec, FormatParams};
 use naedoko_ext4::{FileSystem, Superblock};
+use naedoko_testutil::InMemory;
 
 fn smoke_params() -> FormatParams {
     FormatParams {

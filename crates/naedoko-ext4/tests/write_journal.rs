@@ -3,9 +3,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use naedoko_block::BlockDevice;
-use naedoko_testutil::InMemory;
 use naedoko_ext4::write::{DirSpec, FileContent, FileSpec, FormatParams};
 use naedoko_ext4::{ExtentMap, FileSystem, Inode};
+use naedoko_testutil::InMemory;
 
 #[test]
 fn journal_spans_groups_when_no_run_holds_it() {

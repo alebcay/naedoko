@@ -8,8 +8,8 @@
 mod harness;
 
 use harness::expected::expected_tree;
-use naedoko_testutil::InMemory;
 use naedoko_ext4::{Ext4Error, ExtentMap, FileSystem, Inode, TreeEntry};
+use naedoko_testutil::InMemory;
 
 /// The scenarios the phase has committed so far.
 const SCENARIOS: [&str; 7] = [

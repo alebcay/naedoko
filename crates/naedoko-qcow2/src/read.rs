@@ -406,7 +406,7 @@ mod tests {
     use super::compressed_span;
     use crate::DEFAULT_CLUSTER_BITS;
     use naedoko_block::BlockDevice;
-use naedoko_testutil::InMemory;
+    use naedoko_testutil::InMemory;
 
     #[test]
     fn rejects_bad_magic() {

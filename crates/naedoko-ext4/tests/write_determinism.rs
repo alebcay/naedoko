@@ -6,9 +6,9 @@ mod harness;
 
 use harness::writer_input::{Entry, writable_tree};
 use naedoko_block::BlockDevice;
-use naedoko_testutil::InMemory;
 use naedoko_ext4::Inode;
 use naedoko_ext4::write::{DirSpec, FileContent, FileSpec, FormatParams, SymlinkSpec};
+use naedoko_testutil::InMemory;
 
 const SCENARIOS: [&str; 12] = [
     "smoke",
