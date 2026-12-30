@@ -1,4 +1,9 @@
 //! The qcow2 reader.
+//!
+//! This module is public verification API. Its consumers are the
+//! pipeline integration tests in `naedoko/tests/{e2e,emit}` and the
+//! crate's fuzz reader. The `pub` on its items is deliberate and not a
+//! demotion candidate.
 
 use crate::{HEADER_SIZE, MAGIC, Qcow2Error, VERSION, layout, oom, to_usize};
 use naedoko_block::BlockDevice;
@@ -12,6 +17,9 @@ const SECTOR_SIZE: u64 = 512;
 ///
 /// Validates the header and L1 table at open time; L2 entries load on demand
 /// so a hostile header cannot force a per-cluster allocation.
+///
+/// Public verification API consumed by `naedoko/tests/{e2e,emit}` and
+/// the crate's fuzz reader.
 pub struct Qcow2Reader<B: BlockDevice> {
     src: B,
     virtual_size: u64,
@@ -33,6 +41,9 @@ impl<B: BlockDevice> Qcow2Reader<B> {
     /// cluster bits. A file with a different but in-bounds placement
     /// fails with [`Qcow2Error::L1TableOutOfRange`] or
     /// [`Qcow2Error::RefcountTableOutOfRange`].
+    ///
+    /// Public verification API consumed by `naedoko/tests/{e2e,emit}` and
+    /// the crate's fuzz reader.
     pub fn open(src: B) -> Result<Self, Qcow2Error> {
         let file_size = src.size();
         if file_size < HEADER_SIZE {
@@ -185,6 +196,9 @@ impl<B: BlockDevice> Qcow2Reader<B> {
     }
 
     /// Returns the virtual size of the guest disk in bytes.
+    ///
+    /// Public verification API consumed by `naedoko/tests/{e2e,emit}` and
+    /// the crate's fuzz reader alongside [`Qcow2Reader::open`].
     pub fn virtual_size(&self) -> u64 {
         self.virtual_size
     }
