@@ -77,8 +77,11 @@ impl Layer {
 
     fn complete(&mut self) -> [u8; SHA512_DIGEST_SIZE] {
         // Pad the block with zeros to BLOCK_SIZE, then finalize and reset.
+        // Use a static zero slice to avoid per-call allocation; the slice update
+        // is zero-copy (no Vec) and preserves the exact digest.
         if self.remaining > 0 {
-            self.hasher.update(vec![0u8; self.remaining]);
+            static ZERO_BLOCK: [u8; BLOCK_SIZE] = [0u8; BLOCK_SIZE];
+            self.hasher.update(&ZERO_BLOCK[..self.remaining]);
         }
         self.remaining = BLOCK_SIZE;
         let out = self.hasher.clone().finalize();
