@@ -137,12 +137,6 @@ impl RepoMode {
     pub fn is_bare(&self) -> bool {
         self.raw.starts_with("bare")
     }
-
-    /// Returns `true` if the mode is empty (unknown).
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.raw.is_empty()
-    }
 }
 
 /// In-memory object store loaded from container layers.

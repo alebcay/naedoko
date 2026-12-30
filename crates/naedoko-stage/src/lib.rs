@@ -158,7 +158,7 @@ pub struct Tree {
 /// Rejects non-absolute paths, `.`, `..`, empty segments, NUL bytes and
 /// components longer than 255 bytes. The canonical form has no trailing
 /// slash except the root `/`.
-pub fn normalize(path: &str) -> Result<String, StageError> {
+pub(crate) fn normalize(path: &str) -> Result<String, StageError> {
     if !path.starts_with('/') {
         return Err(StageError::BadPath {
             path: path.to_string(),
@@ -675,7 +675,8 @@ impl Tree {
     }
 
     /// Returns whether the tree is empty.
-    pub fn is_empty(&self) -> bool {
+    #[allow(dead_code)]
+    pub(crate) fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
 
