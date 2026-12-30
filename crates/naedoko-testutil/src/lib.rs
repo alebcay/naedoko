@@ -9,7 +9,7 @@
 use std::collections::TryReserveError;
 use std::io;
 
-use naedoko_block::BlockDevice;
+use naedoko_block_core::BlockDevice;
 
 /// A memory-backed block device for tests and fuzz targets.
 ///

@@ -7,6 +7,9 @@ license.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+naedoko-block-core = { path = "../naedoko-block-core" }
+
 [dev-dependencies]
 naedoko-testutil = { path = "../naedoko-testutil" }
 tempfile = "3"
