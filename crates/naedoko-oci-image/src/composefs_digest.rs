@@ -50,10 +50,9 @@ pub fn read_composefs_digest(config_json: &[u8]) -> Result<ComposefsDigest, Imag
     let text = std::str::from_utf8(config_json).map_err(|err| ImageError::BadManifest {
         detail: format!("config is not valid UTF-8: {err}"),
     })?;
-    let config: RawConfig =
-        serde_json::from_str(text).map_err(|err| ImageError::BadManifest {
-            detail: format!("parse config: {err}"),
-        })?;
+    let config: RawConfig = serde_json::from_str(text).map_err(|err| ImageError::BadManifest {
+        detail: format!("parse config: {err}"),
+    })?;
 
     let label_value = config
         .config
@@ -209,12 +208,7 @@ mod tests {
         let hex_upper = hex_128("AB");
         let got =
             read_composefs_digest(&config_with_label(COMPOSEFS_DIGEST_LABEL, &hex_upper)).unwrap();
-        assert_eq!(
-            got,
-            ComposefsDigest::Present {
-                hex: hex_128("ab")
-            }
-        );
+        assert_eq!(got, ComposefsDigest::Present { hex: hex_128("ab") });
     }
 
     #[test]
@@ -279,42 +273,49 @@ mod tests {
     #[test]
     fn bad_digest_too_long() {
         let hex = "ab".repeat(65);
-        let got = read_composefs_digest(&config_with_label(COMPOSEFS_DIGEST_LABEL, &hex)).unwrap_err();
+        let got =
+            read_composefs_digest(&config_with_label(COMPOSEFS_DIGEST_LABEL, &hex)).unwrap_err();
         assert!(matches!(got, ImageError::BadDigest { .. }), "got {got:?}");
     }
 
     #[test]
     fn bad_digest_non_hex() {
         let hex = "gg".repeat(64);
-        let got = read_composefs_digest(&config_with_label(COMPOSEFS_DIGEST_LABEL, &hex)).unwrap_err();
+        let got =
+            read_composefs_digest(&config_with_label(COMPOSEFS_DIGEST_LABEL, &hex)).unwrap_err();
         assert!(matches!(got, ImageError::BadDigest { .. }), "got {got:?}");
     }
 
     #[test]
     fn bad_digest_karg_with_bad_hex() {
         let karg = format!("v1-sha512-12:{}", "zz".repeat(64));
-        let got = read_composefs_digest(&config_with_label(COMPOSEFS_DIGEST_LABEL, &karg)).unwrap_err();
+        let got =
+            read_composefs_digest(&config_with_label(COMPOSEFS_DIGEST_LABEL, &karg)).unwrap_err();
         assert!(matches!(got, ImageError::BadDigest { .. }), "got {got:?}");
     }
 
     #[test]
     fn bad_digest_karg_wrong_length_hex() {
         let karg = "v1-sha512-12:abc123".to_string();
-        let got = read_composefs_digest(&config_with_label(COMPOSEFS_DIGEST_LABEL, &karg)).unwrap_err();
+        let got =
+            read_composefs_digest(&config_with_label(COMPOSEFS_DIGEST_LABEL, &karg)).unwrap_err();
         assert!(matches!(got, ImageError::BadDigest { .. }), "got {got:?}");
     }
 
     #[test]
     fn bad_digest_colon_without_descriptor() {
-        let got =
-            read_composefs_digest(&config_with_label(COMPOSEFS_DIGEST_LABEL, "something:ab0123"))
-                .unwrap_err();
+        let got = read_composefs_digest(&config_with_label(
+            COMPOSEFS_DIGEST_LABEL,
+            "something:ab0123",
+        ))
+        .unwrap_err();
         assert!(matches!(got, ImageError::BadDigest { .. }), "got {got:?}");
     }
 
     #[test]
     fn bad_digest_empty_label_value() {
-        let got = read_composefs_digest(&config_with_label(COMPOSEFS_DIGEST_LABEL, "")).unwrap_err();
+        let got =
+            read_composefs_digest(&config_with_label(COMPOSEFS_DIGEST_LABEL, "")).unwrap_err();
         assert!(matches!(got, ImageError::BadDigest { .. }), "got {got:?}");
     }
 
@@ -341,7 +342,8 @@ mod tests {
     fn bare_hex_with_surrounding_whitespace() {
         let hex = hex_128("ab");
         let padded = format!("  {hex}  ");
-        let got = read_composefs_digest(&config_with_label(COMPOSEFS_DIGEST_LABEL, &padded)).unwrap();
+        let got =
+            read_composefs_digest(&config_with_label(COMPOSEFS_DIGEST_LABEL, &padded)).unwrap();
         assert_eq!(got, ComposefsDigest::Present { hex });
     }
 

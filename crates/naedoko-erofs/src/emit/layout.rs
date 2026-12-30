@@ -389,6 +389,7 @@ pub(crate) fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError
                 let fsize = match &collected.file_content {
                     Some(crate::emit::model::FileContent::Bytes(b)) => b.len() as u64,
                     Some(crate::emit::model::FileContent::Object { size, .. }) => *size,
+                    Some(crate::emit::model::FileContent::FsVerityObject { size, .. }) => *size,
                     None => 0u64,
                 };
                 if fsize > u32::MAX as u64 {

@@ -13,14 +13,31 @@ pub(crate) mod xattrs;
 pub use model::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec, SymlinkSpec};
 
 use crate::ErofsError;
-use crate::emit::collect::collect;
+use crate::emit::collect::{collect, collect_native};
 
-/// Emits the composefs/EROFS image for the spec. Deterministic: the
-/// output is a pure function of the spec. The image carries the
-/// composefs header (ported verbatim from the Go emitter; its bytes
-/// are pinned by test).
+/// Emits the composefs/EROFS image for the spec (OSTree mode, SHA-256 redirects).
+///
+/// Deterministic: the output is a pure function of the spec. The image carries
+/// the composefs header (ported verbatim from the Go emitter; its bytes are
+/// pinned by test). This path stays byte-identical per the determinism pin.
 pub fn emit(spec: &ImageSpec) -> Result<Vec<u8>, ErofsError> {
     let nodes = collect(spec)?;
+    let layout = layout::layout_nodes(&nodes)?;
+    let img = render::render(&layout)?;
+    crate::verify::validate(&img).map_err(|e| ErofsError::SelfCheckFailed {
+        source: Box::new(e),
+    })?;
+    Ok(img)
+}
+
+/// Emits the composefs/EROFS image for the spec in composefs-native mode
+/// (fs-verity SHA-512 metacopy payload).
+///
+/// Deterministic: the output is a pure function of the spec. Uses
+/// `collect_native` so `FsVerityObject` payloads ride as `OverlayMetacopy`
+/// + redirect, and inline `Bytes` are hashed via fs-verity (not SHA-256).
+pub fn emit_native(spec: &ImageSpec) -> Result<Vec<u8>, ErofsError> {
+    let nodes = collect_native(spec)?;
     let layout = layout::layout_nodes(&nodes)?;
     let img = render::render(&layout)?;
     crate::verify::validate(&img).map_err(|e| ErofsError::SelfCheckFailed {
@@ -841,5 +858,213 @@ mod tests {
         let a = emit(&spec).expect("emit a");
         let b = emit(&spec).expect("emit b");
         assert_eq!(a, b, "two emissions differ");
+    }
+
+    // -----------------------------------------------------------------------
+    // Native-mode (fs-verity) tests
+    // -----------------------------------------------------------------------
+
+    fn native_fixture_spec() -> ImageSpec {
+        // Same shape as fixture_spec but native-mode: file bash uses
+        // FsVerityObject (128-hex) and os-release Bytes will be hashed
+        // via fs-verity (not SHA-256).
+        let fake_digest = "aa".repeat(64); // 128 lowercase hex (SHA-512)
+        let mut root = empty_root();
+        let mut usr = DirSpec::new(
+            "usr",
+            0o755,
+            0,
+            0,
+            BTreeMap::from([(
+                "security.selinux".to_string(),
+                selinux_val("system_u:object_r:lib_t:s0"),
+            )]),
+            Vec::new(),
+        );
+        let mut usr_bin = DirSpec::new(
+            "bin",
+            0o755,
+            0,
+            0,
+            BTreeMap::from([(
+                "security.selinux".to_string(),
+                selinux_val("system_u:object_r:bin_t:s0"),
+            )]),
+            Vec::new(),
+        );
+        usr_bin.children.push(EntrySpec::File(FileSpec::new(
+            "bash",
+            0o755,
+            0,
+            0,
+            BTreeMap::from([(
+                "security.selinux".to_string(),
+                selinux_val("system_u:object_r:bin_t:s0"),
+            )]),
+            FileContent::FsVerityObject {
+                hash: fake_digest,
+                size: 200_000,
+            },
+        )));
+        usr_lib_push(&mut usr);
+        usr.children.push(EntrySpec::Dir(usr_bin));
+        root.children.push(EntrySpec::Dir(usr));
+        root.children.push(EntrySpec::Dir(DirSpec::new(
+            "etc",
+            0o750,
+            0,
+            0,
+            BTreeMap::from([(
+                "security.selinux".to_string(),
+                selinux_val("system_u:object_r:etc_t:s0"),
+            )]),
+            vec![EntrySpec::File(FileSpec::new(
+                "hostname",
+                0o644,
+                0,
+                0,
+                BTreeMap::from([(
+                    "security.selinux".to_string(),
+                    selinux_val("system_u:object_r:etc_t:s0"),
+                )]),
+                FileContent::Bytes(b"synthetic\n".to_vec()),
+            ))],
+        )));
+        ImageSpec {
+            prefix: "/".to_string(),
+            root,
+        }
+    }
+
+    fn usr_lib_push(usr: &mut DirSpec) {
+        let mut usr_lib = DirSpec::new(
+            "lib",
+            0o755,
+            0,
+            0,
+            BTreeMap::from([(
+                "security.selinux".to_string(),
+                selinux_val("system_u:object_r:lib_t:s0"),
+            )]),
+            Vec::new(),
+        );
+        usr_lib.children.push(EntrySpec::File(FileSpec::new(
+            "os-release",
+            0o644,
+            0,
+            0,
+            BTreeMap::from([(
+                "security.selinux".to_string(),
+                selinux_val("system_u:object_r:lib_t:s0"),
+            )]),
+            FileContent::Bytes(b"PRETTY_NAME=\"Synthetic Fedora Linux 45 (Test)\"\n".to_vec()),
+        )));
+        usr.children.push(EntrySpec::Dir(usr_lib));
+    }
+
+    #[test]
+    fn emit_native_carries_metacopy_payload() {
+        let spec = native_fixture_spec();
+        let img = emit_native(&spec).expect("emit_native");
+        let nodes = parse_image(&img);
+        let bash = nodes.get("/usr/bin/bash").expect("bash missing");
+        // Native mode: metacopy is 68 bytes (ovl_metacopy), not empty.
+        let mc = bash
+            .xattrs
+            .get("trusted.overlay.metacopy")
+            .expect("metacopy missing");
+        assert_eq!(
+            mc.len(),
+            68,
+            "metacopy payload must be 68 bytes (ovl_metacopy)"
+        );
+        // Header: version=0, len=68, flags=0, algo=2
+        assert_eq!(mc[0], 0, "metacopy version");
+        assert_eq!(mc[1], 68, "metacopy len");
+        assert_eq!(mc[2], 0, "metacopy flags");
+        assert_eq!(mc[3], 2, "metacopy algo SHA-512");
+        // Redirect for FsVerityObject: /aa/aa... (2 + 126 hex) + .file
+        let redir = String::from_utf8_lossy(
+            bash.xattrs
+                .get("trusted.overlay.redirect")
+                .expect("redirect missing"),
+        );
+        assert!(redir.starts_with("/aa/"), "redirect prefix {redir:?}");
+        assert!(redir.ends_with(".file"), "redirect suffix {redir:?}");
+        // Inline Bytes in native mode also carries metacopy (fs-verity hashed)
+        let host = nodes.get("/etc/hostname").expect("hostname missing");
+        let host_mc = host
+            .xattrs
+            .get("trusted.overlay.metacopy")
+            .expect("hostname metacopy missing");
+        assert_eq!(host_mc.len(), 68, "hostname metacopy 68 bytes");
+    }
+
+    #[test]
+    fn emit_native_deterministic_and_pinned() {
+        let spec = native_fixture_spec();
+        let a = emit_native(&spec).expect("emit_native a");
+        let b = emit_native(&spec).expect("emit_native b");
+        assert_eq!(a, b, "native two emissions must be byte-identical");
+        // Pin native fixture SHA-256 (image bytes SHA-256, not fs-verity).
+        let hasher = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(&a);
+            format!("{:x}", h.finalize())
+        };
+        // Pinned on first green run; re-pin only for intentional emitter changes.
+        assert_eq!(
+            hasher, "8dc7d913b5200e89fb10ea4e0115a258bcf4634f82fa5635f9db544fba7207d7",
+            "native fixture pin: re-pin only for intentional emitter changes"
+        );
+    }
+
+    #[test]
+    fn emit_native_rejects_sha256_object() {
+        let mut root = empty_root();
+        root.children.push(EntrySpec::File(FileSpec::new(
+            "f",
+            0o644,
+            0,
+            0,
+            selinux_root(),
+            FileContent::Object {
+                hash: "a".repeat(64),
+                size: 10,
+            },
+        )));
+        let spec = ImageSpec {
+            prefix: "/".to_string(),
+            root,
+        };
+        assert!(
+            emit_native(&spec).is_err(),
+            "native emit must reject SHA-256 Object"
+        );
+    }
+
+    #[test]
+    fn emit_ostree_rejects_fsverity_object() {
+        let mut root = empty_root();
+        root.children.push(EntrySpec::File(FileSpec::new(
+            "f",
+            0o644,
+            0,
+            0,
+            selinux_root(),
+            FileContent::FsVerityObject {
+                hash: "a".repeat(128),
+                size: 10,
+            },
+        )));
+        let spec = ImageSpec {
+            prefix: "/".to_string(),
+            root,
+        };
+        assert!(
+            emit(&spec).is_err(),
+            "ostree emit must reject FsVerityObject"
+        );
     }
 }

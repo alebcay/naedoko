@@ -73,12 +73,30 @@ pub struct FileSpec {
 /// File content: chunked redirect vs inline data.
 ///
 /// Mirrors `emitNode.objectHash` (`Object`) and `emitNode.content` (`Bytes`)
-/// in `emit.go:104-105`.
+/// in `emit.go:104-105`. `FsVerityObject` is the composefs-native variant:
+/// the EROFS carries the fs-verity digest in an `OverlayMetacopy` payload
+/// (68 bytes) plus the object-pathname redirect; see
+/// `crates/composefs/src/erofs/composefs.rs:15-42` and `erofs/writer.rs:1168`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileContent {
     /// Chunked file referenced by object hash (64 lowercase hex chars) and size.
+    ///
+    /// OSTree/composefs-ostree mode: metacopy is empty, redirect is
+    /// `/{2-hex}/{62-hex}.file` (SHA-256).
     Object {
         /// Object hash (64 lowercase hex chars).
+        hash: String,
+        /// File size in bytes.
+        size: u64,
+    },
+    /// Chunked file referenced by fs-verity object digest (128 lowercase hex
+    /// chars, SHA-512) and size.
+    ///
+    /// Composefs-native mode: metacopy carries the 68-byte
+    /// `OverlayMetacopy` payload (`crates/composefs/src/erofs/composefs.rs`),
+    /// redirect is `/{2-hex}/{126-hex}.file`.
+    FsVerityObject {
+        /// Fs-verity object hash (128 lowercase hex chars, SHA-512).
         hash: String,
         /// File size in bytes.
         size: u64,

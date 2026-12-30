@@ -7,6 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use zerocopy::IntoBytes as _;
+
 use crate::ErofsError;
 use crate::format::EROFS_NAME_LEN;
 use crate::verify::MAX_WALK_DEPTH;
@@ -194,9 +196,11 @@ fn check_xattr_schemes(xattrs: &BTreeMap<String, Vec<u8>>, path: &str) -> Result
     Ok(())
 }
 
-/// Synthesizes the full xattr list for `node`.
+/// Synthesizes the full xattr list for `node` (OSTree mode).
 ///
-/// Mirrors `synthesizeXattrs` in `emit.go:319-350`.
+/// Mirrors `synthesizeXattrs` in `emit.go:319-350`. This path is the
+/// ostree-mode emission; its bytes are pinned by the determinism test
+/// and must stay byte-identical.
 pub fn synthesize_xattrs(node: &CollectedNode) -> Result<Vec<SynthesizedXattr>, ErofsError> {
     let mut entries = Vec::new();
     match node.kind {
@@ -215,6 +219,14 @@ pub fn synthesize_xattrs(node: &CollectedNode) -> Result<Vec<SynthesizedXattr>, 
                     hash.clone()
                 }
                 Some(FileContent::Bytes(b)) => naedoko_util::sha256_hex(b),
+                Some(FileContent::FsVerityObject { .. }) => {
+                    return Err(ErofsError::BadObjectHash {
+                        hash: format!(
+                            "FsVerityObject used in ostree-mode synthesize_xattrs for {}",
+                            node.path
+                        ),
+                    });
+                }
                 None => {
                     return Err(ErofsError::BadObjectHash {
                         hash: String::new(),
@@ -232,6 +244,89 @@ pub fn synthesize_xattrs(node: &CollectedNode) -> Result<Vec<SynthesizedXattr>, 
                 index: 4,
                 name: "overlay.redirect".to_string(),
                 value: redirect.into_bytes(),
+            });
+        }
+        CollectedKind::Dir if node.path == "/" => {
+            entries.push(SynthesizedXattr {
+                index: 4,
+                name: "overlay.opaque".to_string(),
+                value: b"y".to_vec(),
+            });
+        }
+        CollectedKind::Dir => {}
+        _ => {}
+    }
+    for (name, value) in &node.xattrs {
+        let (idx, short) = xattr_index_for(name)?;
+        entries.push(SynthesizedXattr {
+            index: idx,
+            name: short,
+            value: value.clone(),
+        });
+    }
+    Ok(entries)
+}
+
+/// Synthesizes the full xattr list for `node` in composefs-native mode.
+///
+/// Like `synthesize_xattrs`, but for `FsVerityObject` the metacopy carries
+/// the `OverlayMetacopy` payload (68 bytes: version/len/flags/digest_algo +
+/// 64-byte digest) per `cfsrs-src/crates/composefs/src/erofs/composefs.rs:15-34`
+/// and `erofs/writer.rs:1168`. `Bytes` content is hashed via fs-verity
+/// (not SHA-256) and emitted with the same metacopy/redirect structure.
+/// Plain `Object` (64-hex SHA-256) is rejected: use `synthesize_xattrs` for
+/// ostree mode.
+///
+/// The ostree-mode path stays byte-identical; this function is the parallel
+/// composefs-native path required by the brief.
+pub fn synthesize_xattrs_native(node: &CollectedNode) -> Result<Vec<SynthesizedXattr>, ErofsError> {
+    let mut entries = Vec::new();
+    match node.kind {
+        CollectedKind::File => {
+            let (metacopy_value, redirect) = match &node.file_content {
+                Some(FileContent::FsVerityObject { hash, size }) => {
+                    if *size > u32::MAX as u64 {
+                        return Err(ErofsError::FileTooLarge {
+                            path: node.path.clone(),
+                            size: *size,
+                        });
+                    }
+                    if !is_hex_n(hash, 128) {
+                        return Err(ErofsError::BadObjectHash { hash: hash.clone() });
+                    }
+                    let od = crate::digest::ObjectDigest::from_hex(hash)
+                        .map_err(|_| ErofsError::BadObjectHash { hash: hash.clone() })?;
+                    let mc = crate::metacopy::OverlayMetacopy::new(&od);
+                    (mc.as_bytes().to_vec(), od.redirect_value())
+                }
+                Some(FileContent::Bytes(b)) => {
+                    let od = crate::digest::ObjectDigest::of_bytes(b);
+                    let mc = crate::metacopy::OverlayMetacopy::new(&od);
+                    (mc.as_bytes().to_vec(), od.redirect_value())
+                }
+                Some(FileContent::Object { hash, .. }) => {
+                    return Err(ErofsError::BadObjectHash {
+                        hash: format!(
+                            "Object(SHA-256) used in native-mode synthesize_xattrs_native for {}: {hash:?}",
+                            node.path
+                        ),
+                    });
+                }
+                None => {
+                    return Err(ErofsError::BadObjectHash {
+                        hash: String::new(),
+                    });
+                }
+            };
+            entries.push(SynthesizedXattr {
+                index: 4,
+                name: "overlay.metacopy".to_string(),
+                value: metacopy_value,
+            });
+            entries.push(SynthesizedXattr {
+                index: 4,
+                name: "overlay.redirect".to_string(),
+                value: redirect,
             });
         }
         CollectedKind::Dir if node.path == "/" => {
@@ -334,6 +429,71 @@ pub fn collect(spec: &ImageSpec) -> Result<Vec<CollectedNode>, ErofsError> {
     // vector is deterministic.
     let ordered: Vec<CollectedNode> = nodes.into_values().collect();
 
+    Ok(ordered)
+}
+
+/// Flattens `spec` for composefs-native mode (fs-verity digests in metacopy).
+///
+/// Like `collect` but uses `synthesize_xattrs_native`: `FsVerityObject` and
+/// inline `Bytes` are hashed via fs-verity and stored as `OverlayMetacopy`
+/// plus redirect. Ostree-mode specs (SHA-256 `Object`) are rejected so the
+/// two modes cannot be mixed; `collect` stays the ostree entry point and
+/// remains byte-identical.
+pub fn collect_native(spec: &ImageSpec) -> Result<Vec<CollectedNode>, ErofsError> {
+    let prefix = validate_prefix(&spec.prefix)?;
+    if prefix != "/" {
+        return Err(ErofsError::BadName {
+            name: format!("deployment root {:?} not found", prefix),
+        });
+    }
+    check_uid_gid(spec.root.uid, spec.root.gid, "/")?;
+    check_no_overlay_xattrs(&spec.root.xattrs, "/")?;
+    check_xattr_schemes(&spec.root.xattrs, "/")?;
+
+    let mut nodes: BTreeMap<String, CollectedNode> = BTreeMap::new();
+    let root_node = CollectedNode {
+        path: "/".to_string(),
+        kind: CollectedKind::Dir,
+        mode: perm_bits(spec.root.mode),
+        uid: spec.root.uid,
+        gid: spec.root.gid,
+        xattrs: spec.root.xattrs.clone(),
+        symlink_target: None,
+        file_content: None,
+        synthesized_xattrs: Vec::new(),
+    };
+    nodes.insert("/".to_string(), root_node);
+    collect_entries(&spec.root.children, "/", &mut nodes)?;
+    for i in 0..256 {
+        let p = format!("/{i:02x}");
+        if nodes.contains_key(&p) {
+            return Err(ErofsError::BadName {
+                name: format!("whiteout collision at {p}"),
+            });
+        }
+        let mut xa = BTreeMap::new();
+        xa.insert(
+            "security.selinux".to_string(),
+            b"system_u:object_r:root_t:s0\x00".to_vec(),
+        );
+        let wn = CollectedNode {
+            path: p.clone(),
+            kind: CollectedKind::Whiteout,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            xattrs: xa,
+            symlink_target: None,
+            file_content: None,
+            synthesized_xattrs: Vec::new(),
+        };
+        nodes.insert(p, wn);
+    }
+    for node in nodes.values_mut() {
+        let syn = synthesize_xattrs_native(node)?;
+        node.synthesized_xattrs = syn;
+    }
+    let ordered: Vec<CollectedNode> = nodes.into_values().collect();
     Ok(ordered)
 }
 

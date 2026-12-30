@@ -5,8 +5,11 @@
 //! readers share. No `naedoko-block` dependency is needed:
 //! images are metadata-only buffers.
 
+pub mod digest;
 pub mod emit;
 pub(crate) mod format;
+pub mod fsverity;
+pub mod metacopy;
 pub mod reader;
 pub mod verify;
 
