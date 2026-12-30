@@ -814,9 +814,18 @@ fn native_fsck_erofs_on_emitted_blob() {
     )
     .unwrap();
     assert_eq!(meta.composefs_digest, EXPECTED_NATIVE_DIGEST);
-    // Carve the EROFS image from the repository's object store.
-    // The image is stored at /sysroot/composefs/objects/<2>/<126> where
-    // <2>/<126> is the fs-verity pathname of the image digest.
+    // Carve the EROFS image from the repository's object store via the
+    // images/<128hex> symlink (as e2e does at e2e.rs:1660-1681), asserting the
+    // symlink resolves to the object store entry before carving.
+    let images_path = format!("/sysroot/composefs/images/{}", meta.composefs_digest);
+    let images_node = tree
+        .node(&images_path)
+        .unwrap_or_else(|| panic!("images symlink missing at {images_path}"));
+    assert_eq!(
+        images_node.kind,
+        NodeKind::Symlink,
+        "images entry must be symlink"
+    );
     let digest = naedoko_erofs::digest::ImageDigest::from_hex(&meta.composefs_digest).unwrap();
     let object_pathname = {
         let bytes = digest.as_bytes();
@@ -828,7 +837,16 @@ fn native_fsck_erofs_on_emitted_blob() {
         }
         s
     };
-    let image_path = format!("/sysroot/composefs/objects/{object_pathname}");
+    let expected_target = format!("../objects/{object_pathname}");
+    assert_eq!(
+        images_node.target, expected_target,
+        "images symlink target must be ../objects/<2>/<126>"
+    );
+    // Follow the symlink to the object store path (e2e pattern).
+    let image_path = format!(
+        "/sysroot/composefs/{}",
+        images_node.target.strip_prefix("../").unwrap_or(&images_node.target)
+    );
     let image_node = tree
         .node(&image_path)
         .unwrap_or_else(|| panic!("image object missing at {image_path}"));
