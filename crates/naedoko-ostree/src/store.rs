@@ -137,8 +137,6 @@ impl RepoMode {
     pub fn is_bare(&self) -> bool {
         self.raw.starts_with("bare")
     }
-
-
 }
 
 /// In-memory object store loaded from container layers.
