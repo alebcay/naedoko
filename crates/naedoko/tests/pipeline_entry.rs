@@ -356,7 +356,7 @@ fn root_partition_type_table() {
         (
             "riscv64",
             "6.6.0",
-            // UEFI spec: Linux filesystem GUID 0FC63DAF-8483-4772-8E79-3D69D8477DE4.
+            // Linux GUID registry: Linux filesystem GUID 0FC63DAF-8483-4772-8E79-3D69D8477DE4.
             [
                 0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47,
                 0x7d, 0xe4,
@@ -365,7 +365,7 @@ fn root_partition_type_table() {
         (
             "",
             "6.1.0",
-            // UEFI spec: Linux filesystem GUID 0FC63DAF-8483-4772-8E79-3D69D8477DE4.
+            // Linux GUID registry: Linux filesystem GUID 0FC63DAF-8483-4772-8E79-3D69D8477DE4.
             [
                 0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47,
                 0x7d, 0xe4,

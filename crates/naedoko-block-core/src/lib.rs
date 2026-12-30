@@ -1,9 +1,9 @@
 //! The block-device trait for the naedoko disk writers.
 //!
 //! This crate holds the [`BlockDevice`] trait that the format crates use to
-//! read and write disk images. It is a minimal, `no_std`-compatible seam
-//! that the production block device ([`naedoko_block::SparseFile`]) and the
-//! in-memory test device ([`naedoko_testutil::InMemory`]) both implement.
+//! read and write disk images. It is the workspace-internal `BlockDevice` trait
+//! shared by the production device crate (`naedoko_block::SparseFile`) and the
+//! test device crate (`naedoko_testutil::InMemory`).
 
 use std::io;
 
