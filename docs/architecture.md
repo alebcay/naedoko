@@ -13,7 +13,19 @@
 
 ## How it works
 
-One mode only, no mode flags — the command line is just image plus output:
+No mode flag — the backend is detected from the image headers and the
+command line stays image plus output:
+
+- `ostree`, `composefs`, and `repoless` images follow the original
+  path: resolve the `sysroot/ostree` objects or synthesize them from the
+  flattened container filesystem, walk the commit closure, and stage
+  the deployment.
+- `composefs-native` images (marker
+  `usr/lib/composefs/setup-root-conf.toml`, no `prepare-root.conf`,
+  no `ostree/repo` config — `crates/naedoko-oci-image/src/detect.rs`)
+  take the native path described below.
+
+Classic and repoless path:
 
 ```
 resolve image → extract only sysroot/ostree/** → compute the commit
@@ -62,7 +74,8 @@ into the deployment), `/ostree/deploy/...` (the deployment plus `.origin`),
 and `/ostree/boot.0 -> boot.0.1`. The kernel command line carries the
 stock parameters (`root=UUID=... rw ostree=/ostree/boot.0/default/<commit>/0`);
 composefs engagement is determined by the emitted `.ostree.cfs` and the
-initrd's `prepare-root.conf`.
+initrd's `prepare-root.conf`. The native layout is different — see the
+composefs-native mode section below.
 
 ## Crate map
 
@@ -333,3 +346,147 @@ The positive boot signal is the kernel line
 If composefs cannot engage, ostree silently falls back to the classic
 checkout — boot-to-login alone does not prove the composefs path was
 taken; the boot gate checks the console log for that line.
+
+## Composefs-native mode
+
+This mode is for bootc images that ship no `ostree/repo` at all.
+Their storage is under `sysroot/composefs`; the host assembles an
+overlay at boot via `bootc-root-setup.service` through the image's own
+initramfs (dracut module `51bootc`, opt-in; kernel needs `erofs` and
+overlayfs with metacopy, upstream since bootc v1.16.0). See
+`docs/composefs-native.md` for the full format reference.
+
+### Detection
+
+Detection runs over tar headers only, without extracting content. Rules
+follow `internal/backend/detect.go` with one addition:
+
+- `usr/lib/composefs/setup-root-conf.toml` present (possibly empty),
+  no `prepare-root.conf` (`usr/lib/ostree/prepare-root.conf` or
+  `etc/ostree/prepare-root.conf`), and no `ostree/repo/config` in any
+  layer -> `ComposefsNative`.
+- A composefs artifact (`.ostree.cfs`, `*.cfs`/`*.composefs`) without a
+  repo config remains `ComposefsWithoutRepo`, not native — the backing
+  repo is required for that layout.
+- `usr/bin/bootc` / `usr/libexec/bootc` / `usr/lib/bootc/install/`
+  without a repo and without the native marker -> `Repoless`.
+- Otherwise the existing `ostree` / `composefs` rules apply.
+
+No CLI flag changes — the CLI still takes image and output only.
+
+### Three seam sites
+
+The pipeline branches at three sites after detection
+(`crates/naedoko/src/pipeline/store.rs`,
+`crates/naedoko/src/pipeline/sysroot.rs:assemble_native_sysroot_tree`,
+`crates/naedoko/src/pipeline/boot.rs:write_loader_entries_tree_native`):
+
+- Store load vs synthesis: ostree/composefs/repoless load or synthesize
+  the OSTree repository from the commit closure; native flattens layers
+  directly with OCI semantics (the repoless flatten path), labels with
+  the image's own SELinux policy, and emits the composefs image via
+  the first-party EROFS writer into the repository.
+- Repo staging: classic modes write `ostree/repo` and hardlink the
+  deployment into it; native writes `sysroot/composefs` (meta.json,
+  objects, image symlink) and `sysroot/state/deploy/<id>/` plus the
+  shared `state/os/default/var`.
+- Deployment build: classic modes check out the commit, seed `/etc`
+  from `usr/etc`, sync kernel to `/boot`, write BLS entries with
+  `ostree=`; native populates deployment `etc` from flat `usr/etc`,
+  moves flat `var` to the shared var, copies EFI payloads into the
+  deployment for the ESP builder, syncs kernel to
+  `/boot/bootc_composefs-<id>/`, and writes native BLS entries.
+
+Reuse across modes: `/etc` seeding logic, var handling, kernel sync
+helpers, ESP build (`crates/naedoko-fat`), rootfs emission
+(`crates/naedoko-ext4` / `crates/naedoko-xfs`), seed injection (with
+re-pathed `deploy_prefix`), GPT and qcow2, and SELinux labeling for
+the new skeleton.
+
+### Sysroot layout
+
+Native does not produce `ostree/`:
+
+```
+/sysroot/composefs/
+  meta.json              # algorithm, features, erofs_formats
+  objects/<2>/<126>      # content-addressed by SHA-512 fs-verity
+  images/<128-hex>       # symlink to ../objects/<2>/<126>
+/sysroot/state/deploy/<128-hex>/
+  etc/                   # from image usr/etc
+  var -> ../../os/default/var
+  <128-hex>.origin       # [origin] [boot] [image]
+/sysroot/state/os/default/var
+/boot/
+  bootc_composefs-<id>/
+    vmlinuz-<kver>
+    initramfs-<kver>.img
+    .vmlinuz-<kver>.hmac
+    dtb/                 # when present
+  loader/entries/composefs-0.conf
+  loader.0/entries/composefs-0.conf  # compat copy for seed injection
+/boot/efi                # empty mountpoint placeholder in native mode
+```
+
+The `meta.json` shape and the `objects/` and `images/` symlink rules are
+pinned in `docs/composefs-native.md` and in
+`crates/naedoko-erofs/src/repo.rs`. No `streams/` directory is created
+on the offline disk.
+
+### Boot tail
+
+The BLS entry carries `composefs.digest=` instead of `ostree=`:
+
+```
+title Fedora Linux 41 (composefs:0)
+version 0
+options root=UUID=<uuid> rw [<kargs.d>] composefs.digest=v1-sha512-12:<128-hex> [console=tty0 console=ttyS0,115200n8]
+linux /boot/bootc_composefs-<id>/vmlinuz-<kver>
+initrd /boot/bootc_composefs-<id>/initramfs-<kver>.img
+```
+
+Image kargs come from `usr/lib/bootc/kargs.d/*.toml` (sorted by name,
+arch-filtered by `match-architectures`), inserted after
+`root=UUID=... rw` and before the digest karg. The console pair is added
+on `amd64` or when `kver` ends with `.x86_64`. No `ostree=` karg and no
+`ostree` refs (`refs/heads/default`, `ostree/container/...`) are written.
+The V1 karg form is the only one emitted; V2 (`composefs=<hex>`) is out
+of scope for emission (kept upstream only as fallback).
+
+The ESP layout and GRUB config match what `bootc install` produces,
+with the same `load_video` include on x86_64 and `blscfg`.
+
+### Digest rule and staging line
+
+Every file object and the image itself are addressed by SHA-512 fs-verity
+(the userspace Merkle in `crates/naedoko-erofs/src/fsverity.rs`). The
+image digest is the hex encoding of the EROFS bytes' digest (128
+lowercase hex chars) and doubles as the deployment id and the boot karg
+value.
+
+Precomputed digest: `containers.composefs.digest` in the OCI image config
+(`crates/naedoko-oci-image/src/composefs_digest.rs`). The label may be
+bare `128-hex`, `v1-sha512-12:<hex>` or `v2-sha512-12:<hex>`, with
+optional `?` insecure prefix, normalized to bare lowercase hex. Legacy
+`composefs.digest` is also accepted.
+
+- When the label is present the pipeline verifies that the computed image
+digest equals the label and fails hard on mismatch (hard error
+`composefs digest mismatch: expected ..., computed ...`). The image's
+own digest is the correctness gate.
+- When the label is absent the pipeline computes the digest and logs it;
+no verification happens.
+
+In verbose mode the top-level pipeline (`crates/naedoko/src/pipeline/mod.rs`)
+writes exactly one line with its own pin, distinct from the three existing
+pins:
+
+```
+staged composefs-native deployment <128-hex> (kernel <kver>)
+```
+
+No trailing period, lowercase hex only, single spaces. The existing
+`staged deployment for commit ...` line is untouched for other backends;
+the native line has its own `sed`/`grep` extraction forms in the
+workflow oracles. See `docs/composefs-native.md` for the karg forms and
+the V1-only rationale.
