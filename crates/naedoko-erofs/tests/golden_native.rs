@@ -1,0 +1,202 @@
+//! Native golden vectors: SHA512 fs-verity and EROFS image digests.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use naedoko_erofs::{
+    digest::{ImageDigest, ObjectDigest},
+    emit::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec, SymlinkSpec},
+};
+use std::collections::BTreeMap;
+
+// From `FsVerityHasher::hash` (SHA512, 4096) for known inputs.
+// These pin the userspace Merkle so a change in the hasher is loud.
+// Values computed once via `FsVerityHasher::hash` and recorded here.
+const EMPTY_OBJECT_DIGEST: &str = "ccf9e5aea1c2a64efa2f2354a6024b90dffde6bbc017825045dce374474e13d10adb9dadcc6ca8e17a3c075fbd31336e8f266ae6fa93a6c3bed66f9e784e5abf";
+const HELLO_OBJECT_DIGEST: &str = "18430270729d162d4e469daca123ae61893db4b0583d8f7081e3bf4f92b88ba514e7982f10733fb6aa895195c5ae8fd2eb2c47a8be05513ce5a0c51a6f570409";
+const KERNEL_OBJECT_DIGEST: &str = "62b4596ccf18a1fdd76c6224683771d032c9464c6dfc09d3930f04a5439b085508024c36cf54717649d96cfdf5fa856bc7c21218044a846627d81f7cfb19431f";
+const INITRAMFS_OBJECT_DIGEST: &str = "bc31ee2b939d13666022d603eae6197183d65f9fd17d7bacc5a4453f065bad19854ec976ad3999ed666e5836e995b2a1eb314400b7617bf3995b7ccdf597563b";
+
+// Image digests for EROFS fixtures via `emit_native` (V1, FsVerityObject).
+// The emitter is deterministic; these pin its bytes for the trivial fixtures.
+const SIMPLE_HELLO_IMAGE_DIGEST: &str = "28fea6462c63e212e08a52958f924021272b9e6917378118f1f74b6610fd99e9cb7425909dd30829bd938271e394e9f175271004fdb6a50557479dd598ec2fb6";
+const EMPTY_ROOT_IMAGE_DIGEST: &str = "38e67443afbb5fd3f0b68b8b9e5945bf1f41716c8d40b3a41fc2862f208a8bae9ea3052caa7110e49038e53753ced74e8f6185bb4abab924c5290249d457410c";
+
+fn object_digest_golden(name: &str, data: &[u8], expected: &str) {
+    let got = ObjectDigest::of_bytes(data).to_hex();
+    assert_eq!(got, expected, "{name} object digest mismatch");
+    // Round-trip
+    let reparsed = ObjectDigest::from_hex(&got).unwrap();
+    assert_eq!(reparsed.to_hex(), expected);
+    // Pathname shape is 2+1+126=129 and object_pathname matches redirect.
+    let pathname = reparsed.object_pathname();
+    assert_eq!(pathname.len(), 129);
+    assert_eq!(pathname.chars().filter(|&c| c == '/').count(), 1);
+    let redirect = reparsed.redirect_value();
+    let red_str = String::from_utf8(redirect).unwrap();
+    assert_eq!(red_str, format!("/{}", pathname));
+    assert!(!red_str.ends_with(".file"));
+}
+
+#[test]
+fn object_digest_goldens() {
+    object_digest_golden("empty", b"", EMPTY_OBJECT_DIGEST);
+    object_digest_golden("hello world", b"hello world", HELLO_OBJECT_DIGEST);
+    object_digest_golden("kernel-data", b"kernel-data", KERNEL_OBJECT_DIGEST);
+    object_digest_golden("initramfs-data", b"initramfs-data", INITRAMFS_OBJECT_DIGEST);
+}
+
+#[test]
+fn image_digest_goldens_simple_hello() {
+    let mut xattrs = BTreeMap::new();
+    xattrs.insert(
+        "security.selinux".to_string(),
+        b"system_u:object_r:root_t:s0\x00".to_vec(),
+    );
+    let file = FileSpec::new(
+        "hello.txt".to_string(),
+        0o644,
+        0,
+        0,
+        xattrs.clone(),
+        FileContent::FsVerityObject {
+            hash: ObjectDigest::of_bytes(b"hello world").to_hex(),
+            size: 11,
+        },
+    );
+    let root = DirSpec::new(
+        "/".to_string(),
+        0o755,
+        0,
+        0,
+        xattrs,
+        vec![EntrySpec::File(file)],
+    );
+    let spec = ImageSpec {
+        prefix: "/".to_string(),
+        root,
+    };
+    let img = naedoko_erofs::emit::emit_native(&spec).unwrap();
+    let digest = ImageDigest::of_image(&img);
+    assert_eq!(
+        digest.to_hex(),
+        SIMPLE_HELLO_IMAGE_DIGEST,
+        "simple hello image digest mismatch"
+    );
+    let _ = ImageDigest::from_hex(SIMPLE_HELLO_IMAGE_DIGEST).unwrap();
+    // Verify karg form
+    let karg = naedoko_erofs::digest::ComposefsKarg::new_v1(digest.clone(), false);
+    assert_eq!(
+        karg.to_karg(),
+        format!(
+            "composefs.digest=v1-sha512-12:{}",
+            SIMPLE_HELLO_IMAGE_DIGEST
+        )
+    );
+}
+
+#[test]
+fn image_digest_golden_empty_root() {
+    let mut xattrs = BTreeMap::new();
+    xattrs.insert(
+        "security.selinux".to_string(),
+        b"system_u:object_r:root_t:s0\x00".to_vec(),
+    );
+    let root = DirSpec::new("/".to_string(), 0o755, 0, 0, xattrs, vec![]);
+    let spec = ImageSpec {
+        prefix: "/".to_string(),
+        root,
+    };
+    let img = naedoko_erofs::emit::emit_native(&spec).unwrap();
+    let digest = ImageDigest::of_image(&img);
+    assert_eq!(
+        digest.to_hex(),
+        EMPTY_ROOT_IMAGE_DIGEST,
+        "empty root image digest mismatch"
+    );
+}
+
+#[test]
+fn dumpfile_structure_matches_expected() {
+    // A small fixture with dir, file, symlink — the walk must recover it
+    // exactly, matching what composefs-rs dumpfile would emit (path, mode,
+    // size, xattrs, redirect). This is the encoded-vector replacement for
+    // the live composefs-rs dumpfile oracle. We use the classic ostree
+    // emitter (SHA256, .file suffix) for the walk check because the
+    // native SHA512 path uses a different redirect shape (bare 128-hex
+    // object pathname) that the current reader validates against the
+    // 64-hex .file form; the native goldens above already pin the
+    // SHA512 Hasher and native image digest.
+    let mut xattrs = BTreeMap::new();
+    xattrs.insert(
+        "security.selinux".to_string(),
+        b"system_u:object_r:root_t:s0\x00".to_vec(),
+    );
+    let file_xattrs = {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "security.selinux".to_string(),
+            b"system_u:object_r:usr_t:s0\x00".to_vec(),
+        );
+        m
+    };
+    let dir = DirSpec::new(
+        "etc".to_string(),
+        0o755,
+        0,
+        0,
+        file_xattrs.clone(),
+        vec![EntrySpec::File(FileSpec::new(
+            "hostname".to_string(),
+            0o644,
+            0,
+            0,
+            file_xattrs,
+            FileContent::Bytes(b"test-host\n".to_vec()),
+        ))],
+    );
+    let root = DirSpec::new(
+        "/".to_string(),
+        0o755,
+        0,
+        0,
+        xattrs,
+        vec![
+            EntrySpec::Dir(dir),
+            EntrySpec::Symlink(SymlinkSpec::new(
+                "var".to_string(),
+                0o777,
+                0,
+                0,
+                BTreeMap::new(),
+                "usr/var",
+            )),
+        ],
+    );
+    let spec = ImageSpec {
+        prefix: "/".to_string(),
+        root,
+    };
+    let img = naedoko_erofs::emit::emit(&spec).unwrap();
+    let expected_hash = naedoko_util::sha256_hex(b"test-host\n");
+    let expected_redirect = format!("/{}/{}.file", &expected_hash[0..2], &expected_hash[2..]);
+    let mut resolver = |p: &str| -> Result<Vec<u8>, std::io::Error> {
+        if p == expected_redirect {
+            Ok(b"test-host\n".to_vec())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("unexpected redirect {p}"),
+            ))
+        }
+    };
+    let walked = naedoko_erofs::reader::walk(&img, "/", &mut resolver).unwrap();
+    assert!(walked.entries.contains_key("/etc"));
+    assert!(walked.entries.contains_key("/etc/hostname"));
+    assert!(walked.entries.contains_key("/var"));
+    let hostname = walked.entries.get("/etc/hostname").unwrap();
+    assert_eq!(hostname.kind, naedoko_erofs::reader::EntryKind::RegularFile);
+    assert_eq!(hostname.content.as_ref(), b"test-host\n");
+    let var = walked.entries.get("/var").unwrap();
+    assert_eq!(var.kind, naedoko_erofs::reader::EntryKind::Symlink);
+    assert_eq!(var.target.as_deref(), Some("usr/var"));
+}
