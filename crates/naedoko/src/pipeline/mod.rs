@@ -29,8 +29,10 @@ pub struct SeedSpec {
 /// Metadata about the offline image.
 #[derive(Debug, Clone)]
 pub struct OfflineImageMeta {
-    /// Deployment commit hash.
+    /// Deployment commit hash (ostree modes; empty for composefs-native).
     pub commit: String,
+    /// Composefs-native deployment digest (128 hex; empty for ostree modes).
+    pub composefs_digest: String,
     /// Kernel version.
     pub kernel: String,
     /// Root filesystem UUID.

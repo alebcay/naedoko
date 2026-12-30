@@ -1048,6 +1048,7 @@ pub fn build_offline_tree_from_layers(
 
     let mut meta = OfflineImageMeta {
         commit: final_commit.clone(),
+        composefs_digest: String::new(),
         kernel,
         rootfs_uuid: meta_inputs.rootfs_uuid.clone(),
         manifest_sha256: extraction.manifest_sha256.clone(),
