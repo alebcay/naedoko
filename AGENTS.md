@@ -49,7 +49,10 @@ the end of a script where the exit status propagates.
 - Do not add new `std::process::Command` call sites. The only
   permitted production subprocess is the `podman`/`docker save` in
   `crates/naedoko-oci-image/src/resolve.rs` and feature-gated,
-  skip-if-absent tool checks in tests.
+  skip-if-absent tool checks in tests (allowlisted in
+  `hack/check-exec-command.sh`; the native pipeline's `fsck.erofs`
+  oracle at `crates/naedoko/tests/pipeline_native.rs` joined the list
+  in the composefs-native wave).
 - Keep tests memory-backed. Unit tests must not touch the host
   filesystem: no symlinks, no hard links, no host xattrs, no
   case-sensitive paths.

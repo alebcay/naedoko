@@ -95,7 +95,10 @@ The zizmor workflow lints `.github/workflows/*.yml` on pull requests.
   production subprocess is the documented `podman`/`docker save`
   registry pull (`crates/naedoko-oci-image/src/resolve.rs`) and
   feature-gated, skip-if-absent host tool checks in tests.
-  `hack/check-exec-command.sh` fails CI on anything else
+  `hack/check-exec-command.sh` fails CI on anything else. The
+  native pipeline's `fsck.erofs` oracle at
+  `crates/naedoko/tests/pipeline_native.rs` joined the allowlist in
+  the composefs-native wave.
 - Update documentation in `docs/` when behavior changes
 
 ### Project structure
