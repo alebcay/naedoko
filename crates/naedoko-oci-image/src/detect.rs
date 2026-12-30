@@ -3,6 +3,7 @@
 //! The detector scans tar headers only, without extracting file contents.
 //! Gzip-compressed layers are sniffed via [`crate::maybe_gzip`].
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use crate::ImageError;
@@ -77,11 +78,11 @@ impl std::fmt::Display for NotBootcReason {
 /// config classify as composefs; a repo config alone is ostree; a bootc
 /// marker without a repo is repoless; anything else is an error.
 pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
-    let mut found_config = false;
-    let mut found_composefs = false;
-    let mut found_bootc = false;
-    let mut found_composefs_native_marker = false;
-    let mut found_prepare_root = false;
+    let mut config_set: BTreeSet<String> = BTreeSet::new();
+    let mut composefs_set: BTreeSet<String> = BTreeSet::new();
+    let mut bootc_set: BTreeSet<String> = BTreeSet::new();
+    let mut native_marker_set: BTreeSet<String> = BTreeSet::new();
+    let mut prepare_root_set: BTreeSet<String> = BTreeSet::new();
 
     for path in layer_paths {
         let mut file = std::fs::File::open(path).map_err(|err| layer_io(path, "open", err))?;
@@ -104,25 +105,67 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
             let decoded = String::from_utf8_lossy(&raw);
             // docker-save layers sometimes carry a "./" prefix.
             let name = decoded.strip_prefix("./").unwrap_or(&decoded);
+            if name.is_empty() {
+                continue;
+            }
+            let (dir, base) = name.rsplit_once('/').unwrap_or(("", name));
+            // Opaque marker hides all entries under its directory.
+            if base == ".wh..wh..opq" {
+                apply_opaque(
+                    dir,
+                    &mut config_set,
+                    &mut composefs_set,
+                    &mut bootc_set,
+                    &mut native_marker_set,
+                    &mut prepare_root_set,
+                );
+                continue;
+            }
+            // Whiteout deletes the target path and everything under it.
+            if let Some(target) = base.strip_prefix(".wh.") {
+                if target.is_empty() {
+                    continue;
+                }
+                let affected = if dir.is_empty() {
+                    target.to_string()
+                } else {
+                    format!("{dir}/{target}")
+                };
+                apply_whiteout(
+                    &affected,
+                    &mut config_set,
+                    &mut composefs_set,
+                    &mut bootc_set,
+                    &mut native_marker_set,
+                    &mut prepare_root_set,
+                );
+                continue;
+            }
             if is_repo_config(name) {
-                found_config = true;
+                config_set.insert(name.to_string());
             }
             if is_bootc_marker(name) {
-                found_bootc = true;
+                bootc_set.insert(name.to_string());
             }
             // Only regular files count as composefs artifacts; directories
             // with the same name must not be mistaken for the artifact.
             if entry.header().entry_type().is_file() && is_composefs_artifact(name) {
-                found_composefs = true;
+                composefs_set.insert(name.to_string());
             }
             if is_composefs_native_marker(name) {
-                found_composefs_native_marker = true;
+                native_marker_set.insert(name.to_string());
             }
             if is_prepare_root_conf(name) {
-                found_prepare_root = true;
+                prepare_root_set.insert(name.to_string());
             }
         }
     }
+
+    let found_config = !config_set.is_empty();
+    let found_composefs = !composefs_set.is_empty();
+    let found_bootc = !bootc_set.is_empty();
+    let found_composefs_native_marker = !native_marker_set.is_empty();
+    let found_prepare_root = !prepare_root_set.is_empty();
 
     if found_composefs && found_config {
         return Ok(Backend::Composefs);
@@ -148,6 +191,74 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
     Err(ImageError::NotBootcImage {
         reason: NotBootcReason::NoRepoOrBootc,
     })
+}
+
+fn alias_for_path(path: &str) -> Option<String> {
+    if path == "ostree" || path.starts_with("ostree/") {
+        Some(format!("sysroot/{path}"))
+    } else if path == "sysroot/ostree" || path.starts_with("sysroot/ostree/") {
+        Some(path["sysroot/".len()..].to_string())
+    } else {
+        None
+    }
+}
+
+fn remove_path_and_children(set: &mut BTreeSet<String>, path: &str) {
+    let prefix = format!("{path}/");
+    set.retain(|p| p != path && !p.starts_with(&prefix));
+}
+
+fn remove_children(set: &mut BTreeSet<String>, dir: &str) {
+    if dir.is_empty() {
+        set.clear();
+        return;
+    }
+    let prefix = format!("{dir}/");
+    set.retain(|p| !p.starts_with(&prefix));
+}
+
+fn apply_whiteout(
+    affected: &str,
+    config: &mut BTreeSet<String>,
+    composefs: &mut BTreeSet<String>,
+    bootc: &mut BTreeSet<String>,
+    native: &mut BTreeSet<String>,
+    prepare: &mut BTreeSet<String>,
+) {
+    remove_path_and_children(config, affected);
+    remove_path_and_children(composefs, affected);
+    remove_path_and_children(bootc, affected);
+    remove_path_and_children(native, affected);
+    remove_path_and_children(prepare, affected);
+    if let Some(alias) = alias_for_path(affected) {
+        remove_path_and_children(config, &alias);
+        remove_path_and_children(composefs, &alias);
+        remove_path_and_children(bootc, &alias);
+        remove_path_and_children(native, &alias);
+        remove_path_and_children(prepare, &alias);
+    }
+}
+
+fn apply_opaque(
+    dir: &str,
+    config: &mut BTreeSet<String>,
+    composefs: &mut BTreeSet<String>,
+    bootc: &mut BTreeSet<String>,
+    native: &mut BTreeSet<String>,
+    prepare: &mut BTreeSet<String>,
+) {
+    remove_children(config, dir);
+    remove_children(composefs, dir);
+    remove_children(bootc, dir);
+    remove_children(native, dir);
+    remove_children(prepare, dir);
+    if let Some(alias) = alias_for_path(dir) {
+        remove_children(config, &alias);
+        remove_children(composefs, &alias);
+        remove_children(bootc, &alias);
+        remove_children(native, &alias);
+        remove_children(prepare, &alias);
+    }
 }
 
 // I/O failures name the layer and the failed operation, as the Go
@@ -619,5 +730,167 @@ mod tests {
         let got = detect(&[layer]).unwrap();
         // Repo config takes precedence over native marker (priority ordering).
         assert_eq!(got, Backend::Ostree);
+    }
+
+    #[test]
+    fn detect_composefs_native_via_whiteout_three_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_a = write_layer_tar(
+            dir.path(),
+            "layer-a.tar",
+            &entries(&[
+                (
+                    "sysroot/ostree/repo/config",
+                    b"[core]\nrepo_version=1\nmode=bare\n",
+                ),
+                (
+                    "usr/lib/ostree/prepare-root.conf",
+                    b"[composefs]\nenabled=false\n",
+                ),
+                ("usr/bin/bootc", b"ELF"),
+                ("usr/lib/os-release", b"PRETTY_NAME=test\n"),
+                ("etc/os-release", b"PRETTY_NAME=test\n"),
+            ]),
+            false,
+        );
+        let layer_b = write_layer_tar(
+            dir.path(),
+            "layer-b.tar",
+            &entries(&[
+                (".wh.ostree", b""),
+                ("usr/lib/ostree/.wh.prepare-root.conf", b""),
+                ("usr/lib/composefs/setup-root-conf.toml", b"[composefs]\n"),
+            ]),
+            false,
+        );
+        let layer_c = write_layer_tar(
+            dir.path(),
+            "layer-c.tar",
+            &entries(&[("usr/lib/dracut/rebuilt", b"1")]),
+            false,
+        );
+        let got = detect(&[layer_a, layer_b, layer_c]).unwrap();
+        assert_eq!(got, Backend::ComposefsNative);
+    }
+
+    #[test]
+    fn detect_whiteout_readd_prepare_root_blocks_native() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_a = write_layer_tar(
+            dir.path(),
+            "layer-a.tar",
+            &entries(&[
+                (
+                    "sysroot/ostree/repo/config",
+                    b"[core]\nrepo_version=1\nmode=bare\n",
+                ),
+                ("usr/lib/ostree/prepare-root.conf", b"orig"),
+                ("usr/bin/bootc", b"ELF"),
+            ]),
+            false,
+        );
+        let layer_b = write_layer_tar(
+            dir.path(),
+            "layer-b.tar",
+            &entries(&[
+                (".wh.ostree", b""),
+                ("usr/lib/ostree/.wh.prepare-root.conf", b""),
+                ("usr/lib/composefs/setup-root-conf.toml", b""),
+            ]),
+            false,
+        );
+        let layer_c = write_layer_tar(
+            dir.path(),
+            "layer-c.tar",
+            &entries(&[("usr/lib/ostree/prepare-root.conf", b"re-added")]),
+            false,
+        );
+        let got = detect(&[layer_a, layer_b, layer_c]).unwrap();
+        assert_eq!(got, Backend::Repoless);
+    }
+
+    #[test]
+    fn detect_opaque_hides_prepare_root_and_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_a = write_layer_tar(
+            dir.path(),
+            "layer-a.tar",
+            &entries(&[
+                (
+                    "sysroot/ostree/repo/config",
+                    b"[core]\nrepo_version=1\nmode=bare\n",
+                ),
+                ("usr/lib/ostree/prepare-root.conf", b"orig"),
+                ("usr/bin/bootc", b"ELF"),
+            ]),
+            false,
+        );
+        let layer_b = write_layer_tar(
+            dir.path(),
+            "layer-b.tar",
+            &entries(&[
+                ("sysroot/ostree/.wh..wh..opq", b""),
+                ("usr/lib/ostree/.wh..wh..opq", b""),
+                ("usr/lib/composefs/setup-root-conf.toml", b""),
+            ]),
+            false,
+        );
+        let got = detect(&[layer_a, layer_b]).unwrap();
+        assert_eq!(got, Backend::ComposefsNative);
+    }
+
+    #[test]
+    fn detect_whiteout_alias_ostree_clears_sysroot() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_a = write_layer_tar(
+            dir.path(),
+            "layer-a.tar",
+            &entries(&[
+                (
+                    "sysroot/ostree/repo/config",
+                    b"[core]\nrepo_version=1\nmode=bare\n",
+                ),
+                ("usr/bin/bootc", b"ELF"),
+            ]),
+            false,
+        );
+        let layer_b = write_layer_tar(
+            dir.path(),
+            "layer-b.tar",
+            &entries(&[(".wh.ostree", b"")]),
+            false,
+        );
+        let got = detect(&[layer_a, layer_b]).unwrap();
+        assert_eq!(got, Backend::Repoless);
+    }
+
+    #[test]
+    fn detect_whiteout_alias_sysroot_ostree_clears_ostree() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_a = write_layer_tar(
+            dir.path(),
+            "layer-a.tar",
+            &entries(&[
+                (
+                    "sysroot/ostree/repo/config",
+                    b"[core]\nrepo_version=1\nmode=bare\n",
+                ),
+                ("ostree/rootfs.composefs", b"fake"),
+            ]),
+            false,
+        );
+        let layer_b = write_layer_tar(
+            dir.path(),
+            "layer-b.tar",
+            &entries(&[("sysroot/.wh.ostree", b"")]),
+            false,
+        );
+        let got = detect(&[layer_a, layer_b]).unwrap_err();
+        match got {
+            ImageError::NotBootcImage { reason } => {
+                assert_eq!(reason, NotBootcReason::NoRepoOrBootc);
+            }
+            other => panic!("want NoRepoOrBootc, got {other:?}"),
+        }
     }
 }
