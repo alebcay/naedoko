@@ -9,6 +9,7 @@ publish = false
 workspace = true
 
 [dev-dependencies]
+naedoko-testutil = { path = "../naedoko-testutil" }
 naedoko-block = { path = "../naedoko-block" }
 naedoko-fat = { path = "../naedoko-fat" }
 naedoko-gpt = { path = "../naedoko-gpt" }
