@@ -33,6 +33,10 @@ pub struct OfflineImageMeta {
     pub commit: String,
     /// Composefs-native deployment digest (128 hex; empty for ostree modes).
     pub composefs_digest: String,
+    /// Whether the native image declares a transient `/etc` in its
+    /// setup-root-conf.toml; false for the ostree backends, which the
+    /// seed reads from prepare-root.conf instead.
+    pub etc_transient: bool,
     /// Kernel version.
     pub kernel: String,
     /// Root filesystem UUID.
@@ -432,6 +436,7 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
             &mut tree,
             &seed.machine,
             &deploy_prefix,
+            meta.etc_transient,
             &mut |msg: String| {
                 let _ = writeln!(w, "warning: {msg}");
             },

@@ -165,14 +165,16 @@ pub fn tree_has_file_contexts(tree: &Tree) -> bool {
 /// `/var` and `/etc` map to their subtree roots so a seeded build never
 /// creates `/var` or `/etc` directories at the disk root.
 ///
-/// For the composefs-native backend the stateroot var lives at
-/// `/sysroot/state/os/default/var` (see `composefs_consts::SHARED_VAR_PATH`);
-/// the deploy prefix is `/sysroot/state/deploy/<id>` so `deploy_etc` starts
-/// with that prefix. The `/ostree` path is the legacy ostree stateroot.
+/// For the composefs-native backend the tree is assembled at the disk
+/// root (the running system's view under /sysroot is a mount), so the
+/// deploy prefix is `/state/deploy/<id>` and the shared var lives at
+/// `/state/os/default/var` (the running `/sysroot/state/os/default/var`,
+/// see `composefs_consts::SHARED_VAR_PATH`). The `/ostree` path is the
+/// legacy ostree stateroot.
 pub fn booted_to_tree(target: &str, deploy_etc: &str) -> String {
     if target == "/var" || target.starts_with("/var/") {
-        let stateroot_var = if deploy_etc.starts_with("/sysroot/state/deploy/") {
-            "/sysroot/state/os/default/var"
+        let stateroot_var = if deploy_etc.starts_with("/state/deploy/") {
+            "/state/os/default/var"
         } else {
             STATEROOT_VAR
         };
@@ -224,15 +226,21 @@ struct SeedEntry {
 fn ensure_not_transient(
     tree: &Tree,
     deploy_prefix: &str,
+    native_etc_transient: bool,
     files: &[FileStanza],
 ) -> Result<(), SeedError> {
     for f in files {
         if f.path.starts_with("/etc/") {
+            // The native backend declares transience in the image's
+            // setup-root-conf.toml, which never lands in the staged
+            // tree; the caller parses it. The ostree backend keeps
+            // reading prepare-root.conf from the deployment.
             let conf_path = format!("{deploy_prefix}/usr/lib/ostree/prepare-root.conf");
-            if let Some(node) = tree.node(&conf_path)
-                && node.kind == NodeKind::File
-                && etc_is_transient(&node.content)?
-            {
+            let ostree_transient = match tree.node(&conf_path) {
+                Some(node) => node.kind == NodeKind::File && etc_is_transient(&node.content)?,
+                None => false,
+            };
+            if native_etc_transient || ostree_transient {
                 return Err(SeedError::TransientEtc {
                     path: f.path.clone(),
                 });
@@ -381,12 +389,13 @@ pub fn seed(
     tree: &mut Tree,
     machine: &Machine,
     deploy_prefix: &str,
+    native_etc_transient: bool,
     log: &mut impl FnMut(String),
 ) -> Result<String, SeedError> {
     let deploy_etc = format!("{deploy_prefix}/etc");
     let deploy_usr_etc = format!("{deploy_prefix}/usr/etc");
 
-    ensure_not_transient(tree, deploy_prefix, &machine.files)?;
+    ensure_not_transient(tree, deploy_prefix, native_etc_transient, &machine.files)?;
 
     // The machine-id primitive: the file in the stateroot var.
     let id = if machine.machine_id.is_empty() {
@@ -551,7 +560,7 @@ mod tests {
             ],
         };
         let mut noop = |_: String| {};
-        seed(&mut tree, &m, DEPLOY_PREFIX, &mut noop).unwrap();
+        seed(&mut tree, &m, DEPLOY_PREFIX, false, &mut noop).unwrap();
         for stray in ["/var", "/etc"] {
             assert!(
                 !tree.has(stray),
@@ -559,6 +568,58 @@ mod tests {
             );
         }
         assert!(tree.has(STATEROOT_VAR), "the stateroot var root is missing");
+    }
+
+    #[test]
+    fn seed_var_stanza_native_prefix() {
+        // The native pipeline passes the disk-root deploy prefix; the
+        // stateroot var lands under /state/os/default/var and no
+        // alien /ostree skeleton may appear.
+        let mut tree = Tree::new();
+        tree.add_directory("/state/deploy/abc", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        let m = Machine {
+            name: "native-seed".to_string(),
+            machine_id: String::new(),
+            files: vec![FileStanza {
+                path: "/var/lib/ucore/hostname".to_string(),
+                mode: 0o600,
+                content: b"native\n".to_vec(),
+                label: String::new(),
+            }],
+        };
+        let mut noop = |_m: String| {};
+        seed(&mut tree, &m, "/state/deploy/abc", false, &mut noop).unwrap();
+        assert!(
+            tree.has("/state/os/default/var/lib/ucore/hostname"),
+            "native var stanza must land in the shared state var"
+        );
+        assert!(
+            !tree.has("/ostree"),
+            "native seeding must not resurrect the ostree skeleton"
+        );
+    }
+
+    #[test]
+    fn seed_etc_stanza_refused_on_native_transient() {
+        let mut tree = Tree::new();
+        tree.add_directory("/state/deploy/abc", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_directory("/state/deploy/abc/etc", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        let m = Machine {
+            name: "t".to_string(),
+            machine_id: String::new(),
+            files: vec![FileStanza {
+                path: "/etc/hostname".to_string(),
+                mode: 0o644,
+                content: b"x\n".to_vec(),
+                label: String::new(),
+            }],
+        };
+        let mut noop = |_m: String| {};
+        let err = seed(&mut tree, &m, "/state/deploy/abc", true, &mut noop);
+        assert!(err.is_err(), "transient etc must refuse /etc stanzas");
     }
 
     #[test]
@@ -575,7 +636,7 @@ mod tests {
             }],
         };
         let mut noop = |_: String| {};
-        seed(&mut tree, &m, DEPLOY_PREFIX, &mut noop).unwrap();
+        seed(&mut tree, &m, DEPLOY_PREFIX, false, &mut noop).unwrap();
         let n = tree
             .node(&format!("{STATEROOT_VAR}/lib/ucore/hostname"))
             .expect("hostname file missing in the stateroot var");
@@ -622,7 +683,7 @@ mod tests {
             }],
         };
         let mut noop = |_: String| {};
-        let err = seed(&mut tree, &m, DEPLOY_PREFIX, &mut noop)
+        let err = seed(&mut tree, &m, DEPLOY_PREFIX, false, &mut noop)
             .expect_err("Seed must fail when a /var stanza collides with image content");
         assert!(
             err.to_string().contains("write"),
@@ -654,7 +715,7 @@ mod tests {
             }],
         };
         let mut noop = |_: String| {};
-        seed(&mut tree, &m, DEPLOY_PREFIX, &mut noop).unwrap();
+        seed(&mut tree, &m, DEPLOY_PREFIX, false, &mut noop).unwrap();
         let n = tree.node(&format!("{DEPLOY_PREFIX}/etc/hosts")).unwrap();
         assert_eq!(&*n.content, b"seeded hosts\n");
         assert_eq!(n.mode, 0o644);
@@ -673,7 +734,7 @@ mod tests {
             files: vec![],
         };
         let mut noop = |_: String| {};
-        let id = seed(&mut tree, &m, DEPLOY_PREFIX, &mut noop).unwrap();
+        let id = seed(&mut tree, &m, DEPLOY_PREFIX, false, &mut noop).unwrap();
         // Must be 32 lowercase hex characters.
         assert_eq!(id.len(), 32);
         assert!(
@@ -706,7 +767,7 @@ mod tests {
             files: vec![],
         };
         let mut noop = |_: String| {};
-        let id = seed(&mut tree, &m, DEPLOY_PREFIX, &mut noop).unwrap();
+        let id = seed(&mut tree, &m, DEPLOY_PREFIX, false, &mut noop).unwrap();
         assert_eq!(id, m.machine_id);
         let n = tree
             .node(&format!("{STATEROOT_VAR}/lib/dbus/machine-id"))
@@ -768,7 +829,7 @@ mod tests {
             }],
         };
         let mut noop = |_: String| {};
-        let err = seed(&mut tree, &m, DEPLOY_PREFIX, &mut noop)
+        let err = seed(&mut tree, &m, DEPLOY_PREFIX, false, &mut noop)
             .expect_err("Seed accepted an /etc stanza on a transient-/etc deployment");
         let msg = err.to_string();
         for want in ["transient", "/var"] {
@@ -819,7 +880,7 @@ mod tests {
                 logged.push_str(&msg);
                 logged.push('\n');
             };
-            seed(&mut tree, &m, DEPLOY_PREFIX, &mut log).unwrap();
+            seed(&mut tree, &m, DEPLOY_PREFIX, false, &mut log).unwrap();
         }
         assert!(
             logged.contains("/var/lib/ucore/hostname"),
@@ -837,7 +898,7 @@ mod tests {
             let mut log = |_: String| {
                 warned = true;
             };
-            seed(&mut tree2, &m, DEPLOY_PREFIX, &mut log).unwrap();
+            seed(&mut tree2, &m, DEPLOY_PREFIX, false, &mut log).unwrap();
         }
         assert!(!warned, "warning fired when policy answered");
 
@@ -849,7 +910,7 @@ mod tests {
                 logged2.push_str(&msg);
                 logged2.push('\n');
             };
-            seed(&mut tree3, &m, DEPLOY_PREFIX, &mut log).unwrap();
+            seed(&mut tree3, &m, DEPLOY_PREFIX, false, &mut log).unwrap();
         }
         assert!(
             logged2.is_empty(),

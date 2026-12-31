@@ -33,11 +33,11 @@ const EXPECTED_QCOW2_SHA256: &str =
     "26aec0911e99419cae275664fb8ee4a879395fa9b2ae4575d93497105003e7b0";
 
 const EXPECTED_QCOW2_SHA256_NATIVE: &str =
-    "3a493d7bdcd163fe7403816039c2e2ed2189d2d58ac4939da30719a86f70d991";
+    "c2621f0728df1ad6f4d8ce5623c59d7188ba147963a730c32893b2af49d7b12b";
 
 /// Pinned SHA-256 of the xfs-root native disk (ESP + boot + xfs root).
 const EXPECTED_QCOW2_SHA256_NATIVE_XFS: &str =
-    "15d197d30e1cf101e35026c85a13eed3447cb5761b2e7561558e51be0036bb3d";
+    "a2b333a14085042605b91aa9ca6a7b0dc35edac2346bef437e719a1a435743bb";
 
 fn esp_files() -> Vec<(String, Vec<u8>)> {
     let grub = b"GRUB-CONTENT-".repeat(70000);

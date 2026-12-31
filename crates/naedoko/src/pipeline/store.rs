@@ -1103,6 +1103,7 @@ pub fn build_offline_tree_from_layers(
     let mut meta = OfflineImageMeta {
         commit: final_commit.clone(),
         composefs_digest: String::new(),
+        etc_transient: false,
         kernel,
         rootfs_uuid: meta_inputs.rootfs_uuid.clone(),
         bootfs_uuid: meta_inputs.bootfs_uuid.clone(),
@@ -1131,6 +1132,38 @@ pub fn build_offline_tree_from_layers(
     )?;
 
     Ok((tree, meta))
+}
+
+/// Mirrors bootc's `get_etc_mount_type` (crates/initramfs/src/lib.rs):
+/// the `[etc]` table names a mount type where `transient` (alias
+/// `volatile`) is transient, and a bare `transient = true` also means
+/// transient.
+fn native_etc_transient(flat: &Tree) -> Result<bool, PipelineError> {
+    #[derive(serde::Deserialize, Default)]
+    struct MountConf {
+        mount: Option<String>,
+        #[serde(default)]
+        transient: bool,
+    }
+    #[derive(serde::Deserialize, Default)]
+    struct SetupConf {
+        #[serde(default)]
+        etc: MountConf,
+    }
+    let node = match flat.node("/usr/lib/composefs/setup-root-conf.toml") {
+        Some(n) => n,
+        // Detection requires the marker for the native backend, so the
+        // flat tree always carries it here.
+        None => return Ok(false),
+    };
+    let text = String::from_utf8_lossy(&node.content);
+    let conf: SetupConf = toml::from_str(&text)
+        .map_err(|e| PipelineError::Other(format!("parse setup-root-conf.toml: {e}")))?;
+    Ok(match conf.etc.mount.as_deref() {
+        Some("transient") | Some("volatile") => true,
+        Some(_) => false,
+        None => conf.etc.transient,
+    })
 }
 
 /// Builds the offline tree for the composefs-native backend.
@@ -1172,9 +1205,11 @@ fn build_native_offline_tree(
     label_repoless_tree(&mut flat, verbose, w)?;
     native_commit_tree(&mut flat, verbose, w)?;
     let kernel = labels.get("ostree.linux").cloned().unwrap_or_default();
+    let etc_transient = native_etc_transient(&flat)?;
     let mut meta = OfflineImageMeta {
         commit: String::new(),
         composefs_digest: expected.clone().unwrap_or_default(),
+        etc_transient,
         kernel,
         rootfs_uuid: meta_inputs.rootfs_uuid.clone(),
         bootfs_uuid: meta_inputs.bootfs_uuid.clone(),
@@ -1234,5 +1269,39 @@ mod tests {
         assert!(rfc3339_to_unix("0000-01-01T00:00:00Z").is_none());
         // Year out of range falls back
         assert!(rfc3339_to_unix("10000-01-01T00:00:00Z").is_none());
+    }
+
+    fn marker_tree(content: &[u8]) -> Tree {
+        let mut t = Tree::new();
+        t.add_file(
+            "/usr/lib/composefs/setup-root-conf.toml",
+            std::sync::Arc::from(content),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        t
+    }
+
+    #[test]
+    fn native_etc_transient_parses_bootc_forms() {
+        assert!(native_etc_transient(&marker_tree(b"[etc]\ntransient = true\n")).unwrap());
+        assert!(native_etc_transient(&marker_tree(b"[etc]\nmount = \"transient\"\n")).unwrap());
+        assert!(native_etc_transient(&marker_tree(b"[etc]\nmount = \"volatile\"\n")).unwrap());
+        assert!(!native_etc_transient(&marker_tree(b"[etc]\ntransient = false\n")).unwrap());
+        assert!(!native_etc_transient(&marker_tree(b"")).unwrap());
+        assert!(!native_ets_transient_missing_marker());
+    }
+
+    fn native_ets_transient_missing_marker() -> bool {
+        native_etc_transient(&Tree::new()).unwrap()
+    }
+
+    #[test]
+    fn native_etc_transient_rejects_garbage() {
+        assert!(native_etc_transient(&marker_tree(b"not toml {{{")).is_err());
     }
 }

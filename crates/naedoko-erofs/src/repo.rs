@@ -40,6 +40,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::ErofsError;
 use crate::digest::{ImageDigest, ObjectDigest};
 use crate::fsverity::{LG_BLOCKSIZE, SHA512_KERNEL_ID};
 
@@ -96,7 +97,7 @@ pub enum RepoContent {
 ///
 /// From `cfsrs-src/crates/composefs/src/repository.rs:341-475`
 /// (`RepoMetadata`): `version=1`, `algorithm="fsverity-sha512-12"`,
-/// `features={read_only_compatible: ["v1_erofs"]}`, `erofs_formats`
+/// `features={read-only-compatible: ["v1_erofs"]}`, `erofs_formats`
 /// with `default=1` and `extra=[2]` per the plan's V1-only ruling
 /// (V1 is the authored format; `extra=[2]` declares the repository
 /// dual-format-capable so that V2-aware readers accept it).
@@ -108,14 +109,19 @@ pub fn meta_json_bytes() -> Vec<u8> {
     // Hand-rolled JSON to pin exact bytes without adding serde_json.
     // Field order: version, algorithm, features, erofs_formats — matching
     // the struct field order in RepoMetadata (serde respects declaration
-    // order). Pretty-printed with 2-space indent, trailing newline.
+    // order). The feature keys are kebab-case: composefs-rs serializes
+    // FeatureFlags with rename_all="kebab-case", and the snake_case
+    // spelling is silently dropped by its readers, defeating the legacy
+    // V1 fallback the read-only-compatible flag exists for. The
+    // default=1, extra=[2] pair matches bootc's set_dual_erofs_formats.
+    // Pretty-printed with 2-space indent, trailing newline.
     let s = concat!(
         "{\n",
         "  \"version\": 1,\n",
         "  \"algorithm\": \"fsverity-sha512-12\",\n",
         "  \"features\": {\n",
         "    \"compatible\": [],\n",
-        "    \"read_only_compatible\": [\n",
+        "    \"read-only-compatible\": [\n",
         "      \"v1_erofs\"\n",
         "    ],\n",
         "    \"incompatible\": []\n",
@@ -359,10 +365,15 @@ impl DeploymentId {
 
     /// Creates a deployment id from a pre-computed hex string.
     ///
-    /// The hex must be 128 lowercase hex chars (SHA-512 fs-verity).
-    #[must_use]
-    pub fn from_hex(hex: impl Into<String>) -> Self {
-        Self(hex.into())
+    /// The hex must be 128 lowercase hex chars (SHA-512 fs-verity);
+    /// anything else errors so an invalid deployment id cannot build
+    /// state paths.
+    pub fn from_hex(hex: impl Into<String>) -> Result<Self, ErofsError> {
+        let s = hex.into();
+        if !DeploymentId(s.clone()).is_valid() {
+            return Err(ErofsError::BadObjectHash { hash: s });
+        }
+        Ok(Self(s))
     }
 
     /// Returns the hex string.
@@ -579,7 +590,7 @@ mod tests {
             "  \"algorithm\": \"fsverity-sha512-12\",\n",
             "  \"features\": {\n",
             "    \"compatible\": [],\n",
-            "    \"read_only_compatible\": [\n",
+            "    \"read-only-compatible\": [\n",
             "      \"v1_erofs\"\n",
             "    ],\n",
             "    \"incompatible\": []\n",
@@ -895,14 +906,14 @@ mod tests {
     #[test]
     fn deployment_id_from_hex() {
         let hex = "ab".repeat(64);
-        let did = DeploymentId::from_hex(hex.clone());
+        let did = DeploymentId::from_hex(hex.clone()).unwrap();
         assert_eq!(did.as_str(), hex);
         assert!(did.is_valid());
     }
 
     #[test]
     fn deployment_state_custom_var_target() {
-        let did = DeploymentId::from_hex("ab".repeat(64));
+        let did = DeploymentId::from_hex("ab".repeat(64)).unwrap();
         let origin = OriginSpec::new("ref", "bls", "digest", "sha256:abc");
         let state = DeploymentState::new(did.clone(), &origin, Some("custom/var"));
         let prefix = format!("state/deploy/{}", did.0);
@@ -921,7 +932,7 @@ mod tests {
 
     #[test]
     fn deployment_has_no_staged_marker() {
-        let did = DeploymentId::from_hex("ab".repeat(64));
+        let did = DeploymentId::from_hex("ab".repeat(64)).unwrap();
         let origin = OriginSpec::new("ref", "bls", "digest", "sha256:abc");
         let state = DeploymentState::new(did, &origin, None);
         for key in state.entries().keys() {
@@ -973,7 +984,7 @@ mod tests {
 
     #[test]
     fn deployment_determinism() {
-        let did = DeploymentId::from_hex("ab".repeat(64));
+        let did = DeploymentId::from_hex("ab".repeat(64)).unwrap();
         let origin = OriginSpec::new("ref", "bls", "digest", "sha256:abc");
         let a = DeploymentState::new(did.clone(), &origin, None);
         let b = DeploymentState::new(did, &origin, None);
@@ -1000,7 +1011,7 @@ mod tests {
 
     #[test]
     fn deployment_mode_bits() {
-        let did = DeploymentId::from_hex("ab".repeat(64));
+        let did = DeploymentId::from_hex("ab".repeat(64)).unwrap();
         let origin = OriginSpec::new("ref", "bls", "digest", "sha256:abc");
         let state = DeploymentState::new(did.clone(), &origin, None);
         let prefix = format!("state/deploy/{}", did.0);
@@ -1044,20 +1055,14 @@ mod tests {
 
     #[test]
     fn deployment_id_validation() {
-        assert!(DeploymentId::from_hex("ab".repeat(64)).is_valid());
+        assert!(DeploymentId::from_hex("ab".repeat(64)).unwrap().is_valid());
+        assert!(DeploymentId::from_hex("AB".repeat(64)).is_err());
+        assert!(DeploymentId::from_hex("ab".repeat(63)).is_err());
         assert!(
-            !DeploymentId::from_hex("AB".repeat(64)).is_valid(),
-            "uppercase invalid"
-        );
-        assert!(
-            !DeploymentId::from_hex("ab".repeat(63)).is_valid(),
-            "short invalid"
-        );
-        assert!(
-            !DeploymentId::from_hex("ab".repeat(64) + "a").is_valid(),
+            DeploymentId::from_hex("ab".repeat(64) + "a").is_err(),
             "long invalid"
         );
-        assert!(!DeploymentId::from_hex(String::new()).is_valid());
+        assert!(DeploymentId::from_hex(String::new()).is_err());
     }
 
     // -----------------------------------------------------------------------

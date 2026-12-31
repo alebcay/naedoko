@@ -353,27 +353,42 @@ pub fn apply_native_sysroot_labels(
         format!("/state/deploy/{deployment_id}/{deployment_id}.origin"),
         "/state/os".to_string(),
         "/state/os/default".to_string(),
-        "/state/os/default/var".to_string(),
         "/composefs/meta.json".to_string(),
     ];
     skipped += apply_paths(tree, &sysroot_paths, "system_u:object_r:system_conf_t:s0")?;
+    // The shared persistent var plays the same role as the ostree
+    // stateroot var and carries the same type.
+    skipped += apply_paths(
+        tree,
+        &["/state/os/default/var".to_string()],
+        "system_u:object_r:var_t:s0",
+    )?;
 
-    // Repository objects: meta.json and per-object files already covered; label objects dir.
-    skipped += apply_paths(
-        tree,
-        &["/composefs/objects".to_string()],
-        "system_u:object_r:system_conf_t:s0",
-    )?;
-    skipped += apply_paths(
-        tree,
-        &["/composefs/images".to_string()],
-        "system_u:object_r:system_conf_t:s0",
-    )?;
+    // The repository store mirrors the ostree pass: shard directories
+    // and the fs-verity payload files under them carry system_conf_t,
+    // as does the images/ symlink directory.
+    let mut repo_paths: Vec<String> = vec![
+        "/composefs/objects".to_string(),
+        "/composefs/images".to_string(),
+    ];
+    for p in tree.paths() {
+        if p.starts_with("/composefs/objects/") {
+            repo_paths.push(p.clone());
+        }
+    }
+    skipped += apply_paths(tree, &repo_paths, "system_u:object_r:system_conf_t:s0")?;
 
     // Bootc storage (native physical location only; classic path is via
     // /ostree/bootc -> ../composefs/bootc compat symlink, not a
     // duplicate directory tree — see bootc-src store/mod.rs:195-234).
+    // The intermediate /composefs/bootc directory is created unlabeled
+    // by the skeleton's parent walk, so it is labeled here too.
     let storage = "/composefs/bootc/storage";
+    skipped += apply_paths(
+        tree,
+        &["/composefs/bootc".to_string()],
+        "system_u:object_r:usr_t:s0",
+    )?;
     let paths: Vec<String> = vec![
         storage.to_string(),
         format!("{storage}/libpod"),

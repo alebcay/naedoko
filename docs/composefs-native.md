@@ -66,7 +66,7 @@ It is hand-rolled without `serde_json` to pin exact bytes.
   "algorithm": "fsverity-sha512-12",
   "features": {
     "compatible": [],
-    "read_only_compatible": [
+    "read-only-compatible": [
       "v1_erofs"
     ]
   },
@@ -87,7 +87,7 @@ Field meanings, with citations to the composefs-rs source:
   (`hashvalue.rs:226-364`, `Algorithm::SHA512` display). The `-12`
   is `log2` of the 4096-byte block size, not a hash truncation length.
   Digests are the full 64-byte SHA-512 value.
-- `features.read_only_compatible` contains `v1_erofs`, the format family
+- `features.read-only-compatible` contains `v1_erofs`, the format family
   for V1 images. `compatible` is empty.
 - `erofs_formats.default` is 1 (V1) and `extra` contains 2. The extra
   entry declares dual-format capability so that a V2-aware reader
@@ -184,14 +184,14 @@ container-image-reference=ostree-unverified-image:docker://quay.io/example/os:la
 bootc-source-image=  # omitted on fresh offline installs — source and target refs equal
 [boot]
 boot_type = bls
-boot_digest = sha256:<hex>
+digest = sha256:<hex>
 [image]
 manifest_digest = sha256:<hex>
 ```
 
 Citations: `[origin]` and `container-image-reference` from
 `state.rs:258-336`; omitting `bootc-source-image` when source equals
-target from `state.rs:305-310`; `boot_digest` is SHA-256 over the
+target from `state.rs:305-310`; `digest` is SHA-256 over the
 vmlinuz plus initramfs bytes (the kernel payload naedoko syncs into
 `/boot/bootc_composefs-<id>/`).
 
