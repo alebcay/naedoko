@@ -226,35 +226,35 @@ jobs:
           test -s bls.conf
           grep -q "composefs.digest=v1-sha512-12:$img_hex" bls.conf
           ! grep -q 'ostree=' bls.conf
+          # debugfs always exits 0 and `ls` does not follow a final-component
+          # symlink (it prints "Ext2 inode is not a directory"), so every
+          # assertion greps the captured output: absence checks must see
+          # "File not found by ext2_lookup", presence checks must not.
           # Kernel and initramfs presence in boot.
-          debugfs -R "ls /boot/bootc_composefs-$digest" "$WORK/root.img" 2>debugfs-boot.err
-          cat debugfs-boot.err
+          debugfs -R "ls /boot/bootc_composefs-$digest" "$WORK/root.img" > ls-boot.out 2>&1 || true
+          grep -qF "vmlinuz-$NATIVE_KVER" ls-boot.out || { echo "missing vmlinuz-$NATIVE_KVER"; cat ls-boot.out; exit 1; }
+          grep -qF "initramfs-$NATIVE_KVER.img" ls-boot.out || { echo "missing initramfs-$NATIVE_KVER.img"; cat ls-boot.out; exit 1; }
           # Var symlink.
-          debugfs -R "stat /state/deploy/$digest/var" "$WORK/root.img" 2>debugfs-var.err
-          cat debugfs-var.err
+          debugfs -R "stat /state/deploy/$digest/var" "$WORK/root.img" > stat-var.out 2>&1 || true
+          grep -qF 'Type: symlink' stat-var.out || { echo "state var is not a symlink"; cat stat-var.out; exit 1; }
+          grep -qE 'Fast link dest: "?\.\./\.\./os/default/var"?' stat-var.out || { echo "state var target mismatch"; cat stat-var.out; exit 1; }
           # Shared var dir.
-          debugfs -R "ls /state/os/default" "$WORK/root.img" 2>debugfs-shared.err
-          cat debugfs-shared.err
-          grep -q 'var' debugfs-shared.err || grep -q 'var' debugfs-shared.out 2>/dev/null || true
+          debugfs -R "ls /state/os/default" "$WORK/root.img" > ls-shared.out 2>&1 || true
+          grep -qw var ls-shared.out || { echo "missing shared var dir"; cat ls-shared.out; exit 1; }
           # No ostree repo; compat /ostree/bootc symlink exists (physical disk root).
           debugfs -R "ls /ostree/repo" "$WORK/root.img" > ls-ostree.out 2>&1 || true
-          if grep -q 'ls:' ls-ostree.out; then
+          if grep -qF 'File not found by ext2_lookup' ls-ostree.out; then
             echo "no /ostree/repo as expected"
           else
             echo "unexpected /ostree/repo presence"
             cat ls-ostree.out
             exit 1
           fi
-          debugfs -R "ls /ostree/bootc" "$WORK/root.img" > ls-ostree-bootc.out 2>&1 || true
-          if grep -q 'ls:' ls-ostree-bootc.out; then
-            echo "missing compat /ostree/bootc"
-            cat ls-ostree-bootc.out
-            exit 1
-          else
-            echo "compat /ostree/bootc present"
-          fi
+          debugfs -R "stat /ostree/bootc" "$WORK/root.img" > stat-ostree-bootc.out 2>&1 || true
+          grep -qF 'Type: symlink' stat-ostree-bootc.out || { echo "missing compat /ostree/bootc symlink"; cat stat-ostree-bootc.out; exit 1; }
+          grep -qE 'Fast link dest: "?\.\./composefs/bootc"?' stat-ostree-bootc.out || { echo "compat /ostree/bootc target mismatch"; cat stat-ostree-bootc.out; exit 1; }
           debugfs -R "ls /composefs/streams" "$WORK/root.img" > ls-streams.out 2>&1 || true
-          if grep -q 'ls:' ls-streams.out; then
+          if grep -qF 'File not found by ext2_lookup' ls-streams.out; then
             echo "no streams/ as expected"
           else
             echo "unexpected streams/ presence"
