@@ -32,7 +32,7 @@ const EXPECTED_QCOW2_SHA256: &str =
     "26aec0911e99419cae275664fb8ee4a879395fa9b2ae4575d93497105003e7b0";
 
 const EXPECTED_QCOW2_SHA256_NATIVE: &str =
-    "39b54ee62d6ec1761fdeba9bc8b4cf88a9fe9215e700cfcc79ee88feb19d3fb3";
+    "3a493d7bdcd163fe7403816039c2e2ed2189d2d58ac4939da30719a86f70d991";
 
 fn esp_files() -> Vec<(String, Vec<u8>)> {
     let grub = b"GRUB-CONTENT-".repeat(70000);
@@ -304,7 +304,6 @@ fn write_layer_tar_native(
 }
 
 fn build_native_full(dir: &Path) -> (PathBuf, PathBuf) {
-    // Build the native sysroot tree via the pipeline.
     let entries = native_minimal_entries();
     let layer_dir = dir.join("native-layer");
     std::fs::create_dir_all(&layer_dir).unwrap();
@@ -329,27 +328,43 @@ fn build_native_full(dir: &Path) -> (PathBuf, PathBuf) {
         bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
-    let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+    let (mut tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
         &extraction,
         &meta_inputs,
         false,
         &mut log,
     )
     .unwrap();
+    let boot_tree = naedoko::pipeline::store::split_boot_tree(&mut tree).unwrap();
     let deploy_prefix = format!("/state/deploy/{}", meta.composefs_digest);
 
-    // Build ESP and root images via the pipeline emit helpers (deterministic, 512 MiB ESP, root at partition size).
+    // native disk is 2 GiB to hold ESP + boot + root
+    const NATIVE_DISK_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+    const NATIVE_DISK_GIB: i64 = 2;
+    const NATIVE_BOOT_GUID: [u8; 16] = [0x22u8; 16];
+    // GPT geometry for the native layout
+    const BOOT_START_LBA: u64 = naedoko_gpt::ESP_START_LBA + naedoko_gpt::ESP_SIZE_SECTORS;
+    const BOOT_OFFSET: u64 = BOOT_START_LBA * 512;
+    const BOOT_SIZE: u64 = naedoko_gpt::BOOT_SIZE_SECTORS * 512;
+    const NATIVE_ROOT_START_LBA: u64 = BOOT_START_LBA + naedoko_gpt::BOOT_SIZE_SECTORS;
+    const NATIVE_ROOT_OFFSET: u64 = NATIVE_ROOT_START_LBA * 512;
+
     let esp_path = dir.join("esp-native.img");
+    let boot_img_path = dir.join("boot-native.img");
     let root_path = dir.join("root-native.img");
     let raw_path = dir.join("raw-native.img");
     let qcow2_path = dir.join("disk-native.qcow2");
 
-    naedoko::pipeline::emit::write_esp_image(&esp_path, &tree, &deploy_prefix, &meta.rootfs_uuid)
+    naedoko::pipeline::emit::write_esp_image(&esp_path, &tree, &deploy_prefix, &meta.bootfs_uuid)
         .unwrap();
-    let root_sectors = naedoko_gpt::ESP_START_LBA + naedoko_gpt::ESP_SIZE_SECTORS;
-    let total_sectors = DISK_SIZE / 512;
-    let root_sectors_count = total_sectors - root_sectors - BACKUP_SECTORS;
-    let root_size = root_sectors_count * 512;
+    naedoko::pipeline::emit::write_boot_image(
+        &boot_img_path,
+        &boot_tree,
+        naedoko_gpt::BOOT_SIZE_SECTORS * 512,
+        &meta.bootfs_uuid,
+    )
+    .unwrap();
+    let root_size = naedoko::pipeline::disk::root_partition_bytes_with_boot(NATIVE_DISK_GIB);
     naedoko::pipeline::emit::write_root_image(
         &root_path,
         &tree,
@@ -359,18 +374,16 @@ fn build_native_full(dir: &Path) -> (PathBuf, PathBuf) {
     )
     .unwrap();
 
-    // Assemble GPT with deterministic GUIDs (backend-agnostic harness reused).
-    let mut raw_sparse = SparseFile::create(&raw_path, DISK_SIZE).unwrap();
+    let mut raw_sparse = SparseFile::create(&raw_path, NATIVE_DISK_SIZE).unwrap();
     let layout = DiskLayout {
-        total_bytes: DISK_SIZE,
+        total_bytes: NATIVE_DISK_SIZE,
         disk_guid: DISK_GUID,
         esp_guid: ESP_GUID,
         root_guid: ROOT_GUID,
         root_type_guid: naedoko_gpt::root_partition_type("amd64", ""),
-        boot_guid: None,
+        boot_guid: Some(NATIVE_BOOT_GUID),
     };
     naedoko_gpt::write_gpt(&mut raw_sparse, &layout).unwrap();
-    // ESP
     {
         let esp_file = std::fs::File::open(&esp_path).unwrap();
         let mut buf = vec![0u8; 4 * 1024 * 1024];
@@ -387,7 +400,22 @@ fn build_native_full(dir: &Path) -> (PathBuf, PathBuf) {
             offset += chunk as u64;
         }
     }
-    // Root
+    {
+        let boot_file = std::fs::File::open(&boot_img_path).unwrap();
+        let mut buf = vec![0u8; 4 * 1024 * 1024];
+        let mut offset = 0u64;
+        while offset < BOOT_SIZE {
+            let chunk = std::cmp::min(buf.len() as u64, BOOT_SIZE - offset) as usize;
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = &boot_file;
+            f.seek(SeekFrom::Start(offset)).unwrap();
+            f.read_exact(&mut buf[..chunk]).unwrap();
+            raw_sparse
+                .write_at(BOOT_OFFSET + offset, &buf[..chunk])
+                .unwrap();
+            offset += chunk as u64;
+        }
+    }
     {
         let root_file = std::fs::File::open(&root_path).unwrap();
         let mut buf = vec![0u8; 4 * 1024 * 1024];
@@ -399,18 +427,17 @@ fn build_native_full(dir: &Path) -> (PathBuf, PathBuf) {
             f.seek(SeekFrom::Start(offset)).unwrap();
             f.read_exact(&mut buf[..chunk]).unwrap();
             raw_sparse
-                .write_at(ROOT_OFFSET + offset, &buf[..chunk])
+                .write_at(NATIVE_ROOT_OFFSET + offset, &buf[..chunk])
                 .unwrap();
             offset += chunk as u64;
         }
     }
-    // qcow2
     {
         let mut dst = SparseFile::create(&qcow2_path, 0).unwrap();
         naedoko_qcow2::write::convert_raw(
             &mut dst,
             &raw_sparse,
-            DISK_SIZE,
+            NATIVE_DISK_SIZE,
             naedoko_qcow2::DEFAULT_CLUSTER_BITS,
         )
         .unwrap();
@@ -558,6 +585,7 @@ fn composed_disk_native_is_deterministic_and_clean() {
     let (raw_path1, qcow2_path1) = build_native_full(dir1.path());
 
     {
+        const NATIVE_DISK_SIZE: u64 = 2 * 1024 * 1024 * 1024;
         let raw_file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -565,7 +593,7 @@ fn composed_disk_native_is_deterministic_and_clean() {
             .unwrap();
         let mut dev = FileBlockDevice {
             file: raw_file,
-            size: DISK_SIZE,
+            size: NATIVE_DISK_SIZE,
         };
         let mut cursor = BlockCursor::new(&mut dev);
         let gpt = gptman::GPT::find_from(&mut cursor).unwrap();
@@ -578,13 +606,24 @@ fn composed_disk_native_is_deterministic_and_clean() {
                 0xc9, 0x3b
             ]
         );
-        let root_start = ESP_START_LBA + ESP_SIZE_SECTORS;
-        let total_sectors = DISK_SIZE / 512;
-        let root_sectors = total_sectors - root_start - BACKUP_SECTORS;
-        assert_eq!(gpt[2].starting_lba, root_start);
-        assert_eq!(gpt[2].ending_lba, root_start + root_sectors - 1);
+        let boot_start = ESP_START_LBA + ESP_SIZE_SECTORS;
+        let boot_sectors = naedoko_gpt::BOOT_SIZE_SECTORS;
+        assert_eq!(gpt[2].starting_lba, boot_start);
+        assert_eq!(gpt[2].ending_lba, boot_start + boot_sectors - 1);
         assert_eq!(
             gpt[2].partition_type_guid,
+            [
+                0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47,
+                0x7d, 0xe4
+            ]
+        );
+        let root_start = boot_start + boot_sectors;
+        let total_sectors = NATIVE_DISK_SIZE / 512;
+        let root_sectors = total_sectors - root_start - BACKUP_SECTORS;
+        assert_eq!(gpt[3].starting_lba, root_start);
+        assert_eq!(gpt[3].ending_lba, root_start + root_sectors - 1);
+        assert_eq!(
+            gpt[3].partition_type_guid,
             [
                 0xe3, 0xbc, 0x68, 0x4f, 0xcd, 0xe8, 0xb1, 0x4d, 0x96, 0xe7, 0xfb, 0xca, 0xf9, 0x84,
                 0xb7, 0x09

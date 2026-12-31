@@ -139,17 +139,26 @@ jobs:
           ! grep -q 'Identified' sgdisk.out
           sfdisk -J disk.raw > sfdisk.json
           test "$(jq -r '.partitiontable.label' sfdisk.json)" = gpt
-          test "$(jq '.partitiontable.partitions | length' sfdisk.json)" = 2
-          esp_start=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .start' sfdisk.json)
-          esp_size=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .size' sfdisk.json)
-          root_start=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)!=$t) | .start' sfdisk.json)
-          root_size=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)!=$t) | .size' sfdisk.json)
-          for v in "$esp_start" "$esp_size" "$root_start" "$root_size"; do
+          test "$(jq '.partitiontable.partitions | length' sfdisk.json)" = 3
+          esp_start=2048
+          esp_size=1048576
+          boot_start=1050624
+          boot_size=2097152
+          root_start=3147776
+          esp_start_jq=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .start' sfdisk.json)
+          esp_size_jq=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .size' sfdisk.json)
+          boot_start_jq=$(jq -r '.partitiontable.partitions[] | select(.name=="boot") | .start' sfdisk.json)
+          boot_size_jq=$(jq -r '.partitiontable.partitions[] | select(.name=="boot") | .size' sfdisk.json)
+          root_start_jq=$(jq -r '.partitiontable.partitions[] | select(.name=="root") | .start' sfdisk.json)
+          root_size_jq=$(jq -r '.partitiontable.partitions[] | select(.name=="root") | .size' sfdisk.json)
+          for v in "$esp_start_jq" "$esp_size_jq" "$boot_start_jq" "$boot_size_jq" "$root_start_jq" "$root_size_jq"; do
             test -n "$v"
           done
-          test "$esp_start" = 2048 -a "$esp_size" = 1048576 -a "$root_start" = 1050624
+          test "$esp_start_jq" = "$esp_start" -a "$esp_size_jq" = "$esp_size" -a "$boot_start_jq" = "$boot_start" -a "$boot_size_jq" = "$boot_size" -a "$root_start_jq" = "$root_start"
           dd if=disk.raw of=esp.img bs=512 skip="$esp_start" count="$esp_size" status=none conv=sparse
-          dd if=disk.raw of=root.img bs=512 skip="$root_start" count="$root_size" status=none conv=sparse
+          dd if=disk.raw of=boot.img bs=512 skip="$boot_start" count="$boot_size" status=none conv=sparse
+          dd if=disk.raw of=root.img bs=512 skip="$root_start" count="$root_size_jq" status=none conv=sparse
+          e2fsck -fn "$WORK/boot.img"
           rm disk.raw "$WORK/disk.qcow2"
           df -h .
 
@@ -220,18 +229,25 @@ jobs:
           grep -q '\[boot\]' origin
           grep -q 'boot_type = bls' origin
           grep -q '\[image\]' origin
-          # Check BLS karg via debugfs.
-          debugfs -R "dump /boot/loader/entries/composefs-0.conf bls.conf" "$WORK/root.img" 2>debugfs-bls.err
+          # Check BLS karg via debugfs (on boot partition).
+          debugfs -R "dump /loader/entries/composefs-0.conf bls.conf" "$WORK/boot.img" 2>debugfs-bls.err
           cat debugfs-bls.err
           test -s bls.conf
           grep -q "composefs.digest=v1-sha512-12:$img_hex" bls.conf
+          grep -qE 'systemd.mount-extra=UUID=[0-9a-f-]{36}:/boot:ext4:ro' bls.conf
           ! grep -q 'ostree=' bls.conf
+          dumpe2fs -h "$WORK/boot.img" > dumpe2fs.out 2>&1
+          grep -q 'Filesystem volume name:   boot' dumpe2fs.out
+          debugfs -R "dump /grub2/bootuuid.cfg bootuuid.cfg" "$WORK/boot.img" 2>debugfs-bootuuid.err
+          cat debugfs-bootuuid.err
+          test -s bootuuid.cfg
+          grep -qE 'set BOOT_UUID="[0-9a-f-]{36}"' bootuuid.cfg
           # debugfs always exits 0 and `ls` does not follow a final-component
           # symlink (it prints "Ext2 inode is not a directory"), so every
           # assertion greps the captured output: absence checks must see
           # "File not found by ext2_lookup", presence checks must not.
-          # Kernel and initramfs presence in boot.
-          debugfs -R "ls /boot/bootc_composefs-$digest" "$WORK/root.img" > ls-boot.out 2>&1 || true
+          # Kernel and initramfs presence on boot.
+          debugfs -R "ls /bootc_composefs-$digest" "$WORK/boot.img" > ls-boot.out 2>&1 || true
           grep -qF "vmlinuz-$NATIVE_KVER" ls-boot.out || { echo "missing vmlinuz-$NATIVE_KVER"; cat ls-boot.out; exit 1; }
           grep -qF "initramfs-$NATIVE_KVER.img" ls-boot.out || { echo "missing initramfs-$NATIVE_KVER.img"; cat ls-boot.out; exit 1; }
           # Var symlink.
@@ -241,6 +257,10 @@ jobs:
           # Shared var dir.
           debugfs -R "ls /state/os/default" "$WORK/root.img" > ls-shared.out 2>&1 || true
           grep -qw var ls-shared.out || { echo "missing shared var dir"; cat ls-shared.out; exit 1; }
+          # Root /boot must exist and be empty (mountpoint).
+          debugfs -R "ls /boot" "$WORK/root.img" > ls-root-boot.out 2>&1 || true
+          grep -q "File not found by ext2_lookup" ls-root-boot.out && { echo "missing /boot on root"; cat ls-root-boot.out; exit 1; } || true
+          ! grep -q "vmlinuz" ls-root-boot.out || { echo "root /boot not empty"; cat ls-root-boot.out; exit 1; }
           # No ostree repo; compat /ostree/bootc symlink exists (physical disk root).
           debugfs -R "ls /ostree/repo" "$WORK/root.img" > ls-ostree.out 2>&1 || true
           if grep -qF 'File not found by ext2_lookup' ls-ostree.out; then
@@ -261,7 +281,7 @@ jobs:
             cat ls-streams.out
             exit 1
           fi
-          rm -f meta.json origin bls.conf
+          rm -f meta.json origin bls.conf bootuuid.cfg ls-boot.out ls-root-boot.out stat-var.out ls-shared.out ls-ostree.out stat-ostree-bootc.out ls-streams.out
 
       - name: "Gate: the in-process native oracles (cargo, skip-if-absent)"
         shell: bash
@@ -284,6 +304,6 @@ jobs:
         if: always()
         shell: bash
         run: |
-          rm -f "$WORK/root.img" "$WORK/esp.img" 2>/dev/null || true
+          rm -f "$WORK/root.img" "$WORK/boot.img" "$WORK/esp.img" 2>/dev/null || true
           rm -rf "$WORK/imgdir" 2>/dev/null || true
           df -h .
