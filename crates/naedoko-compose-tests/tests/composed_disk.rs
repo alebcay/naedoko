@@ -34,6 +34,10 @@ const EXPECTED_QCOW2_SHA256: &str =
 const EXPECTED_QCOW2_SHA256_NATIVE: &str =
     "3a493d7bdcd163fe7403816039c2e2ed2189d2d58ac4939da30719a86f70d991";
 
+/// Pinned SHA-256 of the xfs-root native disk (ESP + boot + xfs root).
+const EXPECTED_QCOW2_SHA256_NATIVE_XFS: &str =
+    "15d197d30e1cf101e35026c85a13eed3447cb5761b2e7561558e51be0036bb3d";
+
 fn esp_files() -> Vec<(String, Vec<u8>)> {
     let grub = b"GRUB-CONTENT-".repeat(70000);
     vec![
@@ -304,6 +308,10 @@ fn write_layer_tar_native(
 }
 
 fn build_native_full(dir: &Path) -> (PathBuf, PathBuf) {
+    build_native_full_fs(dir, "ext4")
+}
+
+fn build_native_full_fs(dir: &Path, filesystem: &str) -> (PathBuf, PathBuf) {
     let entries = native_minimal_entries();
     let layer_dir = dir.join("native-layer");
     std::fs::create_dir_all(&layer_dir).unwrap();
@@ -362,7 +370,7 @@ fn build_native_full(dir: &Path) -> (PathBuf, PathBuf) {
     naedoko::pipeline::emit::write_root_image(
         &root_path,
         &tree,
-        "ext4",
+        filesystem,
         root_size,
         &meta.rootfs_uuid,
     )
@@ -619,4 +627,43 @@ fn composed_disk_native_is_deterministic_and_clean() {
     } else {
         println!("skip: qemu-img not found; install qemu to run this oracle");
     }
+}
+
+/// The xfs-root variant of the native disk: same ESP and boot
+/// partition, xfs root. Two builds must be byte-identical and match
+/// the pinned digest; the carved root carries the XFS magic.
+#[test]
+fn composed_disk_native_xfs_is_deterministic_and_clean() {
+    let dir1 = tempfile::tempdir().unwrap();
+    let (raw_path1, qcow2_path1) = build_native_full_fs(dir1.path(), "xfs");
+
+    {
+        let native_disk_size: u64 = 2 * 1024 * 1024 * 1024;
+        let root_start = ESP_START_LBA + ESP_SIZE_SECTORS + naedoko_gpt::BOOT_SIZE_SECTORS;
+        let raw_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&raw_path1)
+            .unwrap();
+        let mut dev = FileBlockDevice {
+            file: raw_file,
+            size: native_disk_size,
+        };
+        let mut magic = [0u8; 4];
+        dev.read_at(root_start * 512, &mut magic).unwrap();
+        assert_eq!(&magic, b"XFSB", "carved root is not xfs");
+    }
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let (_raw_path2, qcow2_path2) = build_native_full_fs(dir2.path(), "xfs");
+    let hash1 = sha256_file(&qcow2_path1);
+    let hash2 = sha256_file(&qcow2_path2);
+    assert_eq!(
+        hash1, hash2,
+        "native xfs two builds diverged: {hash1} vs {hash2}"
+    );
+    assert_eq!(
+        hash1, EXPECTED_QCOW2_SHA256_NATIVE_XFS,
+        "native xfs pinned SHA-256 mismatch: got {hash1} want {EXPECTED_QCOW2_SHA256_NATIVE_XFS}"
+    );
 }
