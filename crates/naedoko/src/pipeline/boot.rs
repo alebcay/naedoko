@@ -119,6 +119,18 @@ fn validate_pretty_name(pretty: &str) -> Result<(), PipelineError> {
     Ok(())
 }
 
+/// Extracts and validates the pretty name from an os-release node.
+///
+/// Shared by both loader-entry writers; the callers select the node.
+/// Divergence: Go's string() preserves non-UTF-8 bytes; Rust uses
+/// from_utf8_lossy, replacing invalid bytes with U+FFFD (hostile-only
+/// difference).
+fn pretty_from_node(node: &naedoko_stage::Node) -> Result<String, PipelineError> {
+    let pretty = pretty_name_from_os_release(&String::from_utf8_lossy(&node.content));
+    validate_pretty_name(&pretty)?;
+    Ok(pretty)
+}
+
 /// Validates `canonical_ref` against newline and NUL.
 ///
 /// Divergence: Go writes the raw `canonical_ref` into the `.origin` keyfile
@@ -194,6 +206,134 @@ pub fn esp_files_from_tree(tree: &Tree, deploy_prefix: &str) -> BTreeMap<String,
     files
 }
 
+/// The backend-specific pieces of a BLS loader entry.
+///
+/// Both backends share one entry sequence in `write_loader_entries_common`;
+/// this struct carries the parts that differ between the ostree and
+/// composefs-native entries.
+struct LoaderEntryParams<'a> {
+    /// Suffix appended to the os-release pretty name in the title line:
+    /// `(ostree:0)` or `(composefs:0)`.
+    title_suffix: &'a str,
+    /// Directory holding the kernel payload in the staged tree; the
+    /// presence checks and the `fdtdir` probe read from here.
+    payload_dir: String,
+    /// Prefix of the BLS `linux` and `initrd` lines. The ostree entry
+    /// repeats `payload_dir`; the native entry drops the leading `/boot`
+    /// because the entry is read from the boot partition.
+    bls_prefix: String,
+    /// Path of the primary entry file.
+    entry_path: String,
+    /// When set, the entry bytes are also written at this path (the
+    /// native `.0` compat copy the seed step injects through).
+    compat_entry_path: Option<String>,
+    /// UUID written into `bootuuid.cfg`: the root UUID for ostree, the
+    /// boot UUID for native.
+    bootuuid: &'a str,
+}
+
+/// Writes the loader-entry sequence shared by both backends.
+///
+/// Creates `/boot/efi`, validates `kver`, checks the kernel payload,
+/// renders the BLS entry (plus the optional compat copy) and writes the
+/// GRUB files. The loader directory layouts and the os-release lookup
+/// stay with the callers: ostree seeds `/boot/loader.0` with a
+/// `/boot/loader` symlink and requires the deployment's os-release,
+/// while native keeps `/boot/loader` plus the `.0` compat directories
+/// and prefers the flat tree's os-release. `render_options` is invoked
+/// after the payload checks so a kargs.d parse failure still surfaces
+/// after a missing-kernel failure, matching the former inlined order.
+fn write_loader_entries_common(
+    tree: &mut Tree,
+    kver: &str,
+    pretty: &str,
+    params: LoaderEntryParams<'_>,
+    render_options: impl FnOnce() -> Result<String, PipelineError>,
+) -> Result<(), PipelineError> {
+    tree.add_directory("/boot/efi", 0o755, 0, 0, BTreeMap::new())
+        .map_err(PipelineError::Stage)?;
+
+    crate::pipeline::validate_kver(kver)?;
+
+    let k_vmlinuz = format!("{}/vmlinuz-{kver}", params.payload_dir);
+    if !tree.has(&k_vmlinuz) {
+        return Err(PipelineError::Other(format!(
+            "expected kernel at {k_vmlinuz}"
+        )));
+    }
+    let k_initramfs = format!("{}/initramfs-{kver}.img", params.payload_dir);
+    if !tree.has(&k_initramfs) {
+        return Err(PipelineError::Other(format!(
+            "expected initramfs at {k_initramfs}"
+        )));
+    }
+
+    let options = render_options()?;
+    let mut bls = format!(
+        "title {pretty} {}\nversion 0\noptions {options}\nlinux {}/vmlinuz-{kver}\ninitrd {}/initramfs-{kver}.img\n",
+        params.title_suffix, params.bls_prefix, params.bls_prefix
+    );
+    if tree.has(&format!("{}/dtb", params.payload_dir)) {
+        bls.push_str(&format!("fdtdir {}/dtb\n", params.bls_prefix));
+    }
+    tree.add_file(
+        &params.entry_path,
+        Arc::from(bls.clone().into_bytes()),
+        0o644,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .map_err(PipelineError::Stage)?;
+    if let Some(compat) = &params.compat_entry_path {
+        tree.add_file(
+            compat,
+            Arc::from(bls.into_bytes()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .map_err(PipelineError::Stage)?;
+    }
+
+    tree.add_directory("/boot/grub2", 0o755, 0, 0, BTreeMap::new())
+        .map_err(PipelineError::Stage)?;
+    tree.add_file(
+        "/boot/grub2/grub.cfg",
+        Arc::from(GRUB_CFG.as_bytes()),
+        0o600,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .map_err(PipelineError::Stage)?;
+    tree.add_file(
+        "/boot/grub2/bootuuid.cfg",
+        Arc::from(format!("set BOOT_UUID=\"{}\"\n", params.bootuuid).into_bytes()),
+        0o600,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .map_err(PipelineError::Stage)?;
+    tree.add_file(
+        "/boot/grub2/grubenv",
+        Arc::from(grubenv_bytes()),
+        0o600,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .map_err(PipelineError::Stage)?;
+    Ok(())
+}
+
 /// Writes the BLS entry, GRUB configuration and loader symlink into the tree.
 ///
 /// Mirrors `writeLoaderEntriesTree` in Go. Requires `os-release` at
@@ -215,8 +355,6 @@ pub fn write_loader_entries_tree(
         .map_err(PipelineError::Stage)?;
     tree.add_symlink("/boot/loader", "loader.0", 0, 0, BTreeMap::new(), None)
         .map_err(PipelineError::Stage)?;
-    tree.add_directory("/boot/efi", 0o755, 0, 0, BTreeMap::new())
-        .map_err(PipelineError::Stage)?;
 
     let os_release_path = format!("{deploy_prefix}/usr/lib/os-release");
     let Some(os_release) = tree.node(&os_release_path) else {
@@ -224,75 +362,23 @@ pub fn write_loader_entries_tree(
             "image has no /usr/lib/os-release at {deploy_prefix}"
         )));
     };
-    // Divergence: Go's string() preserves non-UTF-8 bytes; Rust uses from_utf8_lossy, replacing invalid bytes with U+FFFD (hostile-only difference).
-    let pretty = pretty_name_from_os_release(&String::from_utf8_lossy(&os_release.content));
-    validate_pretty_name(&pretty)?;
-    crate::pipeline::validate_kver(kver)?;
+    let pretty = pretty_from_node(os_release)?;
 
-    let k_vmlinuz = format!("/boot/ostree/default-{commit}/vmlinuz-{kver}");
-    if !tree.has(&k_vmlinuz) {
-        return Err(PipelineError::Other(format!(
-            "expected kernel at {k_vmlinuz}"
-        )));
-    }
-    let k_initramfs = format!("/boot/ostree/default-{commit}/initramfs-{kver}.img");
-    if !tree.has(&k_initramfs) {
-        return Err(PipelineError::Other(format!(
-            "expected initramfs at {k_initramfs}"
-        )));
-    }
-
-    let mut bls = format!(
-        "title {pretty} (ostree:0)\nversion 0\noptions {}\nlinux /boot/ostree/default-{commit}/vmlinuz-{kver}\ninitrd {k_initramfs}\n",
-        bls_options(uuid, commit, arch, kver)
-    );
-    if tree.has(&format!("/boot/ostree/default-{commit}/dtb")) {
-        bls.push_str(&format!("fdtdir /boot/ostree/default-{commit}/dtb\n"));
-    }
-    tree.add_file(
-        &format!("{entries}/ostree-0.conf"),
-        Arc::from(bls.into_bytes()),
-        0o644,
-        0,
-        0,
-        BTreeMap::new(),
-        None,
+    let payload_dir = format!("/boot/ostree/default-{commit}");
+    write_loader_entries_common(
+        tree,
+        kver,
+        &pretty,
+        LoaderEntryParams {
+            title_suffix: "(ostree:0)",
+            payload_dir: payload_dir.clone(),
+            bls_prefix: payload_dir,
+            entry_path: format!("{entries}/ostree-0.conf"),
+            compat_entry_path: None,
+            bootuuid: uuid,
+        },
+        || Ok(bls_options(uuid, commit, arch, kver)),
     )
-    .map_err(PipelineError::Stage)?;
-
-    tree.add_directory("/boot/grub2", 0o755, 0, 0, BTreeMap::new())
-        .map_err(PipelineError::Stage)?;
-    tree.add_file(
-        "/boot/grub2/grub.cfg",
-        Arc::from(GRUB_CFG.as_bytes()),
-        0o600,
-        0,
-        0,
-        BTreeMap::new(),
-        None,
-    )
-    .map_err(PipelineError::Stage)?;
-    tree.add_file(
-        "/boot/grub2/bootuuid.cfg",
-        Arc::from(format!("set BOOT_UUID=\"{uuid}\"\n").into_bytes()),
-        0o600,
-        0,
-        0,
-        BTreeMap::new(),
-        None,
-    )
-    .map_err(PipelineError::Stage)?;
-    tree.add_file(
-        "/boot/grub2/grubenv",
-        Arc::from(grubenv_bytes()),
-        0o600,
-        0,
-        0,
-        BTreeMap::new(),
-        None,
-    )
-    .map_err(PipelineError::Stage)?;
-    Ok(())
 }
 
 /// Creates the OSTree boot symlinks in the tree.
@@ -718,9 +804,9 @@ pub fn bls_options_native_with_kargs(
 ///
 /// The `flat` tree supplies the `os-release` for the title; the boot
 /// payloads are expected at `/boot/bootc_composefs-<id>/` in the staged tree.
-// 8 parameters are the fixed BLS inputs (tree, deploy prefix, id, kver,
-// both filesystem UUIDs, arch, kargs); a config struct would outlive its
-// single call site for no gain.
+// The 8 parameters are the fixed BLS inputs (tree, deploy prefix, id, kver,
+// both filesystem UUIDs, arch, flat tree); the backend differences shared
+// with the ostree writer live in LoaderEntryParams.
 #[allow(clippy::too_many_arguments)]
 pub fn write_loader_entries_tree_native(
     tree: &mut Tree,
@@ -747,101 +833,40 @@ pub fn write_loader_entries_tree_native(
         tree.add_directory("/boot/loader.0/entries", 0o755, 0, 0, BTreeMap::new())
             .map_err(PipelineError::Stage)?;
     }
-    tree.add_directory("/boot/efi", 0o755, 0, 0, BTreeMap::new())
-        .map_err(PipelineError::Stage)?;
 
     // os-release from the flat tree (the image's /usr/lib/os-release).
     let pretty = if let Some(node) = flat.node("/usr/lib/os-release") {
-        let p = pretty_name_from_os_release(&String::from_utf8_lossy(&node.content));
-        validate_pretty_name(&p)?;
-        p
+        pretty_from_node(node)?
     } else if let Some(node) = tree.node(&format!("{deploy_prefix}/usr/lib/os-release")) {
-        let p = pretty_name_from_os_release(&String::from_utf8_lossy(&node.content));
-        validate_pretty_name(&p)?;
-        p
+        pretty_from_node(node)?
     } else {
         "Linux".to_string()
     };
-    crate::pipeline::validate_kver(kver)?;
 
-    let k_vmlinuz = format!("/boot/bootc_composefs-{deployment_id}/vmlinuz-{kver}");
-    if !tree.has(&k_vmlinuz) {
-        return Err(PipelineError::Other(format!(
-            "expected kernel at {k_vmlinuz}"
-        )));
-    }
-    let k_initramfs = format!("/boot/bootc_composefs-{deployment_id}/initramfs-{kver}.img");
-    if !tree.has(&k_initramfs) {
-        return Err(PipelineError::Other(format!(
-            "expected initramfs at {k_initramfs}"
-        )));
-    }
-
-    let extra_kargs = collect_kargs_d(flat, arch)?;
-    let options =
-        bls_options_native_with_kargs(uuid, deployment_id, arch, kver, &extra_kargs, boot_uuid);
-    let mut bls = format!(
-        "title {pretty} (composefs:0)\nversion 0\noptions {options}\nlinux /bootc_composefs-{deployment_id}/vmlinuz-{kver}\ninitrd /bootc_composefs-{deployment_id}/initramfs-{kver}.img\n"
-    );
-    if tree.has(&format!("/boot/bootc_composefs-{deployment_id}/dtb")) {
-        bls.push_str(&format!("fdtdir /bootc_composefs-{deployment_id}/dtb\n"));
-    }
-    // Primary BLS entry.
-    tree.add_file(
-        &format!("{entries}/composefs-0.conf"),
-        Arc::from(bls.clone().into_bytes()),
-        0o644,
-        0,
-        0,
-        BTreeMap::new(),
-        None,
+    write_loader_entries_common(
+        tree,
+        kver,
+        &pretty,
+        LoaderEntryParams {
+            title_suffix: "(composefs:0)",
+            payload_dir: format!("/boot/bootc_composefs-{deployment_id}"),
+            bls_prefix: format!("/bootc_composefs-{deployment_id}"),
+            entry_path: format!("{entries}/composefs-0.conf"),
+            compat_entry_path: Some("/boot/loader.0/entries/composefs-0.conf".to_string()),
+            bootuuid: boot_uuid,
+        },
+        || {
+            let extra_kargs = collect_kargs_d(flat, arch)?;
+            Ok(bls_options_native_with_kargs(
+                uuid,
+                deployment_id,
+                arch,
+                kver,
+                &extra_kargs,
+                boot_uuid,
+            ))
+        },
     )
-    .map_err(PipelineError::Stage)?;
-    // Compat copy at loader.0 for seed injection.
-    tree.add_file(
-        "/boot/loader.0/entries/composefs-0.conf",
-        Arc::from(bls.into_bytes()),
-        0o644,
-        0,
-        0,
-        BTreeMap::new(),
-        None,
-    )
-    .map_err(PipelineError::Stage)?;
-
-    tree.add_directory("/boot/grub2", 0o755, 0, 0, BTreeMap::new())
-        .map_err(PipelineError::Stage)?;
-    tree.add_file(
-        "/boot/grub2/grub.cfg",
-        Arc::from(GRUB_CFG.as_bytes()),
-        0o600,
-        0,
-        0,
-        BTreeMap::new(),
-        None,
-    )
-    .map_err(PipelineError::Stage)?;
-    tree.add_file(
-        "/boot/grub2/bootuuid.cfg",
-        Arc::from(format!("set BOOT_UUID=\"{boot_uuid}\"\n").into_bytes()),
-        0o600,
-        0,
-        0,
-        BTreeMap::new(),
-        None,
-    )
-    .map_err(PipelineError::Stage)?;
-    tree.add_file(
-        "/boot/grub2/grubenv",
-        Arc::from(grubenv_bytes()),
-        0o600,
-        0,
-        0,
-        BTreeMap::new(),
-        None,
-    )
-    .map_err(PipelineError::Stage)?;
-    Ok(())
 }
 
 /// Emits the composefs image (`.ostree.cfs`) of the deployment subtree.
