@@ -1534,3 +1534,172 @@ fn uki_disk_layout_is_two_partitions_with_1gib_esp_and_no_boot_leak() {
         naedoko_gpt::ESP_START_LBA + naedoko_gpt::ESP_SIZE_SECTORS_UKI
     );
 }
+
+fn run_ukify_build_with(
+    tmp: &std::path::Path,
+    podman: &PathBuf,
+    cmdline: &str,
+    osrel: &str,
+) -> Option<PathBuf> {
+    std::fs::write(tmp.join("linux"), b"linux-stub").unwrap();
+    std::fs::write(tmp.join("initrd"), b"initrd-stub").unwrap();
+    std::fs::write(tmp.join("os-release"), osrel).unwrap();
+    std::fs::write(tmp.join("cmdline"), cmdline).unwrap();
+    let script = r#"
+set -e
+dnf -y install systemd-boot systemd-ukify >/dev/null 2>&1 || dnf -y install systemd systemd-ukify >/dev/null 2>&1
+STUB=""
+for cand in /usr/lib/systemd/boot/efi/linuxx64.efi.stub /usr/lib/systemd/boot/efi/linuxaa64.efi.stub /usr/lib/systemd/boot/efi/systemd-bootx64.efi.stub /usr/lib/systemd/boot/efi/systemd-bootaa64.efi.stub /usr/lib/systemd/boot/efi/*.stub; do
+  if [ -f "$cand" ]; then
+    STUB="$cand"
+    break
+  fi
+done
+if [ -z "$STUB" ]; then
+  echo "no stub found" >&2; exit 1
+fi
+echo "using stub: $STUB" >&2
+ukify build --linux=/mnt/linux --initrd=/mnt/initrd --cmdline="@/mnt/cmdline" --os-release="@/mnt/os-release" --uname="6.12.9-200.fc41.x86_64" --output=/mnt/uki.efi --stub="$STUB" --measure >/dev/null 2>&1 || ukify build --linux=/mnt/linux --initrd=/mnt/initrd --cmdline="@/mnt/cmdline" --os-release="@/mnt/os-release" --uname="6.12.9-200.fc41.x86_64" --output=/mnt/uki.efi --stub="$STUB"
+ls -lh /mnt/uki.efi
+"#;
+    let out = match std::process::Command::new(podman)
+        .args([
+            "run",
+            "--rm",
+            "--security-opt",
+            "label=disable",
+            "-v",
+            &format!("{}:/mnt:rw", tmp.display()),
+            "quay.io/fedora/fedora:41",
+            "sh",
+            "-c",
+            script,
+        ])
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("skip: podman not found at {}: {e}", podman.display());
+            return None;
+        }
+        Err(e) => panic!("spawn podman ukify: {e}"),
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if out.status.code() == Some(125)
+            || stderr.contains("no stub found")
+            || stderr.contains("dnf")
+            || stderr.contains("image not known")
+            || stderr.contains("unable to find image")
+        {
+            println!("skip: ukify container not available: stdout={stdout} stderr={stderr}");
+            return None;
+        }
+        panic!(
+            "ukify build failed {} stdout: {stdout} stderr: {stderr}",
+            out.status
+        );
+    }
+    let uki_path = tmp.join("uki.efi");
+    if !uki_path.is_file() {
+        panic!(
+            "ukify succeeded but uki.efi not produced at {}",
+            uki_path.display()
+        );
+    }
+    Some(uki_path)
+}
+
+/// Ukify container oracle: a real UKI built in a container is converted
+/// end to end where the embedded digest matches the staged image. This is
+/// the strongest proof that the digest gate accepts genuine ukify output.
+/// Skip-if-absent like the fsck.erofs oracle; real build failures fail.
+#[test]
+fn ukify_oracle_e2e_converts_with_matching_digest() {
+    let podman = match podman_bin() {
+        Some(p) => p,
+        None => {
+            println!("skip: podman not found; install podman to run ukify oracle");
+            return;
+        }
+    };
+    // Learn the staged digest for the /boot-carrying shape via a
+    // placeholder build, as the sealed digest must equal what the
+    // pipeline computes for the fixture.
+    let dir = tempfile::tempdir().unwrap();
+    let mut placeholder_entries = minimal_native_entries(None);
+    placeholder_entries.insert("boot/EFI/Linux/placeholder".to_string(), b"x".to_vec());
+    placeholder_entries.insert(
+        "usr/lib/systemd/boot/efi/systemd-bootx64.efi".to_string(),
+        b"systemd-boot-binary".to_vec(),
+    );
+    let layer = write_layer_tar(dir.path(), "placeholder.tar", &placeholder_entries);
+    let extraction = extraction_for_native(dir.path(), config_with_digest(None), vec![layer]);
+    let (_tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs(),
+        false,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let hex = meta.composefs_digest.clone();
+    assert_eq!(hex.len(), 128);
+
+    // Build a real UKI in a container with that digest.
+    let tmp = tempfile::tempdir().unwrap();
+    let cmdline = format!("quiet composefs.digest=v1-sha512-12:{hex} composefs={hex} rw");
+    let osrel = "PRETTY_NAME=\"Fedora Linux\"\nVERSION_ID=41\nID=fedora\n";
+    let uki_path = match run_ukify_build_with(tmp.path(), &podman, &cmdline, osrel) {
+        Some(p) => p,
+        None => return,
+    };
+    let uki_bytes = std::fs::read(&uki_path).unwrap();
+    // Verify the container UKI's .cmdline contains the digest we staged.
+    let extracted = naedoko_uki::get_cmdline(&uki_bytes).expect("container UKI has no .cmdline");
+    assert!(
+        extracted.contains(&hex),
+        "container UKI cmdline must contain staged hex: {extracted}"
+    );
+
+    // Convert end to end: the UKI bytes become the image's /boot/EFI/Linux UKI.
+    let mut entries = minimal_native_entries(None);
+    entries.insert(
+        "usr/lib/systemd/boot/efi/systemd-bootx64.efi".to_string(),
+        b"systemd-boot-binary".to_vec(),
+    );
+    entries.insert(UKI_PATH.to_string(), uki_bytes.clone());
+    let layer2 = write_layer_tar(dir.path(), "uki.tar", &entries);
+    let extraction2 = extraction_for_native(dir.path(), config_with_digest(None), vec![layer2]);
+    let mut log = Vec::new();
+    let (tree, meta2) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction2,
+        &meta_inputs(),
+        true,
+        &mut log,
+    )
+    .unwrap();
+    assert_eq!(meta2.boot_flavor(), naedoko::pipeline::BootFlavor::Uki);
+    assert_eq!(meta2.composefs_digest, hex);
+    assert_eq!(meta2.uki.as_ref().unwrap().composefs_digest, hex);
+    let log_str = String::from_utf8_lossy(&log);
+    assert!(
+        log_str.contains(&format!(
+            "verified composefs digest {hex} against the UKI at /{UKI_PATH}"
+        )),
+        "missing UKI verify line: {log_str}"
+    );
+    // ESP contains the UKI at the renamed path with the digest hex.
+    let deploy_prefix = format!("/state/deploy/{hex}");
+    let files = naedoko::pipeline::boot::uki_esp_files_from_tree(
+        &tree,
+        &deploy_prefix,
+        meta2.uki.as_ref().unwrap(),
+    )
+    .unwrap();
+    let uki_dest = format!("EFI/Linux/bootc/bootc_composefs-{hex}.efi");
+    assert!(files.contains_key(&uki_dest));
+    assert_eq!(files[&uki_dest], uki_bytes);
+    assert!(files.contains_key("EFI/systemd/systemd-bootx64.efi"));
+    assert!(files.contains_key("EFI/BOOT/BOOTX64.EFI"));
+}
