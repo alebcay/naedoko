@@ -1563,6 +1563,7 @@ fn finish_native_boot_tail(
         deployment_id,
         &meta.kernel,
         &meta.rootfs_uuid,
+        &meta.bootfs_uuid,
         &meta.architecture,
         flat,
     )?;

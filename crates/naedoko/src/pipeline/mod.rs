@@ -37,6 +37,8 @@ pub struct OfflineImageMeta {
     pub kernel: String,
     /// Root filesystem UUID.
     pub rootfs_uuid: String,
+    /// Boot filesystem UUID (only used by the composefs-native backend).
+    pub bootfs_uuid: String,
     /// Manifest SHA256.
     pub manifest_sha256: String,
     /// Manifest digest (sha256:hex).

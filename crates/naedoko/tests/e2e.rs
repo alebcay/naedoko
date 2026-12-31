@@ -1747,7 +1747,7 @@ fn e2e_native_layout_tmt_expectations() {
         ".origin must not have [bootc] for equal refs"
     );
 
-    // Boot tail: BLS with composefs.digest, no ostree=
+    // Boot tail: BLS with composefs.digest, boot-relative paths, mount-extra
     let bls = tree
         .node("/boot/loader/entries/composefs-0.conf")
         .expect("BLS missing");
@@ -1759,6 +1759,30 @@ fn e2e_native_layout_tmt_expectations() {
         "BLS composefs.digest"
     );
     assert!(!bls_str.contains("ostree="), "BLS must not have ostree=");
+    assert!(
+        bls_str.contains(&format!(
+            "linux /bootc_composefs-{EXPECTED_NATIVE_DIGEST_TMT}/vmlinuz-{NATIVE_KVER}"
+        )),
+        "BLS linux must be boot-relative: {bls_str}"
+    );
+    assert!(
+        !bls_str.contains("linux /boot/"),
+        "BLS must not contain linux /boot/: {bls_str}"
+    );
+    assert!(
+        bls_str.contains(
+            "systemd.mount-extra=UUID=22222222-2222-2222-2222-222222222222:/boot:ext4:ro"
+        ),
+        "BLS missing mount-extra: {bls_str}"
+    );
+    let bootuuid = tree
+        .node("/boot/grub2/bootuuid.cfg")
+        .expect("bootuuid.cfg missing");
+    let bootuuid_str = String::from_utf8_lossy(&bootuuid.content);
+    assert!(
+        bootuuid_str.contains("22222222-2222-2222-2222-222222222222"),
+        "bootuuid must carry boot fs uuid: {bootuuid_str}"
+    );
 
     // Storage skeleton: physical /sysroot/composefs/bootc/storage + compat symlink
     assert!(tree.has("/composefs/bootc/storage"));

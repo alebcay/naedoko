@@ -660,8 +660,14 @@ struct KargsConfig {
 /// (`get_kargs_in_root`) via `install_kargs` at `boot.rs:841-843`:
 /// bootc's native staging carries `kargs.d` into the BLS `options` line.
 #[must_use]
-pub fn bls_options_native(uuid: &str, digest_hex: &str, arch: &str, kver: &str) -> String {
-    bls_options_native_with_kargs(uuid, digest_hex, arch, kver, &[])
+pub fn bls_options_native(
+    uuid: &str,
+    digest_hex: &str,
+    arch: &str,
+    kver: &str,
+    boot_uuid: &str,
+) -> String {
+    bls_options_native_with_kargs(uuid, digest_hex, arch, kver, &[], boot_uuid)
 }
 
 /// Renders the native BLS options with explicit extra kargs prepended before digest.
@@ -678,6 +684,7 @@ pub fn bls_options_native_with_kargs(
     arch: &str,
     kver: &str,
     extra_kargs: &[String],
+    boot_uuid: &str,
 ) -> String {
     let mut options = format!("root=UUID={uuid} rw");
     for karg in extra_kargs {
@@ -685,6 +692,9 @@ pub fn bls_options_native_with_kargs(
         options.push_str(karg);
     }
     options.push_str(&format!(" composefs.digest=v1-sha512-12:{digest_hex}"));
+    options.push_str(&format!(
+        " systemd.mount-extra=UUID={boot_uuid}:/boot:ext4:ro"
+    ));
     if arch == "amd64" || kver.ends_with(".x86_64") {
         options.push_str(" console=tty0 console=ttyS0,115200n8");
     }
@@ -699,12 +709,14 @@ pub fn bls_options_native_with_kargs(
 ///
 /// The `flat` tree supplies the `os-release` for the title; the boot
 /// payloads are expected at `/boot/bootc_composefs-<id>/` in the staged tree.
+#[allow(clippy::too_many_arguments)]
 pub fn write_loader_entries_tree_native(
     tree: &mut Tree,
     deploy_prefix: &str,
     deployment_id: &str,
     kver: &str,
     uuid: &str,
+    boot_uuid: &str,
     arch: &str,
     flat: &Tree,
 ) -> Result<(), PipelineError> {
@@ -759,14 +771,13 @@ pub fn write_loader_entries_tree_native(
     }
 
     let extra_kargs = collect_kargs_d(flat, arch);
-    let options = bls_options_native_with_kargs(uuid, deployment_id, arch, kver, &extra_kargs);
+    let options =
+        bls_options_native_with_kargs(uuid, deployment_id, arch, kver, &extra_kargs, boot_uuid);
     let mut bls = format!(
-        "title {pretty} (composefs:0)\nversion 0\noptions {options}\nlinux {k_vmlinuz}\ninitrd {k_initramfs}\n"
+        "title {pretty} (composefs:0)\nversion 0\noptions {options}\nlinux /bootc_composefs-{deployment_id}/vmlinuz-{kver}\ninitrd /bootc_composefs-{deployment_id}/initramfs-{kver}.img\n"
     );
     if tree.has(&format!("/boot/bootc_composefs-{deployment_id}/dtb")) {
-        bls.push_str(&format!(
-            "fdtdir /boot/bootc_composefs-{deployment_id}/dtb\n"
-        ));
+        bls.push_str(&format!("fdtdir /bootc_composefs-{deployment_id}/dtb\n"));
     }
     // Primary BLS entry.
     tree.add_file(
@@ -805,7 +816,7 @@ pub fn write_loader_entries_tree_native(
     .map_err(PipelineError::Stage)?;
     tree.add_file(
         "/boot/grub2/bootuuid.cfg",
-        Arc::from(format!("set BOOT_UUID=\"{uuid}\"\n").into_bytes()),
+        Arc::from(format!("set BOOT_UUID=\"{boot_uuid}\"\n").into_bytes()),
         0o600,
         0,
         0,
@@ -1499,17 +1510,21 @@ mod tests {
             &"a".repeat(128),
             "amd64",
             "6.12.9-200.fc41.x86_64",
+            "boot-uuid-1",
         );
         assert!(opts.contains("root=UUID=uuid-1 rw"));
         assert!(opts.contains(&format!(
             "composefs.digest=v1-sha512-12:{}",
             "a".repeat(128)
         )));
+        assert!(opts.contains("systemd.mount-extra=UUID=boot-uuid-1:/boot:ext4:ro"));
         assert!(opts.contains("console=tty0"));
-        // Shape pins: composefs.digest comes before console when no kargs.d
+        // Shape pins: composefs.digest comes before mount-extra, before console when no kargs.d
         let digest_idx = opts.find("composefs.digest").unwrap();
+        let mount_idx = opts.find("systemd.mount-extra").unwrap();
         let console_idx = opts.find("console=tty0").unwrap();
-        assert!(digest_idx < console_idx);
+        assert!(digest_idx < mount_idx);
+        assert!(mount_idx < console_idx);
         assert!(!opts.contains("mitigations="));
     }
 
@@ -1525,17 +1540,21 @@ mod tests {
             "arm64",
             "6.12.9-200.fc41.aarch64",
             &extra,
+            "boot-uuid-2",
         );
         assert!(opts.contains("mitigations=off"));
         assert!(opts.contains("console=ttyAMA0,115200"));
+        assert!(opts.contains("systemd.mount-extra=UUID=boot-uuid-2:/boot:ext4:ro"));
         // arm64 no default console, so only kargs.d consoles appear
         assert!(!opts.contains("console=ttyS0,115200n8"));
-        // Shape pins: kargs.d before digest, matching bootc's install_kargs + composefs.digest order
+        // Shape pins: kargs.d before digest before mount-extra
         let digest_idx = opts.find("composefs.digest").unwrap();
+        let mount_idx = opts.find("systemd.mount-extra").unwrap();
         let mit_idx = opts.find("mitigations=off").unwrap();
         let ama_idx = opts.find("console=ttyAMA0,115200").unwrap();
         assert!(mit_idx < digest_idx);
         assert!(ama_idx < digest_idx);
+        assert!(digest_idx < mount_idx);
     }
 
     #[test]
@@ -1620,15 +1639,19 @@ match-architectures = ["aarch64"]"#
             "amd64",
             "6.12.9-200.fc41.x86_64",
             &kargs,
+            "boot-uuid-3",
         );
         assert!(opts.contains("console=ttyAMA0 quiet"));
-        // kargs.d before digest, digest before console pair
+        // kargs.d before digest, digest before mount-extra, before console pair
         assert!(opts.contains("console=tty0 console=ttyS0,115200n8"));
+        assert!(opts.contains("systemd.mount-extra=UUID=boot-uuid-3:/boot:ext4:ro"));
         let quiet_idx = opts.find("quiet").unwrap();
         let digest_idx = opts.find("composefs.digest").unwrap();
+        let mount_idx = opts.find("systemd.mount-extra").unwrap();
         let tty0_idx = opts.find("console=tty0").unwrap();
         assert!(quiet_idx < digest_idx);
-        assert!(digest_idx < tty0_idx);
+        assert!(digest_idx < mount_idx);
+        assert!(mount_idx < tty0_idx);
     }
 
     #[test]
@@ -1690,5 +1713,239 @@ match-architectures = ["x86_64"]"#
         );
         // The compat symlink IS at /ostree/bootc (podstorage.rs:7-10);
         // only the physical storage directory must be absent beneath it.
+    }
+
+    #[test]
+    fn native_bls_paths_are_boot_partition_relative() {
+        let mut flat = Tree::new();
+        flat.add_directory("/usr/lib/bootc/kargs.d", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        flat.add_file(
+            "/usr/lib/os-release",
+            Arc::from(b"PRETTY_NAME=\"Fedora Linux 41\"\nID=fedora\n".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let mut tree = Tree::new();
+        let kver = "6.12.9-200.fc41.x86_64";
+        let digest = "d".repeat(128);
+        let boot_dir = format!("/boot/bootc_composefs-{digest}");
+        tree.add_directory(&boot_dir, 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            &format!("{boot_dir}/vmlinuz-{kver}"),
+            Arc::from(b"kernel".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        tree.add_file(
+            &format!("{boot_dir}/initramfs-{kver}.img"),
+            Arc::from(b"initramfs".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let root_uuid = "11111111-1111-1111-1111-111111111111";
+        let boot_uuid = "22222222-2222-2222-2222-222222222222";
+        let deploy_prefix = format!("/state/deploy/{digest}");
+        tree.add_directory(&deploy_prefix, 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        write_loader_entries_tree_native(
+            &mut tree,
+            &deploy_prefix,
+            &digest,
+            kver,
+            root_uuid,
+            boot_uuid,
+            "amd64",
+            &flat,
+        )
+        .unwrap();
+        let node = tree
+            .node("/boot/loader/entries/composefs-0.conf")
+            .expect("BLS missing");
+        let content = String::from_utf8_lossy(&node.content);
+        assert!(
+            content.contains(&format!("linux /bootc_composefs-{digest}/vmlinuz-{kver}")),
+            "linux path must be boot-relative: {content}"
+        );
+        assert!(
+            content.contains(&format!(
+                "initrd /bootc_composefs-{digest}/initramfs-{kver}.img"
+            )),
+            "initrd path must be boot-relative: {content}"
+        );
+        assert!(
+            !content.contains("linux /boot/"),
+            "must not contain linux /boot/: {content}"
+        );
+    }
+
+    #[test]
+    fn native_options_carry_mount_extra_after_digest() {
+        let digest = "a".repeat(128);
+        let boot_uuid = "22222222-2222-2222-2222-222222222222";
+        let opts = bls_options_native(
+            "11111111-1111-1111-1111-111111111111",
+            &digest,
+            "amd64",
+            "6.12.9-200.fc41.x86_64",
+            boot_uuid,
+        );
+        let want_suffix = format!(
+            "composefs.digest=v1-sha512-12:{digest} systemd.mount-extra=UUID={boot_uuid}:/boot:ext4:ro console=tty0 console=ttyS0,115200n8"
+        );
+        assert!(
+            opts.contains(&want_suffix),
+            "options must carry mount-extra after digest before console: {opts}"
+        );
+        let digest_idx = opts.find("composefs.digest").unwrap();
+        let mount_idx = opts.find("systemd.mount-extra").unwrap();
+        let console_idx = opts.find("console=tty0").unwrap();
+        assert!(digest_idx < mount_idx);
+        assert!(mount_idx < console_idx);
+    }
+
+    #[test]
+    fn native_bootuuid_carries_boot_fs_uuid() {
+        let mut flat = Tree::new();
+        flat.add_directory("/usr/lib/bootc/kargs.d", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        flat.add_file(
+            "/usr/lib/os-release",
+            Arc::from(b"PRETTY_NAME=\"Fedora Linux 41\"\nID=fedora\n".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let mut tree = Tree::new();
+        let kver = "6.12.9-200.fc41.x86_64";
+        let digest = "e".repeat(128);
+        let boot_dir = format!("/boot/bootc_composefs-{digest}");
+        tree.add_directory(&boot_dir, 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            &format!("{boot_dir}/vmlinuz-{kver}"),
+            Arc::from(b"kernel".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        tree.add_file(
+            &format!("{boot_dir}/initramfs-{kver}.img"),
+            Arc::from(b"initramfs".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let root_uuid = "11111111-1111-1111-1111-111111111111";
+        let boot_uuid = "22222222-2222-2222-2222-222222222222";
+        let deploy_prefix = format!("/state/deploy/{digest}");
+        tree.add_directory(&deploy_prefix, 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        write_loader_entries_tree_native(
+            &mut tree,
+            &deploy_prefix,
+            &digest,
+            kver,
+            root_uuid,
+            boot_uuid,
+            "amd64",
+            &flat,
+        )
+        .unwrap();
+        let node = tree
+            .node("/boot/grub2/bootuuid.cfg")
+            .expect("bootuuid.cfg missing");
+        let content = String::from_utf8_lossy(&node.content);
+        assert!(
+            content.contains(boot_uuid),
+            "bootuuid must carry boot fs uuid: {content}"
+        );
+        assert!(
+            !content.contains(root_uuid) || content.contains(boot_uuid) && boot_uuid != root_uuid,
+            "bootuuid must not be root uuid alone: {content}"
+        );
+    }
+
+    #[test]
+    fn ostree_bls_paths_unchanged() {
+        let kver = "6.12.9-200.fc41.x86_64";
+        let commit = "a".repeat(64);
+        let deploy_prefix = format!("/ostree/deploy/default/deploy/{commit}.0");
+        let mut tree = Tree::new();
+        tree.add_directory(&deploy_prefix, 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            &format!("{deploy_prefix}/usr/lib/os-release"),
+            Arc::from(b"PRETTY_NAME=\"Fedora 42\"\n".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let boot_dir = format!("/boot/ostree/default-{commit}");
+        tree.add_directory(&boot_dir, 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            &format!("{boot_dir}/vmlinuz-{kver}"),
+            Arc::from(b"kernel".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        tree.add_file(
+            &format!("{boot_dir}/initramfs-{kver}.img"),
+            Arc::from(b"initramfs".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let uuid = "33333333-3333-3333-3333-333333333333";
+        write_loader_entries_tree(&mut tree, &deploy_prefix, &commit, kver, uuid, "amd64").unwrap();
+        let node = tree
+            .node("/boot/loader.0/entries/ostree-0.conf")
+            .expect("BLS missing");
+        let content = String::from_utf8_lossy(&node.content);
+        assert!(
+            content.contains(&format!(
+                "linux /boot/ostree/default-{commit}/vmlinuz-{kver}"
+            )),
+            "ostree linux path unchanged: {content}"
+        );
+        assert!(
+            content.contains(&format!(
+                "initrd /boot/ostree/default-{commit}/initramfs-{kver}.img"
+            )),
+            "ostree initrd unchanged: {content}"
+        );
     }
 }

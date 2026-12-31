@@ -209,7 +209,7 @@ fn pipeline_native_absent_computes_digest() {
         !tree.has("/ostree/repo"),
         "native should not have /ostree/repo"
     );
-    // Boot tail: BLS with composefs.digest
+    // Boot tail: BLS with composefs.digest and boot-relative paths
     let bls = tree
         .node("/boot/loader/entries/composefs-0.conf")
         .expect("BLS missing");
@@ -224,6 +224,23 @@ fn pipeline_native_absent_computes_digest() {
     assert!(
         !bls_content.contains("ostree="),
         "BLS should not contain ostree= for native: {bls_content}"
+    );
+    assert!(
+        bls_content.contains(&format!(
+            "linux /bootc_composefs-{}/vmlinuz-{KVER}",
+            meta.composefs_digest
+        )),
+        "BLS linux must be boot-relative: {bls_content}"
+    );
+    assert!(
+        !bls_content.contains("linux /boot/"),
+        "BLS must not contain linux /boot/: {bls_content}"
+    );
+    assert!(
+        bls_content.contains(
+            "systemd.mount-extra=UUID=22222222-2222-2222-2222-222222222222:/boot:ext4:ro"
+        ),
+        "BLS missing mount-extra: {bls_content}"
     );
     // Origin file
     let origin_path = format!("{deploy_prefix}/{}.origin", meta.composefs_digest);
@@ -484,16 +501,24 @@ fn pipeline_native_kargs_d_propagated_to_bls() {
         options_line.contains("mitigations=off"),
         "missing kargs.d mitigations"
     );
-    // Shape pins: kargs.d before digest, digest before console pair (arch=amd64 from .x86_64 kver)
+    assert!(
+        options_line.contains(
+            "systemd.mount-extra=UUID=22222222-2222-2222-2222-222222222222:/boot:ext4:ro"
+        ),
+        "missing mount-extra"
+    );
+    // Shape pins: kargs.d before digest, digest before mount-extra before console pair (arch=amd64 from .x86_64 kver)
     let digest_idx = options_line.find("composefs.digest").unwrap();
+    let mount_idx = options_line.find("systemd.mount-extra").unwrap();
     let ama_idx = options_line.find("console=ttyAMA0").unwrap();
     let mit_idx = options_line.find("mitigations=off").unwrap();
     let tty0_idx = options_line.find("console=tty0").unwrap();
     assert!(ama_idx < digest_idx, "kargs.d must be before digest");
     assert!(mit_idx < digest_idx, "kargs.d must be before digest");
+    assert!(digest_idx < mount_idx, "mount-extra must be after digest");
     assert!(
-        digest_idx < tty0_idx,
-        "arch console pair must be after digest"
+        mount_idx < tty0_idx,
+        "arch console pair must be after mount-extra"
     );
     // Ordering within kargs.d is sorted by filename: 10-console before 20-mitigations
     assert!(ama_idx < mit_idx, "kargs.d must be sorted by filename");
