@@ -202,6 +202,183 @@ fn gpt_partitions_from_reader(dev: &dyn BlockDevice) -> Result<(u64, u64, u64, u
     Ok((esp_start, esp_size, root_start, root_size))
 }
 
+type PartitionBounds = (u64, u64);
+type NativePartitions = (PartitionBounds, PartitionBounds, PartitionBounds);
+
+fn decode_gpt_name(bytes: &[u8]) -> String {
+    let mut s = String::new();
+    for chunk in bytes.chunks(2) {
+        if chunk.len() < 2 {
+            break;
+        }
+        let v = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if v == 0 {
+            break;
+        }
+        if let Some(ch) = char::from_u32(u32::from(v)) {
+            s.push(ch);
+        }
+    }
+    s
+}
+
+fn gpt_partitions_native_for_path(path: &Path) -> Result<NativePartitions, String> {
+    let file_dev = FileDevice::open(path).map_err(|e| format!("open {path:?}: {e}"))?;
+    let size = file_dev.size();
+    let mut magic = [0u8; 4];
+    let is_qcow2 = if size >= 4 {
+        let _ = file_dev.read_at(0, &mut magic);
+        magic == *b"QFI\xfb"
+    } else {
+        false
+    };
+    if is_qcow2 {
+        let reader = naedoko_qcow2::read::Qcow2Reader::open(file_dev)
+            .map_err(|e| format!("open qcow2 {path:?}: {e}"))?;
+        gpt_partitions_native_from_reader(&reader)
+    } else {
+        gpt_partitions_native_from_reader(&file_dev)
+    }
+}
+
+fn gpt_partitions_native_from_reader(dev: &dyn BlockDevice) -> Result<NativePartitions, String> {
+    let size = dev.size();
+    if size < 1024 * 1024 {
+        return Err(format!("raw image too small: {size}"));
+    }
+    let mut hdr = [0u8; 512];
+    dev.read_at(512, &mut hdr)
+        .map_err(|e| format!("read GPT header: {e}"))?;
+    if &hdr[0..8] != b"EFI PART" {
+        return Err(format!("no GPT header at sector 1: {:?}", &hdr[0..8]));
+    }
+    let entry_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap());
+    let num_entries = u32::from_le_bytes(hdr[80..84].try_into().unwrap());
+    let entry_size = u32::from_le_bytes(hdr[84..88].try_into().unwrap());
+    if num_entries > 1024
+        || entry_size < 128
+        || u64::from(num_entries) * u64::from(entry_size) > 1 << 20
+    {
+        return Err(format!(
+            "implausible GPT: {num_entries} entries of {entry_size} bytes"
+        ));
+    }
+    let entries_len = u64::from(num_entries) * u64::from(entry_size);
+    let mut entries = vec![0u8; entries_len as usize];
+    dev.read_at(entry_lba * 512, &mut entries)
+        .map_err(|e| format!("read GPT entries: {e}"))?;
+    let mut esp_start = 0u64;
+    let mut esp_size = 0u64;
+    let mut boot_start = 0u64;
+    let mut boot_size = 0u64;
+    let mut root_start = 0u64;
+    let mut root_size = 0u64;
+    for i in 0..num_entries {
+        let off = (u64::from(i) * u64::from(entry_size)) as usize;
+        let e = &entries[off..off + entry_size as usize];
+        let type_low = u32::from_le_bytes(e[0..4].try_into().unwrap());
+        if type_low == 0 {
+            continue;
+        }
+        let first = u64::from_le_bytes(e[32..40].try_into().unwrap());
+        let last = u64::from_le_bytes(e[40..48].try_into().unwrap());
+        let part_size = last - first + 1;
+        let name = if e.len() >= 128 {
+            decode_gpt_name(&e[56..128])
+        } else {
+            String::new()
+        };
+        match type_low {
+            0xc12a7328 => {
+                esp_start = first;
+                esp_size = part_size;
+            }
+            0x0fc63daf => {
+                if name == "boot" {
+                    boot_start = first;
+                    boot_size = part_size;
+                } else if name == "root" {
+                    root_start = first;
+                    root_size = part_size;
+                } else if first == 1050624 {
+                    boot_start = first;
+                    boot_size = part_size;
+                } else if first == 3147776 {
+                    root_start = first;
+                    root_size = part_size;
+                } else if boot_start == 0 {
+                    boot_start = first;
+                    boot_size = part_size;
+                } else {
+                    root_start = first;
+                    root_size = part_size;
+                }
+            }
+            0x4f68bce3 | 0xb921b045 => {
+                root_start = first;
+                root_size = part_size;
+            }
+            _ => {}
+        }
+    }
+    Ok((
+        (esp_start, esp_size),
+        (boot_start, boot_size),
+        (root_start, root_size),
+    ))
+}
+
+fn read_partition_bytes(path: &Path, start: u64, size: u64) -> Result<Vec<u8>, String> {
+    let file_dev = FileDevice::open(path).map_err(|e| format!("open {path:?}: {e}"))?;
+    let dev_size = file_dev.size();
+    let mut magic = [0u8; 4];
+    let is_qcow2 = if dev_size >= 4 {
+        let _ = file_dev.read_at(0, &mut magic);
+        magic == *b"QFI\xfb"
+    } else {
+        false
+    };
+    let off = start * 512;
+    let bytes = size * 512;
+    let mut buf = vec![0u8; bytes as usize];
+    if is_qcow2 {
+        let reader = naedoko_qcow2::read::Qcow2Reader::open(file_dev)
+            .map_err(|e| format!("open qcow2 {path:?}: {e}"))?;
+        reader
+            .read_at(off, &mut buf)
+            .map_err(|e| format!("read partition at {start}: {e}"))?;
+    } else {
+        file_dev
+            .read_at(off, &mut buf)
+            .map_err(|e| format!("read partition at {start}: {e}"))?;
+    }
+    Ok(buf)
+}
+
+fn read_boot_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let (_, boot, _) = gpt_partitions_native_for_path(path)?;
+    read_partition_bytes(path, boot.0, boot.1)
+}
+
+fn read_root_bytes_native(path: &Path) -> Result<Vec<u8>, String> {
+    let (_, _, root) = gpt_partitions_native_for_path(path)?;
+    read_partition_bytes(path, root.0, root.1)
+}
+
+fn open_boot_ext4(path: &Path) -> Result<naedoko_ext4::FileSystem<'static>, String> {
+    let buf = read_boot_bytes(path)?;
+    let mem = InMemory::with_data(buf);
+    let leaked: &'static InMemory = Box::leak(Box::new(mem));
+    naedoko_ext4::FileSystem::open(leaked).map_err(|e| format!("open boot ext4: {e}"))
+}
+
+fn open_root_ext4_native(path: &Path) -> Result<naedoko_ext4::FileSystem<'static>, String> {
+    let buf = read_root_bytes_native(path)?;
+    let mem = InMemory::with_data(buf);
+    let leaked: &'static InMemory = Box::leak(Box::new(mem));
+    naedoko_ext4::FileSystem::open(leaked).map_err(|e| format!("open root ext4 native: {e}"))
+}
+
 fn read_root_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let (esp_start, esp_size, root_start, root_size) = gpt_partitions_for_path(path)?;
     let _ = (esp_start, esp_size);
@@ -1631,7 +1808,7 @@ fn e2e_native_layout_tmt_expectations() {
         bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
-    let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+    let (mut tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
         &extraction,
         &meta_inputs,
         false,
@@ -1640,6 +1817,9 @@ fn e2e_native_layout_tmt_expectations() {
     .unwrap();
     assert_eq!(meta.composefs_digest, EXPECTED_NATIVE_DIGEST_TMT);
     assert_eq!(meta.kernel, NATIVE_KVER);
+    // Split must not change the digest (composefs blob excludes /boot).
+    let boot_tree = naedoko::pipeline::store::split_boot_tree(&mut tree).unwrap();
+    assert_eq!(meta.composefs_digest, EXPECTED_NATIVE_DIGEST_TMT);
 
     // meta.json: algorithm, erofs_formats, pretty-printed with trailing newline.
     let meta_json = tree
@@ -1747,9 +1927,18 @@ fn e2e_native_layout_tmt_expectations() {
         ".origin must not have [bootc] for equal refs"
     );
 
-    // Boot tail: BLS with composefs.digest, boot-relative paths, mount-extra
-    let bls = tree
-        .node("/boot/loader/entries/composefs-0.conf")
+    // Root tree keeps /boot mountpoint but no children.
+    assert!(tree.has("/boot"), "root must keep /boot mountpoint");
+    for p in tree.paths() {
+        assert!(
+            !p.starts_with("/boot/"),
+            "root tree still has child {p} under /boot"
+        );
+    }
+
+    // Boot tree: BLS with composefs.digest, boot-relative paths, mount-extra
+    let bls = boot_tree
+        .node("/loader/entries/composefs-0.conf")
         .expect("BLS missing");
     let bls_str = String::from_utf8_lossy(&bls.content);
     assert!(
@@ -1775,8 +1964,21 @@ fn e2e_native_layout_tmt_expectations() {
         ),
         "BLS missing mount-extra: {bls_str}"
     );
-    let bootuuid = tree
-        .node("/boot/grub2/bootuuid.cfg")
+    // Compat BLS copy
+    let bls0 = boot_tree
+        .node("/loader.0/entries/composefs-0.conf")
+        .expect("compat BLS missing");
+    assert_eq!(bls0.content, bls.content, "compat BLS must match primary");
+    // Kernel payload on boot
+    let vmlinuz = format!("/bootc_composefs-{EXPECTED_NATIVE_DIGEST_TMT}/vmlinuz-{NATIVE_KVER}");
+    assert!(boot_tree.has(&vmlinuz), "boot tree missing {vmlinuz}");
+    let initramfs =
+        format!("/bootc_composefs-{EXPECTED_NATIVE_DIGEST_TMT}/initramfs-{NATIVE_KVER}.img");
+    assert!(boot_tree.has(&initramfs), "boot tree missing {initramfs}");
+    // GRUB files on boot
+    assert!(boot_tree.has("/grub2/grub.cfg"), "boot grub.cfg missing");
+    let bootuuid = boot_tree
+        .node("/grub2/bootuuid.cfg")
         .expect("bootuuid.cfg missing");
     let bootuuid_str = String::from_utf8_lossy(&bootuuid.content);
     assert!(
@@ -1801,18 +2003,18 @@ fn e2e_native_layout_tmt_expectations() {
     // This mirrors the tmt testutils mounted checks (bootc-src/crates/lib/src/testutils.rs).
     let work = tempfile::tempdir().unwrap();
     let esp_path = work.path().join("esp.img");
+    let boot_path = work.path().join("boot.img");
     let root_path = work.path().join("root.img");
     let raw_path = work.path().join("raw.img");
     let qcow2_path = work.path().join("disk.qcow2");
 
-    naedoko::pipeline::emit::write_esp_image(&esp_path, &tree, &deploy_prefix, &meta.rootfs_uuid)
+    naedoko::pipeline::emit::write_esp_image(&esp_path, &tree, &deploy_prefix, &meta.bootfs_uuid)
         .unwrap();
-    // 2 GiB disk: root size from GPT layout (ESP at 1 MiB, 512 MiB, backup 33 sectors)
     let disk_gib: i64 = 2;
-    let total_bytes = disk_gib as u64 * 1024 * 1024 * 1024;
-    let root_size = total_bytes
-        - (naedoko_gpt::ESP_START_LBA * 512 + naedoko_gpt::ESP_SIZE_SECTORS * 512)
-        - naedoko_gpt::BACKUP_SECTORS * 512;
+    let boot_size = naedoko_gpt::BOOT_SIZE_SECTORS * 512;
+    let root_size = naedoko::pipeline::disk::root_partition_bytes_with_boot(disk_gib);
+    naedoko::pipeline::emit::write_boot_image(&boot_path, &boot_tree, boot_size, &meta.bootfs_uuid)
+        .unwrap();
     naedoko::pipeline::emit::write_root_image(
         &root_path,
         &tree,
@@ -1825,7 +2027,7 @@ fn e2e_native_layout_tmt_expectations() {
     naedoko::pipeline::disk::assemble_disk(
         &raw_path,
         &esp_path,
-        None,
+        Some(&boot_path),
         &root_path,
         disk_gib,
         root_type,
@@ -1842,11 +2044,115 @@ fn e2e_native_layout_tmt_expectations() {
     )
     .unwrap();
 
-    // Open the qcow2 via the e2e helper that handles qcow2 magic and GPT,
-    // then read the root partition and verify the on-disk ext4 layout.
-    let fsys = open_root_ext4(&qcow2_path).unwrap_or_else(|e| panic!("open root ext4 {e}"));
+    // GPT three-partition layout.
+    let ((esp_start, esp_size), (boot_start, boot_size_parts), (root_start, _root_size)) =
+        gpt_partitions_native_for_path(&qcow2_path).unwrap_or_else(|e| panic!("native gpt {e}"));
+    assert_eq!(esp_start, 2048);
+    assert_eq!(esp_size, 1048576);
+    assert_eq!(boot_start, 1050624);
+    assert_eq!(boot_size_parts, 2097152);
+    assert_eq!(root_start, 3147776);
 
-    // Verify the on-disk ext4 contains the same tmt-expected paths.
+    // Boot partition: volume name `boot` and BLS/kernel content.
+    let boot_fsys = open_boot_ext4(&qcow2_path).unwrap_or_else(|e| panic!("open boot ext4 {e}"));
+    let boot_buf = read_boot_bytes(&qcow2_path).unwrap();
+    let vol_raw = &boot_buf[1024 + 0x78..1024 + 0x78 + 16];
+    assert_eq!(
+        &vol_raw[..4],
+        b"boot",
+        "boot volume name mismatch: {vol_raw:?}"
+    );
+    assert!(
+        vol_raw[4..].iter().all(|&b| b == 0),
+        "boot volume name padding: {vol_raw:?}"
+    );
+    // BLS entry on boot fs.
+    let bls_ino = {
+        let mut cur = naedoko_ext4::Inode(2);
+        for comp in ["loader", "entries", "composefs-0.conf"] {
+            cur = boot_fsys.lookup(cur, comp.as_bytes()).unwrap();
+        }
+        cur
+    };
+    let bls_data = boot_fsys.read_file(bls_ino).unwrap();
+    let bls_disk_str = String::from_utf8_lossy(&bls_data);
+    assert!(
+        bls_disk_str.contains(&format!(
+            "composefs.digest=v1-sha512-12:{EXPECTED_NATIVE_DIGEST_TMT}"
+        )),
+        "on-disk BLS composefs.digest"
+    );
+    assert!(
+        !bls_disk_str.contains("ostree="),
+        "on-disk BLS must not have ostree="
+    );
+    assert!(
+        bls_disk_str.contains(&format!(
+            "linux /bootc_composefs-{EXPECTED_NATIVE_DIGEST_TMT}/vmlinuz-{NATIVE_KVER}"
+        )),
+        "on-disk BLS linux must be boot-relative: {bls_disk_str}"
+    );
+    assert!(
+        !bls_disk_str.contains("linux /boot/"),
+        "on-disk BLS must not contain linux /boot/: {bls_disk_str}"
+    );
+    assert!(
+        bls_disk_str.contains(
+            "systemd.mount-extra=UUID=22222222-2222-2222-2222-222222222222:/boot:ext4:ro"
+        ),
+        "on-disk BLS missing mount-extra: {bls_disk_str}"
+    );
+    // Compat entry on boot fs.
+    {
+        let mut cur = naedoko_ext4::Inode(2);
+        for comp in ["loader.0", "entries", "composefs-0.conf"] {
+            cur = boot_fsys.lookup(cur, comp.as_bytes()).unwrap();
+        }
+        let data = boot_fsys.read_file(cur).unwrap();
+        assert_eq!(data, bls_data, "on-disk compat BLS must match primary");
+    }
+    // Kernel payload on boot fs.
+    for rel in [
+        format!("bootc_composefs-{EXPECTED_NATIVE_DIGEST_TMT}/vmlinuz-{NATIVE_KVER}"),
+        format!("bootc_composefs-{EXPECTED_NATIVE_DIGEST_TMT}/initramfs-{NATIVE_KVER}.img"),
+    ] {
+        let mut cur = naedoko_ext4::Inode(2);
+        for comp in rel.split('/').filter(|s| !s.is_empty()) {
+            cur = boot_fsys.lookup(cur, comp.as_bytes()).unwrap();
+        }
+        assert!(
+            boot_fsys.read_inode(cur).is_ok(),
+            "on-disk boot missing {rel}"
+        );
+    }
+    // GRUB files on boot fs.
+    {
+        let mut cur = naedoko_ext4::Inode(2);
+        for comp in ["grub2", "grub.cfg"] {
+            cur = boot_fsys.lookup(cur, comp.as_bytes()).unwrap();
+        }
+        assert!(
+            boot_fsys.read_inode(cur).is_ok(),
+            "on-disk boot grub.cfg missing"
+        );
+    }
+    {
+        let mut cur = naedoko_ext4::Inode(2);
+        for comp in ["grub2", "bootuuid.cfg"] {
+            cur = boot_fsys.lookup(cur, comp.as_bytes()).unwrap();
+        }
+        let data = boot_fsys.read_file(cur).unwrap();
+        let s = String::from_utf8_lossy(&data);
+        assert!(
+            s.contains("22222222-2222-2222-2222-222222222222"),
+            "on-disk boot bootuuid must carry boot fs uuid: {s}"
+        );
+    }
+
+    // Root partition: /boot empty, /composefs and /state hold native layout.
+    let fsys = open_root_ext4_native(&qcow2_path).unwrap_or_else(|e| panic!("open root ext4 {e}"));
+
+    // Verify the on-disk root still contains the tmt-expected paths.
     for p in [
         "composefs/meta.json",
         &format!("composefs/images/{EXPECTED_NATIVE_DIGEST_TMT}"),
@@ -1861,11 +2167,28 @@ fn e2e_native_layout_tmt_expectations() {
             }
             cur
         };
-        assert!(fsys.read_inode(ino).is_ok(), "on-disk ext4 missing {p}");
+        assert!(
+            fsys.read_inode(ino).is_ok(),
+            "on-disk root ext4 missing {p}"
+        );
         let _ = ino;
     }
+    // /boot exists and is empty on root.
+    {
+        let boot_ino = fsys
+            .lookup(naedoko_ext4::Inode(2), b"boot")
+            .expect("root /boot missing on disk");
+        let entries = fsys.list_dir(boot_ino).unwrap();
+        let children: Vec<_> = entries
+            .iter()
+            .filter(|e| e.name != b"." && e.name != b"..")
+            .collect();
+        assert!(
+            children.is_empty(),
+            "on-disk root /boot must be empty: {children:?}"
+        );
+    }
     // No /ostree/repo on disk; compat /ostree/bootc must exist
-    // /ostree may exist as compat parent — check repo subdir absent
     {
         let ostree_ino = fsys
             .lookup(naedoko_ext4::Inode(2), b"ostree")
