@@ -365,6 +365,8 @@ jobs:
               f"usr/lib/modules/{kver}/initramfs.img": b"initramfs-data",
               "etc/hostname": b"test-host\n",
               "etc/selinux/targeted/contexts/files/file_contexts": b"/.* system_u:object_r:usr_t:s0\n/etc(/.*)? system_u:object_r:etc_t:s0\n/ -d system_u:object_r:root_t:s0\n",
+              "usr/lib/efi/EFI/BOOT/BOOTX64.EFI": b"shim",
+              "usr/lib/efi/EFI/fedora/grubx64.efi": b"grub",
               "usr/lib/systemd/boot/efi/systemd-bootx64.efi": b"systemd-boot-binary",
               "boot/EFI/Linux/placeholder": b"x",
           }
@@ -417,11 +419,13 @@ jobs:
               f"usr/lib/modules/{kver}/initramfs.img": b"initramfs-data",
               "etc/hostname": b"test-host\n",
               "etc/selinux/targeted/contexts/files/file_contexts": b"/.* system_u:object_r:usr_t:s0\n/etc(/.*)? system_u:object_r:etc_t:s0\n/ -d system_u:object_r:root_t:s0\n",
+              "usr/lib/efi/EFI/BOOT/BOOTX64.EFI": b"shim",
+              "usr/lib/efi/EFI/fedora/grubx64.efi": b"grub",
               "usr/lib/systemd/boot/efi/systemd-bootx64.efi": b"systemd-boot-binary",
           }
           # Build minimal PE with .cmdline and .osrel
           cmdline = f"quiet composefs.digest=v1-sha512-12:{digest} composefs={digest}".encode()
-          osrel = b'PRETTY_NAME="Fedora Linux"\nVERSION_ID=41\n'
+          osrel = b'PRETTY_NAME="Fedora Linux"\nVERSION_ID=41\nID=fedora\n'
           def build_pe(cmdline, osrel):
               pe = bytearray()
               pe += b"MZ"
