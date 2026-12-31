@@ -537,6 +537,7 @@ mod tests {
         assert!(ComposefsKarg::parse(&format!("composefs.digest=v1sha512:{h}")).is_err());
     }
 
+    #[test]
     fn karg_v1_preferred_over_v2() {
         let v1hex = "aa".repeat(64);
         let v2hex = "bb".repeat(64);
