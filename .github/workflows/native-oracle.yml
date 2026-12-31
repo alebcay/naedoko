@@ -314,3 +314,280 @@ jobs:
           rm -f dumpe2fs.out debugfs-*.err 2>/dev/null || true
           rm -rf "$WORK/imgdir" 2>/dev/null || true
           df -h .
+
+  native-oracle-uki:
+    name: Native offline oracles (synthetic, UKI)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build naedoko
+        shell: bash
+        run: cargo build --release
+
+      - name: Install the oracle tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-utils e2fsprogs erofs-utils dosfstools gdisk fdisk mtools
+
+      - name: Choose the scratch directory
+        shell: bash
+        run: |
+          if [ -d /mnt ] && avail=$(df --output=avail -B1M /mnt 2>/dev/null | tail -1) && [ "$avail" -gt 10000 ] && mkdir -p /mnt/native-oracle-scratch 2>/dev/null; then
+            echo "WORK=/mnt/native-oracle-scratch" >> "$GITHUB_ENV"
+          else
+            mkdir -p work
+            echo "WORK=$PWD/work" >> "$GITHUB_ENV"
+          fi
+          df -h
+
+      - name: Build placeholder fixture and capture digest
+        shell: bash
+        run: |
+          mkdir -p "$WORK/imgdir-placeholder"
+          python3 << 'PY'
+          import tarfile, pathlib, json, os
+          work = pathlib.Path(os.environ["WORK"]) / "imgdir-placeholder"
+          kver = "6.12.9-200.fc41.x86_64"
+          entries = {
+              "usr/lib/composefs/setup-root-conf.toml": b"",
+              "usr/lib/os-release": b'PRETTY_NAME="Fedora Linux 41"\nID=fedora\n',
+              f"usr/lib/modules/{kver}/vmlinuz": b"kernel-data",
+              f"usr/lib/modules/{kver}/initramfs.img": b"initramfs-data",
+              "etc/hostname": b"test-host\n",
+              "etc/selinux/targeted/contexts/files/file_contexts": b"/.* system_u:object_r:usr_t:s0\n/etc(/.*)? system_u:object_r:etc_t:s0\n/ -d system_u:object_r:root_t:s0\n",
+              "usr/lib/systemd/boot/efi/systemd-bootx64.efi": b"systemd-boot-binary",
+              "boot/EFI/Linux/placeholder": b"x",
+          }
+          layer_path = work / "layer.tar"
+          with tarfile.open(layer_path, "w", format=tarfile.GNU_FORMAT) as tf:
+              for name in sorted(entries):
+                  data = entries[name]
+                  ti = tarfile.TarInfo(name=name)
+                  ti.size = len(data)
+                  ti.mode = 0o644
+                  ti.uid = 0
+                  ti.gid = 0
+                  ti.mtime = 0
+                  ti.type = tarfile.REGTYPE
+                  import io
+                  tf.addfile(ti, io.BytesIO(data))
+          config = {"created": "2026-12-19T00:00:00Z", "architecture": "amd64", "os": "linux", "config": {}}
+          (work / "config.json").write_text(json.dumps(config))
+          manifest = [{"Config": "config.json", "RepoTags": ["localhost/composefs-native:latest"], "Layers": ["layer.tar"]}]
+          (work / "manifest.json").write_text(json.dumps(manifest))
+          PY
+          ./target/release/naedoko --verbose --filesystem=ext4 --disk-size=2 "$WORK/imgdir-placeholder" "$WORK/disk-placeholder.qcow2" 2>&1 | tee placeholder.log
+          grep -qE 'staged composefs-native deployment [0-9a-f]{128} \(kernel [^)]+\)' placeholder.log
+          read -r digest kver < <(sed -nE 's/^staged composefs-native deployment ([0-9a-f]{128}) \(kernel ([^)]+)\)$/\1 \2/p' placeholder.log | head -1)
+          test -n "$digest" -a -n "$kver"
+          test "${#digest}" = 128
+          echo "PLACEHOLDER_DIGEST=$digest" >> "$GITHUB_ENV"
+          echo "PLACEHOLDER_KVER=$kver" >> "$GITHUB_ENV"
+          echo "placeholder digest=$digest kver=$kver"
+          ! grep -q 'staged deployment for commit' placeholder.log
+          rm -rf "$WORK/imgdir-placeholder" "$WORK/disk-placeholder.qcow2" placeholder.log
+
+      - name: Build UKI fixture and disk
+        shell: bash
+        run: |
+          digest="$PLACEHOLDER_DIGEST"
+          kver="$PLACEHOLDER_KVER"
+          test -n "$digest"
+          test -n "$kver"
+          mkdir -p "$WORK/imgdir"
+          python3 << 'PY'
+          import tarfile, pathlib, json, os, struct
+          work = pathlib.Path(os.environ["WORK"]) / "imgdir"
+          digest = os.environ["PLACEHOLDER_DIGEST"]
+          kver = os.environ["PLACEHOLDER_KVER"]
+          entries = {
+              "usr/lib/composefs/setup-root-conf.toml": b"",
+              "usr/lib/os-release": b'PRETTY_NAME="Fedora Linux 41"\nID=fedora\n',
+              f"usr/lib/modules/{kver}/vmlinuz": b"kernel-data",
+              f"usr/lib/modules/{kver}/initramfs.img": b"initramfs-data",
+              "etc/hostname": b"test-host\n",
+              "etc/selinux/targeted/contexts/files/file_contexts": b"/.* system_u:object_r:usr_t:s0\n/etc(/.*)? system_u:object_r:etc_t:s0\n/ -d system_u:object_r:root_t:s0\n",
+              "usr/lib/systemd/boot/efi/systemd-bootx64.efi": b"systemd-boot-binary",
+          }
+          # Build minimal PE with .cmdline and .osrel
+          cmdline = f"quiet composefs.digest=v1-sha512-12:{digest} composefs={digest}".encode()
+          osrel = b'PRETTY_NAME="Fedora Linux"\nVERSION_ID=41\n'
+          def build_pe(cmdline, osrel):
+              pe = bytearray()
+              pe += b"MZ"
+              pe += b"\x00"*58
+              pe += struct.pack("<I", 0x80)
+              pe += b"\x00" * (0x80 - len(pe))
+              pe += b"PE\0\0"
+              pe += struct.pack("<H", 0x8664)
+              section_count = 1 if not cmdline else 2
+              pe += struct.pack("<H", section_count)
+              pe += struct.pack("<I", 0)
+              pe += struct.pack("<I", 0)
+              pe += struct.pack("<I", 0)
+              pe += struct.pack("<H", 0xF0)
+              pe += struct.pack("<H", 0x2022)
+              pe += struct.pack("<H", 0x020B)
+              pe += b"\x00" * (0xF0 - 2)
+              data_offset = 0x200
+              cmdline_off = data_offset
+              osrel_off = cmdline_off + len(cmdline)
+              sections = []
+              if not cmdline:
+                  sections.append((b".osrel\0\0", osrel, osrel_off))
+              else:
+                  sections.append((b".cmdline", cmdline, cmdline_off))
+                  sections.append((b".osrel\0\0", osrel, osrel_off))
+              for name, data, off in sections:
+                  hdr = bytearray(40)
+                  hdr[0:8] = name
+                  hdr[8:12] = struct.pack("<I", len(data))
+                  hdr[12:16] = struct.pack("<I", 0x1000)
+                  hdr[16:20] = struct.pack("<I", len(data))
+                  hdr[20:24] = struct.pack("<I", off)
+                  hdr[36:40] = struct.pack("<I", 0x40000040)
+                  pe += hdr
+              pe += b"\x00" * (data_offset - len(pe))
+              if cmdline:
+                  pe += cmdline
+              pe += osrel
+              return bytes(pe)
+          entries["boot/EFI/Linux/fedora.efi"] = build_pe(cmdline, osrel)
+          layer_path = work / "layer.tar"
+          with tarfile.open(layer_path, "w", format=tarfile.GNU_FORMAT) as tf:
+              for name in sorted(entries):
+                  data = entries[name]
+                  ti = tarfile.TarInfo(name=name)
+                  ti.size = len(data)
+                  ti.mode = 0o644
+                  ti.uid = 0
+                  ti.gid = 0
+                  ti.mtime = 0
+                  ti.type = tarfile.REGTYPE
+                  import io
+                  tf.addfile(ti, io.BytesIO(data))
+          config = {"created": "2026-12-19T00:00:00Z", "architecture": "amd64", "os": "linux", "config": {}}
+          (work / "config.json").write_text(json.dumps(config))
+          manifest = [{"Config": "config.json", "RepoTags": ["localhost/composefs-native:latest"], "Layers": ["layer.tar"]}]
+          (work / "manifest.json").write_text(json.dumps(manifest))
+          PY
+          ./target/release/naedoko --verbose --filesystem=ext4 --disk-size=2 "$WORK/imgdir" "$WORK/disk.qcow2" 2>&1 | tee build.log
+          grep -qE 'staged composefs-native deployment [0-9a-f]{128} \(kernel [^)]+\)' build.log
+          read -r digest2 kver2 < <(sed -nE 's/^staged composefs-native deployment ([0-9a-f]{128}) \(kernel ([^)]+)\)$/\1 \2/p' build.log | head -1)
+          test "$digest2" = "$PLACEHOLDER_DIGEST"
+          test "${#digest2}" = 128
+          echo "NATIVE_DIGEST=$digest2" >> "$GITHUB_ENV"
+          echo "NATIVE_KVER=$kver2" >> "$GITHUB_ENV"
+          echo "uki digest=$digest2 kver=$kver2"
+          ! grep -q 'staged deployment for commit' build.log
+          grep -q 'root filesystem UUID' build.log
+          grep -q 'building EFI system partition' build.log
+          grep -q "verified composefs digest $digest2 against the UKI at /boot/EFI/Linux/fedora.efi" build.log
+
+      - name: "Oracle: qemu-img check on the UKI qcow2"
+        shell: bash
+        run: |
+          qemu-img check "$WORK/disk.qcow2" | tee qemu-check.out
+          grep -q 'No errors were found' qemu-check.out
+
+      - name: "Oracle: GPT verification and partition carve (UKI)"
+        shell: bash
+        run: |
+          esp_type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+          qemu-img convert -O raw "$WORK/disk.qcow2" "$WORK/disk.raw"
+          cd "$WORK"
+          sgdisk -v disk.raw | tee sgdisk.out
+          grep -q 'No problems found' sgdisk.out
+          ! grep -q 'Creating new GPT entries' sgdisk.out
+          ! grep -q 'Identified' sgdisk.out
+          sfdisk -J disk.raw > sfdisk.json
+          test "$(jq -r '.partitiontable.label' sfdisk.json)" = gpt
+          test "$(jq '.partitiontable.partitions | length' sfdisk.json)" = 2
+          esp_start=2048
+          esp_size=2097152
+          root_start=2099200
+          esp_start_jq=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .start' sfdisk.json)
+          esp_size_jq=$(jq -r --arg t "$esp_type" '.partitiontable.partitions[] | select((.type|ascii_downcase)==$t) | .size' sfdisk.json)
+          root_start_jq=$(jq -r '.partitiontable.partitions[] | select(.name=="root") | .start' sfdisk.json)
+          root_size_jq=$(jq -r '.partitiontable.partitions[] | select(.name=="root") | .size' sfdisk.json)
+          for v in "$esp_start_jq" "$esp_size_jq" "$root_start_jq" "$root_size_jq"; do
+            test -n "$v"
+          done
+          test "$esp_start_jq" = "$esp_start" -a "$esp_size_jq" = "$esp_size" -a "$root_start_jq" = "$root_start"
+          # Ensure no boot partition
+          boot_count=$(jq '[.partitiontable.partitions[] | select(.name=="boot")] | length' sfdisk.json)
+          test "$boot_count" = 0
+          dd if=disk.raw of=esp.img bs=512 skip="$esp_start" count="$esp_size" status=none conv=sparse
+          dd if=disk.raw of=root.img bs=512 skip="$root_start" count="$root_size_jq" status=none conv=sparse
+          e2fsck -fn "$WORK/root.img"
+          rm disk.raw "$WORK/disk.qcow2"
+          df -h .
+
+      - name: "Oracle: fsck.vfat -n on the UKI ESP"
+        shell: bash
+        run: fsck.vfat -n "$WORK/esp.img"
+
+      - name: "Oracle: layout assertions (UKI, debugfs + mtools)"
+        shell: bash
+        run: |
+          digest="$NATIVE_DIGEST"
+          test -n "$digest"
+          test -n "$NATIVE_KVER"
+          # Check ESP via mtools: list files, verify UKI and loader entry exist with LFN long name
+          mdir -i "$WORK/esp.img" ::/EFI/Linux/bootc/ | tee mdir-uki.out
+          grep -q "bootc_composefs-$digest.efi" mdir-uki.out
+          mdir -i "$WORK/esp.img" ::/loader/entries/ | tee mdir-entries.out
+          grep -q "bootc_" mdir-entries.out
+          # Verify loader entry via mcopy
+          mcopy -i "$WORK/esp.img" ::/loader/entries/bootc_fedora-41-1.conf /tmp/uki-entry.conf
+          test -s /tmp/uki-entry.conf
+          grep -q "title " /tmp/uki-entry.conf
+          grep -q "version " /tmp/uki-entry.conf
+          grep -q "sort-key bootc-" /tmp/uki-entry.conf
+          grep -q "/EFI/Linux/bootc/bootc_composefs-$digest.efi" /tmp/uki-entry.conf
+          ! grep -q "grub" /tmp/uki-entry.conf
+          # Check UKI bytes via mcopy
+          mcopy -i "$WORK/esp.img" "::/EFI/Linux/bootc/bootc_composefs-$digest.efi" /tmp/uki.efi
+          test -s /tmp/uki.efi
+          # Check systemd-boot fallback
+          mdir -i "$WORK/esp.img" ::/EFI/BOOT/ | tee mdir-boot.out
+          grep -qi "BOOTX64.EFI" mdir-boot.out
+          mdir -i "$WORK/esp.img" ::/EFI/systemd/ | tee mdir-systemd.out
+          grep -qi "systemd-boot" mdir-systemd.out
+          # Root: no boot partition, check ext4 via debugfs
+          debugfs -R "ls /boot" "$WORK/root.img" > ls-root-boot.out 2>&1 || true
+          names="$(awk '/^debugfs/ { next } { for (i = 3; i <= NF; i += 3) print $i }' ls-root-boot.out | sort | tr '\n' ' ')"
+          if grep -q "File not found by ext2_lookup" ls-root-boot.out || [ "$names" != ". .. " ]; then
+            echo "root /boot missing or not empty (entries: ${names})"
+            cat ls-root-boot.out
+            exit 1
+          fi
+          rm -f /tmp/uki-entry.conf /tmp/uki.efi mdir-*.out ls-root-boot.out
+
+      - name: "Gate: the in-process UKI oracles (cargo, skip-if-absent)"
+        shell: bash
+        run: |
+          cargo test --release -p naedoko --test pipeline_native uki_present_is_uki_flavor_absent_is_bls -- --nocapture --test-threads=1 2>&1 | tee cargo-uki-gate.out
+          cargo test --release -p naedoko --test pipeline_native uki_disk_layout_is_two_partitions_with_1gib_esp_and_no_boot_leak -- --nocapture --test-threads=1 2>&1 | tee cargo-uki-layout.out
+          cargo test --release -p naedoko-compose-tests --test composed_disk composed_disk_uki_is_deterministic_and_clean -- --nocapture --test-threads=1 2>&1 | tee cargo-uki-compose.out
+          ! grep -q 'FAILED' cargo-uki-gate.out
+          ! grep -q 'FAILED' cargo-uki-layout.out
+          ! grep -q 'FAILED' cargo-uki-compose.out
+
+      - name: Clean up (UKI)
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$WORK/root.img" "$WORK/esp.img" 2>/dev/null || true
+          rm -rf "$WORK/imgdir" 2>/dev/null || true
+          df -h .
