@@ -193,6 +193,7 @@ fn build_full(dir: &Path) -> (PathBuf, PathBuf) {
         root_guid: ROOT_GUID,
         root_type_guid: naedoko_gpt::root_partition_type("amd64", ""),
         boot_guid: None,
+        esp_is_uki: false,
     };
     naedoko_gpt::write_gpt(&mut raw_sparse, &layout).unwrap();
 
@@ -385,6 +386,7 @@ fn build_native_full_fs(dir: &Path, filesystem: &str) -> (PathBuf, PathBuf) {
         root_guid: ROOT_GUID,
         root_type_guid: naedoko_gpt::root_partition_type("amd64", ""),
         boot_guid: Some(NATIVE_BOOT_GUID),
+        esp_is_uki: false,
     };
     naedoko::pipeline::disk::assemble_disk_with_layout(
         &mut raw_sparse,

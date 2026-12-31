@@ -101,6 +101,7 @@ struct File {
     name: String,
     cluster: u32,
     data: Vec<u8>,
+    long_name: Option<String>,
 }
 
 const SECTORS_PER_CLUSTER: u32 = 8;
@@ -153,6 +154,114 @@ fn ensure_no_dot_segments(parts: &[&str], path: &str) -> Result<(), FatError> {
         }
     }
     Ok(())
+}
+
+fn is_valid_long_candidate(part: &str) -> bool {
+    if part.is_empty() || part == "." || part == ".." {
+        return false;
+    }
+    let upper = part.to_uppercase();
+    // Must not contain spaces or disallowed chars; LFN allows many more, but
+    // for the UKI we only need ASCII alnum plus . _ - $ ~ as in 8.3; spaces
+    // and extra dots are still invalid.
+    for ch in upper.chars() {
+        let ok = ch.is_ascii_uppercase()
+            || ch.is_ascii_digit()
+            || ch == '.'
+            || ch == '_'
+            || ch == '-'
+            || ch == '$'
+            || ch == '~';
+        if !ok {
+            return false;
+        }
+    }
+    let dot = upper.rfind('.');
+    let (base, ext) = match dot {
+        None => (upper.as_str(), ""),
+        Some(idx) => (&upper[..idx], &upper[idx + 1..]),
+    };
+    if base.is_empty() || base.contains('.') || ext.contains('.') {
+        return false;
+    }
+    // Long if base >8 or ext >3, otherwise it would have been 8.3
+    base.len() > 8 || ext.len() > 3
+}
+
+pub(crate) fn short_name_for_long(long: &str) -> String {
+    // Uppercase and split into base/ext at last dot.
+    let upper = long.to_uppercase();
+    let (base, ext) = match upper.rfind('.') {
+        Some(idx) => (&upper[..idx], &upper[idx + 1..]),
+        None => (upper.as_str(), ""),
+    };
+    let short_base = if base.len() <= 8 {
+        base.to_string()
+    } else {
+        // Take first 6 chars, add ~1 (or ~2 etc. if collision, but we only have one long file)
+        let prefix: String = base.chars().take(6).collect();
+        format!("{prefix}~1")
+    };
+    if ext.is_empty() {
+        short_base
+    } else {
+        let short_ext: String = ext.chars().take(3).collect();
+        format!("{short_base}.{short_ext}")
+    }
+}
+
+pub(crate) fn lfn_checksum(padded: &[u8; 11]) -> u8 {
+    let mut sum = 0u8;
+    for &b in padded {
+        sum = sum.rotate_right(1).wrapping_add(b);
+    }
+    sum
+}
+
+pub(crate) fn lfn_entries(long: &str, checksum: u8) -> Vec<[u8; 32]> {
+    // Encode as UTF-16LE (ASCII -> low byte char, high 0), with 0x0000 terminator and 0xFFFF padding.
+    let mut units: Vec<u16> = long.encode_utf16().collect();
+    units.push(0x0000);
+    while !units.len().is_multiple_of(13) {
+        units.push(0xFFFF);
+    }
+    let chunks: Vec<&[u16]> = units.chunks(13).collect();
+    let n = chunks.len() as u8;
+    let mut entries = Vec::with_capacity(n as usize);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let seq = if idx == chunks.len() - 1 {
+            (n - idx as u8) | 0x40
+        } else {
+            n - idx as u8
+        };
+        let mut e = [0u8; 32];
+        e[0] = seq;
+        // Name1: 5 chars (10 bytes) at 1..11
+        for i in 0..5 {
+            let v = chunk[i];
+            e[1 + i * 2] = (v & 0xFF) as u8;
+            e[1 + i * 2 + 1] = (v >> 8) as u8;
+        }
+        e[11] = 0x0F;
+        e[12] = 0x00;
+        e[13] = checksum;
+        // Name2: 6 chars at 14..26
+        for i in 0..6 {
+            let v = chunk[5 + i];
+            e[14 + i * 2] = (v & 0xFF) as u8;
+            e[14 + i * 2 + 1] = (v >> 8) as u8;
+        }
+        e[26..28].copy_from_slice(&[0, 0]);
+        // Name3: 2 chars at 28..32
+        for i in 0..2 {
+            let v = chunk[11 + i];
+            e[28 + i * 2] = (v & 0xFF) as u8;
+            e[28 + i * 2 + 1] = (v >> 8) as u8;
+        }
+        entries.push(e);
+    }
+    entries.reverse();
+    entries
 }
 
 impl Fat32Image {
@@ -239,9 +348,37 @@ impl Fat32Image {
 
         let mut dir = &mut self.root;
         for (i, part) in parts.iter().enumerate() {
-            let name = crate::names::to83(part)?;
-            let padded = crate::names::padded_11(&name);
-            if i == parts.len() - 1 {
+            let is_last = i == parts.len() - 1;
+            let long_opt = if crate::names::to83(part).is_ok() {
+                None
+            } else if is_valid_long_candidate(part) {
+                // Long name: generate short alias for 8.3, keep long for LFN.
+                // Only the last component (file) is allowed to be long; intermediate
+                // directories must be 8.3 per the ESP layout (EFI/Linux/bootc are short).
+                if !is_last {
+                    return Err(FatError::InvalidName {
+                        name: part.to_string(),
+                    });
+                }
+                Some(part.to_string())
+            } else {
+                return Err(FatError::InvalidName {
+                    name: part.to_string(),
+                });
+            };
+            let (name, padded) = match &long_opt {
+                None => {
+                    let n = crate::names::to83(part)?;
+                    let p = crate::names::padded_11(&n);
+                    (n, p)
+                }
+                Some(long) => {
+                    let short = short_name_for_long(long);
+                    let p = crate::names::padded_11(&short);
+                    (short, p)
+                }
+            };
+            if is_last {
                 if has_file_collision(dir, &padded) || has_child_collision(dir, &padded, None) {
                     return Err(FatError::NameCollision { name });
                 }
@@ -249,6 +386,7 @@ impl Fat32Image {
                     name: name.clone(),
                     cluster: 0,
                     data: data.to_vec(),
+                    long_name: long_opt,
                 };
                 dir.files.insert(name, file);
                 return Ok(self);

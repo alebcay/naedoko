@@ -22,8 +22,21 @@ pub const ESP_START_LBA: u64 = 2048;
 /// Size of the ESP in sectors (512 MiB).
 pub const ESP_SIZE_SECTORS: u64 = 1_048_576;
 
+/// Size of the ESP in sectors for UKI mode (1 GiB).
+pub const ESP_SIZE_SECTORS_UKI: u64 = 2_097_152;
+
 /// Size of the boot partition in sectors (1 GiB).
 pub const BOOT_SIZE_SECTORS: u64 = 2_097_152;
+
+/// Returns the ESP size in sectors for a boot flavor.
+#[must_use]
+pub fn esp_size_sectors(is_uki: bool) -> u64 {
+    if is_uki {
+        ESP_SIZE_SECTORS_UKI
+    } else {
+        ESP_SIZE_SECTORS
+    }
+}
 
 /// Number of sectors reserved at the end of the disk for the backup GPT.
 pub const BACKUP_SECTORS: u64 = 33;
@@ -98,6 +111,8 @@ pub struct DiskLayout {
     pub root_type_guid: [u8; 16],
     /// Unique GUID for the boot partition, if present.
     pub boot_guid: Option<[u8; 16]>,
+    /// Whether the ESP is the 1 GiB UKI variant; `false` keeps the 512 MiB BLS ESP byte-identical.
+    pub esp_is_uki: bool,
 }
 
 /// Errors from GPT operations.
@@ -151,13 +166,14 @@ pub fn write_gpt<D: BlockDevice + ?Sized>(
             device_bytes: dst.size(),
         });
     }
+    let esp_sectors = esp_size_sectors(layout.esp_is_uki);
     let total_sectors = layout.total_bytes / SECTOR_SIZE;
     let root_start = if layout.boot_guid.is_some() {
-        (ESP_START_LBA + ESP_SIZE_SECTORS)
+        (ESP_START_LBA + esp_sectors)
             .checked_add(BOOT_SIZE_SECTORS)
             .ok_or(disk_too_small(layout))?
     } else {
-        ESP_START_LBA + ESP_SIZE_SECTORS
+        ESP_START_LBA + esp_sectors
     };
     let root_sectors = total_sectors
         .checked_sub(root_start)
@@ -174,13 +190,13 @@ pub fn write_gpt<D: BlockDevice + ?Sized>(
         partition_type_guid: type_guid::EFI_SYSTEM_PARTITION,
         unique_partition_guid: layout.esp_guid,
         starting_lba: ESP_START_LBA,
-        ending_lba: end_lba(ESP_START_LBA, ESP_SIZE_SECTORS, layout)?,
+        ending_lba: end_lba(ESP_START_LBA, esp_sectors, layout)?,
         attribute_bits: 0,
         partition_name: ESP_LABEL.into(),
     };
 
     if let Some(boot_guid) = layout.boot_guid {
-        let boot_start = ESP_START_LBA + ESP_SIZE_SECTORS;
+        let boot_start = ESP_START_LBA + esp_sectors;
         gpt[2] = gptman::GPTPartitionEntry {
             partition_type_guid: type_guid::LINUX_FILESYSTEM,
             unique_partition_guid: boot_guid,
@@ -353,6 +369,7 @@ mod tests {
             root_guid,
             root_type_guid: root_type,
             boot_guid: None,
+            esp_is_uki: false,
         };
         let mut dev = InMemory::new(total_bytes).unwrap();
         write_gpt(&mut dev, &layout).unwrap();
@@ -398,6 +415,7 @@ mod tests {
             root_guid: [12u8; 16],
             root_type_guid: type_guid::LINUX_FILESYSTEM,
             boot_guid: None,
+            esp_is_uki: false,
         };
         let mut dev = InMemory::new(total_bytes).unwrap();
         write_gpt(&mut dev, &layout).unwrap();
@@ -459,6 +477,7 @@ mod tests {
             root_guid: [22u8; 16],
             root_type_guid: type_guid::LINUX_ROOT_ARM64,
             boot_guid: None,
+            esp_is_uki: false,
         };
         let mut dev = InMemory::new(total_bytes).unwrap();
         write_gpt(&mut dev, &layout).unwrap();
@@ -494,6 +513,7 @@ mod tests {
             root_guid: [3u8; 16],
             root_type_guid: type_guid::LINUX_FILESYSTEM,
             boot_guid: None,
+            esp_is_uki: false,
         };
         let mut dev = InMemory::new(small_bytes).unwrap();
         let err = write_gpt(&mut dev, &layout).unwrap_err();
@@ -513,6 +533,7 @@ mod tests {
             root_guid: [3u8; 16],
             root_type_guid: type_guid::LINUX_FILESYSTEM,
             boot_guid: None,
+            esp_is_uki: false,
         };
         let mut dev_min = InMemory::new(minimal_bytes).unwrap();
         write_gpt(&mut dev_min, &layout_min).unwrap();
@@ -526,6 +547,7 @@ mod tests {
             root_guid: [3u8; 16],
             root_type_guid: type_guid::LINUX_FILESYSTEM,
             boot_guid: None,
+            esp_is_uki: false,
         };
         let mut dev_small = InMemory::new(too_small_bytes).unwrap();
         assert!(matches!(
@@ -544,6 +566,7 @@ mod tests {
             root_guid: [0xCC; 16],
             root_type_guid: type_guid::LINUX_ROOT_X86_64,
             boot_guid: None,
+            esp_is_uki: false,
         };
         let mut dev1 = InMemory::new(total_bytes).unwrap();
         write_gpt(&mut dev1, &layout).unwrap();
@@ -582,6 +605,7 @@ mod tests {
             root_guid: [3u8; 16],
             root_type_guid: type_guid::LINUX_FILESYSTEM,
             boot_guid: None,
+            esp_is_uki: false,
         };
         // Device larger than layout.
         let mut dev_large = Dummy {
@@ -604,6 +628,7 @@ mod tests {
             root_guid: [3u8; 16],
             root_type_guid: type_guid::LINUX_FILESYSTEM,
             boot_guid: None,
+            esp_is_uki: false,
         };
         let err = write_gpt(&mut dev, &unaligned).unwrap_err();
         assert!(matches!(err, GptError::DiskTooSmall { .. }));
@@ -624,6 +649,7 @@ mod tests {
             root_guid,
             root_type_guid: type_guid::LINUX_ROOT_X86_64,
             boot_guid: Some(boot_guid),
+            esp_is_uki: false,
         };
         let mut dev = InMemory::new(total_bytes).unwrap();
         write_gpt(&mut dev, &layout).unwrap();
@@ -683,6 +709,7 @@ mod tests {
             root_guid: [3u8; 16],
             root_type_guid: type_guid::LINUX_FILESYSTEM,
             boot_guid: Some([4u8; 16]),
+            esp_is_uki: false,
         };
         let mut dev_small = InMemory::new(too_small_bytes).unwrap();
         assert!(matches!(
@@ -698,6 +725,7 @@ mod tests {
             root_guid: [3u8; 16],
             root_type_guid: type_guid::LINUX_FILESYSTEM,
             boot_guid: Some([4u8; 16]),
+            esp_is_uki: false,
         };
         let mut dev_min = InMemory::new(minimal_bytes).unwrap();
         write_gpt(&mut dev_min, &layout_min).unwrap();

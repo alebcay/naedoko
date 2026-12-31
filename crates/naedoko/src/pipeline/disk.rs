@@ -213,6 +213,19 @@ pub fn root_partition_bytes_with_boot(disk_gib: i64) -> u64 {
         .saturating_sub(naedoko_gpt::BACKUP_SECTORS * 512)
 }
 
+/// Returns the root partition size in bytes for a UKI disk (1 GiB ESP, no boot).
+///
+/// The UKI layout is ESP + root only, with a 1 GiB ESP as bootc's default
+/// for UKI installs (image-builder parity: "bootc installs the UKI into the
+/// ESP, so the /boot partition is unnecessary").
+pub fn root_partition_bytes_uki(disk_gib: i64) -> u64 {
+    let total_bytes = disk_gib as u64 * 1024 * 1024 * 1024;
+    total_bytes
+        .saturating_sub(naedoko_gpt::ESP_START_LBA * 512)
+        .saturating_sub(naedoko_gpt::ESP_SIZE_SECTORS_UKI * 512)
+        .saturating_sub(naedoko_gpt::BACKUP_SECTORS * 512)
+}
+
 /// Assembles the raw GPT disk image at `raw_path` containing the ESP and root.
 ///
 /// With `Some(boot_path)` the GPT carries three partitions (ESP, boot,
@@ -233,8 +246,40 @@ pub fn assemble_disk(
     verbose: bool,
     w: &mut dyn io::Write,
 ) -> Result<(), DiskError> {
+    assemble_disk_with_uki(
+        raw_path,
+        esp_path,
+        boot_path,
+        root_path,
+        disk_gib,
+        root_type_guid,
+        false,
+        verbose,
+        w,
+    )
+}
+
+/// Assembles the raw GPT disk image with explicit UKI flavor.
+///
+/// Like [`assemble_disk`] but the `is_uki` flag selects the 1 GiB ESP.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_disk_with_uki(
+    raw_path: &Path,
+    esp_path: &Path,
+    boot_path: Option<&Path>,
+    root_path: &Path,
+    disk_gib: i64,
+    root_type_guid: [u8; 16],
+    is_uki: bool,
+    verbose: bool,
+    w: &mut dyn io::Write,
+) -> Result<(), DiskError> {
     let esp_size = fs::metadata(esp_path)?.len();
-    let esp_expected = naedoko_gpt::ESP_SIZE_SECTORS * 512;
+    let esp_expected = if is_uki {
+        naedoko_gpt::ESP_SIZE_SECTORS_UKI * 512
+    } else {
+        naedoko_gpt::ESP_SIZE_SECTORS * 512
+    };
     if esp_size != esp_expected {
         return Err(DiskError::EspSize {
             path: esp_path.display().to_string(),
@@ -244,7 +289,9 @@ pub fn assemble_disk(
     }
 
     let total_bytes = disk_gib as u64 * 1024 * 1024 * 1024;
-    let expected_root = if boot_path.is_some() {
+    let expected_root = if is_uki {
+        root_partition_bytes_uki(disk_gib)
+    } else if boot_path.is_some() {
         root_partition_bytes_with_boot(disk_gib)
     } else {
         root_partition_bytes(disk_gib)
@@ -315,6 +362,7 @@ pub fn assemble_disk(
         root_guid,
         root_type_guid,
         boot_guid,
+        esp_is_uki: is_uki,
     };
 
     assemble_disk_with_layout(&mut raw, esp_path, boot_path, root_path, &layout)
@@ -339,16 +387,15 @@ pub fn assemble_disk_with_layout(
     let esp_offset = naedoko_gpt::ESP_START_LBA * 512;
     copy_at(raw, esp_path, esp_offset)?;
 
+    let esp_sectors = naedoko_gpt::esp_size_sectors(layout.esp_is_uki);
     if let Some(bp) = boot_path {
-        let boot_offset = (naedoko_gpt::ESP_START_LBA + naedoko_gpt::ESP_SIZE_SECTORS) * 512;
+        let boot_offset = (naedoko_gpt::ESP_START_LBA + esp_sectors) * 512;
         copy_at(raw, bp, boot_offset)?;
-        let root_offset = (naedoko_gpt::ESP_START_LBA
-            + naedoko_gpt::ESP_SIZE_SECTORS
-            + naedoko_gpt::BOOT_SIZE_SECTORS)
-            * 512;
+        let root_offset =
+            (naedoko_gpt::ESP_START_LBA + esp_sectors + naedoko_gpt::BOOT_SIZE_SECTORS) * 512;
         copy_at(raw, root_path, root_offset)?;
     } else {
-        let root_start = (naedoko_gpt::ESP_START_LBA + naedoko_gpt::ESP_SIZE_SECTORS) * 512;
+        let root_start = (naedoko_gpt::ESP_START_LBA + esp_sectors) * 512;
         copy_at(raw, root_path, root_start)?;
     }
 
@@ -559,6 +606,7 @@ mod tests {
             root_guid,
             root_type_guid: naedoko_gpt::root_partition_type("riscv64", "6.6.0"),
             boot_guid: Some(boot_guid),
+            esp_is_uki: false,
         };
 
         let mut raw = naedoko_testutil::InMemory::new(total_bytes).unwrap();
@@ -619,6 +667,7 @@ mod tests {
             root_guid,
             root_type_guid: naedoko_gpt::root_partition_type("amd64", "6.0.x86_64"),
             boot_guid: None,
+            esp_is_uki: false,
         };
         let mut raw = naedoko_testutil::InMemory::new(total_bytes).unwrap();
         assemble_disk_with_layout(&mut raw, &esp_path, None, &root_path, &layout).unwrap();

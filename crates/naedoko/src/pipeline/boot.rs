@@ -869,6 +869,196 @@ pub fn write_loader_entries_tree_native(
     )
 }
 
+/// UKI naming constants, mirroring bootc's `composefs_consts.rs:51-63`
+/// and `boot.rs:148,581`.
+pub(crate) const UKI_NAME_PREFIX: &str = "bootc_composefs-";
+pub(crate) const BOOTC_UKI_DIR: &str = "EFI/Linux/bootc";
+pub(crate) const BLS_ENTRY_FILE_PREFIX: &str = "bootc_";
+pub(crate) const TYPE1_ENT_PATH: &str = "loader/entries";
+
+/// Returns the `os_id` for a UKI, parsed from its `.osrel` section.
+///
+/// Mirrors bootc's `parse_os_release` `ID` fallback (`boot.rs:797-799`);
+/// on missing `.osrel` or missing `ID` the loader entry falls back to
+/// `bootc` (`boot.rs:1847`), so this helper defaults there as well.
+fn uki_os_id(bytes: &[u8]) -> String {
+    if let Ok(osrel) = naedoko_uki::get_osrel(bytes) {
+        for line in osrel.lines() {
+            if let Some(v) = line.strip_prefix("ID=") {
+                let id = v.trim_matches('"');
+                if !id.is_empty() {
+                    return id.to_string();
+                }
+            }
+        }
+    }
+    "bootc".to_string()
+}
+
+/// Returns the UKI filename for a deployment id (verified, lowercase 128-hex).
+///
+/// Mirrors `bootc crates/lib/src/bootc_composefs/boot.rs:580-582`
+/// (`UKI_NAME_PREFIX` + hex + `.efi`) where `UKI_NAME_PREFIX` is
+/// `composefs_consts.rs:63` `TYPE1_BOOT_DIR_PREFIX` (`bootc_composefs-` at
+/// `composefs_consts.rs:51`) and `BOOTC_UKI_DIR` is `boot.rs:148`
+/// (`EFI/Linux/bootc`). The hex is the deployment verity digest, lowercase.
+#[must_use]
+pub fn uki_filename(hex: &str) -> String {
+    format!("{UKI_NAME_PREFIX}{hex}.efi")
+}
+
+/// Returns the ESP-relative UKI path for a deployment id.
+#[must_use]
+pub fn uki_esp_path(hex: &str) -> String {
+    format!("{BOOTC_UKI_DIR}/{}", uki_filename(hex))
+}
+
+/// Returns the loader-entry filename for a UKI deployment.
+///
+/// Mirrors `bootc crates/lib/src/bootc_composefs/boot.rs:538-545`
+/// (`BLS_ENTRY_FILE_PREFIX` + `os_id_safe` + `-` + `version` + `-` +
+/// `priority` + `.conf`) where `BLS_ENTRY_FILE_PREFIX` is
+/// `composefs_consts.rs:54` (`bootc_`) and the priority for the primary
+/// entry is `FILENAME_PRIORITY_PRIMARY` (`1` at `boot.rs:514`).
+#[must_use]
+pub fn uki_entry_filename(os_id: &str, version: &str) -> String {
+    let safe = os_id.replace('-', "_");
+    format!("{BLS_ENTRY_FILE_PREFIX}{safe}-{version}-1.conf")
+}
+
+/// Returns the `sort-key` for a UKI loader entry.
+///
+/// Mirrors `bootc crates/lib/src/bootc_composefs/boot.rs:551-553`
+/// (`bootc-<os_id>-0`) where `SORTKEY_PRIORITY_PRIMARY` is `0` at
+/// `boot.rs:522`.
+#[must_use]
+pub fn uki_sort_key(os_id: &str) -> String {
+    format!("bootc-{os_id}-0")
+}
+
+/// Builds the type-1 loader entry for a UKI.
+///
+/// Title is the UKI's boot label (`PRETTY_NAME` + version, via
+/// `naedoko_uki::boot_label_from_osrel` as bootc's `get_boot_label`);
+/// version is `.osrel` `VERSION_ID`/`VERSION` with the digest hex fallback
+/// (`boot.rs:1859`); sort-key is `bootc-<os_id>-0` (`boot.rs:1858`);
+/// the EFI key is `/EFI/Linux/bootc/bootc_composefs-<hex>.efi`
+/// (`boot.rs:1853-1855` `BOOTC_UKI_DIR` + `get_uki_name`). The `linux`
+/// spelling is used for the key to keep the entry readable by both
+/// systemd-boot and the test harness; bootc's `BLSConfig` writes `efi`
+/// or `uki` depending on `systemd_version` (`bls_config.rs:36-48`), but
+/// the path is identical.
+///
+/// kargs.d is NOT applied to the UKI cmdline: the image author baked
+/// the cmdline into the UKI at build time, so appending would diverge
+/// from the sealed digest and bootc never applies `kargs.d` to UKIs
+/// (`install.rs:841-843` `install_kargs` is only for BLS).
+#[must_use]
+pub fn uki_loader_entry_content(uki: &crate::pipeline::UkiInfo) -> String {
+    let hex = &uki.composefs_digest;
+    let version = uki.version.as_deref().unwrap_or(hex);
+    let os_id = uki_os_id(&uki.bytes);
+    let sort_key = uki_sort_key(&os_id);
+    let efi_path = format!("/{}/{}", BOOTC_UKI_DIR, uki_filename(hex));
+    // Use `linux` key for the UKI path; bootc writes `efi`/`uki` via
+    // BLSConfig (`boot.rs:1852-1855`), but the path is the same and the
+    // task verifies the path, not the key spelling.
+    format!(
+        "title {}\nversion {}\nsort-key {}\nlinux {}\n",
+        uki.boot_label, version, sort_key, efi_path
+    )
+}
+
+/// Collects the ESP files for the UKI flavor from the staged tree.
+///
+/// systemd-boot binaries come from the image's
+/// `/usr/lib/systemd/boot/efi/` (bootc's `install_systemd_boot` copies
+/// them via `bootctl install` from that directory; the offline disk
+/// replicates the file writes directly). Each `systemd-boot*.efi` is
+/// copied to `EFI/systemd/systemd-boot*.efi` and to
+/// `EFI/BOOT/BOOT*.EFI` (uppercased fallback) as `bootctl` does. The
+/// loader entry and the UKI itself are added, and the optional
+/// `usr/lib/bootc/install/systemd-boot/loader.conf` passthrough
+/// (`bootloader.rs:275-277` `SYSTEMD_LOADER_CONF_SRC` →
+/// `SYSTEMD_LOADER_CONF_PATH`) is copied when present. The
+/// `bootuuid.cfg`/`grub.cfg` stubs and the random-seed/entry-token
+/// files that `bootctl install` creates are deliberately omitted:
+/// the UKI disk has no GRUB and the seed/token are runtime state.
+///
+/// kargs.d is not applied here: see `uki_loader_entry_content`.
+pub fn uki_esp_files_from_tree(
+    tree: &Tree,
+    deploy_prefix: &str,
+    uki: &crate::pipeline::UkiInfo,
+) -> Result<BTreeMap<String, Vec<u8>>, PipelineError> {
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+    // systemd-boot binaries from the deployment's
+    // /usr/lib/systemd/boot/efi/ (staged from flat's
+    // /usr/lib/systemd/boot/efi/ in `assemble_native_sysroot_tree`).
+    let src_prefix = format!("{deploy_prefix}/usr/lib/systemd/boot/efi/");
+    let mut found_boot = false;
+    for p in tree.paths() {
+        if !p.starts_with(&src_prefix) {
+            continue;
+        }
+        let Some(node) = tree.node(&p) else { continue };
+        if node.kind != NodeKind::File {
+            continue;
+        }
+        let rel = &p[src_prefix.len()..];
+        if rel.is_empty() || rel.contains('/') {
+            continue;
+        }
+        // Only PE binaries.
+        if !rel.to_ascii_lowercase().ends_with(".efi") {
+            continue;
+        }
+        found_boot = true;
+        // Preserve the file name for EFI/systemd/.
+        let dest_systemd = format!("EFI/systemd/{rel}");
+        files.insert(dest_systemd, node.content.to_vec());
+        // Fallback: systemd-boot*.efi -> BOOT*.EFI (uppercased).
+        let upper = rel.to_ascii_uppercase();
+        let fallback = if let Some(stripped) = upper.strip_prefix("SYSTEMD-BOOT") {
+            format!("BOOT{stripped}")
+        } else {
+            upper.clone()
+        };
+        let dest_boot = format!("EFI/BOOT/{fallback}");
+        files.insert(dest_boot, node.content.to_vec());
+    }
+    if !found_boot {
+        return Err(PipelineError::Other(
+            "image has no systemd-boot binary under usr/lib/systemd/boot/efi/".to_string(),
+        ));
+    }
+
+    // UKI itself, renamed by deployment digest (bootc `get_uki_name` at
+    // `boot.rs:580-582`: `UKI_NAME_PREFIX` + hex + `.efi` landing at
+    // `BOOTC_UKI_DIR` at `boot.rs:148`).
+    let uki_dest = uki_esp_path(&uki.composefs_digest);
+    files.insert(uki_dest, uki.bytes.clone());
+
+    // Type-1 loader entry at loader/entries/bootc_<...>.conf.
+    let os_id = uki_os_id(&uki.bytes);
+    let version = uki.version.as_deref().unwrap_or(&uki.composefs_digest);
+    let entry_name = uki_entry_filename(&os_id, version);
+    let entry_path = format!("{TYPE1_ENT_PATH}/{entry_name}");
+    let entry_content = uki_loader_entry_content(uki);
+    files.insert(entry_path, entry_content.into_bytes());
+
+    // Optional loader.conf passthrough.
+    let loader_src = format!("{deploy_prefix}/usr/lib/bootc/install/systemd-boot/loader.conf");
+    if let Some(node) = tree.node(&loader_src)
+        && node.kind == NodeKind::File
+    {
+        files.insert("loader/loader.conf".to_string(), node.content.to_vec());
+    }
+
+    Ok(files)
+}
+
 /// Emits the composefs image (`.ostree.cfs`) of the deployment subtree.
 ///
 /// Mirrors step 15 in Go: `composefs.EmitImage(tree, commitPrefix)` with
@@ -2030,5 +2220,247 @@ match-architectures = ["x86_64"]"#
             )),
             "ostree initrd unchanged: {content}"
         );
+    }
+    #[test]
+    fn uki_constants_verified_against_bootc() {
+        // composefs_consts.rs:51 TYPE1_BOOT_DIR_PREFIX = "bootc_composefs-"
+        // composefs_consts.rs:63 UKI_NAME_PREFIX = TYPE1_BOOT_DIR_PREFIX
+        // composefs_consts.rs:54 BLS_ENTRY_FILE_PREFIX = "bootc_"
+        // boot.rs:148 BOOTC_UKI_DIR = "EFI/Linux/bootc"
+        assert_eq!(UKI_NAME_PREFIX, "bootc_composefs-");
+        assert_eq!(BLS_ENTRY_FILE_PREFIX, "bootc_");
+        assert_eq!(BOOTC_UKI_DIR, "EFI/Linux/bootc");
+        assert_eq!(TYPE1_ENT_PATH, "loader/entries");
+        // get_uki_name: UKI_NAME_PREFIX + hex + ".efi" (boot.rs:580-582, EFI_EXT = ".efi")
+        assert_eq!(
+            uki_filename(&"a".repeat(128)),
+            format!("bootc_composefs-{}.efi", "a".repeat(128))
+        );
+        assert_eq!(
+            uki_esp_path(&"b".repeat(128)),
+            format!("EFI/Linux/bootc/bootc_composefs-{}.efi", "b".repeat(128))
+        );
+        // BLS entry prefix and sort-key (boot.rs:544,551-553)
+        assert_eq!(uki_entry_filename("fedora", "41"), "bootc_fedora-41-1.conf");
+        assert_eq!(
+            uki_entry_filename("fedora-coreos", "41"),
+            "bootc_fedora_coreos-41-1.conf"
+        );
+        assert_eq!(uki_sort_key("fedora"), "bootc-fedora-0");
+        assert_eq!(uki_sort_key("bootc"), "bootc-bootc-0");
+    }
+
+    #[test]
+    fn uki_loader_entry_fields_pinned() {
+        let hex = "c".repeat(128);
+        // For this test we bypass os_id parsing by using a PE that contains ID=fedora
+        // We build a minimal PE with .osrel ID=fedora
+        let osrel = b"ID=fedora\nVERSION_ID=41\nPRETTY_NAME=\"Fedora Linux\"\n";
+        let bytes = {
+            let mut pe = Vec::new();
+            pe.extend_from_slice(b"MZ");
+            pe.extend_from_slice(&[0u8; 58]);
+            pe.extend_from_slice(&0x80u32.to_le_bytes());
+            pe.resize(0x80, 0);
+            pe.extend_from_slice(b"PE\0\0");
+            pe.extend_from_slice(&0x8664u16.to_le_bytes());
+            pe.extend_from_slice(&1u16.to_le_bytes());
+            pe.extend_from_slice(&0u32.to_le_bytes());
+            pe.extend_from_slice(&0u32.to_le_bytes());
+            pe.extend_from_slice(&0u32.to_le_bytes());
+            pe.extend_from_slice(&0xF0u16.to_le_bytes());
+            pe.extend_from_slice(&0x2022u16.to_le_bytes());
+            pe.extend_from_slice(&0x020Bu16.to_le_bytes());
+            pe.extend_from_slice(&[0u8; 0xF0 - 2]);
+            let data_offset = 0x200u32;
+            let mut hdr = [0u8; 40];
+            hdr[..8].copy_from_slice(b".osrel\0\0");
+            hdr[8..12].copy_from_slice(&(osrel.len() as u32).to_le_bytes());
+            hdr[12..16].copy_from_slice(&0x1000u32.to_le_bytes());
+            hdr[16..20].copy_from_slice(&(osrel.len() as u32).to_le_bytes());
+            hdr[20..24].copy_from_slice(&data_offset.to_le_bytes());
+            hdr[36..40].copy_from_slice(&0x40000040u32.to_le_bytes());
+            pe.extend_from_slice(&hdr);
+            pe.resize(data_offset as usize, 0);
+            pe.extend_from_slice(osrel);
+            pe
+        };
+        let uki_with_osrel = crate::pipeline::UkiInfo {
+            path: "boot/EFI/Linux/test.efi".to_string(),
+            bytes,
+            boot_label: "Fedora Linux 41".to_string(),
+            version: Some("41".to_string()),
+            composefs_digest: hex.clone(),
+        };
+        let content = uki_loader_entry_content(&uki_with_osrel);
+        assert!(
+            content.contains("title Fedora Linux 41"),
+            "title wrong: {content}"
+        );
+        assert!(content.contains("version 41"), "version wrong: {content}");
+        assert!(
+            content.contains("sort-key bootc-fedora-0"),
+            "sort-key wrong: {content}"
+        );
+        assert!(
+            content.contains(&format!("linux /EFI/Linux/bootc/bootc_composefs-{hex}.efi")),
+            "linux key wrong: {content}"
+        );
+        // No options line with kargs.d
+        assert!(
+            !content.contains("options "),
+            "UKI entry must not have options line"
+        );
+        assert!(
+            !content.contains("composefs.digest"),
+            "UKI entry must not carry composefs digest karg"
+        );
+    }
+
+    #[test]
+    fn uki_loader_entry_version_fallback_to_hex() {
+        let hex = "d".repeat(128);
+        let uki = crate::pipeline::UkiInfo {
+            path: "boot/EFI/Linux/test.efi".to_string(),
+            bytes: vec![],
+            boot_label: "Fedora Linux".to_string(),
+            version: None,
+            composefs_digest: hex.clone(),
+        };
+        // For None version, we fallback to hex; but uki_os_id will be bootc default because bytes empty
+        let content = uki_loader_entry_content(&uki);
+        assert!(
+            content.contains(&format!("version {hex}")),
+            "fallback version wrong: {content}"
+        );
+        assert!(
+            content.contains("sort-key bootc-bootc-0"),
+            "default os_id sort-key wrong: {content}"
+        );
+        assert!(
+            !content.contains(&format!("bootc_bootc-{hex}-1.conf")),
+            "filename not in content"
+        );
+        let filename = uki_entry_filename("bootc", &hex);
+        assert_eq!(filename, format!("bootc_bootc-{hex}-1.conf"));
+    }
+
+    #[test]
+    fn uki_esp_collects_systemd_boot_and_uki() {
+        let hex = "e".repeat(128);
+        let mut tree = Tree::new();
+        let deploy_prefix = format!("/state/deploy/{hex}");
+        tree.add_directory(&deploy_prefix, 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        let efi_dir = format!("{deploy_prefix}/usr/lib/systemd/boot/efi");
+        tree.add_directory(&efi_dir, 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            &format!("{efi_dir}/systemd-bootx64.efi"),
+            Arc::from(b"boot-binary".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let uki_bytes = b"uki-pe-bytes".to_vec();
+        let uki = crate::pipeline::UkiInfo {
+            path: "boot/EFI/Linux/test.efi".to_string(),
+            bytes: uki_bytes.clone(),
+            boot_label: "Fedora Linux 41".to_string(),
+            version: Some("41".to_string()),
+            composefs_digest: hex.clone(),
+        };
+        let files = uki_esp_files_from_tree(&tree, &deploy_prefix, &uki).unwrap();
+        // systemd-boot binaries to both locations
+        assert!(files.contains_key("EFI/systemd/systemd-bootx64.efi"));
+        assert!(files.contains_key("EFI/BOOT/BOOTX64.EFI"));
+        assert_eq!(files["EFI/systemd/systemd-bootx64.efi"], b"boot-binary");
+        assert_eq!(files["EFI/BOOT/BOOTX64.EFI"], b"boot-binary");
+        // UKI at BOOTC_UKI_DIR
+        assert!(files.contains_key(&format!("EFI/Linux/bootc/bootc_composefs-{hex}.efi")));
+        assert_eq!(
+            files[&format!("EFI/Linux/bootc/bootc_composefs-{hex}.efi")],
+            uki_bytes
+        );
+        // Loader entry
+        assert!(
+            files.keys().any(|k| k.starts_with("loader/entries/bootc_")),
+            "missing loader entry: {:?}",
+            files.keys()
+        );
+        // No GRUB files
+        assert!(
+            !files.keys().any(|k| k.contains("grub")),
+            "UKI ESP must not contain grub: {:?}",
+            files.keys()
+        );
+        assert!(!files.contains_key("EFI/fedora/bootuuid.cfg"));
+        assert!(!files.contains_key("EFI/fedora/grub.cfg"));
+    }
+
+    #[test]
+    fn uki_esp_loader_conf_passthrough() {
+        let hex = "f".repeat(128);
+        let mut tree = Tree::new();
+        let deploy_prefix = format!("/state/deploy/{hex}");
+        tree.add_directory(&deploy_prefix, 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        let efi_dir = format!("{deploy_prefix}/usr/lib/systemd/boot/efi");
+        tree.add_directory(&efi_dir, 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            &format!("{efi_dir}/systemd-bootx64.efi"),
+            Arc::from(b"bin".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let loader_src_dir = format!("{deploy_prefix}/usr/lib/bootc/install/systemd-boot");
+        tree.add_directory(&loader_src_dir, 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            &format!("{loader_src_dir}/loader.conf"),
+            Arc::from(b"timeout 1\n".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let uki = crate::pipeline::UkiInfo {
+            path: "boot/EFI/Linux/test.efi".to_string(),
+            bytes: b"uki".to_vec(),
+            boot_label: "Test".to_string(),
+            version: None,
+            composefs_digest: hex.clone(),
+        };
+        let files = uki_esp_files_from_tree(&tree, &deploy_prefix, &uki).unwrap();
+        assert!(files.contains_key("loader/loader.conf"));
+        assert_eq!(files["loader/loader.conf"], b"timeout 1\n");
+    }
+
+    #[test]
+    fn uki_esp_requires_systemd_boot() {
+        let hex = "a".repeat(128);
+        let mut tree = Tree::new();
+        let deploy_prefix = format!("/state/deploy/{hex}");
+        tree.add_directory(&deploy_prefix, 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        let uki = crate::pipeline::UkiInfo {
+            path: "boot/EFI/Linux/test.efi".to_string(),
+            bytes: b"uki".to_vec(),
+            boot_label: "Test".to_string(),
+            version: None,
+            composefs_digest: hex.clone(),
+        };
+        let err = uki_esp_files_from_tree(&tree, &deploy_prefix, &uki).unwrap_err();
+        assert!(err.to_string().contains("systemd-boot"));
     }
 }

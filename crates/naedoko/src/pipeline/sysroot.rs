@@ -1179,7 +1179,7 @@ pub fn assemble_native_sysroot_tree(
         }
     }
     meta.composefs_digest = hex.clone();
-    meta.uki = uki;
+    meta.uki = uki.clone();
 
     // Build per-file object store (fs-verity SHA-512 of each file's content).
     let mut objects: BTreeMap<ErofsObjectDigest, Vec<u8>> = BTreeMap::new();
@@ -1217,9 +1217,10 @@ pub fn assemble_native_sysroot_tree(
     // No [bootc] source-image: on a fresh offline install source and
     // target refs are equal, so bootc skips that branch per
     // bootc-src crates/lib/src/bootc_composefs/state.rs:305-310.
+    let boot_type = if uki.is_some() { "uki" } else { "bls" };
     let origin = OriginSpec::new(
         format!("ostree-unverified-image:docker://{container_ref}"),
-        "bls",
+        boot_type,
         boot_digest.clone(),
         manifest_digest.clone(),
     );
@@ -1314,25 +1315,70 @@ pub fn assemble_native_sysroot_tree(
             true,
         )?;
     }
+    // For UKI, also stage systemd-boot binaries and the optional loader.conf
+    // passthrough under the deployment prefix so the UKI ESP builder can
+    // find them (bootc's `install_systemd_boot` copies from
+    // `/usr/lib/systemd/boot/efi/` and
+    // `usr/lib/bootc/install/systemd-boot/loader.conf`).
+    if uki.is_some() {
+        if flat.has("/usr/lib/systemd/boot/efi") {
+            copy_subtree(
+                &flat,
+                &mut tree,
+                "/usr/lib/systemd/boot/efi",
+                &format!("{deploy_prefix}/usr/lib/systemd/boot/efi"),
+                true,
+            )?;
+        }
+        if flat.has("/usr/lib/bootc/install/systemd-boot/loader.conf") {
+            copy_subtree(
+                &flat,
+                &mut tree,
+                "/usr/lib/bootc/install/systemd-boot",
+                &format!("{deploy_prefix}/usr/lib/bootc/install/systemd-boot"),
+                true,
+            )?;
+        }
+    }
 
     // Sync kernel to /boot (native layout: /boot/bootc_composefs-<id>/).
-    if !kver.is_empty() {
+    // UKI disks have no boot partition; the kernel lives inside the UKI
+    // and /boot stays empty.
+    if !kver.is_empty() && uki.is_none() {
         if verbose {
             let _ = writeln!(w, "syncing kernel into /boot");
         }
         sync_kernel_to_tree_native(&mut tree, &flat, &kver, deployment_id.as_str())?;
+    } else if uki.is_some() {
+        // Ensure /boot exists as an empty mountpoint.
+        if !tree.has("/boot") {
+            tree.add_directory("/boot", 0o755, 0, 0, BTreeMap::new())
+                .map_err(PipelineError::Stage)?;
+        }
     }
 
     // Native boot tail: BLS entries with composefs.digest karg, no ostree refs.
-    finish_native_boot_tail(
-        &mut tree,
-        deployment_id.as_str(),
-        &format!("/state/deploy/{}", deployment_id.as_str()),
-        meta,
-        verbose,
-        w,
-        &flat,
-    )?;
+    // For UKI the tail skips BLS and keeps the boot partition empty.
+    if uki.is_some() {
+        finish_native_boot_tail_uki(
+            &mut tree,
+            deployment_id.as_str(),
+            &format!("/state/deploy/{}", deployment_id.as_str()),
+            meta,
+            verbose,
+            w,
+        )?;
+    } else {
+        finish_native_boot_tail(
+            &mut tree,
+            deployment_id.as_str(),
+            &format!("/state/deploy/{}", deployment_id.as_str()),
+            meta,
+            verbose,
+            w,
+            &flat,
+        )?;
+    }
 
     Ok(tree)
 }
@@ -1393,6 +1439,35 @@ fn finish_native_boot_tail(
     )?;
     // Boot symlinks are skipped for native (no ostree boot.0). The bootc
     // storage skeleton is at /composefs/bootc/storage (physical) with compat symlink.
+    crate::pipeline::boot::write_aleph_json_tree(
+        tree,
+        &meta.manifest_sha256,
+        &meta.canonical_ref,
+        &meta.kernel,
+        &meta.labels,
+    )?;
+    crate::pipeline::boot::write_bootc_storage_skeleton_tree_native(tree)?;
+    crate::pipeline::label::apply_native_sysroot_labels(tree, deployment_id, verbose, w)?;
+    crate::pipeline::boot::log_tree_summary(tree, verbose, w);
+    Ok(())
+}
+
+/// Completes the UKI boot tail after kernel sync.
+///
+/// Writes the origin with `boot_type = uki`, the aleph json, the bootc
+/// storage skeleton, labels and the summary; it does not write BLS
+/// entries, boot symlinks, or kernel payloads. The UKI's embedded
+/// digest is already verified; kargs.d is not applied (the UKI cmdline
+/// is sealed).
+fn finish_native_boot_tail_uki(
+    tree: &mut Tree,
+    deployment_id: &str,
+    deploy_prefix: &str,
+    meta: &OfflineImageMeta,
+    verbose: bool,
+    w: &mut dyn Write,
+) -> Result<(), PipelineError> {
+    let _ = deploy_prefix;
     crate::pipeline::boot::write_aleph_json_tree(
         tree,
         &meta.manifest_sha256,

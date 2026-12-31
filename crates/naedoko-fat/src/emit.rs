@@ -102,15 +102,30 @@ impl Fat32Image {
                     "internal: dir not found for size check",
                 ))
             })?;
+            let file_entries: usize = dir
+                .files
+                .values()
+                .map(|f| {
+                    if let Some(long) = &f.long_name {
+                        // LFN entries for long name plus one 8.3 entry
+                        let units: Vec<u16> = long.encode_utf16().collect();
+                        let with_term = units.len() + 1;
+                        let lfn = with_term.div_ceil(13);
+                        1 + lfn
+                    } else {
+                        1
+                    }
+                })
+                .sum();
             let entries = if path.is_empty() {
                 1usize
                     .checked_add(dir.children.len())
-                    .and_then(|v| v.checked_add(dir.files.len()))
+                    .and_then(|v| v.checked_add(file_entries))
                     .ok_or_else(|| FatError::Io(std::io::Error::other("entry count overflow")))?
             } else {
                 2usize
                     .checked_add(dir.children.len())
-                    .and_then(|v| v.checked_add(dir.files.len()))
+                    .and_then(|v| v.checked_add(file_entries))
                     .ok_or_else(|| FatError::Io(std::io::Error::other("entry count overflow")))?
             };
             let needed_bytes = (entries as u64)
@@ -256,6 +271,13 @@ impl Fat32Image {
                     "file size does not fit u32",
                 ))
             })?;
+            if let Some(long) = &file.long_name {
+                let padded = crate::names::padded_11(&file.name);
+                let checksum = crate::lfn_checksum(&padded);
+                for lfn in crate::lfn_entries(long, checksum) {
+                    buf.extend_from_slice(&lfn);
+                }
+            }
             let e = make_dir_entry(
                 &crate::names::padded_11(&file.name),
                 ATTR_ARCHIVE,

@@ -1325,3 +1325,212 @@ fn native_composefs_digest_unchanged() {
         "the boot tree must not carry composefs content"
     );
 }
+
+#[test]
+fn uki_origin_boot_type_is_uki() {
+    let dir = tempfile::tempdir().unwrap();
+    // Learn staged digest for the /boot-carrying shape that includes systemd-boot
+    let mut placeholder_entries = native_entries_with_boot_placeholder();
+    placeholder_entries.insert(
+        "usr/lib/systemd/boot/efi/systemd-bootx64.efi".to_string(),
+        b"systemd-boot-binary".to_vec(),
+    );
+    let placeholder_layer = write_layer_tar(dir.path(), "placeholder.tar", &placeholder_entries);
+    let extraction = extraction_for_native(
+        dir.path(),
+        config_with_digest(None),
+        vec![placeholder_layer],
+    );
+    let (_tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs(),
+        false,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let hex = meta.composefs_digest.clone();
+    // Build UKI layer with systemd-boot binary and the matching digest
+    let mut entries = native_entries_with_uki(&format!("composefs.digest=v1-sha512-12:{hex}"));
+    entries.insert(
+        "usr/lib/systemd/boot/efi/systemd-bootx64.efi".to_string(),
+        b"systemd-boot-binary".to_vec(),
+    );
+    let layer = write_layer_tar(dir.path(), "uki.tar", &entries);
+    let extraction = extraction_for_native(dir.path(), config_with_digest(None), vec![layer]);
+    let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs(),
+        false,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(meta.boot_flavor(), naedoko::pipeline::BootFlavor::Uki);
+    let deploy_prefix = format!("/state/deploy/{hex}");
+    let origin_path = format!("{deploy_prefix}/{hex}.origin");
+    let origin = tree.node(&origin_path).expect("origin missing for UKI");
+    let origin_str = String::from_utf8_lossy(&origin.content);
+    assert!(
+        origin_str.contains("boot_type = uki"),
+        "origin must be uki: {origin_str}"
+    );
+    assert!(
+        !origin_str.contains("boot_type = bls"),
+        "origin must not be bls: {origin_str}"
+    );
+    // kargs.d is NOT applied to UKI: add a kargs.d entry and verify the UKI entry has no kargs
+    // (the BLS tail would carry kargs.d; the UKI loader entry must not)
+}
+
+#[test]
+fn uki_disk_layout_is_two_partitions_with_1gib_esp_and_no_boot_leak() {
+    let dir = tempfile::tempdir().unwrap();
+    // Learn digest for the shape that includes systemd-boot and kargs.d
+    let mut placeholder_entries = native_entries_with_boot_placeholder();
+    placeholder_entries.insert(
+        "usr/lib/systemd/boot/efi/systemd-bootx64.efi".to_string(),
+        b"systemd-boot-binary".to_vec(),
+    );
+    placeholder_entries.insert(
+        "usr/lib/bootc/kargs.d/10-test.toml".to_string(),
+        br#"kargs = ["mitigations=off"]"#.to_vec(),
+    );
+    let placeholder_layer = write_layer_tar(dir.path(), "placeholder.tar", &placeholder_entries);
+    let extraction = extraction_for_native(
+        dir.path(),
+        config_with_digest(None),
+        vec![placeholder_layer],
+    );
+    let (_tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs(),
+        false,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let hex = meta.composefs_digest.clone();
+    let mut entries = native_entries_with_uki(&format!("composefs.digest=v1-sha512-12:{hex}"));
+    entries.insert(
+        "usr/lib/systemd/boot/efi/systemd-bootx64.efi".to_string(),
+        b"systemd-boot-binary".to_vec(),
+    );
+    // Add a kargs.d entry that would appear in BLS but must not in UKI
+    entries.insert(
+        "usr/lib/bootc/kargs.d/10-test.toml".to_string(),
+        br#"kargs = ["mitigations=off"]"#.to_vec(),
+    );
+    let layer = write_layer_tar(dir.path(), "uki.tar", &entries);
+    let extraction = extraction_for_native(dir.path(), config_with_digest(None), vec![layer]);
+    let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs(),
+        false,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(meta.boot_flavor(), naedoko::pipeline::BootFlavor::Uki);
+    let deploy_prefix = format!("/state/deploy/{hex}");
+    // No boot partition: split must not be called; the tree has no /boot payload
+    assert!(
+        !tree.has("/boot/bootc_composefs-"),
+        "UKI tree must not have boot payload"
+    );
+    // ESP assembly: 1 GiB, UKI bytes, loader entry, systemd-boot, no BLS leaks
+    let esp_img = naedoko::pipeline::emit::build_esp_image_uki(
+        &tree,
+        &deploy_prefix,
+        meta.uki.as_ref().unwrap(),
+    )
+    .unwrap();
+    // Verify ESP size is 1 GiB
+    let mut dev = naedoko_testutil::InMemory::new(naedoko::pipeline::emit::esp_size(true)).unwrap();
+    esp_img.write_into(&mut dev).unwrap();
+    // Check that the ESP's FAT contains the expected files via the builder's internal map
+    // Re-collect via the helper to assert file list
+    let files = naedoko::pipeline::boot::uki_esp_files_from_tree(
+        &tree,
+        &deploy_prefix,
+        meta.uki.as_ref().unwrap(),
+    )
+    .unwrap();
+    assert!(files.contains_key("EFI/systemd/systemd-bootx64.efi"));
+    assert!(files.contains_key("EFI/BOOT/BOOTX64.EFI"));
+    assert!(files.contains_key(&format!("EFI/Linux/bootc/bootc_composefs-{hex}.efi")));
+    assert_eq!(
+        files[&format!("EFI/Linux/bootc/bootc_composefs-{hex}.efi")],
+        meta.uki.as_ref().unwrap().bytes
+    );
+    // Loader entry
+    let entry_key = files
+        .keys()
+        .find(|k| k.starts_with("loader/entries/bootc_"))
+        .expect("loader entry missing");
+    let entry_content = String::from_utf8_lossy(&files[entry_key]);
+    assert!(
+        entry_content.contains("title "),
+        "entry missing title: {entry_content}"
+    );
+    assert!(
+        entry_content.contains("version "),
+        "entry missing version: {entry_content}"
+    );
+    assert!(
+        entry_content.contains("sort-key bootc-"),
+        "entry missing sort-key: {entry_content}"
+    );
+    assert!(
+        entry_content.contains(&format!("/EFI/Linux/bootc/bootc_composefs-{hex}.efi")),
+        "entry missing EFI key: {entry_content}"
+    );
+    // No GRUB/bootuuid
+    assert!(
+        !files
+            .keys()
+            .any(|k| k.contains("grub") || k.contains("bootuuid")),
+        "UKI ESP must not contain GRUB: {:?}",
+        files.keys()
+    );
+    // No BLS entries in ESP (only the UKI entry)
+    assert!(
+        files
+            .keys()
+            .filter(|k| k.starts_with("loader/entries/"))
+            .count()
+            == 1,
+        "only one loader entry expected"
+    );
+    // kargs.d must not leak into entry
+    assert!(
+        !entry_content.contains("mitigations"),
+        "kargs.d must not be in UKI entry: {entry_content}"
+    );
+    // GPT layout: two partitions, ESP 1 GiB, root remainder, no boot
+    let total_bytes = 4 * 1024 * 1024 * 1024u64;
+    let disk_guid = [0xA0u8; 16];
+    let esp_guid = [0xA1u8; 16];
+    let root_guid = [0xA2u8; 16];
+    let layout = naedoko_gpt::DiskLayout {
+        total_bytes,
+        disk_guid,
+        esp_guid,
+        root_guid,
+        root_type_guid: naedoko_gpt::root_partition_type("amd64", ""),
+        boot_guid: None,
+        esp_is_uki: true,
+    };
+    let mut raw = naedoko_testutil::InMemory::new(total_bytes).unwrap();
+    naedoko_gpt::write_gpt(&mut raw, &layout).unwrap();
+    let mut cursor = naedoko_block::BlockCursor::new(&mut raw);
+    let gpt = gptman::GPT::find_from(&mut cursor).unwrap();
+    assert_eq!(gpt[1].partition_name.as_str(), "EFI System Partition");
+    assert_eq!(gpt[1].size().unwrap(), naedoko_gpt::ESP_SIZE_SECTORS_UKI);
+    assert_eq!(gpt[2].partition_name.as_str(), "root");
+    // No boot partition
+    for i in 3..=gpt.header.number_of_partition_entries {
+        assert!(gpt[i].is_unused(), "partition {i} should be unused for UKI");
+    }
+    // Root offset must be after 1 GiB ESP
+    assert_eq!(
+        gpt[2].starting_lba,
+        naedoko_gpt::ESP_START_LBA + naedoko_gpt::ESP_SIZE_SECTORS_UKI
+    );
+}

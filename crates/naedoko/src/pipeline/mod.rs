@@ -500,22 +500,26 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
             },
         )
         .map_err(|e| PipelineError::Other(e.to_string()))?;
-        let bls_path = if !meta.composefs_digest.is_empty() {
-            "/boot/loader/entries/composefs-0.conf"
-        } else {
-            "/boot/loader.0/entries/ostree-0.conf"
-        };
-        // Native writes the BLS entry in both loader paths so the seed
-        // step can inject before the split; every injection must
-        // succeed, or the booted machine id silently diverges from the
-        // seeded one.
-        naedoko_seed::inject_machine_id_karg(&mut tree, &machine_id, bls_path)
-            .map_err(|e| PipelineError::Other(e.to_string()))?;
-        if !meta.composefs_digest.is_empty() {
-            let compat = "/boot/loader.0/entries/composefs-0.conf";
-            if tree.has(compat) {
-                naedoko_seed::inject_machine_id_karg(&mut tree, &machine_id, compat)
-                    .map_err(|e| PipelineError::Other(e.to_string()))?;
+        // UKI disks have no BLS entry in /boot; the UKI cmdline is baked
+        // and machine-id is seeded only via /var, so skip BLS injection.
+        if meta.boot_flavor() == BootFlavor::Bls {
+            let bls_path = if !meta.composefs_digest.is_empty() {
+                "/boot/loader/entries/composefs-0.conf"
+            } else {
+                "/boot/loader.0/entries/ostree-0.conf"
+            };
+            // Native writes the BLS entry in both loader paths so the seed
+            // step can inject before the split; every injection must
+            // succeed, or the booted machine id silently diverges from the
+            // seeded one.
+            naedoko_seed::inject_machine_id_karg(&mut tree, &machine_id, bls_path)
+                .map_err(|e| PipelineError::Other(e.to_string()))?;
+            if !meta.composefs_digest.is_empty() {
+                let compat = "/boot/loader.0/entries/composefs-0.conf";
+                if tree.has(compat) {
+                    naedoko_seed::inject_machine_id_karg(&mut tree, &machine_id, compat)
+                        .map_err(|e| PipelineError::Other(e.to_string()))?;
+                }
             }
         }
         if verbose {
@@ -529,8 +533,8 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
     }
 
     // Split the boot subtree after the seed so seed-injected BLS kargs land
-    // in the boot tree.
-    let boot_tree = if !meta.composefs_digest.is_empty() {
+    // in the boot tree. UKI mode has no boot partition.
+    let boot_tree = if !meta.composefs_digest.is_empty() && meta.boot_flavor() == BootFlavor::Bls {
         Some(store::split_boot_tree(&mut tree)?)
     } else {
         None
@@ -546,13 +550,24 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
     if verbose {
         let _ = writeln!(w, "building EFI system partition");
     }
-    let esp_uuid = if !meta.composefs_digest.is_empty() {
-        &bootfs_uuid
+    let is_uki = meta.boot_flavor() == BootFlavor::Uki;
+    if is_uki {
+        let Some(uki) = meta.uki.as_ref() else {
+            return Err(PipelineError::Other(
+                "UKI flavor must carry UKI info".to_string(),
+            ));
+        };
+        crate::pipeline::emit::write_esp_image_uki(&esp_path, &tree, &deploy_prefix, uki)
+            .map_err(|e| PipelineError::Other(format!("build ESP: {e}")))?;
     } else {
-        &rootfs_uuid
-    };
-    crate::pipeline::emit::write_esp_image(&esp_path, &tree, &deploy_prefix, esp_uuid)
-        .map_err(|e| PipelineError::Other(format!("build ESP: {e}")))?;
+        let esp_uuid = if !meta.composefs_digest.is_empty() {
+            &bootfs_uuid
+        } else {
+            &rootfs_uuid
+        };
+        crate::pipeline::emit::write_esp_image(&esp_path, &tree, &deploy_prefix, esp_uuid)
+            .map_err(|e| PipelineError::Other(format!("build ESP: {e}")))?;
+    }
 
     // 4a. Write the boot filesystem (native only).
     let boot_image_path: Option<PathBuf> = if let Some(ref bt) = boot_tree {
@@ -569,7 +584,9 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
     };
 
     // 5. Write the bare root filesystem at the exact partition size.
-    let root_size = if !meta.composefs_digest.is_empty() {
+    let root_size = if is_uki {
+        crate::pipeline::disk::root_partition_bytes_uki(disk_gib)
+    } else if !meta.composefs_digest.is_empty() {
         crate::pipeline::disk::root_partition_bytes_with_boot(disk_gib)
     } else {
         root_partition_sectors(disk_gib) * 512
@@ -596,13 +613,14 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
         let _ = writeln!(w, "assembling GPT disk");
     }
     let root_type = naedoko_gpt::root_partition_type(&meta.architecture, &meta.kernel);
-    crate::pipeline::disk::assemble_disk(
+    crate::pipeline::disk::assemble_disk_with_uki(
         &raw_path,
         &esp_path,
         boot_image_path.as_deref(),
         &root_image,
         disk_gib,
         root_type,
+        is_uki,
         verbose,
         w,
     )

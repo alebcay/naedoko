@@ -471,6 +471,13 @@ pub fn write_xfs_image(
 // ---------------------------------------------------------------------------
 
 const ESP_SIZE: u64 = 512 * 1024 * 1024;
+const ESP_SIZE_UKI: u64 = 1024 * 1024 * 1024;
+
+/// Returns the ESP size in bytes for a boot flavor.
+#[must_use]
+pub fn esp_size(is_uki: bool) -> u64 {
+    if is_uki { ESP_SIZE_UKI } else { ESP_SIZE }
+}
 
 /// Shim fallback GRUB config, byte-identical to `espGrubCfg` in
 /// `internal/esp/esp.go`.
@@ -539,6 +546,45 @@ pub fn write_esp_image(
 ) -> Result<(), EmitError> {
     let img = build_esp_image(tree, deploy_prefix, root_uuid)?;
     let mut dev = SparseFile::create(esp_path, ESP_SIZE)?;
+    img.write_into(&mut dev)?;
+    Ok(())
+}
+
+/// Builds a [`naedoko_fat::Fat32Image`] for the ESP in UKI mode.
+///
+/// The payloads are collected via
+/// [`crate::pipeline::boot::uki_esp_files_from_tree`]; no GRUB
+/// `grub.cfg`/`bootuuid.cfg` is added. The image is sized to 1 GiB
+/// (the UKI ESP) with the same hidden-sectors offset as the BLS ESP
+/// so the BPB matches.
+///
+/// Public so integration tests can pin the composition.
+pub fn build_esp_image_uki(
+    tree: &Tree,
+    deploy_prefix: &str,
+    uki: &crate::pipeline::UkiInfo,
+) -> Result<naedoko_fat::Fat32Image, EmitError> {
+    let files = crate::pipeline::boot::uki_esp_files_from_tree(tree, deploy_prefix, uki)
+        .map_err(|e| EmitError::Esp(e.to_string()))?;
+    let mut img = naedoko_fat::Fat32Image::new(ESP_SIZE_UKI, naedoko_gpt::ESP_START_LBA as u32)?;
+    for (path, data) in &files {
+        img.add_file(path, data)?;
+    }
+    Ok(img)
+}
+
+/// Writes the UKI ESP image at `esp_path` (a host file) from the `tree`.
+///
+/// The file is created sparsely at exactly 1 GiB, matching the UKI
+/// ESP size.
+pub fn write_esp_image_uki(
+    esp_path: &Path,
+    tree: &Tree,
+    deploy_prefix: &str,
+    uki: &crate::pipeline::UkiInfo,
+) -> Result<(), EmitError> {
+    let img = build_esp_image_uki(tree, deploy_prefix, uki)?;
+    let mut dev = SparseFile::create(esp_path, ESP_SIZE_UKI)?;
     img.write_into(&mut dev)?;
     Ok(())
 }
