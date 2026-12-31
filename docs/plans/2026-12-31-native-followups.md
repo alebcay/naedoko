@@ -21,6 +21,11 @@ task's tip.
 `docs/plans/2026-12-31-native-review-fixes.md` and the roadmap record
 of the review wave.
 
+**Status:** executed. Task 1 re-pinned the native disks once more to
+`0b60e1b2…` (ext4) and `6876cb55…` (xfs); Task 2 landed as
+`46abf76`, Tasks 3 and 4 as `6c1596f` and `101a14c` with every pin
+holding at both commits.
+
 ## Global Constraints
 
 - Pins hold at every commit: ostree `26aec091…`, native ext4
@@ -38,15 +43,15 @@ of the review wave.
 - Modify: `crates/naedoko/src/pipeline/label.rs`
 
 **Steps:**
-- [ ] Extend the object-store sweep to cover `/composefs/images/**`
+- [x] Extend the object-store sweep to cover `/composefs/images/**`
   (the `<128-hex>` symlinks) with `system_conf_t`, matching the
   objects sweep: the ostree labeler covers its refs-like surfaces, and
   an unlabeled symlink fails SELinux follow checks under enforcing
   domains that touch it (bootc's staging reads through it at upgrade
   time).
-- [ ] Re-pin the native ext4 and xfs compose pins; update any
+- [x] Re-pin the native ext4 and xfs compose pins; update any
   xattr-asserting test.
-- [ ] Commit: `fix(native): label the composefs images symlinks`
+- [x] Commit: `fix(native): label the composefs images symlinks`
 
 ### Task 2: Re-open path-based layers per flatten pass
 
@@ -54,18 +59,18 @@ of the review wave.
 - Modify: `crates/naedoko-ostree/src/{flatten.rs,load.rs}`
 
 **Steps:**
-- [ ] Give `LayerSource` a path form (`from_path` alongside the
+- [x] Give `LayerSource` a path form (`from_path` alongside the
   reader `new`), and make `apply_layer` build a per-pass reader from
   it: each pass opens the file fresh and gzip-sniffs, so no layer
   bytes are buffered for path sources. The reader form keeps the
   existing buffer-once behavior (fuzz surface; readers are single-shot).
   Extract the per-pass fold body so both source forms share it.
-- [ ] Production callers (`flatten_paths`, `load_object_store_paths`)
+- [x] Production callers (`flatten_paths`, `load_object_store_paths`)
   take the path form; the pipeline passes layer paths throughout.
-- [ ] Add a test that a path-based layer with same-layer
+- [x] Add a test that a path-based layer with same-layer
   whiteout-after-content still keeps the content (the existing
   ordering tests cover the reader form; mirror one for the path form).
-- [ ] Commit: `perf(ostree): re-open path layers per flatten pass`
+- [x] Commit: `perf(ostree): re-open path layers per flatten pass`
 
 ### Task 3: Fold the loader-entry writers
 
@@ -73,15 +78,15 @@ of the review wave.
 - Modify: `crates/naedoko/src/pipeline/boot.rs`
 
 **Steps:**
-- [ ] Extract a parameterized helper from
+- [x] Extract a parameterized helper from
   `write_loader_entries_tree` and `write_loader_entries_tree_native`
   (loader dirs, os-release, kver validation, kernel payload checks,
   grub.cfg/bootuuid.cfg/grubenv): a `BlsParams` struct carrying the
   title suffix, the payload path builder, and the options renderer.
   The emitted bytes must be identical; the pinned BLS strings in the
   tests and both staging-line pins are the gates.
-- [ ] Update the sysroot comment that documents the separation.
-- [ ] Commit: `refactor(boot): share the loader-entry writers`
+- [x] Update the sysroot comment that documents the separation.
+- [x] Commit: `refactor(boot): share the loader-entry writers`
 
 ### Task 4: Fold the sysroot native/ostree helpers
 
@@ -89,18 +94,18 @@ of the review wave.
 - Modify: `crates/naedoko/src/pipeline/sysroot.rs`
 
 **Steps:**
-- [ ] Extract `sync_kernel_from_flat(tree, flat, kver, src_mod_dir,
+- [x] Extract `sync_kernel_from_flat(tree, flat, kver, src_mod_dir,
   dst_boot_dir)` shared by the ostree and native kernel syncs.
-- [ ] Extract one filtered-subtree copier for the four manual
+- [x] Extract one filtered-subtree copier for the four manual
   loops (etc, var, efi, dtb) with the ensure-parents walk.
-- [ ] Extract one entries-staging loop for the repo and deployment
+- [x] Extract one entries-staging loop for the repo and deployment
   match arms.
-- [ ] All pins hold; the separation comment at the former site is
+- [x] All pins hold; the separation comment at the former site is
   replaced by the helper's doc.
-- [ ] Commit: `refactor(sysroot): share the native and ostree staging helpers`
+- [x] Commit: `refactor(sysroot): share the native and ostree staging helpers`
 
 ### Task 5: Docs and gates
 
-- [ ] Update the roadmap record: follow-ups cleared; note the images
+- [x] Update the roadmap record: follow-ups cleared; note the images
   label decision and the flatten memory profile change.
-- [ ] Full gate set debug + release; whole-branch review; merge.
+- [x] Full gate set debug + release; whole-branch review; merge.
