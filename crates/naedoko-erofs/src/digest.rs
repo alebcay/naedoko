@@ -32,25 +32,37 @@ use crate::fsverity::{FsVerityHasher, SHA512_DIGEST_SIZE, SHA512_HEX_LEN};
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ImageDigest(pub [u8; SHA512_DIGEST_SIZE]);
 
+macro_rules! impl_digest_hex {
+    ($ty:ty) => {
+        impl $ty {
+            /// Hex encoding (128 lowercase chars).
+            #[must_use]
+            pub fn to_hex(&self) -> String {
+                hex_encode(&self.0)
+            }
+
+            /// Parses from a 128-char lowercase hex string.
+            pub fn from_hex(s: &str) -> Result<Self, DigestError> {
+                let bytes = hex_decode(s, SHA512_HEX_LEN)?;
+                let mut arr = [0u8; SHA512_DIGEST_SIZE];
+                arr.copy_from_slice(&bytes);
+                Ok(Self(arr))
+            }
+
+            /// Returns the raw bytes.
+            #[must_use]
+            pub fn as_bytes(&self) -> &[u8; SHA512_DIGEST_SIZE] {
+                &self.0
+            }
+        }
+    };
+}
+
 impl ImageDigest {
     /// Computes the digest from the raw EROFS image bytes.
     #[must_use]
     pub fn of_image(image: &[u8]) -> Self {
         Self(FsVerityHasher::hash(image))
-    }
-
-    /// Hex encoding (128 lowercase chars).
-    #[must_use]
-    pub fn to_hex(&self) -> String {
-        hex_encode(&self.0)
-    }
-
-    /// Parses from a 128-char lowercase hex string.
-    pub fn from_hex(s: &str) -> Result<Self, DigestError> {
-        let bytes = hex_decode(s, SHA512_HEX_LEN)?;
-        let mut arr = [0u8; SHA512_DIGEST_SIZE];
-        arr.copy_from_slice(&bytes);
-        Ok(Self(arr))
     }
 
     /// Repository path `images/<128-hex>`.
@@ -61,13 +73,9 @@ impl ImageDigest {
     pub fn image_path(&self) -> String {
         format!("images/{}", self.to_hex())
     }
-
-    /// Returns the raw bytes.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8; SHA512_DIGEST_SIZE] {
-        &self.0
-    }
 }
+
+impl_digest_hex!(ImageDigest);
 
 // ---------------------------------------------------------------------------
 // Per-object digest (fs-verity of file contents, stored in metacopy)
@@ -97,26 +105,12 @@ impl ObjectDigest {
         Self(FsVerityHasher::hash(data))
     }
 
-    /// Hex encoding (128 lowercase chars).
-    #[must_use]
-    pub fn to_hex(&self) -> String {
-        hex_encode(&self.0)
-    }
-
-    /// Parses from a 128-char lowercase hex string.
-    pub fn from_hex(s: &str) -> Result<Self, DigestError> {
-        let bytes = hex_decode(s, SHA512_HEX_LEN)?;
-        let mut arr = [0u8; SHA512_DIGEST_SIZE];
-        arr.copy_from_slice(&bytes);
-        Ok(Self(arr))
-    }
-
     /// Object-store pathname `xx/yyyyy` (2 + 1 + 126 = 129 chars).
     ///
     /// From `hashvalue.rs:111-117` (`format!("{:02x}/{}", b[0], hex::encode(&b[1..])`).
     #[must_use]
     pub fn object_pathname(&self) -> String {
-        format!("{:02x}/{}", self.0[0], hex_encode(&self.0[1..]))
+        sharded_path(&self.0)
     }
 
     /// Redirect value `/{2-hex}/{126-hex}` (bare, no `.file` extension).
@@ -131,12 +125,9 @@ impl ObjectDigest {
         format!("/{}", self.object_pathname()).into_bytes()
     }
 
-    /// Raw bytes.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8; SHA512_DIGEST_SIZE] {
-        &self.0
-    }
 }
+
+impl_digest_hex!(ObjectDigest);
 
 // ---------------------------------------------------------------------------
 // Karg forms
@@ -206,25 +197,17 @@ impl ComposefsKarg {
     #[must_use]
     pub fn to_karg(&self) -> String {
         match self {
-            Self::V1 { digest, insecure } if *insecure => {
+            Self::V1 { digest, insecure } => {
+                let prefix = if *insecure { "?" } else { "" };
                 format!(
-                    "{KARG_COMPOSEFS_DIGEST}=?v1-{verity}:{}",
+                    "{KARG_COMPOSEFS_DIGEST}={prefix}v1-{verity}:{}",
                     digest.to_hex(),
                     verity = VERITY_SUFFIX_SHA512_12
                 )
             }
-            Self::V1 { digest, .. } => {
-                format!(
-                    "{KARG_COMPOSEFS_DIGEST}=v1-{verity}:{}",
-                    digest.to_hex(),
-                    verity = VERITY_SUFFIX_SHA512_12
-                )
-            }
-            Self::V2 { digest, insecure } if *insecure => {
-                format!("{KARG_COMPOSEFS}=?{}", digest.to_hex())
-            }
-            Self::V2 { digest, .. } => {
-                format!("{KARG_COMPOSEFS}={}", digest.to_hex())
+            Self::V2 { digest, insecure } => {
+                let prefix = if *insecure { "?" } else { "" };
+                format!("{KARG_COMPOSEFS}={prefix}{}", digest.to_hex())
             }
         }
     }
@@ -351,13 +334,17 @@ fn strip_insecure(s: &str) -> (&str, bool) {
     }
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         s.push(char::from_digit((b >> 4) as u32, 16).unwrap_or('0'));
         s.push(char::from_digit((b & 0xf) as u32, 16).unwrap_or('0'));
     }
     s
+}
+
+pub(crate) fn sharded_path(bytes: &[u8; 64]) -> String {
+    format!("{:02x}/{}", bytes[0], hex_encode(&bytes[1..]))
 }
 
 fn hex_decode(s: &str, want_len: usize) -> Result<Vec<u8>, DigestError> {

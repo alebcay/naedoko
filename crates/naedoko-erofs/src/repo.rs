@@ -42,7 +42,6 @@ use std::collections::BTreeMap;
 
 use crate::ErofsError;
 use crate::digest::{ImageDigest, ObjectDigest};
-use crate::fsverity::{LG_BLOCKSIZE, SHA512_KERNEL_ID};
 
 // ---------------------------------------------------------------------------
 // Repo layout model (no naedoko-stage dependency)
@@ -160,11 +159,29 @@ pub use crate::fsverity::SHA512_KERNEL_ID as REPO_SHA512_KERNEL_ID;
 /// Re-exported from `crate::fsverity`.
 pub use crate::fsverity::LG_BLOCKSIZE as REPO_LG_BLOCKSIZE;
 
-// Suppress unused-import warnings for the re-exported-then-used-again pattern.
-const _: () = {
-    let _ = LG_BLOCKSIZE;
-    let _ = SHA512_KERNEL_ID;
-};
+fn file_entry(bytes: Vec<u8>) -> RepoEntry {
+    RepoEntry {
+        kind: RepoEntryKind::File,
+        mode: 0o644,
+        content: RepoContent::File(bytes),
+    }
+}
+
+fn dir_entry() -> RepoEntry {
+    RepoEntry {
+        kind: RepoEntryKind::Directory,
+        mode: 0o755,
+        content: RepoContent::Directory,
+    }
+}
+
+fn symlink_entry(target: String) -> RepoEntry {
+    RepoEntry {
+        kind: RepoEntryKind::Symlink,
+        mode: 0o777,
+        content: RepoContent::Symlink(target),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Composefs repository (objects + images)
@@ -200,26 +217,12 @@ impl ComposefsRepo {
         let mut entries = BTreeMap::new();
 
         // meta.json — regular file, 0o644
-        entries.insert(
-            "meta.json".to_string(),
-            RepoEntry {
-                kind: RepoEntryKind::File,
-                mode: 0o644,
-                content: RepoContent::File(meta_json_bytes()),
-            },
-        );
+        entries.insert("meta.json".to_string(), file_entry(meta_json_bytes()));
 
         // objects/<2>/<126> — one regular file per object, 0o644
         for (digest, bytes) in objects {
             let path = format!("objects/{}", digest.object_pathname());
-            entries.insert(
-                path,
-                RepoEntry {
-                    kind: RepoEntryKind::File,
-                    mode: 0o644,
-                    content: RepoContent::File(bytes.clone()),
-                },
-            );
+            entries.insert(path, file_entry(bytes.clone()));
         }
 
         // The EROFS image itself is also an object: it is stored at
@@ -233,11 +236,7 @@ impl ComposefsRepo {
         // we keep the regular file's bytes (caller can ensure disjointness).
         entries
             .entry(image_object_path.clone())
-            .or_insert_with(|| RepoEntry {
-                kind: RepoEntryKind::File,
-                mode: 0o644,
-                content: RepoContent::File(image.to_vec()),
-            });
+            .or_insert_with(|| file_entry(image.to_vec()));
 
         // images/<128-hex> — symlink to ../objects/<2>/<126>
         //
@@ -248,14 +247,7 @@ impl ComposefsRepo {
         let image_hex = image_digest.to_hex();
         let object_pathname = image_digest_object_pathname(&image_digest);
         let symlink_target = format!("../objects/{object_pathname}");
-        entries.insert(
-            format!("images/{image_hex}"),
-            RepoEntry {
-                kind: RepoEntryKind::Symlink,
-                mode: 0o777,
-                content: RepoContent::Symlink(symlink_target),
-            },
-        );
+        entries.insert(format!("images/{image_hex}"), symlink_entry(symlink_target));
 
         Self { entries }
     }
@@ -285,16 +277,7 @@ impl ComposefsRepo {
 /// Images use the same `to_object_pathname` form as per-file objects:
 /// `<2-hex>/<126-hex>` (see `hashvalue.rs:104-117`).
 fn image_digest_object_pathname(d: &ImageDigest) -> String {
-    format!("{:02x}/{}", d.as_bytes()[0], hex_encode(&d.as_bytes()[1..]))
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push(char::from_digit(u32::from(*b) >> 4, 16).unwrap_or('0'));
-        s.push(char::from_digit(u32::from(*b) & 0xf, 16).unwrap_or('0'));
-    }
-    s
+    crate::digest::sharded_path(d.as_bytes())
 }
 
 // ---------------------------------------------------------------------------
@@ -428,45 +411,23 @@ impl DeploymentState {
         let deploy_prefix = format!("state/deploy/{id_hex}");
 
         // state/deploy/<id>/ — directory
-        entries.insert(
-            deploy_prefix.clone(),
-            RepoEntry {
-                kind: RepoEntryKind::Directory,
-                mode: 0o755,
-                content: RepoContent::Directory,
-            },
-        );
+        entries.insert(deploy_prefix.clone(), dir_entry());
 
         // state/deploy/<id>/etc/ — directory (populated from the image's /etc via initialize_state)
-        entries.insert(
-            format!("{deploy_prefix}/etc"),
-            RepoEntry {
-                kind: RepoEntryKind::Directory,
-                mode: 0o755,
-                content: RepoContent::Directory,
-            },
-        );
+        entries.insert(format!("{deploy_prefix}/etc"), dir_entry());
 
         // state/deploy/<id>/var — symlink to shared var
         let target = var_target.unwrap_or("../../os/default/var");
         entries.insert(
             format!("{deploy_prefix}/var"),
-            RepoEntry {
-                kind: RepoEntryKind::Symlink,
-                mode: 0o777,
-                content: RepoContent::Symlink(target.to_string()),
-            },
+            symlink_entry(target.to_string()),
         );
 
         // state/deploy/<id>/<id>.origin — INI file, 0o644
         let origin_bytes = render_origin_ini(origin);
         entries.insert(
             format!("{deploy_prefix}/{id_hex}.origin"),
-            RepoEntry {
-                kind: RepoEntryKind::File,
-                mode: 0o644,
-                content: RepoContent::File(origin_bytes),
-            },
+            file_entry(origin_bytes),
         );
 
         Self {
@@ -504,32 +465,11 @@ impl DeploymentState {
 /// offline install the source and target refs are equal, so the condition
 /// is false and no `[bootc]` section is written.
 fn render_origin_ini(origin: &OriginSpec) -> Vec<u8> {
-    // tini encodes as:
-    // [origin]
-    // container-image-reference = <value>
-    // [boot]
-    // boot_type = <value>
-    // digest = <value>
-    // [image]
-    // manifest_digest = <value>
-    //
-    // Each section header on its own line, each key as "key = value",
-    // in insertion order (origin → boot → image). Values are not quoted
-    // unless they contain special characters (tini quotes only when needed).
-    // For our values (no newlines, no "=" in keys), they are emitted bare.
-    // Verified against testutils.rs:315-327 which uses identical tini calls.
-    let mut out = String::new();
-    out.push_str("[origin]\n");
-    out.push_str(&format!(
-        "container-image-reference = {}\n",
-        origin.container_image_reference
-    ));
-    out.push_str("[boot]\n");
-    out.push_str(&format!("boot_type = {}\n", origin.boot_type));
-    out.push_str(&format!("digest = {}\n", origin.boot_digest));
-    out.push_str("[image]\n");
-    out.push_str(&format!("manifest_digest = {}\n", origin.manifest_digest));
-    out.into_bytes()
+    format!(
+        "[origin]\ncontainer-image-reference = {}\n[boot]\nboot_type = {}\ndigest = {}\n[image]\nmanifest_digest = {}\n",
+        origin.container_image_reference, origin.boot_type, origin.boot_digest, origin.manifest_digest
+    )
+    .into_bytes()
 }
 
 // ---------------------------------------------------------------------------
@@ -554,14 +494,7 @@ pub const STATE_DIR_RELATIVE: &str = "state/deploy";
 /// that already have it (from another deployment) can deduplicate by path.
 #[must_use]
 pub fn shared_var_entry() -> (String, RepoEntry) {
-    (
-        SHARED_VAR_PATH.to_string(),
-        RepoEntry {
-            kind: RepoEntryKind::Directory,
-            mode: 0o755,
-            content: RepoContent::Directory,
-        },
-    )
+    (SHARED_VAR_PATH.to_string(), dir_entry())
 }
 
 // ---------------------------------------------------------------------------

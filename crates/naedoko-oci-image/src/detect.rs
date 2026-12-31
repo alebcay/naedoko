@@ -77,12 +77,55 @@ impl std::fmt::Display for NotBootcReason {
 /// composefs artifacts (`.ostree.cfs`, `rootfs.composefs`) with a repo
 /// config classify as composefs; a repo config alone is ostree; a bootc
 /// marker without a repo is repoless; anything else is an error.
+#[derive(Default)]
+struct MarkerSets {
+    config: BTreeSet<String>,
+    composefs: BTreeSet<String>,
+    bootc: BTreeSet<String>,
+    native: BTreeSet<String>,
+    prepare: BTreeSet<String>,
+}
+
+impl MarkerSets {
+    fn as_mut_array(&mut self) -> [&mut BTreeSet<String>; 5] {
+        [
+            &mut self.config,
+            &mut self.composefs,
+            &mut self.bootc,
+            &mut self.native,
+            &mut self.prepare,
+        ]
+    }
+
+    fn apply_whiteout(&mut self, affected: &str) {
+        for set in self.as_mut_array() {
+            remove_path_and_children(set, affected);
+        }
+        // The ostree <-> sysroot/ostree alias spans two spellings of the same
+        // location only where both spellings are recordable: composefs
+        // artifacts. The repo config is recorded only as
+        // sysroot/ostree/repo/config, and in overlayfs the root-level ostree
+        // entry is a distinct object from the sysroot/ostree directory, so a
+        // whiteout of the symlink must not clear the repository.
+        if let Some(alias) = alias_for_path(affected) {
+            remove_path_and_children(&mut self.composefs, &alias);
+        }
+    }
+
+    fn apply_opaque(&mut self, dir: &str) {
+        for set in self.as_mut_array() {
+            remove_children(set, dir);
+        }
+        // See apply_whiteout: the alias applies only where both spellings
+        // are recordable.
+        if let Some(alias) = alias_for_path(dir) {
+            remove_children(&mut self.composefs, &alias);
+        }
+    }
+}
+
 pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
-    let mut config_set: BTreeSet<String> = BTreeSet::new();
-    let mut composefs_set: BTreeSet<String> = BTreeSet::new();
-    let mut bootc_set: BTreeSet<String> = BTreeSet::new();
-    let mut native_marker_set: BTreeSet<String> = BTreeSet::new();
-    let mut prepare_root_set: BTreeSet<String> = BTreeSet::new();
+    let mut markers = MarkerSets::default();
 
     for path in layer_paths {
         let mut file = std::fs::File::open(path).map_err(|err| layer_io(path, "open", err))?;
@@ -118,14 +161,7 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
             let (dir, base) = name.rsplit_once('/').unwrap_or(("", name));
             // Opaque marker hides all lower-layer entries under its directory.
             if base == ".wh..wh..opq" {
-                apply_opaque(
-                    dir,
-                    &mut config_set,
-                    &mut composefs_set,
-                    &mut bootc_set,
-                    &mut native_marker_set,
-                    &mut prepare_root_set,
-                );
+                markers.apply_opaque(dir);
                 continue;
             }
             // Whiteout deletes the target path and everything under it.
@@ -138,14 +174,7 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
                 } else {
                     format!("{dir}/{target}")
                 };
-                apply_whiteout(
-                    &affected,
-                    &mut config_set,
-                    &mut composefs_set,
-                    &mut bootc_set,
-                    &mut native_marker_set,
-                    &mut prepare_root_set,
-                );
+                markers.apply_whiteout(&affected);
             }
         }
         for (name, entry_type) in &layer {
@@ -154,34 +183,34 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
                 continue;
             }
             if is_repo_config(name) {
-                config_set.insert(name.clone());
+                markers.config.insert(name.clone());
             }
             if entry_type.is_dir() {
                 continue;
             }
             if is_bootc_marker(name) {
-                bootc_set.insert(name.clone());
+                markers.bootc.insert(name.clone());
             }
             // Regular files and hardlink entries count as composefs
             // artifacts; directories with the same name must not be
             // mistaken for the artifact.
             if (entry_type.is_file() || entry_type.is_hard_link()) && is_composefs_artifact(name) {
-                composefs_set.insert(name.clone());
+                markers.composefs.insert(name.clone());
             }
             if is_composefs_native_marker(name) {
-                native_marker_set.insert(name.clone());
+                markers.native.insert(name.clone());
             }
             if is_prepare_root_conf(name) {
-                prepare_root_set.insert(name.clone());
+                markers.prepare.insert(name.clone());
             }
         }
     }
 
-    let found_config = !config_set.is_empty();
-    let found_composefs = !composefs_set.is_empty();
-    let found_bootc = !bootc_set.is_empty();
-    let found_composefs_native_marker = !native_marker_set.is_empty();
-    let found_prepare_root = !prepare_root_set.is_empty();
+    let found_config = !markers.config.is_empty();
+    let found_composefs = !markers.composefs.is_empty();
+    let found_bootc = !markers.bootc.is_empty();
+    let found_composefs_native_marker = !markers.native.is_empty();
+    let found_prepare_root = !markers.prepare.is_empty();
 
     if found_composefs && found_config {
         return Ok(Backend::Composefs);
@@ -233,49 +262,7 @@ fn remove_children(set: &mut BTreeSet<String>, dir: &str) {
     set.retain(|p| !p.starts_with(&prefix));
 }
 
-fn apply_whiteout(
-    affected: &str,
-    config: &mut BTreeSet<String>,
-    composefs: &mut BTreeSet<String>,
-    bootc: &mut BTreeSet<String>,
-    native: &mut BTreeSet<String>,
-    prepare: &mut BTreeSet<String>,
-) {
-    remove_path_and_children(config, affected);
-    remove_path_and_children(composefs, affected);
-    remove_path_and_children(bootc, affected);
-    remove_path_and_children(native, affected);
-    remove_path_and_children(prepare, affected);
-    // The ostree <-> sysroot/ostree alias spans two spellings of the same
-    // location only where both spellings are recordable: composefs
-    // artifacts. The repo config is recorded only as
-    // sysroot/ostree/repo/config, and in overlayfs the root-level ostree
-    // entry is a distinct object from the sysroot/ostree directory, so a
-    // whiteout of the symlink must not clear the repository.
-    if let Some(alias) = alias_for_path(affected) {
-        remove_path_and_children(composefs, &alias);
-    }
-}
 
-fn apply_opaque(
-    dir: &str,
-    config: &mut BTreeSet<String>,
-    composefs: &mut BTreeSet<String>,
-    bootc: &mut BTreeSet<String>,
-    native: &mut BTreeSet<String>,
-    prepare: &mut BTreeSet<String>,
-) {
-    remove_children(config, dir);
-    remove_children(composefs, dir);
-    remove_children(bootc, dir);
-    remove_children(native, dir);
-    remove_children(prepare, dir);
-    // See apply_whiteout: the alias applies only where both spellings
-    // are recordable.
-    if let Some(alias) = alias_for_path(dir) {
-        remove_children(composefs, &alias);
-    }
-}
 
 // I/O failures name the layer and the failed operation, as the Go
 // anchor does ("open layer %s", "read layer %s"), so a multi-layer

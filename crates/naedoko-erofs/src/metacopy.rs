@@ -77,9 +77,6 @@ impl OverlayMetacopy {
 
     /// Parses from raw xattr bytes; validates the header.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != size_of::<Self>() {
-            return None;
-        }
         let v = Self::read_from_bytes(bytes).ok()?;
         if !v.valid() {
             return None;

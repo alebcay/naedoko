@@ -222,11 +222,7 @@ pub(crate) fn escape_for_ref(s: &str) -> Result<String, PipelineError> {
 
 /// Validates the filesystem kind for the CLI dispatch.
 ///
-/// The emit layer (`emit.rs`) handles the same ext4/xfs set via its own
-/// `UnknownFilesystem` variant; it also rejects btrfs but without the
-/// dedicated `BtrfsNotImplemented` message that lives here. The two
-/// error sites share this check so a reader cannot mistake the narrower
-/// emit message for drift.
+/// Shared check prevents drift between CLI dispatch and emit layer.
 pub(crate) fn validate_fs_kind(filesystem: &str) -> Result<(), PipelineError> {
     match filesystem {
         "ext4" | "xfs" => Ok(()),

@@ -945,8 +945,6 @@ pub fn assemble_native_sysroot_tree(
     meta: &mut OfflineImageMeta,
     verbose: bool,
     w: &mut dyn Write,
-    _layer_paths: &[PathBuf],
-    manifest_json: &[u8],
 ) -> Result<Tree, PipelineError> {
     use naedoko_erofs::digest::ImageDigest as ErofsImageDigest;
     use naedoko_erofs::digest::ObjectDigest as ErofsObjectDigest;
@@ -1159,12 +1157,7 @@ pub fn assemble_native_sysroot_tree(
             .map_err(PipelineError::Stage)?;
     }
 
-    // Four near-identical subtree copies (etc/var/efi/dtb) mirror the
-    // ostree pipeline's `collect`/`offline_build.go` copies; they stay
-    // separate because extracting a shared helper would touch the ostree
-    // twin's bytes and risk the existing ext4/erofs pins. Keep them in
-    // sync manually; see `crates/naedoko-erofs/src/emit/collect.rs` for
-    // the same rationale on `collect` vs `collect_native`.
+    // Deliberately separate from ostree pipeline to preserve byte pins; keep in sync manually.
     // Populate /state/deploy/<id>/etc from flat's /usr/etc, falling back
     // to the container's /etc when the image ships no pristine copy
     // (bootc's own images carry both; plain containers may carry only
@@ -1384,7 +1377,6 @@ pub fn assemble_native_sysroot_tree(
         deployment_id.as_str(),
         &format!("/state/deploy/{}", deployment_id.as_str()),
         meta,
-        manifest_json,
         verbose,
         w,
         &flat,
@@ -1515,7 +1507,6 @@ fn finish_native_boot_tail(
     deployment_id: &str,
     deploy_prefix: &str,
     meta: &OfflineImageMeta,
-    _manifest_json: &[u8],
     verbose: bool,
     w: &mut dyn Write,
     flat: &Tree,

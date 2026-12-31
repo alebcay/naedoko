@@ -1114,9 +1114,7 @@ pub fn build_offline_tree_from_layers(
         labels,
     };
 
-    // Task 5 seam: retain store, closure, and merge-commit data for the
-    // immediate staging/checkout steps. Task 5 fills the body; no
-    // re-derivation.
+    // Retain store/closure/merge data to avoid re-derivation.
     let merge_commit = merge_data.map(|data| (meta.commit.clone(), data));
     let tree = assemble_sysroot_tree(
         &store,
@@ -1220,13 +1218,7 @@ fn build_native_offline_tree(
         labels: labels.clone(),
     };
     let tree = crate::pipeline::sysroot::assemble_native_sysroot_tree(
-        flat,
-        expected,
-        &mut meta,
-        verbose,
-        w,
-        layer_paths,
-        &extraction.manifest_json,
+        flat, expected, &mut meta, verbose, w,
     )?;
     Ok((tree, meta))
 }

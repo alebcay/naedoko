@@ -12,6 +12,59 @@ use std::io::Write;
 
 use crate::pipeline::PipelineError;
 
+fn apply_label_paths(
+    tree: &mut naedoko_stage::Tree,
+    paths: &[String],
+    label: &str,
+) -> Result<usize, PipelineError> {
+    let mut skipped = 0usize;
+    for p in paths {
+        if let Some(node) = tree.node(p).cloned() {
+            let mut xattrs = node.xattrs.clone();
+            xattrs.insert(
+                "security.selinux".to_string(),
+                naedoko_util::selinux_xattr_value(label),
+            );
+            if p == "/" {
+                tree.set_root_attributes(node.mode, node.uid, node.gid, xattrs);
+                continue;
+            }
+            match node.kind {
+                naedoko_stage::NodeKind::Directory => {
+                    tree.upsert_directory(p, node.mode, node.uid, node.gid, xattrs)
+                        .map_err(PipelineError::Stage)?;
+                }
+                naedoko_stage::NodeKind::File => {
+                    tree.upsert_file(
+                        p,
+                        std::sync::Arc::clone(&node.content),
+                        node.mode,
+                        node.uid,
+                        node.gid,
+                        xattrs,
+                        node.object_hash.clone(),
+                    )
+                    .map_err(PipelineError::Stage)?;
+                }
+                naedoko_stage::NodeKind::Symlink => {
+                    tree.upsert_symlink(
+                        p,
+                        &node.target,
+                        node.uid,
+                        node.gid,
+                        xattrs,
+                        node.object_hash.clone(),
+                    )
+                    .map_err(PipelineError::Stage)?;
+                }
+            }
+        } else {
+            skipped += 1;
+        }
+    }
+    Ok(skipped)
+}
+
 /// Applies the static SELinux labels for the packed sysroot skeleton.
 ///
 /// Mirrors `applySysrootLabels` in Go. Skipped paths are counted and logged
@@ -23,65 +76,10 @@ pub fn apply_sysroot_labels(
     verbose: bool,
     w: &mut dyn Write,
 ) -> Result<(), PipelineError> {
-    // Helper mirrors Go's inner `apply` closure: it writes the selinux xattr
-    // for each path that exists, counting those that do not.
-    fn apply_paths(
-        tree: &mut naedoko_stage::Tree,
-        paths: &[String],
-        value: &str,
-    ) -> Result<usize, PipelineError> {
-        let mut skipped = 0usize;
-        for p in paths {
-            if let Some(node) = tree.node(p).cloned() {
-                let mut xattrs = node.xattrs.clone();
-                xattrs.insert(
-                    "security.selinux".to_string(),
-                    naedoko_util::selinux_xattr_value(value),
-                );
-                if p == "/" {
-                    tree.set_root_attributes(node.mode, node.uid, node.gid, xattrs);
-                    continue;
-                }
-                match node.kind {
-                    naedoko_stage::NodeKind::Directory => {
-                        tree.upsert_directory(p, node.mode, node.uid, node.gid, xattrs)
-                            .map_err(PipelineError::Stage)?;
-                    }
-                    naedoko_stage::NodeKind::File => {
-                        tree.upsert_file(
-                            p,
-                            std::sync::Arc::clone(&node.content),
-                            node.mode,
-                            node.uid,
-                            node.gid,
-                            xattrs,
-                            node.object_hash.clone(),
-                        )
-                        .map_err(PipelineError::Stage)?;
-                    }
-                    naedoko_stage::NodeKind::Symlink => {
-                        tree.upsert_symlink(
-                            p,
-                            &node.target,
-                            node.uid,
-                            node.gid,
-                            xattrs,
-                            node.object_hash.clone(),
-                        )
-                        .map_err(PipelineError::Stage)?;
-                    }
-                }
-            } else {
-                skipped += 1;
-            }
-        }
-        Ok(skipped)
-    }
-
     let mut skipped: usize = 0;
 
     // Root entries
-    skipped += apply_paths(
+    skipped += apply_label_paths(
         tree,
         &["/".to_string(), "/.bootc-aleph.json".to_string()],
         "system_u:object_r:root_t:s0",
@@ -102,7 +100,7 @@ pub fn apply_sysroot_labels(
         "/boot/grub2/bootuuid.cfg".to_string(),
         "/boot/grub2/grubenv".to_string(),
     ];
-    skipped += apply_paths(tree, &boot_paths, "system_u:object_r:boot_t:s0")?;
+    skipped += apply_label_paths(tree, &boot_paths, "system_u:object_r:boot_t:s0")?;
 
     // OSTree skeleton
     let ostree_paths: Vec<String> = vec![
@@ -117,21 +115,21 @@ pub fn apply_sysroot_labels(
         "/ostree/deploy/default/backing".to_string(),
         "/ostree/bootc".to_string(),
     ];
-    skipped += apply_paths(tree, &ostree_paths, "system_u:object_r:usr_t:s0")?;
+    skipped += apply_label_paths(tree, &ostree_paths, "system_u:object_r:usr_t:s0")?;
 
-    skipped += apply_paths(
+    skipped += apply_label_paths(
         tree,
         &[format!("/ostree/boot.0.1/default/{commit}/0")],
         "system_u:object_r:root_t:s0",
     )?;
 
-    skipped += apply_paths(
+    skipped += apply_label_paths(
         tree,
         &["/ostree/deploy/default/var".to_string()],
         "system_u:object_r:var_t:s0",
     )?;
 
-    skipped += apply_paths(
+    skipped += apply_label_paths(
         tree,
         &[format!("/ostree/deploy/default/deploy/{commit}.0.origin")],
         "system_u:object_r:system_conf_t:s0",
@@ -154,11 +152,11 @@ pub fn apply_sysroot_labels(
     ];
     for d in repo_labels {
         let path = format!("{repo}{d}");
-        skipped += apply_paths(tree, &[path], "system_u:object_r:system_conf_t:s0")?;
+        skipped += apply_label_paths(tree, &[path], "system_u:object_r:system_conf_t:s0")?;
     }
     for i in 0u16..256 {
         let path = format!("{repo}/objects/{i:02x}");
-        skipped += apply_paths(tree, &[path], "system_u:object_r:system_conf_t:s0")?;
+        skipped += apply_label_paths(tree, &[path], "system_u:object_r:system_conf_t:s0")?;
     }
 
     // Repository metadata objects: .dirtree/.dirmeta/.commit carry static label
@@ -233,11 +231,11 @@ pub fn apply_sysroot_labels(
         "/.bootc_labeled",
     ] {
         let path = format!("{storage}{d}");
-        skipped += apply_paths(tree, &[path], container_var_lib)?;
+        skipped += apply_label_paths(tree, &[path], container_var_lib)?;
     }
     for d in ["/overlay", "/overlay-images", "/overlay-layers"] {
         let path = format!("{storage}{d}");
-        skipped += apply_paths(tree, &[path], container_ro)?;
+        skipped += apply_label_paths(tree, &[path], container_ro)?;
     }
 
     if verbose && skipped > 0 {
@@ -260,63 +258,10 @@ pub fn apply_native_sysroot_labels(
     verbose: bool,
     w: &mut dyn Write,
 ) -> Result<(), PipelineError> {
-    fn apply_paths(
-        tree: &mut naedoko_stage::Tree,
-        paths: &[String],
-        value: &str,
-    ) -> Result<usize, PipelineError> {
-        let mut skipped = 0usize;
-        for p in paths {
-            if let Some(node) = tree.node(p).cloned() {
-                let mut xattrs = node.xattrs.clone();
-                xattrs.insert(
-                    "security.selinux".to_string(),
-                    naedoko_util::selinux_xattr_value(value),
-                );
-                if p == "/" {
-                    tree.set_root_attributes(node.mode, node.uid, node.gid, xattrs);
-                    continue;
-                }
-                match node.kind {
-                    naedoko_stage::NodeKind::Directory => {
-                        tree.upsert_directory(p, node.mode, node.uid, node.gid, xattrs)
-                            .map_err(PipelineError::Stage)?;
-                    }
-                    naedoko_stage::NodeKind::File => {
-                        tree.upsert_file(
-                            p,
-                            std::sync::Arc::clone(&node.content),
-                            node.mode,
-                            node.uid,
-                            node.gid,
-                            xattrs,
-                            node.object_hash.clone(),
-                        )
-                        .map_err(PipelineError::Stage)?;
-                    }
-                    naedoko_stage::NodeKind::Symlink => {
-                        tree.upsert_symlink(
-                            p,
-                            &node.target,
-                            node.uid,
-                            node.gid,
-                            xattrs,
-                            node.object_hash.clone(),
-                        )
-                        .map_err(PipelineError::Stage)?;
-                    }
-                }
-            } else {
-                skipped += 1;
-            }
-        }
-        Ok(skipped)
-    }
-
     let mut skipped: usize = 0;
 
     // Root and bootc aleph (if present).
-    skipped += apply_paths(
+    skipped += apply_label_paths(
         tree,
         &["/".to_string(), "/.bootc-aleph.json".to_string()],
         "system_u:object_r:root_t:s0",
@@ -338,7 +283,7 @@ pub fn apply_native_sysroot_labels(
         "/boot/grub2/bootuuid.cfg".to_string(),
         "/boot/grub2/grubenv".to_string(),
     ];
-    skipped += apply_paths(tree, &boot_paths, "system_u:object_r:boot_t:s0")?;
+    skipped += apply_label_paths(tree, &boot_paths, "system_u:object_r:boot_t:s0")?;
 
     // Physical layout lives at the disk root (not under /sysroot — the
     // running system's /sysroot is the mounted root partition; see
@@ -355,10 +300,10 @@ pub fn apply_native_sysroot_labels(
         "/state/os/default".to_string(),
         "/composefs/meta.json".to_string(),
     ];
-    skipped += apply_paths(tree, &sysroot_paths, "system_u:object_r:system_conf_t:s0")?;
+    skipped += apply_label_paths(tree, &sysroot_paths, "system_u:object_r:system_conf_t:s0")?;
     // The shared persistent var plays the same role as the ostree
     // stateroot var and carries the same type.
-    skipped += apply_paths(
+    skipped += apply_label_paths(
         tree,
         &["/state/os/default/var".to_string()],
         "system_u:object_r:var_t:s0",
@@ -376,7 +321,7 @@ pub fn apply_native_sysroot_labels(
             repo_paths.push(p.clone());
         }
     }
-    skipped += apply_paths(tree, &repo_paths, "system_u:object_r:system_conf_t:s0")?;
+    skipped += apply_label_paths(tree, &repo_paths, "system_u:object_r:system_conf_t:s0")?;
 
     // Bootc storage (native physical location only; classic path is via
     // /ostree/bootc -> ../composefs/bootc compat symlink, not a
@@ -384,7 +329,7 @@ pub fn apply_native_sysroot_labels(
     // The intermediate /composefs/bootc directory is created unlabeled
     // by the skeleton's parent walk, so it is labeled here too.
     let storage = "/composefs/bootc/storage";
-    skipped += apply_paths(
+    skipped += apply_label_paths(
         tree,
         &["/composefs/bootc".to_string()],
         "system_u:object_r:usr_t:s0",
@@ -409,16 +354,16 @@ pub fn apply_native_sysroot_labels(
         } else {
             "system_u:object_r:container_var_lib_t:s0"
         };
-        skipped += apply_paths(tree, std::slice::from_ref(p), label)?;
+        skipped += apply_label_paths(tree, std::slice::from_ref(p), label)?;
     }
 
     // Compat symlink itself (disk root: /ostree/bootc -> ../composefs/bootc).
-    skipped += apply_paths(
+    skipped += apply_label_paths(
         tree,
         &["/ostree/bootc".to_string()],
         "system_u:object_r:usr_t:s0",
     )?;
-    skipped += apply_paths(tree, &["/ostree".to_string()], "system_u:object_r:usr_t:s0")?;
+    skipped += apply_label_paths(tree, &["/ostree".to_string()], "system_u:object_r:usr_t:s0")?;
 
     // Deployment etc/var are already labeled via skeleton; ensure any extra boot paths.
     if verbose && skipped > 0 {
