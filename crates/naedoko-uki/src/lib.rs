@@ -77,11 +77,8 @@ fn read_u32_le(b: &[u8]) -> u32 {
 /// `virtual_size` yields an empty slice even when `size_of_raw_data` is
 /// non-zero. Both fields are little-endian.
 pub fn get_section<'a>(data: &'a [u8], name: &str) -> Result<&'a [u8], UkiError> {
-    // Build 8-byte key.
+    // Build 8-byte key; section names are at most 8 bytes so a longer query cannot match.
     if name.len() > 8 {
-        // Mirrors composefs-boot panic for >8; we return truncated as graceful error
-        // but retain panic parity for tests: caller must not request >8.
-        // To avoid panic, return MissingSection.
         return Err(UkiError::MissingSection {
             name: name.to_string(),
         });
@@ -190,10 +187,6 @@ pub fn get_section<'a>(data: &'a [u8], name: &str) -> Result<&'a [u8], UkiError>
                 reason: format!("section {name:?} data truncated"),
             });
         }
-        // Also ensure raw data covers needed bytes if virtual > raw? We allow
-        // reading beyond raw as long as within file, matching composefs-boot.
-        // Additional guard: pointer + size_of_raw_data must be within file if raw non-zero.
-        // But we already ensure len within file; that's sufficient for hostile input.
         return Ok(&data[pointer_to_raw_data..pointer_to_raw_data + len]);
     }
 
