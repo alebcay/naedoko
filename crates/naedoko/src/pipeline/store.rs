@@ -848,7 +848,7 @@ fn commit_tree_with(
         if dropped > 0 && verbose {
             let _ = writeln!(
                 w,
-                "commit tree: dropped {dropped} children of /{name} (runtime toplevel)"
+                "commit tree: dropped {dropped} children of /{name} (emptied toplevel)"
             );
         }
     }
