@@ -1,0 +1,106 @@
+# Native follow-ups: implementation plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use
+> superpowers:subagent-driven-development or superpowers:executing-plans
+> to implement this plan task-by-task. Steps use checkbox (`- [ ]`)
+> syntax for tracking.
+
+**Goal:** clear the follow-ups recorded by the native review fixes:
+lift the flatten two-pass memory cost, settle the images-symlink
+labeling with bootc parity, and fold the four byte-pin-risky
+consolidations behind the pin gates.
+
+**Architecture:** two independent small fixes first, then the four
+consolidations as behavior-preserving refactors whose only acceptable
+output change is none: every pin that exists today must hold at every
+task's tip.
+
+**Tech Stack:** pure Rust; no new dependencies or subprocesses.
+
+**Spec:** the follow-up sections of
+`docs/plans/2026-12-31-native-review-fixes.md` and the roadmap record
+of the review wave.
+
+## Global Constraints
+
+- Pins hold at every commit: ostree `26aec091…`, native ext4
+  `c2621f07…`, native xfs `a2b333a1…`, composefs digest `8ab1345f…`,
+  the ext4 golden writer digest, the three log lines, both
+  staging-line forms.
+- Tests memory-backed; no new `std::process::Command`; AGENTS.md gate
+  set on the tip in debug AND release.
+
+---
+
+### Task 1: Label the composefs images symlinks
+
+**Files:**
+- Modify: `crates/naedoko/src/pipeline/label.rs`
+
+**Steps:**
+- [ ] Extend the object-store sweep to cover `/composefs/images/**`
+  (the `<128-hex>` symlinks) with `system_conf_t`, matching the
+  objects sweep: the ostree labeler covers its refs-like surfaces, and
+  an unlabeled symlink fails SELinux follow checks under enforcing
+  domains that touch it (bootc's staging reads through it at upgrade
+  time).
+- [ ] Re-pin the native ext4 and xfs compose pins; update any
+  xattr-asserting test.
+- [ ] Commit: `fix(native): label the composefs images symlinks`
+
+### Task 2: Re-open path-based layers per flatten pass
+
+**Files:**
+- Modify: `crates/naedoko-ostree/src/{flatten.rs,load.rs}`
+
+**Steps:**
+- [ ] Give `LayerSource` a path form (`from_path` alongside the
+  reader `new`), and make `apply_layer` build a per-pass reader from
+  it: each pass opens the file fresh and gzip-sniffs, so no layer
+  bytes are buffered for path sources. The reader form keeps the
+  existing buffer-once behavior (fuzz surface; readers are single-shot).
+  Extract the per-pass fold body so both source forms share it.
+- [ ] Production callers (`flatten_paths`, `load_object_store_paths`)
+  take the path form; the pipeline passes layer paths throughout.
+- [ ] Add a test that a path-based layer with same-layer
+  whiteout-after-content still keeps the content (the existing
+  ordering tests cover the reader form; mirror one for the path form).
+- [ ] Commit: `perf(ostree): re-open path layers per flatten pass`
+
+### Task 3: Fold the loader-entry writers
+
+**Files:**
+- Modify: `crates/naedoko/src/pipeline/boot.rs`
+
+**Steps:**
+- [ ] Extract a parameterized helper from
+  `write_loader_entries_tree` and `write_loader_entries_tree_native`
+  (loader dirs, os-release, kver validation, kernel payload checks,
+  grub.cfg/bootuuid.cfg/grubenv): a `BlsParams` struct carrying the
+  title suffix, the payload path builder, and the options renderer.
+  The emitted bytes must be identical; the pinned BLS strings in the
+  tests and both staging-line pins are the gates.
+- [ ] Update the sysroot comment that documents the separation.
+- [ ] Commit: `refactor(boot): share the loader-entry writers`
+
+### Task 4: Fold the sysroot native/ostree helpers
+
+**Files:**
+- Modify: `crates/naedoko/src/pipeline/sysroot.rs`
+
+**Steps:**
+- [ ] Extract `sync_kernel_from_flat(tree, flat, kver, src_mod_dir,
+  dst_boot_dir)` shared by the ostree and native kernel syncs.
+- [ ] Extract one filtered-subtree copier for the four manual
+  loops (etc, var, efi, dtb) with the ensure-parents walk.
+- [ ] Extract one entries-staging loop for the repo and deployment
+  match arms.
+- [ ] All pins hold; the separation comment at the former site is
+  replaced by the helper's doc.
+- [ ] Commit: `refactor(sysroot): share the native and ostree staging helpers`
+
+### Task 5: Docs and gates
+
+- [ ] Update the roadmap record: follow-ups cleared; note the images
+  label decision and the flatten memory profile change.
+- [ ] Full gate set debug + release; whole-branch review; merge.
