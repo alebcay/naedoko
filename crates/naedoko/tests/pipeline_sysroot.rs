@@ -39,10 +39,16 @@ fn write_repo_layer(tar_path: &Path, repo_objects: &[naedoko_ostree::synth::Synt
     hdr.set_cksum();
     builder.append(&hdr, config_bytes.as_slice()).unwrap();
     for o in repo_objects {
+        // The full prefix mirrors real bootc layer tars; the 110-byte
+        // names exceed the inline tar field and travel as GNU longname
+        // entries, which append_data emits and staging decodes.
         let ext = o.kind.extension();
-        // Use short prefix to stay within tar 100-char limit for .file-xattrs-link (109 > 100).
-        // Sysroot accepts both "sysroot/ostree/repo/objects/..." and "objects/..." for tests.
-        let path = format!("objects/{}/{}{}", &o.hash[..2], &o.hash[2..], ext);
+        let path = format!(
+            "sysroot/ostree/repo/objects/{}/{}{}",
+            &o.hash[..2],
+            &o.hash[2..],
+            ext
+        );
         match &o.body {
             SynthBody::Symlink { target } => {
                 let mut hdr = tar::Header::new_gnu();
@@ -52,9 +58,7 @@ fn write_repo_layer(tar_path: &Path, repo_objects: &[naedoko_ostree::synth::Synt
                 hdr.set_uid(0);
                 hdr.set_gid(0);
                 hdr.set_link_name(target).unwrap();
-                hdr.set_path(&path).unwrap();
-                hdr.set_cksum();
-                builder.append(&hdr, &[][..]).unwrap();
+                builder.append_data(&mut hdr, &path, &[][..]).unwrap();
             }
             SynthBody::File { data, mode } => {
                 let mut hdr = tar::Header::new_gnu();
@@ -63,9 +67,7 @@ fn write_repo_layer(tar_path: &Path, repo_objects: &[naedoko_ostree::synth::Synt
                 hdr.set_mode(*mode & 0o7777);
                 hdr.set_uid(0);
                 hdr.set_gid(0);
-                hdr.set_path(&path).unwrap();
-                hdr.set_cksum();
-                builder.append(&hdr, data.as_ref()).unwrap();
+                builder.append_data(&mut hdr, &path, data.as_ref()).unwrap();
             }
             SynthBody::Metadata(d) => {
                 let mut hdr = tar::Header::new_gnu();
@@ -74,9 +76,7 @@ fn write_repo_layer(tar_path: &Path, repo_objects: &[naedoko_ostree::synth::Synt
                 hdr.set_mode(0o644);
                 hdr.set_uid(0);
                 hdr.set_gid(0);
-                hdr.set_path(&path).unwrap();
-                hdr.set_cksum();
-                builder.append(&hdr, d.as_ref()).unwrap();
+                builder.append_data(&mut hdr, &path, d.as_ref()).unwrap();
             }
         }
     }

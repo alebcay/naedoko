@@ -309,6 +309,7 @@ jobs:
         if: always()
         shell: bash
         run: |
-          rm -f "$WORK/root.img" "$WORK/boot.img" "$WORK/esp.img" "$WORK/dumpe2fs.out" "$WORK"/debugfs-*.err 2>/dev/null || true
+          rm -f "$WORK/root.img" "$WORK/boot.img" "$WORK/esp.img" 2>/dev/null || true
+          rm -f dumpe2fs.out debugfs-*.err 2>/dev/null || true
           rm -rf "$WORK/imgdir" 2>/dev/null || true
           df -h .

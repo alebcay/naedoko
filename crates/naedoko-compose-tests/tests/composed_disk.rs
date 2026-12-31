@@ -645,13 +645,25 @@ fn composed_disk_native_xfs_is_deterministic_and_clean() {
             .write(true)
             .open(&raw_path1)
             .unwrap();
-        let dev = FileBlockDevice {
+        let mut dev = FileBlockDevice {
             file: raw_file,
             size: native_disk_size,
         };
         let mut magic = [0u8; 4];
         dev.read_at(root_start * 512, &mut magic).unwrap();
         assert_eq!(&magic, b"XFSB", "carved root is not xfs");
+
+        let mut cursor = BlockCursor::new(&mut dev);
+        let gpt = gptman::GPT::find_from(&mut cursor).unwrap();
+        let boot_start = ESP_START_LBA + ESP_SIZE_SECTORS;
+        assert_eq!(gpt[2].partition_name.as_str(), "boot");
+        assert_eq!(gpt[2].starting_lba, boot_start);
+        assert_eq!(
+            gpt[2].ending_lba,
+            boot_start + naedoko_gpt::BOOT_SIZE_SECTORS - 1
+        );
+        assert_eq!(gpt[3].partition_name.as_str(), "root");
+        assert_eq!(gpt[3].starting_lba, root_start);
     }
 
     let dir2 = tempfile::tempdir().unwrap();

@@ -69,10 +69,9 @@ fn object_hash_from_path(p: &str) -> Option<String> {
 
 /// Maps an archive entry name to its staged repository destination.
 ///
-/// Mirrors the production parser in Go (`offline_build.go:944`): only the full
-/// `sysroot/ostree/repo/` prefix is accepted. This keeps the production
-/// boundary byte-identical to the Go anchor; the short-prefix tolerance for
-/// tests lives in `map_archive_path_for_test` behind a `#[cfg(test)]` seam.
+/// Mirrors the production parser in Go (`offline_build.go:944`): only the
+/// full `sysroot/ostree/repo/` prefix is accepted, keeping the boundary
+/// byte-identical to the Go anchor.
 fn map_archive_path(clean: &str) -> Option<String> {
     if let Some(rest) = clean.strip_prefix("sysroot/ostree/repo/") {
         let rest = rest.trim_start_matches('/');

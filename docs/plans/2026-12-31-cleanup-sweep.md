@@ -59,21 +59,21 @@ longname entries, which staging reads correctly via
   (`repo_dst_from_archive`)
 
 **Steps:**
-- [ ] Change `write_composefs_layer` to write full-prefix paths
+- [x] Change `write_composefs_layer` to write full-prefix paths
   `sysroot/ostree/repo/objects/<shard>/<rest><ext>` via
   `tar::Builder::append_data` (which emits GNU longname entries for
   the 110-byte names), replacing `set_path`+`append`. Keep the
   symlink arm working (long name, short target). Update the comment:
   the full prefix exercises the longname path production documents.
-- [ ] Delete the `#[cfg(any(test, debug_assertions))]` short-prefix
+- [x] Delete the `#[cfg(any(test, debug_assertions))]` short-prefix
   block from `repo_dst_from_archive` (now unused) and its mention in
   any doc comment.
-- [ ] Verify: `cargo test -p naedoko --test pipeline_sysroot` in BOTH
+- [x] Verify: `cargo test -p naedoko --test pipeline_sysroot` in BOTH
   debug and release; the target test passes in both; grep the
   workspace for other users of the short prefix against
   `repo_dst_from_archive` (the naedoko-ostree loader has its own
   ungated short-path acceptance and its own unit tests; leave it).
-- [ ] Commit: `fix(pipeline): stage full-prefix repo objects in the composefs test`
+- [x] Commit: `fix(pipeline): stage full-prefix repo objects in the composefs test`
 
 ### Task 2: Share the ext4 emission loops
 
@@ -82,15 +82,15 @@ longname entries, which staging reads correctly via
   (`write_ext4_image`, `write_boot_image_to_device_inner`)
 
 **Steps:**
-- [ ] Extract the shared mkdir/file/symlink/hardlink emission into
+- [x] Extract the shared mkdir/file/symlink/hardlink emission into
   one inner helper taking `FormatParams`; both writers call it.
-- [ ] Replace the boot writer's `EmitError::Esp` reuse for hardlink
+- [x] Replace the boot writer's `EmitError::Esp` reuse for hardlink
   errors with a fitting variant (add `EmitError::Boot` or use the
   existing generic error with a boot-prefixed context; match the
   crate's error style).
-- [ ] Verify: ext4 golden writer tests unchanged and green; the
+- [x] Verify: ext4 golden writer tests unchanged and green; the
   compose pins hold (root bytes identical); fmt/clippy.
-- [ ] Commit: `refactor(pipeline): share the ext4 emission loops`
+- [x] Commit: `refactor(pipeline): share the ext4 emission loops`
 
 ### Task 3: Public assembly seam for the compose tests
 
@@ -99,16 +99,16 @@ longname entries, which staging reads correctly via
   (`assemble_disk_with_layout`), `crates/naedoko-compose-tests/tests/composed_disk.rs`
 
 **Steps:**
-- [ ] Make `assemble_disk_with_layout` `pub` (document it as the
+- [x] Make `assemble_disk_with_layout` `pub` (document it as the
   deterministic-GUID seam) or add a thin `pub` wrapper; drop the
   unused `_verbose`/`_w` if the signature allows.
-- [ ] Rewrite `build_native_full`'s manual GPT assembly and
+- [x] Rewrite `build_native_full`'s manual GPT assembly and
   `build_full`'s (if it also hand-rolls) to call the seam with their
   deterministic layouts.
-- [ ] Verify: BOTH compose pins hold unchanged
+- [x] Verify: BOTH compose pins hold unchanged
   (`26aec091…`, `3a493d7b…`) — the assembly must produce identical
   bytes; two-build determinism stays.
-- [ ] Commit: `refactor(disk): expose the deterministic assembly seam`
+- [x] Commit: `refactor(disk): expose the deterministic assembly seam`
 
 ### Task 4: Strict native GPT parsing in e2e
 
@@ -117,12 +117,12 @@ longname entries, which staging reads correctly via
   (`gpt_partitions_native_from_reader`)
 
 **Steps:**
-- [ ] Remove the unreachable fallback branches (name==root,
+- [x] Remove the unreachable fallback branches (name==root,
   LBA-position guesses, boot_start==0) — match partitions strictly by
   GPT name as written by the writer.
-- [ ] Verify: `NAEDOKO_NATIVE_E2E=1 cargo test -p naedoko --test e2e
+- [x] Verify: `NAEDOKO_NATIVE_E2E=1 cargo test -p naedoko --test e2e
   e2e_native`; the plain tree path still green.
-- [ ] Commit: `test(e2e): parse the native GPT by partition name only`
+- [x] Commit: `test(e2e): parse the native GPT by partition name only`
 
 ### Task 5: Workflow cleanup completeness
 
@@ -130,10 +130,10 @@ longname entries, which staging reads correctly via
 - Modify: `.github/workflows/native-oracle.yml`
 
 **Steps:**
-- [ ] Add `dumpe2fs.out` and `debugfs-bootuuid.err` to the layout
+- [x] Add `dumpe2fs.out` and `debugfs-bootuuid.err` to the layout
   step's `rm` and to the Clean up step's file list.
-- [ ] Gates: `actionlint -ignore SC2251`, `zizmor -q .`.
-- [ ] Commit: `ci(native-oracle): clean up the new scratch files`
+- [x] Gates: `actionlint -ignore SC2251`, `zizmor -q .`.
+- [x] Commit: `ci(native-oracle): clean up the new scratch files`
 
 ### Task 6: Xfs variant of the native full-disk pin
 
@@ -141,22 +141,22 @@ longname entries, which staging reads correctly via
 - Modify: `crates/naedoko-compose-tests/tests/composed_disk.rs`
 
 **Steps:**
-- [ ] Add `build_native_full_xfs` (xfs root, ext4 boot unchanged) and
+- [x] Add `build_native_full_xfs` (xfs root, ext4 boot unchanged) and
   `composed_disk_native_xfs_is_deterministic_and_clean`: two builds
   byte-identical; pin `EXPECTED_QCOW2_SHA256_NATIVE_XFS` from the
   computed value; assert the three-partition GPT (boot stays ext4
   with label `boot`).
-- [ ] Verify: `cargo test -p naedoko-compose-tests` (all four tests:
+- [x] Verify: `cargo test -p naedoko-compose-tests` (all four tests:
   ostree ext4, native ext4, native xfs pin, determinism).
-- [ ] Commit: `test(compose-tests): pin the native xfs disk`
+- [x] Commit: `test(compose-tests): pin the native xfs disk`
 
 ### Task 7: Docs and gates
 
-- [ ] Update the roadmap record: strike the completed follow-ups,
+- [x] Update the roadmap record: strike the completed follow-ups,
   record the Task 1 diagnosis (the `cfg(any(test, debug_assertions))`
   seam lesson) in the roadmap or troubleshooting doc where future
   test authors will find it.
-- [ ] Full gate set on the tip (fmt, clippy host + windows via CI,
+- [x] Full gate set on the tip (fmt, clippy host + windows via CI,
   workspace test in debug AND release, deny, hack scripts,
   actionlint, zizmor).
-- [ ] Commit: `docs(plans): close the boot partition follow-ups`
+- [x] Commit: `docs(plans): close the boot partition follow-ups`

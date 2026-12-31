@@ -323,9 +323,10 @@ pub fn assemble_disk(
 /// Assembles the raw disk into an already-created `raw` device using the
 /// supplied `layout`.
 ///
-/// Deterministic test seam: tests pass a fixed `DiskLayout` (known GUIDs)
-/// and an `InMemory` raw device so the byte layout and partition copies
-/// can be pinned without host filesystem side effects.
+/// Deterministic assembly for callers that own their GUIDs: the caller
+/// provides the device (memory-backed or a file) and the exact
+/// `DiskLayout`, and this function writes the GPT and copies the three
+/// partition images at their fixed offsets.
 pub fn assemble_disk_with_layout(
     raw: &mut dyn BlockDevice,
     esp_path: &Path,
