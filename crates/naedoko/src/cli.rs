@@ -321,13 +321,13 @@ pub fn print_usage(w: &mut impl std::io::Write, prog: &str) {
     );
     let _ = writeln!(
         w,
-        "  --filesystem=FS    Root filesystem: ext4 (default), xfs (pure Go,"
+        "  --filesystem=FS    Root filesystem: ext4 (default), xfs (boots on"
     );
     let _ = writeln!(
         w,
-        "                     boots on Fedora) or btrfs (not yet implemented;"
+        "                     Fedora) or btrfs (not yet implemented; fails with"
     );
-    let _ = writeln!(w, "                     fails with a clear error)");
+    let _ = writeln!(w, "                     a clear error)");
     let _ = writeln!(
         w,
         "  --seed=PATH        Seed the machine identity from a manifest (TOML)."
@@ -384,7 +384,7 @@ pub fn print_usage(w: &mut impl std::io::Write, prog: &str) {
         w,
         "  - Fully unprivileged and offline; no external tools are required at"
     );
-    let _ = writeln!(w, "    runtime (pure Go).");
+    let _ = writeln!(w, "    runtime (pure Rust).");
     let _ = writeln!(
         w,
         "  - podman or docker only when pulling an image from a registry"
