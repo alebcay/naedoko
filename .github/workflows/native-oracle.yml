@@ -564,8 +564,9 @@ jobs:
           mcopy -i "$WORK/esp.img" "::/EFI/Linux/bootc/bootc_composefs-$digest.efi" /tmp/uki.efi
           test -s /tmp/uki.efi
           # Check systemd-boot fallback
-          mdir -i "$WORK/esp.img" ::/EFI/BOOT/ | tee mdir-boot.out
-          grep -qi "BOOTX64.EFI" mdir-boot.out
+          mcopy -i "$WORK/esp.img" ::/EFI/BOOT/BOOTX64.EFI /tmp/bootx64.efi
+          printf 'systemd-boot-binary' > /tmp/expected-bootx64
+          cmp /tmp/expected-bootx64 /tmp/bootx64.efi
           mdir -i "$WORK/esp.img" ::/EFI/systemd/ | tee mdir-systemd.out
           grep -qi "systemd-boot" mdir-systemd.out
           # Root: no boot partition, check ext4 via debugfs
@@ -576,7 +577,7 @@ jobs:
             cat ls-root-boot.out
             exit 1
           fi
-          rm -f /tmp/uki-entry.conf /tmp/uki.efi mdir-*.out ls-root-boot.out
+          rm -f /tmp/uki-entry.conf /tmp/uki.efi /tmp/bootx64.efi /tmp/expected-bootx64 mdir-*.out ls-root-boot.out
 
       - name: "Gate: the in-process UKI oracles (cargo, skip-if-absent)"
         shell: bash
