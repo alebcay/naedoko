@@ -257,10 +257,15 @@ jobs:
           # Shared var dir.
           debugfs -R "ls /state/os/default" "$WORK/root.img" > ls-shared.out 2>&1 || true
           grep -qw var ls-shared.out || { echo "missing shared var dir"; cat ls-shared.out; exit 1; }
-          # Root /boot must exist and be empty (mountpoint).
+          # Root /boot must exist and hold nothing but the mountpoint dots;
+          # the boot content lives on the boot partition.
           debugfs -R "ls /boot" "$WORK/root.img" > ls-root-boot.out 2>&1 || true
-          grep -q "File not found by ext2_lookup" ls-root-boot.out && { echo "missing /boot on root"; cat ls-root-boot.out; exit 1; } || true
-          ! grep -q "vmlinuz" ls-root-boot.out || { echo "root /boot not empty"; cat ls-root-boot.out; exit 1; }
+          names="$(awk '/^debugfs/ { next } { for (i = 3; i <= NF; i += 3) print $i }' ls-root-boot.out | sort | tr '\n' ' ')"
+          if grep -q "File not found by ext2_lookup" ls-root-boot.out || [ "$names" != ". .. " ]; then
+            echo "root /boot missing or not empty (entries: ${names})"
+            cat ls-root-boot.out
+            exit 1
+          fi
           # No ostree repo; compat /ostree/bootc symlink exists (physical disk root).
           debugfs -R "ls /ostree/repo" "$WORK/root.img" > ls-ostree.out 2>&1 || true
           if grep -qF 'File not found by ext2_lookup' ls-ostree.out; then
