@@ -775,10 +775,17 @@ fn write_composefs_layer(
     hdr.set_cksum();
     builder.append(&hdr, config_bytes.as_slice()).unwrap();
     for o in repo_objects {
+        // The full prefix mirrors real bootc layer tars: the 110-byte object
+        // names exceed the inline tar field and travel as GNU longname
+        // entries, which append_data emits and staging decodes via
+        // entry.path_bytes().
         let ext = o.kind.extension();
-        // Use short prefix for test to stay within tar 100-char limit; production
-        // accepts only the full prefix, but the test seam allows short prefix.
-        let path = format!("objects/{}/{}{}", &o.hash[..2], &o.hash[2..], ext);
+        let path = format!(
+            "sysroot/ostree/repo/objects/{}/{}{}",
+            &o.hash[..2],
+            &o.hash[2..],
+            ext
+        );
         match &o.body {
             naedoko_ostree::synth::SynthBody::Symlink { target } => {
                 let mut hdr = tar::Header::new_gnu();
@@ -788,9 +795,7 @@ fn write_composefs_layer(
                 hdr.set_uid(0);
                 hdr.set_gid(0);
                 hdr.set_link_name(target).unwrap();
-                hdr.set_path(&path).unwrap();
-                hdr.set_cksum();
-                builder.append(&hdr, &[][..]).unwrap();
+                builder.append_data(&mut hdr, &path, &[][..]).unwrap();
             }
             naedoko_ostree::synth::SynthBody::File { data, mode } => {
                 let mut hdr = tar::Header::new_gnu();
@@ -799,9 +804,7 @@ fn write_composefs_layer(
                 hdr.set_mode(*mode & 0o7777);
                 hdr.set_uid(0);
                 hdr.set_gid(0);
-                hdr.set_path(&path).unwrap();
-                hdr.set_cksum();
-                builder.append(&hdr, data.as_ref()).unwrap();
+                builder.append_data(&mut hdr, &path, data.as_ref()).unwrap();
             }
             naedoko_ostree::synth::SynthBody::Metadata(d) => {
                 let mut hdr = tar::Header::new_gnu();
@@ -810,9 +813,7 @@ fn write_composefs_layer(
                 hdr.set_mode(0o644);
                 hdr.set_uid(0);
                 hdr.set_gid(0);
-                hdr.set_path(&path).unwrap();
-                hdr.set_cksum();
-                builder.append(&hdr, d.as_ref()).unwrap();
+                builder.append_data(&mut hdr, &path, d.as_ref()).unwrap();
             }
         }
     }

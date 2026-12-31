@@ -133,20 +133,6 @@ fn repo_dst_from_archive(clean: &str, original: &str) -> Result<Option<String>, 
             "unsafe path in archive: {original:?}"
         )));
     }
-    #[cfg(any(test, debug_assertions))]
-    if let Some(_rest) = clean.strip_prefix("objects/") {
-        let rest = clean.trim_start_matches('/');
-        if rest.is_empty()
-            || rest.starts_with("..")
-            || rest.contains("/../")
-            || rest.starts_with('/')
-        {
-            return Err(PipelineError::Other(format!(
-                "unsafe path in archive: {original:?}"
-            )));
-        }
-        return Ok(Some(format!("/ostree/repo/{rest}")));
-    }
     Ok(None)
 }
 
