@@ -45,7 +45,12 @@ pub enum ComposefsDigest {
 /// an invalid digest format is reported via [`ImageError::BadDigest`].
 pub fn read_composefs_digest(config_json: &[u8]) -> Result<ComposefsDigest, ImageError> {
     if config_json.is_empty() {
-        return Ok(ComposefsDigest::Absent);
+        // An empty blob is never a valid image config; treat it as a
+        // corrupt manifest so the build fails instead of silently
+        // skipping the verify-when-present gate.
+        return Err(ImageError::BadManifest {
+            detail: "config is empty".to_string(),
+        });
     }
     let text = std::str::from_utf8(config_json).map_err(|err| ImageError::BadManifest {
         detail: format!("config is not valid UTF-8: {err}"),
@@ -127,7 +132,7 @@ struct RawConfig {
 
 #[derive(Debug, Deserialize)]
 struct RawImageConfig {
-    #[serde(rename = "Labels")]
+    #[serde(rename = "Labels", alias = "labels")]
     labels: Option<std::collections::BTreeMap<String, String>>,
 }
 
@@ -177,9 +182,22 @@ mod tests {
     }
 
     #[test]
-    fn absent_when_empty_config() {
-        let got = read_composefs_digest(b"").unwrap();
-        assert_eq!(got, ComposefsDigest::Absent);
+    fn empty_config_errors() {
+        let got = read_composefs_digest(b"").unwrap_err();
+        assert!(matches!(got, ImageError::BadManifest { .. }), "got {got:?}");
+    }
+
+    #[test]
+    fn lowercase_labels_alias_reads_digest() {
+        let json = format!(
+            r#"{{"config":{{"labels":{{"containers.composefs.digest":"{}"}}}}}}"#,
+            "a".repeat(128)
+        );
+        let got = read_composefs_digest(json.as_bytes()).unwrap();
+        assert!(
+            matches!(got, ComposefsDigest::Present { .. }),
+            "got {got:?}"
+        );
     }
 
     #[test]

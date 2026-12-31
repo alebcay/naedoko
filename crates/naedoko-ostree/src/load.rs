@@ -127,7 +127,9 @@ fn clean_path(path: &str) -> String {
 /// The helper reads a two-byte prefix and chains it back in front of the
 /// reader. It is `pub(crate)` so the flattener can reuse the same sniff
 /// logic without duplication.
-pub(crate) fn maybe_wrap_gzip(mut reader: Box<dyn Read>) -> Result<Box<dyn Read>, OstreeError> {
+pub(crate) fn maybe_wrap_gzip<'a>(
+    mut reader: Box<dyn Read + 'a>,
+) -> Result<Box<dyn Read + 'a>, OstreeError> {
     let mut prefix = [0u8; 2];
     let mut n = 0;
     while n < 2 {

@@ -101,8 +101,8 @@ pub fn valid_rel_path(p: &str) -> bool {
 }
 
 /// Extracts PAX xattrs from the entry's extensions.
-fn pax_xattrs(
-    entry: &mut tar::Entry<'_, Box<dyn Read>>,
+fn pax_xattrs<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
 ) -> Result<BTreeMap<String, Vec<u8>>, OstreeError> {
     let mut out: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let exts = entry.pax_extensions().map_err(OstreeError::Io)?;
@@ -160,6 +160,30 @@ fn replace_if_type_differs(
     }
 }
 
+/// Classifies a tar entry as a whiteout marker.
+///
+/// Two shapes exist: the OCI name-based form (a regular or continuous
+/// entry whose basename starts with `.wh.`) and the char-device form
+/// (major 0, minor 0), which whiteouts the entry's own name. Used by
+/// both fold passes so the classification cannot drift.
+fn is_whiteout_entry(
+    entry_type: tar::EntryType,
+    header: &tar::Header,
+    base: &str,
+) -> Result<bool, OstreeError> {
+    if entry_type == tar::EntryType::Char {
+        let major = header.device_major().map_err(OstreeError::Io)?.unwrap_or(0);
+        let minor = header.device_minor().map_err(OstreeError::Io)?.unwrap_or(0);
+        if major == 0 && minor == 0 {
+            return Ok(true);
+        }
+    }
+    Ok(
+        (entry_type == tar::EntryType::Regular || entry_type == tar::EntryType::Continuous)
+            && base.starts_with(".wh."),
+    )
+}
+
 fn apply_whiteout(
     tree: &mut naedoko_stage::Tree,
     name: &str,
@@ -201,9 +225,9 @@ fn apply_whiteout(
 // Alias to keep the header-metadata return type below the complexity threshold.
 pub(crate) type EntryMeta = (u32, u32, u32, BTreeMap<String, Vec<u8>>);
 
-fn header_meta(
+fn header_meta<R: Read>(
     header: &tar::Header,
-    entry: &mut tar::Entry<'_, Box<dyn Read>>,
+    entry: &mut tar::Entry<'_, R>,
 ) -> Result<EntryMeta, OstreeError> {
     let mode = header.mode().map_err(OstreeError::Io)?;
     let uid_raw = header.uid().map_err(OstreeError::Io)?;
@@ -229,10 +253,10 @@ fn populate_stats(tree: &naedoko_stage::Tree, stats: &mut FlattenStats) {
     }
 }
 
-fn apply_entry(
+fn apply_entry<R: Read>(
     tree: &mut naedoko_stage::Tree,
     header: &tar::Header,
-    entry: &mut tar::Entry<'_, Box<dyn Read>>,
+    entry: &mut tar::Entry<'_, R>,
     stats: &mut FlattenStats,
     raw_name: &str,
 ) -> Result<(), OstreeError> {
@@ -245,25 +269,7 @@ fn apply_entry(
     }
 
     let entry_type = header.entry_type();
-    let base = name.rsplit('/').next().unwrap_or(&name).to_string();
-    let parent_rel = if let Some(idx) = name.rfind('/') {
-        name[..idx].to_string()
-    } else {
-        String::new()
-    };
 
-    if entry_type == tar::EntryType::Char {
-        let major = header.device_major().map_err(OstreeError::Io)?.unwrap_or(0) as i64;
-        let minor = header.device_minor().map_err(OstreeError::Io)?.unwrap_or(0) as i64;
-        if major == 0 && minor == 0 {
-            return apply_whiteout(tree, &name, &base, &parent_rel, stats);
-        }
-    }
-    if (entry_type == tar::EntryType::Regular || entry_type == tar::EntryType::Continuous)
-        && base.starts_with(".wh.")
-    {
-        return apply_whiteout(tree, &name, &base, &parent_rel, stats);
-    }
     if entry_type == tar::EntryType::Link {
         let link_str = match entry.link_name() {
             Ok(Some(p)) => p.to_string_lossy().into_owned(),
@@ -389,39 +395,98 @@ fn apply_entry(
 
 fn apply_layer(
     tree: &mut naedoko_stage::Tree,
-    source: LayerSource,
+    mut source: LayerSource,
     stats: &mut FlattenStats,
 ) -> Result<(), OstreeError> {
-    let reader = maybe_wrap_gzip(source.reader)?;
-    let mut archive = tar::Archive::new(reader);
-    let entries = archive.entries().map_err(OstreeError::Io)?;
-    for entry_res in entries {
-        let mut entry = entry_res.map_err(OstreeError::Io)?;
-        let header = entry.header().clone();
-        // Entry names that are not valid UTF-8 fail loudly here: Go
-        // carried the raw bytes into the image, which the phase-5
-        // loud-failure ruling replaces with a named error at the tar
-        // boundary (recorded divergence; 5b validates only the outer
-        // docker-save tar, not these inner layer tars).
-        let raw_name = {
-            let pb = entry.path_bytes();
-            match std::str::from_utf8(&pb) {
-                Ok(s) => s.to_string(),
-                Err(_) => {
-                    return Err(OstreeError::NonUtf8EntryName {
-                        name: pb.into_owned(),
-                    });
-                }
+    // Buffer the layer so the fold can run two passes: the OCI
+    // image-spec applies a layer's whiteouts to the lower layers only,
+    // regardless of tar order, so the whiteouts must be applied to the
+    // accumulated state before the layer's own entries are folded.
+    let mut bytes = Vec::new();
+    io::copy(&mut source.reader, &mut bytes).map_err(OstreeError::Io)?;
+    let layer_name = source.name;
+
+    // Pass 1: whiteouts against the accumulated state.
+    {
+        let cursor: Box<dyn Read + '_> = Box::new(std::io::Cursor::new(&bytes));
+        let reader = maybe_wrap_gzip(cursor)?;
+        let mut archive = tar::Archive::new(reader);
+        let entries = archive.entries().map_err(OstreeError::Io)?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(OstreeError::Io)?;
+            let header = entry.header().clone();
+            let raw_name = decode_entry_name(&entry)?;
+            let name = normalize_entry_name(&raw_name);
+            if name.is_empty() {
+                continue;
             }
-        };
-        if let Err(e) = apply_entry(tree, &header, &mut entry, stats, &raw_name) {
-            return Err(OstreeError::Entry {
-                entry: raw_name.clone(),
-                source: Box::new(e),
-            });
+            if !valid_rel_path(&name) {
+                return Err(OstreeError::UnsafeEntryPath { path: name });
+            }
+            let base = name.rsplit('/').next().unwrap_or(&name).to_string();
+            if !is_whiteout_entry(header.entry_type(), &header, &base)? {
+                continue;
+            }
+            let parent_rel = if let Some(idx) = name.rfind('/') {
+                name[..idx].to_string()
+            } else {
+                String::new()
+            };
+            if let Err(e) = apply_whiteout(tree, &name, &base, &parent_rel, stats) {
+                return Err(OstreeError::Entry {
+                    entry: raw_name.clone(),
+                    source: Box::new(e),
+                });
+            }
         }
     }
+
+    // Pass 2: content, skipping the whiteout entries pass 1 consumed.
+    {
+        let cursor: Box<dyn Read + '_> = Box::new(std::io::Cursor::new(&bytes));
+        let reader = maybe_wrap_gzip(cursor)?;
+        let mut archive = tar::Archive::new(reader);
+        let entries = archive.entries().map_err(OstreeError::Io)?;
+        for entry_res in entries {
+            let mut entry = entry_res.map_err(OstreeError::Io)?;
+            let header = entry.header().clone();
+            let raw_name = decode_entry_name(&entry)?;
+            let name = normalize_entry_name(&raw_name);
+            if name.is_empty() {
+                continue;
+            }
+            if !valid_rel_path(&name) {
+                return Err(OstreeError::UnsafeEntryPath { path: name });
+            }
+            let base = name.rsplit('/').next().unwrap_or(&name).to_string();
+            if is_whiteout_entry(header.entry_type(), &header, &base).unwrap_or(true) {
+                continue;
+            }
+            if let Err(e) = apply_entry(tree, &header, &mut entry, stats, &raw_name) {
+                return Err(OstreeError::Entry {
+                    entry: raw_name.clone(),
+                    source: Box::new(e),
+                });
+            }
+        }
+    }
+    let _ = layer_name;
     Ok(())
+}
+
+/// Entry names that are not valid UTF-8 fail loudly here: Go carried
+/// the raw bytes into the image, which the phase-5 loud-failure ruling
+/// replaces with a named error at the tar boundary (recorded
+/// divergence; 5b validates only the outer docker-save tar, not these
+/// inner layer tars).
+fn decode_entry_name<R: Read>(entry: &tar::Entry<'_, R>) -> Result<String, OstreeError> {
+    let pb = entry.path_bytes();
+    match std::str::from_utf8(&pb) {
+        Ok(s) => Ok(s.to_string()),
+        Err(_) => Err(OstreeError::NonUtf8EntryName {
+            name: pb.into_owned(),
+        }),
+    }
 }
 
 /// Flattens an iterator of layer sources onto a stage tree.
@@ -576,6 +641,49 @@ mod tests {
             }
         }
         (stats, Ok(tree))
+    }
+
+    #[test]
+    fn flatten_same_layer_whiteout_after_content_keeps_content() {
+        // OCI layer.md: whiteouts affect lower layers only, regardless
+        // of tar order. The same-layer file must survive the whiteout
+        // that follows it in the archive.
+        let tar = build_tar(&[("usr/bin/tool", b"data"), (".wh.usr", b"")]);
+        let (.., res) = flatten_capture_stats(vec![layer_source("layer.tar", tar)]);
+        let tree = res.unwrap();
+        assert!(
+            tree.has("/usr/bin/tool"),
+            "same-layer content deleted by a later same-layer whiteout"
+        );
+    }
+
+    #[test]
+    fn flatten_same_layer_opaque_after_content_keeps_content() {
+        let tar = build_tar(&[
+            ("var/lib/x", b"data"),
+            ("var/lib/.wh..wh..opq", b""),
+            ("var/lib/y", b"data2"),
+        ]);
+        let (.., res) = flatten_capture_stats(vec![layer_source("layer.tar", tar)]);
+        let tree = res.unwrap();
+        assert!(tree.has("/var/lib/x"), "same-layer x hidden by opq");
+        assert!(tree.has("/var/lib/y"), "same-layer y hidden by opq");
+    }
+
+    #[test]
+    fn flatten_whiteout_still_deletes_lower_layer_content() {
+        let base = build_tar(&[("usr/bin/tool", b"old"), ("usr/bin/keep", b"old")]);
+        let top = build_tar(&[(".wh.usr", b"")]);
+        let (.., res) = flatten_capture_stats(vec![
+            layer_source("base.tar", base),
+            layer_source("top.tar", top),
+        ]);
+        let tree = res.unwrap();
+        assert!(
+            !tree.has("/usr/bin/tool"),
+            "lower-layer content must be deleted"
+        );
+        assert!(!tree.has("/usr/bin/keep"), "opq-like deletion missing");
     }
 
     #[test]

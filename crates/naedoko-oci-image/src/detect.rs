@@ -93,10 +93,14 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
         // marker scan.
         let reader = crate::maybe_gzip(&mut file)?;
         let mut archive = tar::Archive::new(reader);
-        let entries = archive
+        let raw_entries = archive
             .entries()
             .map_err(|err| layer_io(path, "read", err))?;
-        for entry in entries {
+        // Buffer the layer first: the OCI image-spec applies a layer's
+        // whiteouts to the lower layers only, regardless of tar order, so
+        // the fold needs the whiteout set before the layer's own entries.
+        let mut layer: Vec<(String, tar::EntryType)> = Vec::new();
+        for entry in raw_entries {
             let entry = entry.map_err(|err| layer_io(path, "read", err))?;
             let raw = entry.path_bytes();
             // The tar crate already resolves GNU long names and PAX headers,
@@ -108,8 +112,11 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
             if name.is_empty() {
                 continue;
             }
+            layer.push((name.to_string(), entry.header().entry_type()));
+        }
+        for (name, _) in &layer {
             let (dir, base) = name.rsplit_once('/').unwrap_or(("", name));
-            // Opaque marker hides all entries under its directory.
+            // Opaque marker hides all lower-layer entries under its directory.
             if base == ".wh..wh..opq" {
                 apply_opaque(
                     dir,
@@ -139,24 +146,33 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
                     &mut native_marker_set,
                     &mut prepare_root_set,
                 );
+            }
+        }
+        for (name, entry_type) in &layer {
+            let (_, base) = name.rsplit_once('/').unwrap_or(("", name));
+            if base == ".wh..wh..opq" || base.starts_with(".wh.") {
                 continue;
             }
             if is_repo_config(name) {
-                config_set.insert(name.to_string());
+                config_set.insert(name.clone());
+            }
+            if entry_type.is_dir() {
+                continue;
             }
             if is_bootc_marker(name) {
-                bootc_set.insert(name.to_string());
+                bootc_set.insert(name.clone());
             }
-            // Only regular files count as composefs artifacts; directories
-            // with the same name must not be mistaken for the artifact.
-            if entry.header().entry_type().is_file() && is_composefs_artifact(name) {
-                composefs_set.insert(name.to_string());
+            // Regular files and hardlink entries count as composefs
+            // artifacts; directories with the same name must not be
+            // mistaken for the artifact.
+            if (entry_type.is_file() || entry_type.is_hard_link()) && is_composefs_artifact(name) {
+                composefs_set.insert(name.clone());
             }
             if is_composefs_native_marker(name) {
-                native_marker_set.insert(name.to_string());
+                native_marker_set.insert(name.clone());
             }
             if is_prepare_root_conf(name) {
-                prepare_root_set.insert(name.to_string());
+                prepare_root_set.insert(name.clone());
             }
         }
     }
@@ -230,12 +246,14 @@ fn apply_whiteout(
     remove_path_and_children(bootc, affected);
     remove_path_and_children(native, affected);
     remove_path_and_children(prepare, affected);
+    // The ostree <-> sysroot/ostree alias spans two spellings of the same
+    // location only where both spellings are recordable: composefs
+    // artifacts. The repo config is recorded only as
+    // sysroot/ostree/repo/config, and in overlayfs the root-level ostree
+    // entry is a distinct object from the sysroot/ostree directory, so a
+    // whiteout of the symlink must not clear the repository.
     if let Some(alias) = alias_for_path(affected) {
-        remove_path_and_children(config, &alias);
         remove_path_and_children(composefs, &alias);
-        remove_path_and_children(bootc, &alias);
-        remove_path_and_children(native, &alias);
-        remove_path_and_children(prepare, &alias);
     }
 }
 
@@ -252,12 +270,10 @@ fn apply_opaque(
     remove_children(bootc, dir);
     remove_children(native, dir);
     remove_children(prepare, dir);
+    // See apply_whiteout: the alias applies only where both spellings
+    // are recordable.
     if let Some(alias) = alias_for_path(dir) {
-        remove_children(config, &alias);
         remove_children(composefs, &alias);
-        remove_children(bootc, &alias);
-        remove_children(native, &alias);
-        remove_children(prepare, &alias);
     }
 }
 
@@ -277,11 +293,19 @@ fn layer_io(path: &std::path::Path, op: &str, err: std::io::Error) -> ImageError
 fn is_composefs_artifact(name: &str) -> bool {
     let (dir, base) = name.rsplit_once('/').unwrap_or(("", name));
     if base == ".ostree.cfs" {
-        return true;
+        return is_composefs_artifact_dir(dir);
     }
     if !base.ends_with(".cfs") && !base.ends_with(".composefs") {
         return false;
     }
+    is_composefs_artifact_dir(dir)
+}
+
+/// Composefs artifacts live at the image root or inside the two ostree
+/// trees; the exact-name `.ostree.cfs` form gets the same restriction as
+/// the suffixed forms so a stray same-named file elsewhere cannot flip
+/// the backend.
+fn is_composefs_artifact_dir(dir: &str) -> bool {
     dir.is_empty()
         || dir == "ostree"
         || dir.starts_with("ostree/")
@@ -758,6 +782,7 @@ mod tests {
             "layer-b.tar",
             &entries(&[
                 (".wh.ostree", b""),
+                ("sysroot/.wh.ostree", b""),
                 ("usr/lib/ostree/.wh.prepare-root.conf", b""),
                 ("usr/lib/composefs/setup-root-conf.toml", b"[composefs]\n"),
             ]),
@@ -771,6 +796,121 @@ mod tests {
         );
         let got = detect(&[layer_a, layer_b, layer_c]).unwrap();
         assert_eq!(got, Backend::ComposefsNative);
+    }
+
+    #[test]
+    fn detect_same_layer_whiteout_does_not_delete_same_layer_marker() {
+        // OCI layer.md: whiteouts affect lower layers only. The opaque
+        // entry at usr/lib/ostree must not hide the prepare-root.conf
+        // that travels in the same layer, so the image stays Repoless
+        // instead of flipping to ComposefsNative.
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[
+                ("usr/bin/bootc", b"ELF"),
+                ("usr/lib/ostree/prepare-root.conf", b"orig"),
+                ("usr/lib/ostree/.wh..wh..opq", b""),
+                ("usr/lib/composefs/setup-root-conf.toml", b""),
+            ]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got, Backend::Repoless);
+    }
+
+    #[test]
+    fn detect_same_layer_marker_survives_later_whiteout() {
+        // Tar order must not matter: the marker rides in the same layer
+        // as its whiteout, so the image is ComposefsNative either way.
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[
+                ("usr/bin/bootc", b"ELF"),
+                ("usr/lib/composefs/setup-root-conf.toml", b""),
+                ("usr/lib/composefs/.wh.setup-root-conf.toml", b""),
+            ]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got, Backend::ComposefsNative);
+    }
+
+    #[test]
+    fn detect_stray_ostree_cfs_outside_allowed_dirs_is_not_an_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[
+                ("sysroot/ostree/repo/config", b"[core]\nrepo_version=1\n"),
+                ("usr/share/doc/pkg/.ostree.cfs", b"stray"),
+            ]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got, Backend::Ostree);
+    }
+
+    #[test]
+    fn detect_hardlink_artifact_counts() {
+        // The OCI layer spec permits hardlink entries; an artifact
+        // stored as one must still classify as Composefs.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layer.tar");
+        let mut builder = tar::Builder::new(Vec::new());
+        let data = b"fake-cfs";
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Link);
+        header.set_size(0);
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_link_name("elsewhere").unwrap();
+        header.set_path("rootfs.composefs").unwrap();
+        header.set_cksum();
+        builder.append(&header, &[][..]).unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_path("sysroot/ostree/repo/config").unwrap();
+        header.set_cksum();
+        builder.append(&header, data.as_slice()).unwrap();
+        let bytes = builder.into_inner().unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let got = detect(&[path]).unwrap();
+        assert_eq!(got, Backend::Composefs);
+    }
+
+    #[test]
+    fn detect_bootc_directory_is_not_a_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layer.tar");
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_size(0);
+        header.set_mode(0o755);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_path("usr/bin/bootc").unwrap();
+        header.set_cksum();
+        builder.append(&header, &[][..]).unwrap();
+        let bytes = builder.into_inner().unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let got = detect(&[path]).unwrap_err();
+        assert!(matches!(
+            got,
+            ImageError::NotBootcImage {
+                reason: NotBootcReason::NoRepoOrBootc
+            }
+        ));
     }
 
     #[test]
@@ -794,6 +934,7 @@ mod tests {
             "layer-b.tar",
             &entries(&[
                 (".wh.ostree", b""),
+                ("sysroot/.wh.ostree", b""),
                 ("usr/lib/ostree/.wh.prepare-root.conf", b""),
                 ("usr/lib/composefs/setup-root-conf.toml", b""),
             ]),
@@ -840,7 +981,10 @@ mod tests {
     }
 
     #[test]
-    fn detect_whiteout_alias_ostree_clears_sysroot() {
+    fn detect_whiteout_of_ostree_symlink_keeps_sysroot_repo() {
+        // The root-level ostree entry and sysroot/ostree are distinct
+        // objects in overlayfs; whiteouting the symlink leaves the
+        // repository, so the image stays Ostree.
         let dir = tempfile::tempdir().unwrap();
         let layer_a = write_layer_tar(
             dir.path(),
@@ -861,7 +1005,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer_a, layer_b]).unwrap();
-        assert_eq!(got, Backend::Repoless);
+        assert_eq!(got, Backend::Ostree);
     }
 
     #[test]
