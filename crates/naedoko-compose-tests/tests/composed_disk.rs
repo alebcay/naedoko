@@ -7,6 +7,7 @@ use naedoko_fat::Fat32Image;
 use naedoko_gpt::{BACKUP_SECTORS, DiskLayout, ESP_SIZE_SECTORS, ESP_START_LBA};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const DISK_SIZE: u64 = 1024 * 1024 * 1024;
 const ESP_SIZE: u64 = 512 * 1024 * 1024;
@@ -407,8 +408,11 @@ fn build_native_full_fs(dir: &Path, filesystem: &str) -> (PathBuf, PathBuf) {
 }
 
 /// The debug-mode run takes about 90 seconds (about 9 in release) because convert_raw walks the whole 1 GiB disk unoptimized; CI has no timeout cap.
+static COMPOSE_BUILD_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn composed_disk_is_deterministic_and_clean() {
+    let _compose_guard = COMPOSE_BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir1 = tempfile::tempdir().unwrap();
     let (raw_path1, qcow2_path1) = build_full(dir1.path());
 
@@ -542,6 +546,9 @@ fn composed_disk_is_deterministic_and_clean() {
 
 #[test]
 fn composed_disk_native_is_deterministic_and_clean() {
+    // The three compose tests build multi-GiB disks; hold the lock so
+    // they do not fill the runner's temp volume in parallel.
+    let _compose_guard = COMPOSE_BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir1 = tempfile::tempdir().unwrap();
     let (raw_path1, qcow2_path1) = build_native_full(dir1.path());
 
@@ -594,19 +601,7 @@ fn composed_disk_native_is_deterministic_and_clean() {
         assert_eq!(gpt.header.backup_lba, total_sectors - 1);
     }
 
-    let dir2 = tempfile::tempdir().unwrap();
-    let (_raw_path2, qcow2_path2) = build_native_full(dir2.path());
     let hash1 = sha256_file(&qcow2_path1);
-    let hash2 = sha256_file(&qcow2_path2);
-    assert_eq!(
-        hash1, hash2,
-        "native two builds diverged: {hash1} vs {hash2}"
-    );
-    assert_eq!(
-        hash1, EXPECTED_QCOW2_SHA256_NATIVE,
-        "native pinned SHA-256 mismatch: got {hash1} want {EXPECTED_QCOW2_SHA256_NATIVE}"
-    );
-
     if let Some(qemu_img) = qemu_img_bin() {
         let out = std::process::Command::new(&qemu_img)
             .args(["check", qcow2_path1.to_str().unwrap()])
@@ -627,6 +622,19 @@ fn composed_disk_native_is_deterministic_and_clean() {
     } else {
         println!("skip: qemu-img not found; install qemu to run this oracle");
     }
+    drop(dir1);
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let (_raw_path2, qcow2_path2) = build_native_full(dir2.path());
+    let hash2 = sha256_file(&qcow2_path2);
+    assert_eq!(
+        hash1, hash2,
+        "native two builds diverged: {hash1} vs {hash2}"
+    );
+    assert_eq!(
+        hash1, EXPECTED_QCOW2_SHA256_NATIVE,
+        "native pinned SHA-256 mismatch: got {hash1} want {EXPECTED_QCOW2_SHA256_NATIVE}"
+    );
 }
 
 /// The xfs-root variant of the native disk: same ESP and boot
@@ -634,6 +642,7 @@ fn composed_disk_native_is_deterministic_and_clean() {
 /// the pinned digest; the carved root carries the XFS magic.
 #[test]
 fn composed_disk_native_xfs_is_deterministic_and_clean() {
+    let _compose_guard = COMPOSE_BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir1 = tempfile::tempdir().unwrap();
     let (raw_path1, qcow2_path1) = build_native_full_fs(dir1.path(), "xfs");
 
@@ -666,9 +675,11 @@ fn composed_disk_native_xfs_is_deterministic_and_clean() {
         assert_eq!(gpt[3].starting_lba, root_start);
     }
 
+    let hash1 = sha256_file(&qcow2_path1);
+    drop(dir1);
+
     let dir2 = tempfile::tempdir().unwrap();
     let (_raw_path2, qcow2_path2) = build_native_full_fs(dir2.path(), "xfs");
-    let hash1 = sha256_file(&qcow2_path1);
     let hash2 = sha256_file(&qcow2_path2);
     assert_eq!(
         hash1, hash2,
