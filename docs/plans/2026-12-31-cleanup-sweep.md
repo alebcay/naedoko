@@ -21,6 +21,9 @@ one test fixture (which changes no pin).
 `docs/plans/2026-12-27-rust-phase5.md` (native boot partition section)
 and the whole-branch review notes of the wave.
 
+**Status:** executed on the `cleanup/sweep` branch; every pin held
+except the new xfs pin, which is new by design.
+
 ## Global Constraints
 
 - Existing pins hold: ostree compose pin `26aec091…`, native compose
