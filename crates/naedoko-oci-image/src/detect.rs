@@ -262,8 +262,6 @@ fn remove_children(set: &mut BTreeSet<String>, dir: &str) {
     set.retain(|p| !p.starts_with(&prefix));
 }
 
-
-
 // I/O failures name the layer and the failed operation, as the Go
 // anchor does ("open layer %s", "read layer %s"), so a multi-layer
 // image reports which layer failed.

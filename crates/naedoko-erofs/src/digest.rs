@@ -124,7 +124,6 @@ impl ObjectDigest {
     pub fn redirect_value(&self) -> Vec<u8> {
         format!("/{}", self.object_pathname()).into_bytes()
     }
-
 }
 
 impl_digest_hex!(ObjectDigest);
