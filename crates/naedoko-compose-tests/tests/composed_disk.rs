@@ -645,7 +645,7 @@ fn composed_disk_native_xfs_is_deterministic_and_clean() {
             .write(true)
             .open(&raw_path1)
             .unwrap();
-        let mut dev = FileBlockDevice {
+        let dev = FileBlockDevice {
             file: raw_file,
             size: native_disk_size,
         };
