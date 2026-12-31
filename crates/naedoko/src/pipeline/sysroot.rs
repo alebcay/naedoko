@@ -88,40 +88,10 @@ fn map_archive_path(clean: &str) -> Option<String> {
     None
 }
 
-/// Test-only archive path mapper that also accepts the short `objects/...` prefix.
-///
-/// The tar header path length limit (100 bytes) forces the test fixtures to
-/// use a short prefix for `.file-xattrs-link` (109 bytes with the full
-/// prefix). Production rejects the short form to match the Go anchor
-/// (`internal/pipeline/offline_build.go:944` which accepts only
-/// `sysroot/ostree/repo/`). This helper is `#[cfg(test)]` so the leniency
-/// never ships.
-#[cfg(test)]
-#[allow(dead_code)] // test-only helper
-fn map_archive_path_for_test(clean: &str) -> Option<String> {
-    if let Some(dst) = map_archive_path(clean) {
-        return Some(dst);
-    }
-    if let Some(_rest) = clean.strip_prefix("objects/") {
-        let rest = clean.trim_start_matches('/');
-        if rest.is_empty()
-            || rest.starts_with("..")
-            || rest.contains("/../")
-            || rest.starts_with('/')
-        {
-            return None;
-        }
-        return Some(format!("/ostree/repo/{rest}"));
-    }
-    None
-}
-
 /// Converts a cleaned archive entry name to its staged repository destination.
 ///
-/// Production accepts only the full `sysroot/ostree/repo/` prefix, matching
-/// Go's `offline_build.go:944`. In test and debug builds the short
-/// `objects/...` prefix is also accepted to stay within the tar 100-char
-/// limit for `.file-xattrs-link` fixtures. Returns `Ok(None)` for
+/// Accepts only the full `sysroot/ostree/repo/` prefix, matching
+/// Go's `offline_build.go:944`. Returns `Ok(None)` for
 /// non-repository paths (skip), `Ok(Some(dst))` for valid repo paths, and
 /// `Err` for unsafe paths.
 fn repo_dst_from_archive(clean: &str, original: &str) -> Result<Option<String>, PipelineError> {
@@ -1889,17 +1859,6 @@ mod tests {
     }
 
     #[test]
-    fn map_archive_path_for_test_accepts_short_prefix() {
-        let got = map_archive_path_for_test("objects/ab/cdef.file").unwrap();
-        assert_eq!(got, "/ostree/repo/objects/ab/cdef.file");
-        // Full prefix still works in test helper.
-        assert_eq!(
-            map_archive_path_for_test("sysroot/ostree/repo/objects/ab/cdef.file"),
-            Some("/ostree/repo/objects/ab/cdef.file".to_string())
-        );
-    }
-
-    #[test]
     fn file_xattrs_link_filtered_only_for_regular_files() {
         // Pin Go parity: `offline_build.go:960-993` filters
         // `.file-xattrs-link` only in the `TypeReg` arm. A symlink with the
@@ -1962,15 +1921,20 @@ mod tests {
         // Build a layer tar containing:
         // - regular file at .../h1.file-xattrs-link (should be skipped even though h1 in keep)
         // - symlink at .../h2.file-xattrs-link (should be kept as symlink, not skipped)
-        // Use the test short prefix to stay within tar limits, which the
-        // test mapper now accepts.
+        // The 110-byte names exceed the inline tar field and travel as
+        // GNU longname entries, matching real bootc layer tars.
         let dir = tempdir().unwrap();
         let layer_path = dir.path().join("layer.tar");
         {
             let mut builder = tar::Builder::new(Vec::new());
             for (hash, is_symlink) in [(h1.clone(), false), (h2.clone(), true)] {
                 let ext = ".file-xattrs-link";
-                let path = format!("objects/{}/{}{}", &hash[..2], &hash[2..], ext);
+                let path = format!(
+                    "sysroot/ostree/repo/objects/{}/{}{}",
+                    &hash[..2],
+                    &hash[2..],
+                    ext
+                );
                 if is_symlink {
                     let mut hdr = tar::Header::new_gnu();
                     hdr.set_entry_type(tar::EntryType::Symlink);
@@ -1979,9 +1943,7 @@ mod tests {
                     hdr.set_uid(0);
                     hdr.set_gid(0);
                     hdr.set_link_name("target").unwrap();
-                    hdr.set_path(&path).unwrap();
-                    hdr.set_cksum();
-                    builder.append(&hdr, &[][..]).unwrap();
+                    builder.append_data(&mut hdr, &path, &[][..]).unwrap();
                 } else {
                     let mut hdr = tar::Header::new_gnu();
                     hdr.set_entry_type(tar::EntryType::Regular);
@@ -1989,9 +1951,9 @@ mod tests {
                     hdr.set_mode(0o644);
                     hdr.set_uid(0);
                     hdr.set_gid(0);
-                    hdr.set_path(&path).unwrap();
-                    hdr.set_cksum();
-                    builder.append(&hdr, b"data".as_slice()).unwrap();
+                    builder
+                        .append_data(&mut hdr, &path, b"data".as_slice())
+                        .unwrap();
                 }
             }
             let bytes = builder.into_inner().unwrap();
