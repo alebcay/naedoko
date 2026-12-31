@@ -125,7 +125,7 @@ fn validate_pretty_name(pretty: &str) -> Result<(), PipelineError> {
 /// (`offline_build.go`); a newline injects extra keys. The sibling ref path
 /// is escaped but this origin is not. This rejects `\n`, `\r` and NUL with a
 /// named error instead of escaping, preserving provenance.
-fn validate_canonical_ref(canonical_ref: &str) -> Result<(), PipelineError> {
+pub(crate) fn validate_canonical_ref(canonical_ref: &str) -> Result<(), PipelineError> {
     if canonical_ref.contains('\n') || canonical_ref.contains('\r') || canonical_ref.contains('\0')
     {
         return Err(PipelineError::InvalidCanonicalRef {
@@ -601,7 +601,7 @@ fn normalize_arch(arch: &str) -> &str {
 /// `match-architectures` arch filter, and inserts the resulting kargs into
 /// the BLS `options` line after `root=UUID=... rw` but before the
 /// `composefs.digest=...` karg (`boot.rs:841-847`; `install.rs:1457-1489`).
-fn collect_kargs_d(flat: &Tree, arch: &str) -> Vec<String> {
+fn collect_kargs_d(flat: &Tree, arch: &str) -> Result<Vec<String>, PipelineError> {
     let prefix = "/usr/lib/bootc/kargs.d/";
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for p in flat.paths() {
@@ -624,12 +624,12 @@ fn collect_kargs_d(flat: &Tree, arch: &str) -> Vec<String> {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let normalized_arch = normalize_arch(arch);
     let mut kargs = Vec::new();
-    for (_name, content) in entries {
+    for (name, content) in entries {
         let text = String::from_utf8_lossy(&content);
-        let parsed: Result<KargsConfig, _> = toml::from_str(&text);
-        let Ok(cfg) = parsed else {
-            continue;
-        };
+        // bootc's own install propagates kargs.d parse failures; an
+        // image it refuses to install must not stage here either.
+        let cfg: KargsConfig = toml::from_str(&text)
+            .map_err(|e| PipelineError::Other(format!("kargs.d {name:?}: {e}")))?;
         if cfg
             .match_architectures
             .as_ref()
@@ -637,12 +637,23 @@ fn collect_kargs_d(flat: &Tree, arch: &str) -> Vec<String> {
         {
             continue;
         }
-        kargs.extend(cfg.kargs);
+        for karg in cfg.kargs {
+            // Kargs splice into the BLS options line; a control
+            // character would inject BLS directives, the same class
+            // validate_pretty_name rejects for titles.
+            if karg.contains('\n') || karg.contains('\r') || karg.contains('\0') {
+                return Err(PipelineError::Other(format!(
+                    "kargs.d {name:?}: karg contains a control character"
+                )));
+            }
+            kargs.push(karg);
+        }
     }
-    kargs
+    Ok(kargs)
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct KargsConfig {
     kargs: Vec<String>,
     #[serde(rename = "match-architectures")]
@@ -744,20 +755,15 @@ pub fn write_loader_entries_tree_native(
     // os-release from the flat tree (the image's /usr/lib/os-release).
     let pretty = if let Some(node) = flat.node("/usr/lib/os-release") {
         let p = pretty_name_from_os_release(&String::from_utf8_lossy(&node.content));
-        // Validate but fallback to digest on error? Use "Linux" on missing.
-        validate_pretty_name(&p)
-            .map(|_| p)
-            .unwrap_or_else(|_| deployment_id.to_string())
+        validate_pretty_name(&p)?;
+        p
     } else if let Some(node) = tree.node(&format!("{deploy_prefix}/usr/lib/os-release")) {
         let p = pretty_name_from_os_release(&String::from_utf8_lossy(&node.content));
-        validate_pretty_name(&p)
-            .map(|_| p)
-            .unwrap_or_else(|_| deployment_id.to_string())
+        validate_pretty_name(&p)?;
+        p
     } else {
         "Linux".to_string()
     };
-    // Validate again for safety (the earlier validate already did, but keep).
-    validate_pretty_name(&pretty)?;
     crate::pipeline::validate_kver(kver)?;
 
     let k_vmlinuz = format!("/boot/bootc_composefs-{deployment_id}/vmlinuz-{kver}");
@@ -773,7 +779,7 @@ pub fn write_loader_entries_tree_native(
         )));
     }
 
-    let extra_kargs = collect_kargs_d(flat, arch);
+    let extra_kargs = collect_kargs_d(flat, arch)?;
     let options =
         bls_options_native_with_kargs(uuid, deployment_id, arch, kver, &extra_kargs, boot_uuid);
     let mut bls = format!(
@@ -1590,10 +1596,10 @@ match-architectures = ["aarch64"]"#
         )
         .unwrap();
         // amd64 should skip the aarch64-only file
-        let amd_kargs = collect_kargs_d(&flat, "amd64");
+        let amd_kargs = collect_kargs_d(&flat, "amd64").unwrap();
         assert_eq!(amd_kargs, vec!["mitigations=off"]);
         // aarch64 should include both
-        let arm_kargs = collect_kargs_d(&flat, "aarch64");
+        let arm_kargs = collect_kargs_d(&flat, "aarch64").unwrap();
         assert_eq!(arm_kargs, vec!["mitigations=off", "console=ttyAMA0"]);
     }
 
@@ -1634,7 +1640,7 @@ match-architectures = ["aarch64"]"#
             None,
         )
         .unwrap();
-        let kargs = collect_kargs_d(&flat, "amd64");
+        let kargs = collect_kargs_d(&flat, "amd64").unwrap();
         assert_eq!(kargs, vec!["console=ttyAMA0", "quiet"]);
         let opts = bls_options_native_with_kargs(
             "u",
@@ -1658,9 +1664,60 @@ match-architectures = ["aarch64"]"#
     }
 
     #[test]
+    fn collect_kargs_d_rejects_control_characters() {
+        let mut flat = Tree::new();
+        flat.add_file(
+            "/usr/lib/bootc/kargs.d/10-evil.toml",
+            std::sync::Arc::from(b"kargs = [\"x\\ny\"]\n".as_slice()),
+            0o644,
+            0,
+            0,
+            std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let got = collect_kargs_d(&flat, "amd64");
+        assert!(got.is_err(), "newline karg must be rejected");
+    }
+
+    #[test]
+    fn collect_kargs_d_propagates_parse_errors() {
+        let mut flat = Tree::new();
+        flat.add_file(
+            "/usr/lib/bootc/kargs.d/10-bad.toml",
+            std::sync::Arc::from(b"not toml at all {{{".as_slice()),
+            0o644,
+            0,
+            0,
+            std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let got = collect_kargs_d(&flat, "amd64");
+        assert!(got.is_err(), "malformed kargs.d must error");
+    }
+
+    #[test]
+    fn collect_kargs_d_denies_unknown_fields() {
+        let mut flat = Tree::new();
+        flat.add_file(
+            "/usr/lib/bootc/kargs.d/10-extra.toml",
+            std::sync::Arc::from(b"kargs = [\"x\"]\nunknown = 1\n".as_slice()),
+            0o644,
+            0,
+            0,
+            std::collections::BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let got = collect_kargs_d(&flat, "amd64");
+        assert!(got.is_err(), "unknown field must error like bootc");
+    }
+
+    #[test]
     fn collect_kargs_d_absent_returns_empty() {
         let flat = Tree::new();
-        let kargs = collect_kargs_d(&flat, "amd64");
+        let kargs = collect_kargs_d(&flat, "amd64").unwrap();
         assert!(kargs.is_empty());
     }
 
@@ -1684,17 +1741,17 @@ match-architectures = ["x86_64"]"#
         )
         .unwrap();
         // amd64 (OCI) must match x86_64 (Rust) filter
-        let kargs = collect_kargs_d(&flat, "amd64");
+        let kargs = collect_kargs_d(&flat, "amd64").unwrap();
         assert_eq!(kargs, vec!["mitigations=off"]);
         // arm64 (OCI) must not match x86_64
         let kargs_arm = collect_kargs_d(&flat, "arm64");
-        assert!(kargs_arm.is_empty());
+        assert!(kargs_arm.unwrap().is_empty());
         // aarch64 (Rust) must not match x86_64 either
         let kargs_aarch = collect_kargs_d(&flat, "aarch64");
-        assert!(kargs_aarch.is_empty());
+        assert!(kargs_aarch.unwrap().is_empty());
         // Direct x86_64 also matches (idempotent)
         let kargs_x86 = collect_kargs_d(&flat, "x86_64");
-        assert_eq!(kargs_x86, vec!["mitigations=off"]);
+        assert_eq!(kargs_x86.unwrap(), vec!["mitigations=off"]);
     }
 
     #[test]

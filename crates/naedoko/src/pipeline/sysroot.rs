@@ -955,7 +955,7 @@ pub fn assemble_native_sysroot_tree(
     // Determine kernel version from the flat tree (labels or /usr/lib/modules scan).
     let mut kver = meta.kernel.clone();
     if kver.is_empty() {
-        let kvs = module_versions_from_tree(&flat, "/usr/lib/modules").unwrap_or_default();
+        let kvs = module_versions_from_tree(&flat, "/usr/lib/modules")?;
         if !kvs.is_empty() {
             kver = kvs[0].clone();
             if verbose {
@@ -1017,6 +1017,9 @@ pub fn assemble_native_sysroot_tree(
     } else {
         meta.canonical_ref.clone()
     };
+    // The origin INI is unescaped; a newline in the ref would inject
+    // keys, exactly as the ostree twin's write_origin rejects.
+    crate::pipeline::boot::validate_canonical_ref(&container_ref)?;
     // No [bootc] source-image: on a fresh offline install source and
     // target refs are equal, so bootc skips that branch per
     // bootc-src crates/lib/src/bootc_composefs/state.rs:305-310.
@@ -1522,8 +1525,8 @@ fn finish_native_boot_tail(
         &meta.architecture,
         flat,
     )?;
-    // Boot symlinks are not needed for native (no ostree boot.0), but keep a minimal.
-    // The bootc storage skeleton is at /composefs/bootc/storage (physical) with compat symlink.
+    // Boot symlinks are skipped for native (no ostree boot.0). The bootc
+    // storage skeleton is at /composefs/bootc/storage (physical) with compat symlink.
     crate::pipeline::boot::write_aleph_json_tree(
         tree,
         &meta.manifest_sha256,

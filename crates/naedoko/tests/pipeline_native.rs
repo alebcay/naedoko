@@ -124,6 +124,34 @@ fn extraction_for_native(
 }
 
 #[test]
+fn native_newline_ref_in_origin_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));
+    // A tag carrying a newline must not reach the .origin INI.
+    let mut extraction = extraction_for_native(dir.path(), config_with_digest(None), vec![layer]);
+    extraction.canonical_ref = "evil\n[bootc]\nsource-image=attacker.io/x:y".to_string();
+    let meta_inputs = naedoko::pipeline::MetaInputs {
+        rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
+    };
+    let mut log = Vec::new();
+    let got = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        false,
+        &mut log,
+    );
+    let err = match got {
+        Err(e) => format!("{e:?}"),
+        Ok(_) => panic!("newline canonical ref must fail the build"),
+    };
+    assert!(
+        err.contains("InvalidCanonicalRef"),
+        "want InvalidCanonicalRef, got {err}"
+    );
+}
+
+#[test]
 fn detect_composefs_native() {
     let dir = tempfile::tempdir().unwrap();
     let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));

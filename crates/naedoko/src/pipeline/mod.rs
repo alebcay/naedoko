@@ -442,24 +442,17 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
         } else {
             "/boot/loader.0/entries/ostree-0.conf"
         };
-        // For native we also need to inject into the compat path; seed only needs one.
-        if let Err(e) = naedoko_seed::inject_machine_id_karg(&mut tree, &machine_id, bls_path) {
-            // For native, also try the compat path if primary fails (e.g. seed expects both).
-            if !meta.composefs_digest.is_empty() {
-                let compat = "/boot/loader.0/entries/composefs-0.conf";
-                if tree.has(compat) {
-                    let _ = naedoko_seed::inject_machine_id_karg(&mut tree, &machine_id, compat);
-                } else {
-                    return Err(PipelineError::Other(e.to_string()));
-                }
-            } else {
-                return Err(PipelineError::Other(e.to_string()));
-            }
-        } else if !meta.composefs_digest.is_empty() {
-            // Mirror to compat path for native.
+        // Native writes the BLS entry in both loader paths so the seed
+        // step can inject before the split; every injection must
+        // succeed, or the booted machine id silently diverges from the
+        // seeded one.
+        naedoko_seed::inject_machine_id_karg(&mut tree, &machine_id, bls_path)
+            .map_err(|e| PipelineError::Other(e.to_string()))?;
+        if !meta.composefs_digest.is_empty() {
             let compat = "/boot/loader.0/entries/composefs-0.conf";
             if tree.has(compat) {
-                let _ = naedoko_seed::inject_machine_id_karg(&mut tree, &machine_id, compat);
+                naedoko_seed::inject_machine_id_karg(&mut tree, &machine_id, compat)
+                    .map_err(|e| PipelineError::Other(e.to_string()))?;
             }
         }
         if verbose {
