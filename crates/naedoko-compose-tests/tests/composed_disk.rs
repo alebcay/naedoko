@@ -342,12 +342,6 @@ fn build_native_full(dir: &Path) -> (PathBuf, PathBuf) {
     const NATIVE_DISK_SIZE: u64 = 2 * 1024 * 1024 * 1024;
     const NATIVE_DISK_GIB: i64 = 2;
     const NATIVE_BOOT_GUID: [u8; 16] = [0x22u8; 16];
-    // GPT geometry for the native layout
-    const BOOT_START_LBA: u64 = naedoko_gpt::ESP_START_LBA + naedoko_gpt::ESP_SIZE_SECTORS;
-    const BOOT_OFFSET: u64 = BOOT_START_LBA * 512;
-    const BOOT_SIZE: u64 = naedoko_gpt::BOOT_SIZE_SECTORS * 512;
-    const NATIVE_ROOT_START_LBA: u64 = BOOT_START_LBA + naedoko_gpt::BOOT_SIZE_SECTORS;
-    const NATIVE_ROOT_OFFSET: u64 = NATIVE_ROOT_START_LBA * 512;
 
     let esp_path = dir.join("esp-native.img");
     let boot_img_path = dir.join("boot-native.img");
@@ -383,55 +377,14 @@ fn build_native_full(dir: &Path) -> (PathBuf, PathBuf) {
         root_type_guid: naedoko_gpt::root_partition_type("amd64", ""),
         boot_guid: Some(NATIVE_BOOT_GUID),
     };
-    naedoko_gpt::write_gpt(&mut raw_sparse, &layout).unwrap();
-    {
-        let esp_file = std::fs::File::open(&esp_path).unwrap();
-        let mut buf = vec![0u8; 4 * 1024 * 1024];
-        let mut offset = 0u64;
-        while offset < ESP_SIZE {
-            let chunk = std::cmp::min(buf.len() as u64, ESP_SIZE - offset) as usize;
-            use std::io::{Read, Seek, SeekFrom};
-            let mut f = &esp_file;
-            f.seek(SeekFrom::Start(offset)).unwrap();
-            f.read_exact(&mut buf[..chunk]).unwrap();
-            raw_sparse
-                .write_at(ESP_OFFSET + offset, &buf[..chunk])
-                .unwrap();
-            offset += chunk as u64;
-        }
-    }
-    {
-        let boot_file = std::fs::File::open(&boot_img_path).unwrap();
-        let mut buf = vec![0u8; 4 * 1024 * 1024];
-        let mut offset = 0u64;
-        while offset < BOOT_SIZE {
-            let chunk = std::cmp::min(buf.len() as u64, BOOT_SIZE - offset) as usize;
-            use std::io::{Read, Seek, SeekFrom};
-            let mut f = &boot_file;
-            f.seek(SeekFrom::Start(offset)).unwrap();
-            f.read_exact(&mut buf[..chunk]).unwrap();
-            raw_sparse
-                .write_at(BOOT_OFFSET + offset, &buf[..chunk])
-                .unwrap();
-            offset += chunk as u64;
-        }
-    }
-    {
-        let root_file = std::fs::File::open(&root_path).unwrap();
-        let mut buf = vec![0u8; 4 * 1024 * 1024];
-        let mut offset = 0u64;
-        while offset < root_size {
-            let chunk = std::cmp::min(buf.len() as u64, root_size - offset) as usize;
-            use std::io::{Read, Seek, SeekFrom};
-            let mut f = &root_file;
-            f.seek(SeekFrom::Start(offset)).unwrap();
-            f.read_exact(&mut buf[..chunk]).unwrap();
-            raw_sparse
-                .write_at(NATIVE_ROOT_OFFSET + offset, &buf[..chunk])
-                .unwrap();
-            offset += chunk as u64;
-        }
-    }
+    naedoko::pipeline::disk::assemble_disk_with_layout(
+        &mut raw_sparse,
+        &esp_path,
+        Some(&boot_img_path),
+        &root_path,
+        &layout,
+    )
+    .unwrap();
     {
         let mut dst = SparseFile::create(&qcow2_path, 0).unwrap();
         naedoko_qcow2::write::convert_raw(

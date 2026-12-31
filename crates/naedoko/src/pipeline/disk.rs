@@ -317,9 +317,7 @@ pub fn assemble_disk(
         boot_guid,
     };
 
-    assemble_disk_with_layout(
-        &mut raw, esp_path, boot_path, root_path, &layout, verbose, w,
-    )
+    assemble_disk_with_layout(&mut raw, esp_path, boot_path, root_path, &layout)
 }
 
 /// Assembles the raw disk into an already-created `raw` device using the
@@ -328,14 +326,12 @@ pub fn assemble_disk(
 /// Deterministic test seam: tests pass a fixed `DiskLayout` (known GUIDs)
 /// and an `InMemory` raw device so the byte layout and partition copies
 /// can be pinned without host filesystem side effects.
-pub(crate) fn assemble_disk_with_layout(
+pub fn assemble_disk_with_layout(
     raw: &mut dyn BlockDevice,
     esp_path: &Path,
     boot_path: Option<&Path>,
     root_path: &Path,
     layout: &naedoko_gpt::DiskLayout,
-    _verbose: bool,
-    _w: &mut dyn io::Write,
 ) -> Result<(), DiskError> {
     naedoko_gpt::write_gpt(raw, layout)?;
 
@@ -565,17 +561,8 @@ mod tests {
         };
 
         let mut raw = naedoko_testutil::InMemory::new(total_bytes).unwrap();
-        let mut out = Vec::new();
-        assemble_disk_with_layout(
-            &mut raw,
-            &esp_path,
-            Some(&boot_path),
-            &root_path,
-            &layout,
-            false,
-            &mut out,
-        )
-        .unwrap();
+        assemble_disk_with_layout(&mut raw, &esp_path, Some(&boot_path), &root_path, &layout)
+            .unwrap();
 
         // gptman view: three entries at expected LBAs
         let mut cursor = naedoko_block::BlockCursor::new(&mut raw);
@@ -633,16 +620,7 @@ mod tests {
             boot_guid: None,
         };
         let mut raw = naedoko_testutil::InMemory::new(total_bytes).unwrap();
-        assemble_disk_with_layout(
-            &mut raw,
-            &esp_path,
-            None,
-            &root_path,
-            &layout,
-            false,
-            &mut Vec::new(),
-        )
-        .unwrap();
+        assemble_disk_with_layout(&mut raw, &esp_path, None, &root_path, &layout).unwrap();
         let mut cursor = naedoko_block::BlockCursor::new(&mut raw);
         let gpt = gptman::GPT::find_from(&mut cursor).unwrap();
         // two partitions only
