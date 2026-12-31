@@ -1691,7 +1691,10 @@ fn e2e_native_layout_tmt_expectations() {
         );
     }
     // No /ostree repo; only the compat symlink parent is present
-    assert!(!tree.has("/ostree/repo"), "native must not have /ostree/repo");
+    assert!(
+        !tree.has("/ostree/repo"),
+        "native must not have /ostree/repo"
+    );
     assert!(tree.has("/ostree"), "native compat /ostree missing");
     assert!(tree.has("/ostree/bootc"), "native compat symlink missing");
 
@@ -1758,9 +1761,7 @@ fn e2e_native_layout_tmt_expectations() {
     // Storage skeleton: physical /sysroot/composefs/bootc/storage + compat symlink
     assert!(tree.has("/composefs/bootc/storage"));
     assert!(tree.has("/composefs/bootc/storage/.bootc_labeled"));
-    let compat = tree
-        .node("/ostree/bootc")
-        .expect("compat symlink missing");
+    let compat = tree.node("/ostree/bootc").expect("compat symlink missing");
     assert_eq!(compat.kind, naedoko_stage::NodeKind::Symlink);
     assert_eq!(compat.target, "../composefs/bootc");
 
@@ -1823,9 +1824,7 @@ fn e2e_native_layout_tmt_expectations() {
         "composefs/meta.json",
         &format!("composefs/images/{EXPECTED_NATIVE_DIGEST_TMT}"),
         &format!("state/deploy/{EXPECTED_NATIVE_DIGEST_TMT}/etc/hostname"),
-        &format!(
-            "state/deploy/{EXPECTED_NATIVE_DIGEST_TMT}/{EXPECTED_NATIVE_DIGEST_TMT}.origin"
-        ),
+        &format!("state/deploy/{EXPECTED_NATIVE_DIGEST_TMT}/{EXPECTED_NATIVE_DIGEST_TMT}.origin"),
     ] {
         let ino = {
             let mut cur = naedoko_ext4::Inode(2);
@@ -1841,8 +1840,16 @@ fn e2e_native_layout_tmt_expectations() {
     // No /ostree/repo on disk; compat /ostree/bootc must exist
     // /ostree may exist as compat parent — check repo subdir absent
     {
-        let ostree_ino = fsys.lookup(naedoko_ext4::Inode(2), b"ostree").expect("compat /ostree missing on disk");
-        assert!(fsys.lookup(ostree_ino, b"repo").is_err(), "on-disk must not have /ostree/repo");
-        assert!(fsys.lookup(ostree_ino, b"bootc").is_ok(), "on-disk compat /ostree/bootc missing");
+        let ostree_ino = fsys
+            .lookup(naedoko_ext4::Inode(2), b"ostree")
+            .expect("compat /ostree missing on disk");
+        assert!(
+            fsys.lookup(ostree_ino, b"repo").is_err(),
+            "on-disk must not have /ostree/repo"
+        );
+        assert!(
+            fsys.lookup(ostree_ino, b"bootc").is_ok(),
+            "on-disk compat /ostree/bootc missing"
+        );
     }
 }

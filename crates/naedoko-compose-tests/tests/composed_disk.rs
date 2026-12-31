@@ -32,7 +32,7 @@ const EXPECTED_QCOW2_SHA256: &str =
     "26aec0911e99419cae275664fb8ee4a879395fa9b2ae4575d93497105003e7b0";
 
 const EXPECTED_QCOW2_SHA256_NATIVE: &str =
-    "69d143b861dda45e80d14c0b2faba3b46a6b73bffc468b2f24d8868101caa2a5";
+    "8fc75adfd5f8ffabaad77a3377139ffaaa92469651ba92d75f551b83eb59dd30";
 
 fn esp_files() -> Vec<(String, Vec<u8>)> {
     let grub = b"GRUB-CONTENT-".repeat(70000);
@@ -334,7 +334,7 @@ fn build_native_full(dir: &Path) -> (PathBuf, PathBuf) {
         &mut log,
     )
     .unwrap();
-    let deploy_prefix = format!("/sysroot/state/deploy/{}", meta.composefs_digest);
+    let deploy_prefix = format!("/state/deploy/{}", meta.composefs_digest);
 
     // Build ESP and root images via the pipeline emit helpers (deterministic, 512 MiB ESP, root at partition size).
     let esp_path = dir.join("esp-native.img");

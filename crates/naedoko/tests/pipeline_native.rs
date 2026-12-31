@@ -179,10 +179,7 @@ fn pipeline_native_absent_computes_digest() {
     assert_eq!(meta.composefs_digest.len(), 128);
     assert!(meta.commit.is_empty());
     // Check sysroot layout: /composefs/meta.json
-    assert!(
-        tree.has("/composefs/meta.json"),
-        "meta.json missing"
-    );
+    assert!(tree.has("/composefs/meta.json"), "meta.json missing");
     let node = tree.node("/composefs/meta.json").unwrap();
     let content = String::from_utf8_lossy(&node.content);
     assert!(content.contains("\"algorithm\": \"fsverity-sha512-12\""));
@@ -573,9 +570,7 @@ fn pipeline_native_storage_skeleton_no_classic_ostree() {
         "physical marker missing"
     );
     // Compat symlink must exist
-    let link = tree
-        .node("/ostree/bootc")
-        .expect("compat symlink missing");
+    let link = tree.node("/ostree/bootc").expect("compat symlink missing");
     assert_eq!(link.kind, NodeKind::Symlink);
     assert_eq!(link.target, "../composefs/bootc");
     // Classic /ostree/bootc/storage must NOT exist on native (compat is a symlink, not a directory tree)

@@ -403,11 +403,7 @@ pub fn apply_native_sysroot_labels(
         &["/ostree/bootc".to_string()],
         "system_u:object_r:usr_t:s0",
     )?;
-    skipped += apply_paths(
-        tree,
-        &["/ostree".to_string()],
-        "system_u:object_r:usr_t:s0",
-    )?;
+    skipped += apply_paths(tree, &["/ostree".to_string()], "system_u:object_r:usr_t:s0")?;
 
     // Deployment etc/var are already labeled via skeleton; ensure any extra boot paths.
     if verbose && skipped > 0 {
