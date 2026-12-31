@@ -298,8 +298,9 @@ jobs:
           # The cargo log is the in-process oracle; verify the native staging line form
           # appears when those tests run with verbose (they log via build_offline_tree).
           # The tests themselves already pin the digest and assert mismatch hard-fails.
-          NAEDOKO_EROFS_UTILS=/usr/bin cargo test --release -p naedoko --test pipeline_native native_fsck_erofs_on_emitted_blob -- --nocapture --test-threads=1 2>&1 | tee cargo-fsck-native.out
-          ! grep -q 'NAEDOKO_EROFS_UTILS not set' cargo-fsck-native.out || true
+          fsck_dir="$(dirname "$(command -v fsck.erofs)")"
+          NAEDOKO_EROFS_UTILS="$fsck_dir" cargo test --release -p naedoko --test pipeline_native native_fsck_erofs_on_emitted_blob -- --nocapture --test-threads=1 2>&1 | tee cargo-fsck-native.out
+          ! grep -q 'skip: fsck.erofs not found' cargo-fsck-native.out
           cargo test --release -p naedoko --test e2e e2e_native_layout_tmt_expectations -- --nocapture --test-threads=1 2>&1 | tee cargo-e2e-native.out
           cargo test --release -p naedoko-erofs --test golden_native -- --nocapture --test-threads=1 2>&1 | tee cargo-golden-native.out
           NAEDOKO_NATIVE_E2E=1 cargo test --release -p naedoko --test e2e e2e_native_layout_tmt_expectations -- --nocapture --test-threads=1 2>&1 | tee cargo-e2e-native-full.out

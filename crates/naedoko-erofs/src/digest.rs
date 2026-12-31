@@ -237,9 +237,10 @@ impl ComposefsKarg {
     /// both args (upstream `ComposefsCmdline::V2` parity); emission is
     /// V1-only per the plan's ruling 3.
     pub fn parse(cmdline: &str) -> Result<Option<Self>, DigestError> {
+        let tokens = split_cmdline(cmdline);
         // V1 scan
         let v1_prefix = format!("{KARG_COMPOSEFS_DIGEST}=");
-        for token in split_cmdline(cmdline) {
+        for token in &tokens {
             let Some(val) = token.strip_prefix(&v1_prefix) else {
                 continue;
             };
@@ -249,18 +250,25 @@ impl ComposefsKarg {
                     "bad {KARG_COMPOSEFS_DIGEST} value {val:?}: want vN-alg:hex"
                 )));
             };
-            // desc is e.g. "v1-sha512-12"
-            if desc != format!("v1-{VERITY_SUFFIX_SHA512_12}")
-                && desc != format!("v2-{VERITY_SUFFIX_SHA512_12}")
-            {
-                // Unknown descriptor for this crate's single-algorithm scope;
-                // treat as not-ours so V2 can be tried. If the caller only
-                // has V1 tokens and none match, they get None (no matching
-                // algorithm) rather than an error, matching composefs-boot's
-                // "skip different algorithm" path.
-                continue;
+            // composefs-boot's parse_digest_value errors on an unknown
+            // version, hash, or block size; skipping applies only between
+            // the two supported formats, never to a malformed descriptor.
+            let Some((version, hash)) = desc.split_once('-') else {
+                return Err(DigestError::BadKarg(format!(
+                    "bad descriptor {desc:?}: want vN-sha512-12"
+                )));
+            };
+            if version != "v1" && version != "v2" {
+                return Err(DigestError::BadKarg(format!(
+                    "unsupported composefs digest version {version:?}"
+                )));
             }
-            let is_v1 = desc.starts_with("v1-");
+            if hash != VERITY_SUFFIX_SHA512_12 {
+                return Err(DigestError::BadKarg(format!(
+                    "unsupported composefs digest hash {hash:?}"
+                )));
+            }
+            let is_v1 = version == "v1";
             let digest = ImageDigest::from_hex(hex)?;
             let karg = if is_v1 {
                 Self::V1 { digest, insecure }
@@ -270,7 +278,7 @@ impl ComposefsKarg {
             return Ok(Some(karg));
         }
         // V2 fallback: composefs=<hex> (exact key, not composefs.digest)
-        for token in split_cmdline(cmdline) {
+        for token in &tokens {
             if !token.starts_with(&format!("{KARG_COMPOSEFS}=")) {
                 continue;
             }
@@ -363,12 +371,14 @@ fn hex_decode(s: &str, want_len: usize) -> Result<Vec<u8>, DigestError> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        // Report the raw byte: casting through char would render
+        // non-ASCII bytes as Latin-1 characters that are not in the input.
         let hi = hex_val(bytes[i]).ok_or_else(|| DigestError::BadHexChar {
-            c: bytes[i] as char,
+            byte: bytes[i],
             index: i,
         })?;
         let lo = hex_val(bytes[i + 1]).ok_or_else(|| DigestError::BadHexChar {
-            c: bytes[i + 1] as char,
+            byte: bytes[i + 1],
             index: i + 1,
         })?;
         out.push((hi << 4) | lo);
@@ -396,12 +406,12 @@ pub enum DigestError {
         /// Want.
         want: usize,
     },
-    /// Invalid hex character.
-    #[error("bad hex char {c:?} at {index}")]
+    /// Invalid hex byte.
+    #[error("bad hex byte {byte:#04x} at {index}")]
     BadHexChar {
-        /// Character.
-        c: char,
-        /// Index.
+        /// The offending byte.
+        byte: u8,
+        /// Its index in the input.
         index: usize,
     },
     /// Bad karg string.
@@ -517,6 +527,16 @@ mod tests {
     }
 
     #[test]
+    fn karg_parse_rejects_malformed_descriptors() {
+        // composefs-boot errors on unknown versions, hashes, and
+        // block sizes; only a different supported format is skipped.
+        let h = "ab".repeat(64);
+        assert!(ComposefsKarg::parse(&format!("composefs.digest=v3-sha512-12:{h}")).is_err());
+        assert!(ComposefsKarg::parse(&format!("composefs.digest=v1-sha1-12:{h}")).is_err());
+        assert!(ComposefsKarg::parse(&format!("composefs.digest=v1-sha512-99:{h}")).is_err());
+        assert!(ComposefsKarg::parse(&format!("composefs.digest=v1sha512:{h}")).is_err());
+    }
+
     fn karg_v1_preferred_over_v2() {
         let v1hex = "aa".repeat(64);
         let v2hex = "bb".repeat(64);
