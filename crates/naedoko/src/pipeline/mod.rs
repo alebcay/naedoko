@@ -414,7 +414,7 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
     // 3a. Seed the machine identity.
     if let Some(seed) = seed_spec {
         let deploy_prefix = if !meta.composefs_digest.is_empty() {
-            format!("/sysroot/state/deploy/{}", meta.composefs_digest)
+            format!("/state/deploy/{}", meta.composefs_digest)
         } else {
             format!("/ostree/deploy/default/deploy/{}.0", meta.commit)
         };
@@ -465,7 +465,7 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
 
     // 4. Build the ESP from the image's EFI payloads.
     let deploy_prefix = if !meta.composefs_digest.is_empty() {
-        format!("/sysroot/state/deploy/{}", meta.composefs_digest)
+        format!("/state/deploy/{}", meta.composefs_digest)
     } else {
         format!("/ostree/deploy/default/deploy/{}.0", meta.commit)
     };

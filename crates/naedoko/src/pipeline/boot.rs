@@ -510,14 +510,15 @@ pub fn write_bootc_storage_skeleton_tree(tree: &mut Tree) -> Result<(), Pipeline
 
 /// Creates the bootc storage skeleton for the composefs-native backend.
 ///
-/// On composefs systems the physical location is `/sysroot/composefs/bootc/storage`
-/// with a compatibility symlink at `/sysroot/ostree/bootc -> ../composefs/bootc`
+/// On composefs systems the physical location is `/composefs/bootc/storage`
+/// with a compatibility symlink at `/ostree/bootc -> ../composefs/bootc`
 /// (see `crates/lib/src/podstorage.rs` and `store/mod.rs` docs). The offline
 /// disk reproduces that layout so bootc's storage code finds its expected
-/// paths.
+/// paths (physical disk root — the running system's /sysroot is the mounted
+/// root partition per crates/initramfs/src/lib.rs).
 pub fn write_bootc_storage_skeleton_tree_native(tree: &mut Tree) -> Result<(), PipelineError> {
-    // Physical location.
-    let base = "/sysroot/composefs/bootc/storage";
+    // Physical location at disk root.
+    let base = "/composefs/bootc/storage";
     for d in [
         "",
         "/libpod",
@@ -542,14 +543,14 @@ pub fn write_bootc_storage_skeleton_tree_native(tree: &mut Tree) -> Result<(), P
         None,
     )
     .map_err(PipelineError::Stage)?;
-    // Parent for the compat symlink.
-    if !tree.has("/sysroot/ostree") {
-        tree.add_directory("/sysroot/ostree", 0o755, 0, 0, BTreeMap::new())
+    // Parent for the compat symlink at disk root.
+    if !tree.has("/ostree") {
+        tree.add_directory("/ostree", 0o755, 0, 0, BTreeMap::new())
             .map_err(PipelineError::Stage)?;
     }
-    if !tree.has("/sysroot/ostree/bootc") {
+    if !tree.has("/ostree/bootc") {
         tree.add_symlink(
-            "/sysroot/ostree/bootc",
+            "/ostree/bootc",
             "../composefs/bootc",
             0,
             0,
@@ -559,13 +560,13 @@ pub fn write_bootc_storage_skeleton_tree_native(tree: &mut Tree) -> Result<(), P
         .map_err(PipelineError::Stage)?;
     }
     // No classic /ostree/bootc/storage skeleton: bootc-native's staging
-    // carries only the physical /sysroot/composefs/bootc/storage layout
-    // with the /sysroot/ostree/bootc -> ../composefs/bootc compat symlink
+    // carries only the physical /composefs/bootc/storage layout
+    // with the /ostree/bootc -> ../composefs/bootc compat symlink
     // (bootc-src crates/lib/src/store/mod.rs:195-234, ensure_composefs_bootc_link;
     // crates/lib/src/podstorage.rs:7-10). The compat symlink makes the
     // storage reachable at the legacy ostree path without duplicating
     // directories. The offline disk therefore has no /ostree payload at all
-    // for native, matching the brief's "No /ostree anything" ruling.
+    // for native beyond the compat symlink/parent.
     Ok(())
 }
 

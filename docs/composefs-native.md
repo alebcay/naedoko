@@ -41,10 +41,9 @@ extracting layer content. The rules match
   container filesystem with OCI semantics and labels them with the
   image's own SELinux policy).
 
-## Repository layout at `/sysroot/composefs`
+## Repository layout at `/composefs` (physical disk) / `/sysroot/composefs` (running system)
 
-The native mode writes no `/ostree` tree. The repository lives under
-`sysroot/composefs` with mode 0700, matching bootc's host layout.
+The native mode writes no `/ostree` repository tree. On the physical disk (the root partition's root, before mount) the repository lives at `/composefs` with mode 0700. After boot, the initramfs mounts the root partition at `/sysroot` and opens `composefs` and `state/deploy` relative to that mount (`bootc-src/crates/initramfs/src/lib.rs` `open_upgrade(sysroot_fd, "composefs")` and `open_dir(&sysroot, "state/deploy")`). The TMT mounted checks therefore assert `$MNT/composefs` and `$MNT/state/deploy` on the mounted root. The disk layout and the running-system view are the same content, one level apart.
 
 ### `meta.json`
 
@@ -141,13 +140,13 @@ has no OCI registry to pull. The TMT expectations in
 
 Naedoko never creates `streams/` on the emitted disk.
 
-## Deployment state at `/sysroot/state/deploy/<id>/`
+## Deployment state at `/state/deploy/<id>/` (physical) / `/sysroot/state/deploy/<id>/` (running)
 
 Each deployment directory is named after the image digest, the 128-hex
 fs-verity digest of the EROFS image itself:
 
 ```
-sysroot/state/deploy/<128-hex>/
+state/deploy/<128-hex>/           # physical disk root
   etc/                    # populated from the image's /usr/etc
   var -> ../../os/default/var
   <128-hex>.origin         # INI with [origin], [boot], [image]
@@ -158,10 +157,12 @@ is the composefs image digest
 (`bootc-src/crates/lib/src/bootc_composefs/update.rs:203,252,305,382,486`,
 `write_composefs_state` in `state.rs:258-336`).
 
-The shared mutable state lives at `sysroot/state/os/default/var`, a
+On composefs systems the physical storage location is `/composefs/bootc/storage` at the disk root (`/sysroot/composefs/bootc/storage` after mount) with a compat symlink at `/ostree/bootc -> ../composefs/bootc` (`bootc-src/crates/lib/src/podstorage.rs:7-10`, `store/mod.rs:195-234`). The offline disk reproduces that layout.
+
+The shared mutable state lives at `state/os/default/var` on the physical disk (`/sysroot/state/os/default/var` after mount), a
 single `var` that the deployment's `var` symlink points at. The pipeline
-creates the parent directories `sysroot/state`, `state/deploy`,
-`state/os`, `state/os/default` idempotently before staging entries.
+creates the parent directories `state`, `state/deploy`,
+`state/os`, `state/os/default` at the disk root idempotently before staging entries.
 
 ### `.origin`
 

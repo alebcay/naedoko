@@ -1641,7 +1641,7 @@ fn e2e_native_layout_tmt_expectations() {
 
     // meta.json: algorithm, erofs_formats, pretty-printed with trailing newline.
     let meta_json = tree
-        .node("/sysroot/composefs/meta.json")
+        .node("/composefs/meta.json")
         .expect("meta.json missing");
     let meta_str = String::from_utf8_lossy(&meta_json.content);
     assert!(
@@ -1659,7 +1659,7 @@ fn e2e_native_layout_tmt_expectations() {
 
     // images/<128hex> symlink -> ../objects/<2>/<126>
     let images_key = format!("images/{EXPECTED_NATIVE_DIGEST_TMT}");
-    let images_rel = format!("/sysroot/composefs/{images_key}");
+    let images_rel = format!("/composefs/{images_key}");
     let images_node = tree.node(&images_rel).expect("images entry missing");
     assert_eq!(
         images_node.kind,
@@ -1682,7 +1682,7 @@ fn e2e_native_layout_tmt_expectations() {
     // No streams/
     for p in tree.paths() {
         assert!(
-            !p.starts_with("/sysroot/composefs/streams"),
+            !p.starts_with("/composefs/streams"),
             "native must not have streams/: {p}"
         );
         assert!(
@@ -1690,11 +1690,13 @@ fn e2e_native_layout_tmt_expectations() {
             "native must not have staged-deployment marker: {p}"
         );
     }
-    // No /ostree
-    assert!(!tree.has("/ostree"), "native must not have /ostree");
+    // No /ostree repo; only the compat symlink parent is present
+    assert!(!tree.has("/ostree/repo"), "native must not have /ostree/repo");
+    assert!(tree.has("/ostree"), "native compat /ostree missing");
+    assert!(tree.has("/ostree/bootc"), "native compat symlink missing");
 
     // state/deploy/<id>/ layout
-    let deploy_prefix = format!("/sysroot/state/deploy/{EXPECTED_NATIVE_DIGEST_TMT}");
+    let deploy_prefix = format!("/state/deploy/{EXPECTED_NATIVE_DIGEST_TMT}");
     assert!(tree.has(&deploy_prefix), "deploy dir missing");
     assert!(
         tree.has(&format!("{deploy_prefix}/etc")),
@@ -1711,7 +1713,7 @@ fn e2e_native_layout_tmt_expectations() {
         .expect("deploy var missing");
     assert_eq!(var_node.kind, naedoko_stage::NodeKind::Symlink);
     assert_eq!(var_node.target, "../../os/default/var");
-    assert!(tree.has("/sysroot/state/os/default/var"));
+    assert!(tree.has("/state/os/default/var"));
     // shared var empty
     // .origin sections: [origin], [boot], [image] with expected keys
     let origin_path = format!("{deploy_prefix}/{EXPECTED_NATIVE_DIGEST_TMT}.origin");
@@ -1754,10 +1756,10 @@ fn e2e_native_layout_tmt_expectations() {
     assert!(!bls_str.contains("ostree="), "BLS must not have ostree=");
 
     // Storage skeleton: physical /sysroot/composefs/bootc/storage + compat symlink
-    assert!(tree.has("/sysroot/composefs/bootc/storage"));
-    assert!(tree.has("/sysroot/composefs/bootc/storage/.bootc_labeled"));
+    assert!(tree.has("/composefs/bootc/storage"));
+    assert!(tree.has("/composefs/bootc/storage/.bootc_labeled"));
     let compat = tree
-        .node("/sysroot/ostree/bootc")
+        .node("/ostree/bootc")
         .expect("compat symlink missing");
     assert_eq!(compat.kind, naedoko_stage::NodeKind::Symlink);
     assert_eq!(compat.target, "../composefs/bootc");
@@ -1818,11 +1820,11 @@ fn e2e_native_layout_tmt_expectations() {
 
     // Verify the on-disk ext4 contains the same tmt-expected paths.
     for p in [
-        "sysroot/composefs/meta.json",
-        &format!("sysroot/composefs/images/{EXPECTED_NATIVE_DIGEST_TMT}"),
-        &format!("sysroot/state/deploy/{EXPECTED_NATIVE_DIGEST_TMT}/etc/hostname"),
+        "composefs/meta.json",
+        &format!("composefs/images/{EXPECTED_NATIVE_DIGEST_TMT}"),
+        &format!("state/deploy/{EXPECTED_NATIVE_DIGEST_TMT}/etc/hostname"),
         &format!(
-            "sysroot/state/deploy/{EXPECTED_NATIVE_DIGEST_TMT}/{EXPECTED_NATIVE_DIGEST_TMT}.origin"
+            "state/deploy/{EXPECTED_NATIVE_DIGEST_TMT}/{EXPECTED_NATIVE_DIGEST_TMT}.origin"
         ),
     ] {
         let ino = {
@@ -1836,9 +1838,11 @@ fn e2e_native_layout_tmt_expectations() {
         assert!(fsys.read_inode(ino).is_ok(), "on-disk ext4 missing {p}");
         let _ = ino;
     }
-    // No /ostree on disk
-    assert!(
-        fsys.lookup(naedoko_ext4::Inode(2), b"ostree").is_err(),
-        "on-disk must not have /ostree"
-    );
+    // No /ostree/repo on disk; compat /ostree/bootc must exist
+    // /ostree may exist as compat parent — check repo subdir absent
+    {
+        let ostree_ino = fsys.lookup(naedoko_ext4::Inode(2), b"ostree").expect("compat /ostree missing on disk");
+        assert!(fsys.lookup(ostree_ino, b"repo").is_err(), "on-disk must not have /ostree/repo");
+        assert!(fsys.lookup(ostree_ino, b"bootc").is_ok(), "on-disk compat /ostree/bootc missing");
+    }
 }

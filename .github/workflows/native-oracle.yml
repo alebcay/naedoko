@@ -164,8 +164,8 @@ jobs:
       - name: "Oracle: fsck.erofs on the native image (carved via objects)"
         shell: bash
         run: |
-          # The native image lives at sysroot/composefs/objects/<2>/<126> and
-          # is symlinked from sysroot/composefs/images/<128>. The oracles in
+          # The native image lives at composefs/objects/<2>/<126> and
+          # is symlinked from composefs/images/<128> (physical disk root; running system sees them under /sysroot per initramfs). The oracles in
           # crates/naedoko/tests/pipeline_native.rs and crates/naedoko-erofs
           # follow the images/<hex> symlink to its target and carve the bytes
           # for fsck.erofs. Here we do the same via debugfs: dump the image
@@ -175,7 +175,7 @@ jobs:
           rest=$(printf '%s' "$digest" | cut -c3-)
           echo "digest=$digest  shard=$b0  rest chars=${#rest}"
           # Dump the images/<128> symlink target via debugfs.
-          debugfs -R "dump /sysroot/composefs/images/$digest link_target" "$WORK/root.img" 2>debugfs-images.err
+          debugfs -R "dump /composefs/images/$digest link_target" "$WORK/root.img" 2>debugfs-images.err
           cat debugfs-images.err
           # Expected target is ../objects/<2>/<126>.
           expected="../objects/$b0/$rest"
@@ -185,7 +185,7 @@ jobs:
           test "$target" = "$expected"
           rm link_target
           # Dump the EROFS image payload from objects/<2>/<126>.
-          debugfs -R "dump /sysroot/composefs/objects/$b0/$rest native.cfs" "$WORK/root.img" 2>debugfs-object.err
+          debugfs -R "dump /composefs/objects/$b0/$rest native.cfs" "$WORK/root.img" 2>debugfs-object.err
           cat debugfs-object.err
           test -s native.cfs
           ls -lh native.cfs
@@ -203,15 +203,15 @@ jobs:
           test -n "$digest"
           test -n "$NATIVE_KVER"
           img_hex="$digest"
-          # Check sysroot/composefs/meta.json fields via debugfs.
-          debugfs -R "dump /sysroot/composefs/meta.json meta.json" "$WORK/root.img" 2>debugfs-meta.err
+          # Check composefs/meta.json at disk root (running system: /sysroot/composefs/meta.json) fields via debugfs.
+          debugfs -R "dump /composefs/meta.json meta.json" "$WORK/root.img" 2>debugfs-meta.err
           cat debugfs-meta.err
           test -s meta.json
           grep -q '"algorithm": "fsverity-sha512-12"' meta.json
           grep -q '"default": 1' meta.json
           # images/<hex> is a symlink — already checked above; verify meta.json per above.
           # Check deployment state skeleton via debugfs.
-          debugfs -R "dump /sysroot/state/deploy/$digest/$digest.origin origin" "$WORK/root.img" 2>debugfs-origin.err
+          debugfs -R "dump /state/deploy/$digest/$digest.origin origin" "$WORK/root.img" 2>debugfs-origin.err
           cat debugfs-origin.err
           test -s origin
           grep -q '\[origin\]' origin
@@ -230,22 +230,30 @@ jobs:
           debugfs -R "ls /boot/bootc_composefs-$digest" "$WORK/root.img" 2>debugfs-boot.err
           cat debugfs-boot.err
           # Var symlink.
-          debugfs -R "stat /sysroot/state/deploy/$digest/var" "$WORK/root.img" 2>debugfs-var.err
+          debugfs -R "stat /state/deploy/$digest/var" "$WORK/root.img" 2>debugfs-var.err
           cat debugfs-var.err
           # Shared var dir.
-          debugfs -R "ls /sysroot/state/os/default" "$WORK/root.img" 2>debugfs-shared.err
+          debugfs -R "ls /state/os/default" "$WORK/root.img" 2>debugfs-shared.err
           cat debugfs-shared.err
           grep -q 'var' debugfs-shared.err || grep -q 'var' debugfs-shared.out 2>/dev/null || true
-          # No ostree and no streams (avoid pipefail grep race: capture first).
-          debugfs -R "ls /ostree" "$WORK/root.img" > ls-ostree.out 2>&1 || true
+          # No ostree repo; compat /ostree/bootc symlink exists (physical disk root).
+          debugfs -R "ls /ostree/repo" "$WORK/root.img" > ls-ostree.out 2>&1 || true
           if grep -q 'ls:' ls-ostree.out; then
-            echo "no /ostree as expected"
+            echo "no /ostree/repo as expected"
           else
-            echo "unexpected /ostree presence"
+            echo "unexpected /ostree/repo presence"
             cat ls-ostree.out
             exit 1
           fi
-          debugfs -R "ls /sysroot/composefs/streams" "$WORK/root.img" > ls-streams.out 2>&1 || true
+          debugfs -R "ls /ostree/bootc" "$WORK/root.img" > ls-ostree-bootc.out 2>&1 || true
+          if grep -q 'ls:' ls-ostree-bootc.out; then
+            echo "missing compat /ostree/bootc"
+            cat ls-ostree-bootc.out
+            exit 1
+          else
+            echo "compat /ostree/bootc present"
+          fi
+          debugfs -R "ls /composefs/streams" "$WORK/root.img" > ls-streams.out 2>&1 || true
           if grep -q 'ls:' ls-streams.out; then
             echo "no streams/ as expected"
           else

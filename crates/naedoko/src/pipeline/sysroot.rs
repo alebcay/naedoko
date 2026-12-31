@@ -1078,29 +1078,24 @@ pub fn assemble_native_sysroot_tree(
     // Assemble the final sysroot tree (root "/").
     let mut tree = Tree::new();
 
-    // Ensure /sysroot hierarchy exists.
-    for d in [
-        "/sysroot",
-        "/sysroot/state",
-        "/sysroot/state/deploy",
-        "/sysroot/state/os",
-        "/sysroot/state/os/default",
-    ] {
+    // Ensure repository and deployment parent directories exist at the
+    // disk root (physical layout: /composefs, /state/..., not under
+    // /sysroot — the initramfs mounts the root partition at /sysroot and
+    // opens "composefs" and "state/deploy" relative to that mount
+    // per bootc-src crates/initramfs/src/lib.rs open_upgrade/open_dir).
+    for d in ["/state", "/state/deploy", "/state/os", "/state/os/default"] {
         tree.add_directory(d, 0o755, 0, 0, BTreeMap::new())
             .map_err(PipelineError::Stage)?;
     }
     // composefs-rs `Repository::init_path` creates "/sysroot/composefs" with 0700
-    // (repository.rs:1566); match that for the native sysroot.
-    tree.add_directory("/sysroot/composefs", 0o700, 0, 0, BTreeMap::new())
+    // (repository.rs:1566) on a running system; on the physical disk that
+    // is /composefs at the root partition's root.
+    tree.add_directory("/composefs", 0o700, 0, 0, BTreeMap::new())
         .map_err(PipelineError::Stage)?;
     // Shared parents for shared var leaf (T3 integration note: pipeline must create parents).
-    // The leaf is "state/os/default/var" relative to /sysroot; parents are state/, state/os, state/os/default/
+    // The leaf is "state/os/default/var" relative to the disk root; parents are state/, state/os, state/os/default/
     // Already created above, but keep idempotent.
-    for d in [
-        "/sysroot/state",
-        "/sysroot/state/os",
-        "/sysroot/state/os/default",
-    ] {
+    for d in ["/state", "/state/os", "/state/os/default"] {
         if !tree.has(d) {
             tree.add_directory(d, 0o755, 0, 0, BTreeMap::new())
                 .map_err(PipelineError::Stage)?;
@@ -1133,9 +1128,9 @@ pub fn assemble_native_sysroot_tree(
         Ok(())
     };
 
-    // Stage repository entries at /sysroot/composefs/<repo-relative>.
+    // Stage repository entries at /composefs/<repo-relative> (physical disk root).
     for (rel, entry) in repo.entries() {
-        let dest = format!("/sysroot/composefs/{rel}");
+        let dest = format!("/composefs/{rel}");
         ensure_parents(&mut tree, &dest)?;
         match entry.kind {
             naedoko_erofs::repo::RepoEntryKind::Directory => {
@@ -1165,9 +1160,9 @@ pub fn assemble_native_sysroot_tree(
         }
     }
 
-    // Stage deployment entries at /sysroot/<deployment-relative>.
+    // Stage deployment entries at /<deployment-relative> (physical disk root).
     for (rel, entry) in deployment.entries() {
-        let dest = format!("/sysroot/{rel}");
+        let dest = format!("/{rel}");
         ensure_parents(&mut tree, &dest)?;
         match entry.kind {
             naedoko_erofs::repo::RepoEntryKind::Directory => {
@@ -1197,10 +1192,10 @@ pub fn assemble_native_sysroot_tree(
         }
     }
 
-    // Stage shared var directory (leaf only per T3).
+    // Stage shared var directory (leaf only per T3) at disk root.
     {
         let (rel, entry) = shared_var;
-        let dest = format!("/sysroot/{rel}");
+        let dest = format!("/{rel}");
         ensure_parents(&mut tree, &dest)?;
         tree.add_directory(&dest, u32::from(entry.mode), 0, 0, BTreeMap::new())
             .map_err(PipelineError::Stage)?;
@@ -1212,8 +1207,8 @@ pub fn assemble_native_sysroot_tree(
     // twin's bytes and risk the existing ext4/erofs pins. Keep them in
     // sync manually; see `crates/naedoko-erofs/src/emit/collect.rs` for
     // the same rationale on `collect` vs `collect_native`.
-    // Populate /sysroot/state/deploy/<id>/etc from flat's /usr/etc.
-    let deploy_prefix = format!("/sysroot/state/deploy/{}", deployment_id.as_str());
+    // Populate /state/deploy/<id>/etc from flat's /usr/etc (disk root).
+    let deploy_prefix = format!("/state/deploy/{}", deployment_id.as_str());
     let usr_etc = "/usr/etc";
     if flat.has(usr_etc) {
         // Clone subtree from flat into tree at deploy_prefix/etc
@@ -1288,7 +1283,7 @@ pub fn assemble_native_sysroot_tree(
     let flat_var = "/var";
     if flat.has(flat_var) {
         let src_prefix = flat_var;
-        let dst_prefix = "/sysroot/state/os/default/var".to_string();
+        let dst_prefix = "/state/os/default/var".to_string();
         for p in flat.paths() {
             if p == src_prefix || p.starts_with(&format!("{src_prefix}/")) {
                 if p == src_prefix {
@@ -1416,7 +1411,7 @@ pub fn assemble_native_sysroot_tree(
     finish_native_boot_tail(
         &mut tree,
         deployment_id.as_str(),
-        &format!("/sysroot/state/deploy/{}", deployment_id.as_str()),
+        &format!("/state/deploy/{}", deployment_id.as_str()),
         meta,
         manifest_json,
         verbose,

@@ -251,7 +251,7 @@ pub fn apply_sysroot_labels(
 
 /// Applies the static SELinux labels for the composefs-native sysroot.
 ///
-/// The `/sysroot/composefs` skeleton and deployment dirs are labeled with the
+/// The `/composefs` skeleton and deployment dirs are labeled with the
 /// policy's type for `system_conf_t`/`var_t`/`etc_t` etc, mirroring bootc's
 /// on-disk expectations. Paths that do not exist are counted as skipped.
 pub fn apply_native_sysroot_labels(
@@ -340,39 +340,40 @@ pub fn apply_native_sysroot_labels(
     ];
     skipped += apply_paths(tree, &boot_paths, "system_u:object_r:boot_t:s0")?;
 
-    // Sysroot skeleton.
+    // Physical layout lives at the disk root (not under /sysroot — the
+    // running system's /sysroot is the mounted root partition; see
+    // bootc-src crates/initramfs/src/lib.rs and podstorage.rs).
     let sysroot_paths: Vec<String> = vec![
-        "/sysroot".to_string(),
-        "/sysroot/composefs".to_string(),
-        "/sysroot/state".to_string(),
-        "/sysroot/state/deploy".to_string(),
-        format!("/sysroot/state/deploy/{deployment_id}"),
-        format!("/sysroot/state/deploy/{deployment_id}/etc"),
-        format!("/sysroot/state/deploy/{deployment_id}/var"),
-        format!("/sysroot/state/deploy/{deployment_id}/{deployment_id}.origin"),
-        "/sysroot/state/os".to_string(),
-        "/sysroot/state/os/default".to_string(),
-        "/sysroot/state/os/default/var".to_string(),
-        "/sysroot/composefs/meta.json".to_string(),
+        "/composefs".to_string(),
+        "/state".to_string(),
+        "/state/deploy".to_string(),
+        format!("/state/deploy/{deployment_id}"),
+        format!("/state/deploy/{deployment_id}/etc"),
+        format!("/state/deploy/{deployment_id}/var"),
+        format!("/state/deploy/{deployment_id}/{deployment_id}.origin"),
+        "/state/os".to_string(),
+        "/state/os/default".to_string(),
+        "/state/os/default/var".to_string(),
+        "/composefs/meta.json".to_string(),
     ];
     skipped += apply_paths(tree, &sysroot_paths, "system_u:object_r:system_conf_t:s0")?;
 
     // Repository objects: meta.json and per-object files already covered; label objects dir.
     skipped += apply_paths(
         tree,
-        &["/sysroot/composefs/objects".to_string()],
+        &["/composefs/objects".to_string()],
         "system_u:object_r:system_conf_t:s0",
     )?;
     skipped += apply_paths(
         tree,
-        &["/sysroot/composefs/images".to_string()],
+        &["/composefs/images".to_string()],
         "system_u:object_r:system_conf_t:s0",
     )?;
 
     // Bootc storage (native physical location only; classic path is via
-    // /sysroot/ostree/bootc -> ../composefs/bootc compat symlink, not a
+    // /ostree/bootc -> ../composefs/bootc compat symlink, not a
     // duplicate directory tree — see bootc-src store/mod.rs:195-234).
-    let storage = "/sysroot/composefs/bootc/storage";
+    let storage = "/composefs/bootc/storage";
     let paths: Vec<String> = vec![
         storage.to_string(),
         format!("{storage}/libpod"),
@@ -396,15 +397,15 @@ pub fn apply_native_sysroot_labels(
         skipped += apply_paths(tree, std::slice::from_ref(p), label)?;
     }
 
-    // Compat symlink itself.
+    // Compat symlink itself (disk root: /ostree/bootc -> ../composefs/bootc).
     skipped += apply_paths(
         tree,
-        &["/sysroot/ostree/bootc".to_string()],
+        &["/ostree/bootc".to_string()],
         "system_u:object_r:usr_t:s0",
     )?;
     skipped += apply_paths(
         tree,
-        &["/sysroot/ostree".to_string()],
+        &["/ostree".to_string()],
         "system_u:object_r:usr_t:s0",
     )?;
 

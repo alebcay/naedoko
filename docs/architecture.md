@@ -387,9 +387,9 @@ The pipeline branches at three sites after detection
   the image's own SELinux policy, and emits the composefs image via
   the first-party EROFS writer into the repository.
 - Repo staging: classic modes write `ostree/repo` and hardlink the
-  deployment into it; native writes `sysroot/composefs` (meta.json,
-  objects, image symlink) and `sysroot/state/deploy/<id>/` plus the
-  shared `state/os/default/var`.
+  deployment into it; native writes `composefs` (meta.json,
+  objects, image symlink) and `state/deploy/<id>/` at the disk root plus the
+  shared `state/os/default/var` (running system sees them as `sysroot/composefs`, `sysroot/state/...` per initramfs).
 - Deployment build: classic modes check out the commit, seed `/etc`
   from `usr/etc`, sync kernel to `/boot`, write BLS entries with
   `ostree=`; native populates deployment `etc` from flat `usr/etc`,
@@ -408,15 +408,15 @@ the new skeleton.
 Native does not produce `ostree/`:
 
 ```
-/sysroot/composefs/
+/composefs/                        # physical disk root (running: /sysroot/composefs/)
   meta.json              # algorithm, features, erofs_formats
   objects/<2>/<126>      # content-addressed by SHA-512 fs-verity
   images/<128-hex>       # symlink to ../objects/<2>/<126>
-/sysroot/state/deploy/<128-hex>/
+/state/deploy/<128-hex>/           # physical (running: /sysroot/state/deploy/)
   etc/                   # from image usr/etc
   var -> ../../os/default/var
   <128-hex>.origin       # [origin] [boot] [image]
-/sysroot/state/os/default/var
+/state/os/default/var               # physical (running: /sysroot/state/os/default/var)
 /boot/
   bootc_composefs-<id>/
     vmlinuz-<kver>

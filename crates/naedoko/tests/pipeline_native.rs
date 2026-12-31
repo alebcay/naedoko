@@ -178,22 +178,22 @@ fn pipeline_native_absent_computes_digest() {
     );
     assert_eq!(meta.composefs_digest.len(), 128);
     assert!(meta.commit.is_empty());
-    // Check sysroot layout: /sysroot/composefs/meta.json
+    // Check sysroot layout: /composefs/meta.json
     assert!(
-        tree.has("/sysroot/composefs/meta.json"),
+        tree.has("/composefs/meta.json"),
         "meta.json missing"
     );
-    let node = tree.node("/sysroot/composefs/meta.json").unwrap();
+    let node = tree.node("/composefs/meta.json").unwrap();
     let content = String::from_utf8_lossy(&node.content);
     assert!(content.contains("\"algorithm\": \"fsverity-sha512-12\""));
     // Objects should exist (at least one file)
     let has_object = tree
         .paths()
         .iter()
-        .any(|p| p.starts_with("/sysroot/composefs/objects/"));
+        .any(|p| p.starts_with("/composefs/objects/"));
     assert!(has_object, "objects missing");
     // Deployment dir
-    let deploy_prefix = format!("/sysroot/state/deploy/{}", meta.composefs_digest);
+    let deploy_prefix = format!("/state/deploy/{}", meta.composefs_digest);
     assert!(tree.has(&deploy_prefix), "deployment dir missing");
     assert!(
         tree.has(&format!("{deploy_prefix}/etc")),
@@ -205,7 +205,7 @@ fn pipeline_native_absent_computes_digest() {
     assert_eq!(var_node.kind, NodeKind::Symlink);
     assert_eq!(var_node.target, "../../os/default/var");
     // shared var
-    assert!(tree.has("/sysroot/state/os/default/var"));
+    assert!(tree.has("/state/os/default/var"));
     // No /ostree repo
     assert!(
         !tree.has("/ostree/repo"),
@@ -253,8 +253,8 @@ fn pipeline_native_absent_computes_digest() {
             .all(|c| c.is_ascii_hexdigit() && c.is_ascii_lowercase() || c.is_ascii_digit())
     );
     assert!(!meta.kernel.is_empty());
-    // Labeling: check /sysroot/composefs/meta.json has selinux xattr
-    let meta_node = tree.node("/sysroot/composefs/meta.json").unwrap();
+    // Labeling: check /composefs/meta.json has selinux xattr
+    let meta_node = tree.node("/composefs/meta.json").unwrap();
     assert!(
         meta_node.xattrs.contains_key("security.selinux"),
         "meta.json should be labeled"
@@ -381,7 +381,7 @@ fn pipeline_native_esp_uses_native_deploy_prefix() {
         &mut log,
     )
     .unwrap();
-    let deploy_prefix = format!("/sysroot/state/deploy/{}", meta.composefs_digest);
+    let deploy_prefix = format!("/state/deploy/{}", meta.composefs_digest);
     // ESP helper should find EFI files at deploy_prefix/usr/lib/efi
     let esp_files = naedoko::pipeline::boot::esp_files_from_tree(&tree, &deploy_prefix);
     assert!(
@@ -561,33 +561,33 @@ fn pipeline_native_storage_skeleton_no_classic_ostree() {
     .unwrap();
     // Physical location must exist
     assert!(
-        tree.has("/sysroot/composefs/bootc/storage"),
+        tree.has("/composefs/bootc/storage"),
         "physical storage missing"
     );
     assert!(
-        tree.has("/sysroot/composefs/bootc/storage/libpod"),
+        tree.has("/composefs/bootc/storage/libpod"),
         "physical libpod missing"
     );
     assert!(
-        tree.has("/sysroot/composefs/bootc/storage/.bootc_labeled"),
+        tree.has("/composefs/bootc/storage/.bootc_labeled"),
         "physical marker missing"
     );
     // Compat symlink must exist
     let link = tree
-        .node("/sysroot/ostree/bootc")
+        .node("/ostree/bootc")
         .expect("compat symlink missing");
     assert_eq!(link.kind, NodeKind::Symlink);
     assert_eq!(link.target, "../composefs/bootc");
-    // Classic /ostree/bootc/storage must NOT exist on native
+    // Classic /ostree/bootc/storage must NOT exist on native (compat is a symlink, not a directory tree)
     assert!(
         !tree.has("/ostree/bootc/storage"),
         "native must not have classic /ostree/bootc/storage"
     );
-    assert!(
-        !tree.has("/ostree/bootc"),
-        "native must not have classic /ostree/bootc"
-    );
-    assert!(!tree.has("/ostree"), "native must not have /ostree at all");
+    // Compat symlink must exist, so /ostree and /ostree/bootc are present
+    assert!(tree.has("/ostree"), "native compat parent /ostree missing");
+    assert!(tree.has("/ostree/bootc"), "native compat symlink missing");
+    let compat_check = tree.node("/ostree/bootc").unwrap();
+    assert_eq!(compat_check.target, "../composefs/bootc");
 }
 
 #[test]
@@ -791,7 +791,7 @@ fn native_fsck_erofs_on_emitted_blob() {
     // Carve the EROFS image from the repository's object store via the
     // images/<128hex> symlink (as e2e does at e2e.rs:1660-1681), asserting the
     // symlink resolves to the object store entry before carving.
-    let images_path = format!("/sysroot/composefs/images/{}", meta.composefs_digest);
+    let images_path = format!("/composefs/images/{}", meta.composefs_digest);
     let images_node = tree
         .node(&images_path)
         .unwrap_or_else(|| panic!("images symlink missing at {images_path}"));
@@ -818,7 +818,7 @@ fn native_fsck_erofs_on_emitted_blob() {
     );
     // Follow the symlink to the object store path (e2e pattern).
     let image_path = format!(
-        "/sysroot/composefs/{}",
+        "/composefs/{}",
         images_node
             .target
             .strip_prefix("../")
