@@ -286,7 +286,7 @@ jobs:
             cat ls-streams.out
             exit 1
           fi
-          rm -f meta.json origin bls.conf bootuuid.cfg ls-boot.out ls-root-boot.out stat-var.out ls-shared.out ls-ostree.out stat-ostree-bootc.out ls-streams.out
+          rm -f meta.json origin bls.conf bootuuid.cfg dumpe2fs.out ls-boot.out ls-root-boot.out stat-var.out stat-ostree-bootc.out ls-shared.out ls-ostree.out ls-streams.out debugfs-meta.err debugfs-origin.err debugfs-bls.err debugfs-bootuuid.err debugfs-images.err debugfs-object.err
 
       - name: "Gate: the in-process native oracles (cargo, skip-if-absent)"
         shell: bash
@@ -309,6 +309,6 @@ jobs:
         if: always()
         shell: bash
         run: |
-          rm -f "$WORK/root.img" "$WORK/boot.img" "$WORK/esp.img" 2>/dev/null || true
+          rm -f "$WORK/root.img" "$WORK/boot.img" "$WORK/esp.img" "$WORK/dumpe2fs.out" "$WORK"/debugfs-*.err 2>/dev/null || true
           rm -rf "$WORK/imgdir" 2>/dev/null || true
           df -h .
