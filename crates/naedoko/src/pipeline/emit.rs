@@ -86,6 +86,14 @@ pub enum EmitError {
         filesystem: String,
     },
 
+    /// A hardlink group member's representative was not created
+    /// before the link pass.
+    #[error("hardlink representative {path:?} not yet created")]
+    HardlinkRepresentative {
+        /// The missing representative path.
+        path: String,
+    },
+
     /// ESP error.
     #[error("{0}")]
     Esp(String),
@@ -325,7 +333,21 @@ pub fn write_ext4_image(
     uuid: uuid::Uuid,
 ) -> Result<(), EmitError> {
     let params = ext4_format_params(size, uuid, "root")?;
+    write_ext4_image_inner(dev, tree, &params)
+}
 
+/// Emits an ext4 filesystem onto `dev` from the `tree`.
+///
+/// Shared by the root and boot writers; only the format parameters
+/// (volume name, size, uuid) differ. Three passes over the sorted
+/// paths, mirroring Go's order: directories (parents before children),
+/// then files and symlinks skipping hardlink members, then the
+/// hardlink links themselves.
+fn write_ext4_image_inner(
+    dev: &mut dyn BlockDevice,
+    tree: &Tree,
+    params: &naedoko_ext4::write::FormatParams,
+) -> Result<(), EmitError> {
     // Root from the tree, or default.
     let root_node = tree.node("/").ok_or(EmitError::NoRoot)?;
     let root_spec = naedoko_ext4::write::DirSpec {
@@ -335,10 +357,8 @@ pub fn write_ext4_image(
         xattrs: xattrs_to_ext4_list(&root_node.xattrs),
     };
 
-    let mut writer = naedoko_ext4::write::Writer::format(dev, &params, root_spec)?;
+    let mut writer = naedoko_ext4::write::Writer::format(dev, params, root_spec)?;
 
-    // Sorted paths: directories first (parents before children), then
-    // files and symlinks, mirroring Go's two-pass order.
     let paths = tree.paths();
     let groups = tree.hardlink_groups();
     validate_hardlink_groups_ext4(tree, &groups)?;
@@ -423,9 +443,9 @@ pub fn write_ext4_image(
 
     // Third pass: hardlink members.
     for (member, rep) in &hardlink_rep {
-        let existing = *path_to_inode.get(rep).ok_or_else(|| {
-            EmitError::Esp(format!("hardlink representative {rep:?} not yet created"))
-        })?;
+        let existing = *path_to_inode
+            .get(rep)
+            .ok_or_else(|| EmitError::HardlinkRepresentative { path: rep.clone() })?;
         let ino = writer.link(existing, member)?;
         path_to_inode.insert(member.clone(), ino);
     }
@@ -634,96 +654,7 @@ fn write_boot_image_to_device_inner(
 ) -> Result<(), EmitError> {
     // boot is ext4 only with volume name "boot"
     let params = ext4_format_params(size, uuid, "boot")?;
-    let root_node = tree.node("/").ok_or(EmitError::NoRoot)?;
-    let root_spec = naedoko_ext4::write::DirSpec {
-        mode: root_node.mode,
-        uid: root_node.uid,
-        gid: root_node.gid,
-        xattrs: xattrs_to_ext4_list(&root_node.xattrs),
-    };
-    let mut writer = naedoko_ext4::write::Writer::format(dev, &params, root_spec)?;
-    let paths = tree.paths();
-    let groups = tree.hardlink_groups();
-    validate_hardlink_groups_ext4(tree, &groups)?;
-    let mut hardlink_rep: BTreeMap<String, String> = BTreeMap::new();
-    for group in &groups {
-        if group.len() < 2 {
-            continue;
-        }
-        let rep = group[0].clone();
-        for member in &group[1..] {
-            hardlink_rep.insert(member.clone(), rep.clone());
-        }
-    }
-    let mut path_to_inode: BTreeMap<String, naedoko_ext4::Inode> = BTreeMap::new();
-    path_to_inode.insert("/".to_string(), naedoko_ext4::Inode(2));
-    for p in &paths {
-        if p == "/" {
-            continue;
-        }
-        let node = tree.node(p).ok_or(EmitError::NoRoot)?;
-        if node.kind != NodeKind::Directory {
-            continue;
-        }
-        let spec = naedoko_ext4::write::DirSpec {
-            mode: node.mode,
-            uid: node.uid,
-            gid: node.gid,
-            xattrs: xattrs_to_ext4_list(&node.xattrs),
-        };
-        let ino = writer.mkdir(p, spec)?;
-        path_to_inode.insert(p.clone(), ino);
-    }
-    for p in &paths {
-        if p == "/" {
-            continue;
-        }
-        let node = tree.node(p).ok_or(EmitError::NoRoot)?;
-        if node.kind == NodeKind::Directory {
-            continue;
-        }
-        if hardlink_rep.contains_key(p) {
-            continue;
-        }
-        match node.kind {
-            NodeKind::File => {
-                let content = naedoko_ext4::write::FileContent {
-                    size: node.content.len() as u64,
-                    runs: vec![(0, std::sync::Arc::clone(&node.content))],
-                };
-                let spec = naedoko_ext4::write::FileSpec {
-                    mode: node.mode,
-                    uid: node.uid,
-                    gid: node.gid,
-                    xattrs: xattrs_to_ext4_list(&node.xattrs),
-                    content,
-                };
-                let ino = writer.write_file(p, spec)?;
-                path_to_inode.insert(p.clone(), ino);
-            }
-            NodeKind::Symlink => {
-                let spec = naedoko_ext4::write::SymlinkSpec {
-                    mode: node.mode,
-                    uid: node.uid,
-                    gid: node.gid,
-                    xattrs: xattrs_to_ext4_list(&node.xattrs),
-                    target: node.target.clone(),
-                };
-                let ino = writer.symlink(p, spec)?;
-                path_to_inode.insert(p.clone(), ino);
-            }
-            NodeKind::Directory => unreachable!(),
-        }
-    }
-    for (member, rep) in &hardlink_rep {
-        let existing = *path_to_inode.get(rep).ok_or_else(|| {
-            EmitError::Esp(format!("hardlink representative {rep:?} not yet created"))
-        })?;
-        let ino = writer.link(existing, member)?;
-        path_to_inode.insert(member.clone(), ino);
-    }
-    writer.finish()?;
-    Ok(())
+    write_ext4_image_inner(dev, tree, &params)
 }
 
 #[cfg(test)]
