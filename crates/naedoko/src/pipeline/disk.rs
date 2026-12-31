@@ -201,14 +201,16 @@ pub(crate) fn root_partition_bytes(disk_gib: i64) -> u64 {
 }
 
 /// Returns the root partition size in bytes for a disk that also carries a
-/// boot partition.
+/// boot partition. Saturates to zero for disks too small to hold ESP+
+/// boot+backup; the zero size fails downstream with BadSize/DiskTooSmall
+/// instead of an arithmetic underflow.
 pub fn root_partition_bytes_with_boot(disk_gib: i64) -> u64 {
     let total_bytes = disk_gib as u64 * 1024 * 1024 * 1024;
     total_bytes
-        - naedoko_gpt::ESP_START_LBA * 512
-        - naedoko_gpt::ESP_SIZE_SECTORS * 512
-        - naedoko_gpt::BOOT_SIZE_SECTORS * 512
-        - naedoko_gpt::BACKUP_SECTORS * 512
+        .saturating_sub(naedoko_gpt::ESP_START_LBA * 512)
+        .saturating_sub(naedoko_gpt::ESP_SIZE_SECTORS * 512)
+        .saturating_sub(naedoko_gpt::BOOT_SIZE_SECTORS * 512)
+        .saturating_sub(naedoko_gpt::BACKUP_SECTORS * 512)
 }
 
 /// Assembles the raw GPT disk image at `raw_path` containing the ESP and root.
@@ -217,6 +219,9 @@ pub fn root_partition_bytes_with_boot(disk_gib: i64) -> u64 {
 /// root) and the boot image is copied to its LBA; with `None` the layout
 /// is the pinned two-partition form. `root_type_guid` is the GPT type
 /// GUID for the root partition.
+// 7 parameters mirror the fixed assembly inputs (three image paths plus
+// the optional boot image, size, type GUID, logging); a struct would widen
+// the API for a single production call site.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_disk(
     raw_path: &Path,
@@ -511,8 +516,23 @@ mod tests {
     }
 
     fn make_image(path: &std::path::Path, size: u64, fill: u8) {
-        let data = vec![fill; size as usize];
-        std::fs::write(path, &data).unwrap();
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(path).unwrap();
+        let chunk = vec![fill; 1024 * 1024];
+        let mut written = 0u64;
+        while written < size {
+            let n = std::cmp::min(chunk.len() as u64, size - written) as usize;
+            f.write_all(&chunk[..n]).unwrap();
+            written += n as u64;
+        }
+    }
+
+    #[test]
+    fn root_bytes_with_boot_saturate_for_small_disks() {
+        // 1 GiB cannot hold ESP (512 MiB) + boot (1 GiB) + backup; the
+        // size saturates to zero and fails downstream instead of wrapping.
+        assert_eq!(root_partition_bytes_with_boot(1), 0);
+        assert!(root_partition_bytes_with_boot(4) > 0);
     }
 
     #[test]
