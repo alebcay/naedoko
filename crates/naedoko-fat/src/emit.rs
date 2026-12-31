@@ -898,4 +898,256 @@ mod tests {
             assert_eq!(wrt_date, 0x0021);
         }
     }
+
+    // LFN helpers: pure-Rust decoder for the byte-level tests.
+    fn lfn_entry_units(entry: &[u8; 32]) -> [u16; 13] {
+        let mut out = [0u16; 13];
+        for i in 0..5 {
+            out[i] = u16::from_le_bytes([entry[1 + i * 2], entry[1 + i * 2 + 1]]);
+        }
+        for i in 0..6 {
+            out[5 + i] = u16::from_le_bytes([entry[14 + i * 2], entry[14 + i * 2 + 1]]);
+        }
+        for i in 0..2 {
+            out[11 + i] = u16::from_le_bytes([entry[28 + i * 2], entry[28 + i * 2 + 1]]);
+        }
+        out
+    }
+
+    fn reassemble_long_name(entries: &[[u8; 32]]) -> String {
+        let mut sorted = entries.to_vec();
+        sorted.sort_by_key(|e| e[0] & 0x3F);
+        let mut units: Vec<u16> = Vec::new();
+        for e in &sorted {
+            units.extend_from_slice(&lfn_entry_units(e));
+        }
+        let pos = units
+            .iter()
+            .position(|&u| u == 0x0000)
+            .expect("missing LFN terminator 0x0000");
+        for &u in &units[pos + 1..] {
+            assert_eq!(
+                u, 0xFFFF,
+                "LFN padding after terminator must be 0xFFFF, got {u:#06x}"
+            );
+        }
+        String::from_utf16(&units[..pos]).expect("LFN UTF-16 decode failed")
+    }
+
+    fn find_lfn_chain(dir_data: &[u8], alias_padded: &[u8; 11]) -> Vec<[u8; 32]> {
+        let mut pending: Vec<[u8; 32]> = Vec::new();
+        for chunk in dir_data.chunks(32) {
+            if chunk.len() < 32 {
+                break;
+            }
+            if chunk[0] == 0x00 {
+                break;
+            }
+            if chunk[0] == 0xE5 {
+                pending.clear();
+                continue;
+            }
+            let attr = chunk[11];
+            if attr == 0x0F {
+                let mut e = [0u8; 32];
+                e.copy_from_slice(chunk);
+                pending.push(e);
+                continue;
+            }
+            if chunk[0..11] == alias_padded[..] {
+                return pending;
+            }
+            pending.clear();
+        }
+        panic!(
+            "LFN chain not found for alias {:?}",
+            String::from_utf8_lossy(alias_padded)
+        );
+    }
+
+    fn dir_cluster_for_path(reader: &Fat32Reader, dir_path: Option<&str>) -> u32 {
+        let Some(p) = dir_path else {
+            return reader.bpb.root_cluster;
+        };
+        if p.is_empty() {
+            return reader.bpb.root_cluster;
+        }
+        let parts: Vec<String> = p.split('/').map(|s| s.to_ascii_uppercase()).collect();
+        let mut cluster = reader.bpb.root_cluster;
+        for part in parts {
+            let data = reader.read_cluster_chain(cluster);
+            let entries = parse_dir_entries(&data);
+            let e = entries
+                .get(&part)
+                .unwrap_or_else(|| panic!("directory component {part:?} not found"));
+            assert!(e.is_dir, "{part:?} is not a directory");
+            cluster = e.cluster;
+        }
+        cluster
+    }
+
+    fn assert_lfn_roundtrip(long_name: &str, dir_path: Option<&str>) {
+        let size = 512u64 * 1024 * 1024;
+        let mut img = Fat32Image::new(size, 2048).unwrap();
+        let full_path = match dir_path {
+            Some(d) => format!("{d}/{long_name}"),
+            None => long_name.to_string(),
+        };
+        img.add_file(&full_path, b"payload").unwrap();
+        let mut dev = InMemory::new(size).unwrap();
+        img.write_into(&mut dev).unwrap();
+        let raw = read_device(&dev);
+        let reader = Fat32Reader::new(raw);
+        let dir_cluster = dir_cluster_for_path(&reader, dir_path);
+        let dir_data = reader.read_cluster_chain(dir_cluster);
+        let short = crate::short_name_for_long(long_name);
+        let padded = crate::names::padded_11(&short);
+        let chain = find_lfn_chain(&dir_data, &padded);
+        let expected_n = (long_name.encode_utf16().count() + 1).div_ceil(13);
+        assert_eq!(
+            chain.len(),
+            expected_n,
+            "LFN entry count for {long_name:?}: got {}, want {expected_n}",
+            chain.len()
+        );
+        // Ordinal and 0x40 flag checks: physically first carries n|0x40, then n-1 .. 1.
+        for (i, entry) in chain.iter().enumerate() {
+            let seq = entry[0];
+            let has_last = seq & 0x40 != 0;
+            let ord = seq & 0x3F;
+            let expected_ord = (expected_n - i) as u8;
+            if i == 0 {
+                assert!(
+                    has_last,
+                    "first physical LFN entry for {long_name:?} must have 0x40 flag, got {seq:#04x}"
+                );
+                assert_eq!(
+                    ord, expected_ord,
+                    "first LFN ordinal: got {ord}, want {expected_ord}"
+                );
+            } else {
+                assert!(
+                    !has_last,
+                    "only first LFN entry may have 0x40, entry {i} has {seq:#04x}"
+                );
+                assert_eq!(ord, expected_ord);
+            }
+            assert_eq!(entry[11], 0x0F, "LFN attr must be 0x0F");
+            assert_eq!(entry[12], 0x00, "LFN type must be 0x00");
+            assert_eq!(&entry[26..28], &[0, 0], "LFN cluster must be zero");
+            let checksum = crate::lfn_checksum(&padded);
+            assert_eq!(
+                entry[13], checksum,
+                "LFN checksum mismatch for {long_name:?} entry {i}: got {:#04x}, want {checksum:#04x}",
+                entry[13]
+            );
+        }
+        // Reassemble and round-trip.
+        let decoded = reassemble_long_name(&chain);
+        assert_eq!(
+            decoded, long_name,
+            "LFN reassembled name must round-trip for {long_name:?}"
+        );
+        // Alias linkage: SFN immediately follows chain and matches short.
+        let mut found_alias = false;
+        let mut pending: Vec<[u8; 32]> = Vec::new();
+        for chunk in dir_data.chunks(32) {
+            if chunk.len() < 32 || chunk[0] == 0x00 {
+                break;
+            }
+            if chunk[0] == 0xE5 {
+                pending.clear();
+                continue;
+            }
+            if chunk[11] == 0x0F {
+                let mut e = [0u8; 32];
+                e.copy_from_slice(chunk);
+                pending.push(e);
+                continue;
+            }
+            if chunk[0..11] == padded[..] {
+                assert_eq!(
+                    pending.len(),
+                    expected_n,
+                    "alias linkage: pending LFN count must equal expected"
+                );
+                assert_eq!(chunk[11], 0x20, "alias entry attr must be archive");
+                found_alias = true;
+                break;
+            }
+            pending.clear();
+        }
+        assert!(
+            found_alias,
+            "alias entry for {long_name:?} not found after LFN chain"
+        );
+    }
+
+    #[test]
+    fn lfn_short_name_for_long_uki() {
+        let hex = "a".repeat(128);
+        let long = format!("bootc_composefs-{hex}.efi");
+        assert_eq!(long.len(), 148);
+        let short = crate::short_name_for_long(&long);
+        assert_eq!(short, "BOOTC_~1.EFI");
+        let padded = crate::names::padded_11(&short);
+        assert_eq!(padded, *b"BOOTC_~1EFI");
+        let csum = crate::lfn_checksum(&padded);
+        // Checksum is deterministic; pin it.
+        assert_eq!(csum, crate::lfn_checksum(b"BOOTC_~1EFI"));
+    }
+
+    #[test]
+    fn lfn_short_name_for_systemd_boot() {
+        let long = "systemd-bootx64.efi";
+        let short = crate::short_name_for_long(long);
+        assert_eq!(short, "SYSTEM~1.EFI");
+        let padded = crate::names::padded_11(&short);
+        assert_eq!(padded, *b"SYSTEM~1EFI");
+    }
+
+    #[test]
+    fn lfn_short_name_single_entry() {
+        let long = "ABCDEFGHIJKL";
+        assert_eq!(long.len(), 12);
+        let short = crate::short_name_for_long(long);
+        assert_eq!(short, "ABCDEF~1");
+        let padded = crate::names::padded_11(&short);
+        assert_eq!(padded, *b"ABCDEF~1   ");
+    }
+
+    #[test]
+    fn lfn_checksum_known_vector() {
+        // Pin the checksum for BOOTC_~1.EFI to guard against rotation error.
+        let padded = *b"BOOTC_~1EFI";
+        let csum = crate::lfn_checksum(&padded);
+        assert_eq!(csum, 0x61);
+    }
+
+    #[test]
+    fn lfn_byte_level_uki_148_char() {
+        let hex = "0123456789abcdef".repeat(8); // 16*8=128
+        assert_eq!(hex.len(), 128);
+        let long = format!("bootc_composefs-{hex}.efi");
+        assert_eq!(long.len(), 148);
+        assert_lfn_roundtrip(&long, Some("EFI/Linux/bootc"));
+    }
+
+    #[test]
+    fn lfn_byte_level_systemd_bootx64() {
+        let long = "systemd-bootx64.efi";
+        assert_lfn_roundtrip(long, Some("EFI/systemd"));
+    }
+
+    #[test]
+    fn lfn_byte_level_single_lfn_entry() {
+        let long = "ABCDEFGHIJKL";
+        assert_lfn_roundtrip(long, None);
+    }
+
+    #[test]
+    fn lfn_byte_level_single_entry_ext_overflow() {
+        let long = "A.EEEE";
+        assert_lfn_roundtrip(long, None);
+    }
 }

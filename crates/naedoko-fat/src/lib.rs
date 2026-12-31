@@ -230,9 +230,9 @@ pub(crate) fn lfn_entries(long: &str, checksum: u8) -> Vec<[u8; 32]> {
     let mut entries = Vec::with_capacity(n as usize);
     for (idx, chunk) in chunks.iter().enumerate() {
         let seq = if idx == chunks.len() - 1 {
-            (n - idx as u8) | 0x40
+            (idx as u8 + 1) | 0x40
         } else {
-            n - idx as u8
+            idx as u8 + 1
         };
         let mut e = [0u8; 32];
         e[0] = seq;
