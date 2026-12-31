@@ -972,6 +972,60 @@ impl Tree {
         }
         Ok(())
     }
+
+    /// Moves the subtree at `path` into a new tree whose root carries the
+    /// source directory's mode, ownership and xattrs.
+    ///
+    /// The source tree keeps its directory node at `path` with children
+    /// removed. Children are re-keyed with the `path` prefix stripped. Node
+    /// backing objects move, not clone, so hardlink identity within the
+    /// moved set is preserved; a hardlink spanning the split becomes two
+    /// independent copies.
+    pub fn split_off(&mut self, path: &str) -> Result<Tree, StageError> {
+        let prefix = normalize(path)?;
+        if prefix == "/" {
+            return Err(StageError::BadPath {
+                path: prefix,
+                reason: "cannot split the root".to_string(),
+            });
+        }
+        let src_node = self
+            .nodes
+            .get(&prefix)
+            .cloned()
+            .ok_or_else(|| StageError::NotFound {
+                path: prefix.clone(),
+            })?;
+        if src_node.kind != NodeKind::Directory {
+            return Err(StageError::NotDirectory { path: prefix });
+        }
+        // Collect children before mutating.
+        let keys = self.keys_under(&prefix, false);
+        let mut new_nodes = BTreeMap::new();
+        new_nodes.insert(
+            "/".to_string(),
+            Node {
+                kind: NodeKind::Directory,
+                mode: src_node.mode,
+                uid: src_node.uid,
+                gid: src_node.gid,
+                xattrs: src_node.xattrs.clone(),
+                content: Arc::from(Vec::new()),
+                target: String::new(),
+                object_hash: None,
+            },
+        );
+        for k in keys {
+            if let Some(node) = self.nodes.remove(&k) {
+                // k is guaranteed to start with `prefix` followed by '/'.
+                let rel = k.strip_prefix(&prefix).unwrap_or("");
+                // `rel` is absolute under the new root (e.g. "/a/b").
+                let new_path = rel.to_string();
+                new_nodes.insert(new_path, node);
+            }
+        }
+        Ok(Tree { nodes: new_nodes })
+    }
 }
 
 #[cfg(test)]
@@ -3021,5 +3075,165 @@ mod tests {
         // Already covered by validate_parent_not_directory, but ensure root passes
         let tree = Tree::new();
         assert!(tree.validate().is_ok());
+    }
+
+    #[test]
+    fn split_off_moves_children_and_strips_prefix() {
+        let mut tree = Tree::new();
+        tree.add_directory("/boot", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            "/boot/loader/entries/e.conf",
+            Arc::from(b"entry".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        tree.add_file(
+            "/boot/grub2/grub.cfg",
+            Arc::from(b"cfg".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let boot_tree = tree.split_off("/boot").unwrap();
+        assert!(boot_tree.has("/loader/entries/e.conf"));
+        assert!(boot_tree.has("/grub2/grub.cfg"));
+        assert!(!boot_tree.has("/boot/loader/entries/e.conf"));
+        assert!(!boot_tree.has("/boot"));
+        assert!(tree.has("/boot"));
+        assert!(!tree.has("/boot/loader/entries/e.conf"));
+        assert!(!tree.has("/boot/grub2/grub.cfg"));
+        assert!(!tree.has("/loader/entries/e.conf"));
+    }
+
+    #[test]
+    fn split_off_preserves_dir_attrs_and_labels() {
+        let mut xa = BTreeMap::new();
+        xa.insert(
+            "security.selinux".to_string(),
+            b"system_u:object_r:boot_t:s0\0".to_vec(),
+        );
+        let mut tree = Tree::new();
+        tree.add_directory("/boot", 0o755, 1000, 1001, xa.clone())
+            .unwrap();
+        tree.add_file(
+            "/boot/file",
+            Arc::from(b"x".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let boot_tree = tree.split_off("/boot").unwrap();
+        let root = boot_tree.node("/").unwrap();
+        assert_eq!(root.kind, NodeKind::Directory);
+        assert_eq!(root.mode, 0o755);
+        assert_eq!(root.uid, 1000);
+        assert_eq!(root.gid, 1001);
+        assert_eq!(root.xattrs, xa);
+        let kept = tree.node("/boot").unwrap();
+        assert_eq!(kept.mode, 0o755);
+        assert_eq!(kept.uid, 1000);
+        assert_eq!(kept.gid, 1001);
+        assert_eq!(kept.xattrs, xa);
+    }
+
+    #[test]
+    fn split_off_keeps_hardlink_identity_inside() {
+        let mut tree = Tree::new();
+        tree.add_directory("/boot", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        let content: Arc<[u8]> = Arc::from(b"shared".as_slice());
+        let h = "aa".repeat(32);
+        tree.add_file(
+            "/boot/a",
+            content.clone(),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some(h.clone()),
+        )
+        .unwrap();
+        tree.add_file(
+            "/boot/b",
+            content.clone(),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some(h.clone()),
+        )
+        .unwrap();
+        let boot_tree = tree.split_off("/boot").unwrap();
+        let groups = boot_tree.hardlink_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0], vec!["/a", "/b"]);
+        // Arc identity preserved within the moved set
+        let a = boot_tree.node("/a").unwrap();
+        let b = boot_tree.node("/b").unwrap();
+        assert!(Arc::ptr_eq(&a.content, &b.content));
+    }
+
+    #[test]
+    fn split_off_breaks_cross_tree_hardlink() {
+        let mut tree = Tree::new();
+        tree.add_directory("/boot", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        let content: Arc<[u8]> = Arc::from(b"shared".as_slice());
+        let h = "bb".repeat(32);
+        tree.add_file(
+            "/boot/a",
+            content.clone(),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some(h.clone()),
+        )
+        .unwrap();
+        tree.add_file(
+            "/other",
+            content.clone(),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            Some(h.clone()),
+        )
+        .unwrap();
+        let boot_tree = tree.split_off("/boot").unwrap();
+        assert!(boot_tree.hardlink_groups().is_empty());
+        assert!(tree.hardlink_groups().is_empty());
+        assert!(boot_tree.has("/a"));
+        assert!(tree.has("/other"));
+        assert!(tree.has("/boot"));
+    }
+
+    #[test]
+    fn split_off_missing_path_errors() {
+        let mut tree = Tree::new();
+        assert!(matches!(
+            tree.split_off("/nope"),
+            Err(StageError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn split_off_root_errors() {
+        let mut tree = Tree::new();
+        assert!(matches!(
+            tree.split_off("/"),
+            Err(StageError::BadPath { .. })
+        ));
     }
 }
