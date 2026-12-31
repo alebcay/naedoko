@@ -1377,8 +1377,6 @@ fn uki_origin_boot_type_is_uki() {
         !origin_str.contains("boot_type = bls"),
         "origin must not be bls: {origin_str}"
     );
-    // kargs.d is NOT applied to UKI: add a kargs.d entry and verify the UKI entry has no kargs
-    // (the BLS tail would carry kargs.d; the UKI loader entry must not)
 }
 
 #[test]
