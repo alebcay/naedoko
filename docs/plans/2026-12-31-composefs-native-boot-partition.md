@@ -25,7 +25,7 @@ subprocesses.
 (option C, with the owner's exclusion of the remote rebuild/KVM
 verification, which the owner runs personally after the merge).
 
-**Status:** executed. Tasks 1 through 8 landed as commits `63f25d8` through `d775c3e` in the `feat/composefs-native-boot-partition` worktree, with the documentation in this final task closing the wave. The two-partition layout for ostree and repoless remains byte-pinned, while the native three-partition layout is re-pinned.
+**Status:** executed. The task commits are `63f25d8` (stage split), `6e34af5` (GPT), `de022d5` (emission and assembly), `9c24228` (pipeline wiring), `748262f` (BLS forms), `2e59f0d` (e2e), and `d775c3e` (compose pin and oracle), with review-fix commits interleaved and the documentation landing last on the `feat/composefs-native-boot-partition` branch. The two-partition layout for ostree and repoless remains byte-pinned, while the native three-partition layout is re-pinned.
 
 ## Global Constraints
 
