@@ -709,6 +709,9 @@ pub fn bls_options_native_with_kargs(
 ///
 /// The `flat` tree supplies the `os-release` for the title; the boot
 /// payloads are expected at `/boot/bootc_composefs-<id>/` in the staged tree.
+// 8 parameters are the fixed BLS inputs (tree, deploy prefix, id, kver,
+// both filesystem UUIDs, arch, kargs); a config struct would outlive its
+// single call site for no gain.
 #[allow(clippy::too_many_arguments)]
 pub fn write_loader_entries_tree_native(
     tree: &mut Tree,
