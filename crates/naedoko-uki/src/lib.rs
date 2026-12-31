@@ -8,7 +8,8 @@
 //! The parser mirrors the shape of `bootc_utils::create_minimal_pe`: DOS header
 //! with `e_lfanew` at `0x3C`, PE magic `PE\0\0`, COFF header, optional header
 //! (PE32+), and section headers. Section extraction uses `virtual_size` at the
-//! `pointer_to_raw_data` offset, matching `composefs-boot`.
+//! `pointer_to_raw_data` offset, matching `composefs-boot` 0.10.0 which reads
+//! `virtual_size` only and treats a zero `virtual_size` as empty.
 //!
 //! Boot-label derivation follows `composefs-boot` 0.10.0 `OsReleaseInfo::get_boot_label`:
 //! `PRETTY_NAME` (fallback `NAME`, then `ID`) plus optional `VERSION_ID`
@@ -71,8 +72,10 @@ fn read_u32_le(b: &[u8]) -> u32 {
 /// when headers or section data are truncated, and `BadPeMagic` or `NotMz`
 /// for magic failures.
 ///
-/// The length is `virtual_size` when non-zero, otherwise `size_of_raw_data`,
-/// read at `pointer_to_raw_data`. Both fields are little-endian.
+/// The length is `virtual_size` read at `pointer_to_raw_data`, matching
+/// `composefs-boot` 0.10.0 which uses `virtual_size` only. A zero
+/// `virtual_size` yields an empty slice even when `size_of_raw_data` is
+/// non-zero. Both fields are little-endian.
 pub fn get_section<'a>(data: &'a [u8], name: &str) -> Result<&'a [u8], UkiError> {
     // Build 8-byte key.
     if name.len() > 8 {
@@ -169,12 +172,9 @@ pub fn get_section<'a>(data: &'a [u8], name: &str) -> Result<&'a [u8], UkiError>
         let size_of_raw_data = read_u32_le(&hdr[16..20]) as usize;
         let pointer_to_raw_data = read_u32_le(&hdr[20..24]) as usize;
 
-        // Choose length: virtual_size when non-zero, else raw.
-        let len = if virtual_size != 0 {
-            virtual_size
-        } else {
-            size_of_raw_data
-        };
+        // Strict virtual_size only, matching composefs-boot 0.10.0.
+        let len = virtual_size;
+        let _ = size_of_raw_data;
 
         // Bounds check section data.
         let end = match pointer_to_raw_data.checked_add(len) {
@@ -472,32 +472,63 @@ mod tests {
         assert_eq!(&bytes[..5], b"hello");
         assert_eq!(&bytes[5..], &[0u8; 15]);
 
-        // virtual_size ==0 fallback to raw_size
-        let mut pe2 = Vec::new();
-        pe2.extend_from_slice(b"MZ");
-        pe2.extend_from_slice(&[0u8; 58]);
-        pe2.extend_from_slice(&0x80u32.to_le_bytes());
-        pe2.resize(0x80, 0);
-        pe2.extend_from_slice(b"PE\0\0");
-        pe2.extend_from_slice(&0x8664u16.to_le_bytes());
-        pe2.extend_from_slice(&1u16.to_le_bytes());
-        pe2.extend_from_slice(&0u32.to_le_bytes());
-        pe2.extend_from_slice(&0u32.to_le_bytes());
-        pe2.extend_from_slice(&0u32.to_le_bytes());
-        pe2.extend_from_slice(&0xF0u16.to_le_bytes());
-        pe2.extend_from_slice(&0x2022u16.to_le_bytes());
-        pe2.extend_from_slice(&0x020Bu16.to_le_bytes());
-        pe2.extend_from_slice(&[0u8; 0xF0 - 2]);
-        let mut hdr2 = [0u8; 40];
-        hdr2[..8].copy_from_slice(b".cmdline");
-        hdr2[8..12].copy_from_slice(&0u32.to_le_bytes()); // virtual 0
-        hdr2[16..20].copy_from_slice(&5u32.to_le_bytes()); // raw 5
-        hdr2[20..24].copy_from_slice(&0x200u32.to_le_bytes());
-        pe2.extend_from_slice(&hdr2);
-        pe2.resize(0x200, 0);
-        pe2.extend_from_slice(b"hello");
-        let bytes2 = get_section(&pe2, ".cmdline").unwrap();
-        assert_eq!(bytes2, b"hello");
+        // virtual_size smaller than raw truncates to virtual_size (strict virtual_size only, matching composefs-boot 0.10.0)
+        let mut pe_trunc = Vec::new();
+        pe_trunc.extend_from_slice(b"MZ");
+        pe_trunc.extend_from_slice(&[0u8; 58]);
+        pe_trunc.extend_from_slice(&0x80u32.to_le_bytes());
+        pe_trunc.resize(0x80, 0);
+        pe_trunc.extend_from_slice(b"PE\0\0");
+        pe_trunc.extend_from_slice(&0x8664u16.to_le_bytes());
+        pe_trunc.extend_from_slice(&1u16.to_le_bytes());
+        pe_trunc.extend_from_slice(&0u32.to_le_bytes());
+        pe_trunc.extend_from_slice(&0u32.to_le_bytes());
+        pe_trunc.extend_from_slice(&0u32.to_le_bytes());
+        pe_trunc.extend_from_slice(&0xF0u16.to_le_bytes());
+        pe_trunc.extend_from_slice(&0x2022u16.to_le_bytes());
+        pe_trunc.extend_from_slice(&0x020Bu16.to_le_bytes());
+        pe_trunc.extend_from_slice(&[0u8; 0xF0 - 2]);
+        let mut hdr_trunc = [0u8; 40];
+        hdr_trunc[..8].copy_from_slice(b".cmdline");
+        hdr_trunc[8..12].copy_from_slice(&3u32.to_le_bytes()); // virtual 3 truncates
+        hdr_trunc[16..20].copy_from_slice(&10u32.to_le_bytes()); // raw 10
+        hdr_trunc[20..24].copy_from_slice(&0x200u32.to_le_bytes());
+        pe_trunc.extend_from_slice(&hdr_trunc);
+        pe_trunc.resize(0x200, 0);
+        pe_trunc.extend_from_slice(b"hello world!"); // 12 bytes, but virtual_size says 3
+        let bytes_trunc = get_section(&pe_trunc, ".cmdline").unwrap();
+        assert_eq!(bytes_trunc, b"hel");
+    }
+
+    #[test]
+    fn virtual_size_zero_is_empty() {
+        // composefs-boot 0.10.0 uses virtual_size only; virtual_size == 0 yields empty slice (fail-closed)
+        let mut pe = Vec::new();
+        pe.extend_from_slice(b"MZ");
+        pe.extend_from_slice(&[0u8; 58]);
+        pe.extend_from_slice(&0x80u32.to_le_bytes());
+        pe.resize(0x80, 0);
+        pe.extend_from_slice(b"PE\0\0");
+        pe.extend_from_slice(&0x8664u16.to_le_bytes());
+        pe.extend_from_slice(&1u16.to_le_bytes());
+        pe.extend_from_slice(&0u32.to_le_bytes());
+        pe.extend_from_slice(&0u32.to_le_bytes());
+        pe.extend_from_slice(&0u32.to_le_bytes());
+        pe.extend_from_slice(&0xF0u16.to_le_bytes());
+        pe.extend_from_slice(&0x2022u16.to_le_bytes());
+        pe.extend_from_slice(&0x020Bu16.to_le_bytes());
+        pe.extend_from_slice(&[0u8; 0xF0 - 2]);
+        let mut hdr = [0u8; 40];
+        hdr[..8].copy_from_slice(b".cmdline");
+        hdr[8..12].copy_from_slice(&0u32.to_le_bytes()); // virtual 0 => empty
+        hdr[16..20].copy_from_slice(&5u32.to_le_bytes()); // raw 5 ignored
+        hdr[20..24].copy_from_slice(&0x200u32.to_le_bytes());
+        pe.extend_from_slice(&hdr);
+        pe.resize(0x200, 0);
+        pe.extend_from_slice(b"hello");
+        let bytes = get_section(&pe, ".cmdline").unwrap();
+        assert_eq!(bytes, b"");
+        assert_eq!(get_cmdline(&pe).unwrap(), "");
     }
 
     #[test]
