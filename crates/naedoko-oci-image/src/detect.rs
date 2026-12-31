@@ -124,6 +124,15 @@ impl MarkerSets {
     }
 }
 
+/// Classifies the image backend from its layer tar headers.
+///
+/// The scan reads tar headers only, gzip-sniffed, with no extraction to
+/// disk. The rules follow `internal/backend/detect.go`: composefs
+/// artifacts (`.ostree.cfs`, `rootfs.composefs`) with a repo config
+/// classify as composefs; a repo config alone is ostree; a bootc marker
+/// without a repo is repoless; the native marker without a repo and
+/// without `prepare-root.conf` is composefs-native. Whiteouts fold per
+/// the OCI layer model: a layer's markers apply to lower layers only.
 pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
     let mut markers = MarkerSets::default();
 

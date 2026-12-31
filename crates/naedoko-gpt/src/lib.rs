@@ -152,12 +152,9 @@ pub fn write_gpt<D: BlockDevice + ?Sized>(
         });
     }
     let total_sectors = layout.total_bytes / SECTOR_SIZE;
-    let boot_start = layout
-        .boot_guid
-        .is_some()
-        .then_some(ESP_START_LBA + ESP_SIZE_SECTORS);
-    let root_start = if let Some(bs) = boot_start {
-        bs.checked_add(BOOT_SIZE_SECTORS)
+    let root_start = if layout.boot_guid.is_some() {
+        (ESP_START_LBA + ESP_SIZE_SECTORS)
+            .checked_add(BOOT_SIZE_SECTORS)
             .ok_or(disk_too_small(layout))?
     } else {
         ESP_START_LBA + ESP_SIZE_SECTORS
@@ -183,7 +180,7 @@ pub fn write_gpt<D: BlockDevice + ?Sized>(
     };
 
     if let Some(boot_guid) = layout.boot_guid {
-        let boot_start = boot_start.unwrap();
+        let boot_start = ESP_START_LBA + ESP_SIZE_SECTORS;
         gpt[2] = gptman::GPTPartitionEntry {
             partition_type_guid: type_guid::LINUX_FILESYSTEM,
             unique_partition_guid: boot_guid,
