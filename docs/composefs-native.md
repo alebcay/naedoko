@@ -41,9 +41,19 @@ extracting layer content. The rules match
   container filesystem with OCI semantics and labels them with the
   image's own SELinux policy).
 
+## Partition layout
+
+Composefs-native disks have three GPT partitions. Ostree, composefs and repoless disks keep two. The layout matches bootc-image-builder at `osbuild/image-builder data/distrodefs/bootc-generic/imagetypes.yaml` and the first-party GPT writer at `crates/naedoko-gpt/src/lib.rs:1-10`.
+
+- ESP at LBA 2048, 512 MiB, FAT32, GPT name `EFI System Partition`, type GUID `C12A7328-F81F-11D2-BA4B-00A0C93EC93B` (`crates/naedoko-gpt/src/lib.rs:20-23`, `crates/naedoko-gpt/src/lib.rs:32`, `crates/naedoko-gpt/src/lib.rs:42-46`). Firmware boots from this partition. The running system mounts it at `/boot/efi` when needed.
+- Boot at LBA 1050624, 1 GiB, ext4, volume label `boot`, GPT name `boot`, type GUID `0FC63DAF-8483-4772-8E79-3D69D8477DE4` (`crates/naedoko-gpt/src/lib.rs:25-27`, `crates/naedoko-gpt/src/lib.rs:38`, `crates/naedoko-gpt/src/lib.rs:48-52`, `crates/naedoko-gpt/src/lib.rs:192-200`). The pipeline formats it as ext4 with volume name `boot` (`crates/naedoko/src/pipeline/emit.rs:629-636`, `crates/naedoko/src/pipeline/emit.rs:605-614`). `crates/naedoko-gpt/src/lib.rs:155-165` places the boot partition at `ESP_START_LBA + ESP_SIZE_SECTORS` and the root after it, and `crates/naedoko/src/pipeline/disk.rs:207-212` sizes the root as total minus ESP and boot.
+- Root at LBA 3147776, rest of the disk minus the 33-sector backup region, ext4 or XFS, GPT name `root` (`crates/naedoko-gpt/src/lib.rs:201-209`). It holds the composefs repository and deployment state.
+
+The labeled boot partition satisfies the FCOS-family `coreos-boot-mount-generator`. That generator waits up to 90 seconds for `/dev/disk/by-label/boot` when the image has no `/etc/fstab` entry for `/boot`. The 1 GiB ext4 partition with label `boot` provides the device the generator expects.
+
 ## Repository layout at `/composefs` (physical disk) / `/sysroot/composefs` (running system)
 
-The native mode writes no `/ostree` repository tree. On the physical disk (the root partition's root, before mount) the repository lives at `/composefs` with mode 0700. After boot, the initramfs mounts the root partition at `/sysroot` and opens `composefs` and `state/deploy` relative to that mount (`bootc-src/crates/initramfs/src/lib.rs` `open_upgrade(sysroot_fd, "composefs")` and `open_dir(&sysroot, "state/deploy")`). The TMT mounted checks therefore assert `$MNT/composefs` and `$MNT/state/deploy` on the mounted root. The disk layout and the running-system view are the same content, one level apart.
+The native mode writes no `/ostree` repository tree. On the physical disk the root partition holds `/composefs` with mode 0700 at its own root and `/state` alongside it, while the boot partition holds the boot content described below. The boot partition is separate, so the physical view has three partitions but the repository and deployment state remain on the root partition. After boot the initramfs mounts the root partition at `/sysroot` and opens `composefs` and `state/deploy` relative to that mount (`bootc-src/crates/initramfs/src/lib.rs` `open_upgrade(sysroot_fd, "composefs")` and `open_dir(&sysroot, "state/deploy")`). Systemd then mounts the boot partition at `/boot` from the `systemd.mount-extra` karg in the BLS entry (`crates/naedoko/src/pipeline/boot.rs:681-697`, `crates/naedoko/src/pipeline/mod.rs:420`). The TMT mounted checks therefore assert `$MNT/composefs` and `$MNT/state/deploy` on the mounted root. The running system sees `/boot` as the mounted boot partition, while `/sysroot` still contains `composefs` and `state`.
 
 ### `meta.json`
 
@@ -192,27 +202,43 @@ It is a transient in `/run` (`composefs_consts.rs:2-4`,
 staging time in `state.rs:339-351` and read by `status.rs:965-1007` at
 boot.
 
-### `/boot` tail
+### Boot partition layout and `/boot` mount
 
-Kernel payloads are synced from `usr/lib/modules/<kver>/` in the
-flattened image into:
+The pipeline stages the boot content in the in-memory tree under `/boot`, then splits it into a separate boot tree before emission (`crates/naedoko/src/pipeline/mod.rs:477-481` via `crates/naedoko-stage/src/lib.rs` `split_off`). The boot tree becomes the 1 GiB ext4 boot filesystem (`crates/naedoko/src/pipeline/mod.rs:502-510`, `crates/naedoko/src/pipeline/emit.rs:605-614`), and the root tree keeps an empty `/boot` directory as the mountpoint. The root filesystem therefore has `/boot` present but no children.
 
-```
-/boot/bootc_composefs-<id>/vmlinuz-<kver>
-/boot/bootc_composefs-<id>/initramfs-<kver>.img
-/boot/bootc_composefs-<id>/.vmlinuz-<kver>.hmac   # when present
-/boot/bootc_composefs-<id>/dtb                    # when present
-```
-
-BLS entries are written at:
+On the boot partition the layout is
 
 ```
-/boot/loader/entries/composefs-0.conf
-/boot/loader.0/entries/composefs-0.conf   # compat copy for seed injection
+/loader/entries/composefs-0.conf               # BLS entry
+/loader.0/entries/composefs-0.conf             # compat copy for seed injection
+/bootc_composefs-<id>/vmlinuz-<kver>
+/bootc_composefs-<id>/initramfs-<kver>.img
+/bootc_composefs-<id>/.vmlinuz-<kver>.hmac     # when present
+/bootc_composefs-<id>/dtb                      # when present
+/grub2/grub.cfg
+/grub2/bootuuid.cfg
+/grub2/grubenv
 ```
 
-The compat copy exists because seed injection writes via
-`loader.0` for ostree modes; native mirrors it to both paths.
+The compat copy at `loader.0` exists because seed injection writes via `loader.0` for ostree modes. Native writes both paths so the seed step can inject machine-id kargs before the split lands in the boot tree (`crates/naedoko/src/pipeline/mod.rs:420`, `crates/naedoko/src/pipeline/boot.rs:726-740`).
+
+BLS `linux`, `initrd` and `fdtdir` paths are boot-partition-relative and have no `/boot` prefix
+
+```
+linux /bootc_composefs-<id>/vmlinuz-<kver>
+initrd /bootc_composefs-<id>/initramfs-<kver>.img
+fdtdir /bootc_composefs-<id>/dtb
+```
+
+(`crates/naedoko/src/pipeline/boot.rs:778-784`). The boot filesystem is mounted at `/boot`, so these paths resolve from its root. The ostree BLS form keeps `/boot/ostree/...` and is unchanged (`crates/naedoko/src/pipeline/boot.rs:246`).
+
+`grub2/bootuuid.cfg` on the boot partition carries the boot filesystem UUID
+
+```
+set BOOT_UUID="<bootfs-uuid>"
+```
+
+(`crates/naedoko/src/pipeline/boot.rs:820-822`). The ESP copy at `EFI/fedora/bootuuid.cfg` carries the same value for native, while ostree modes carry the root filesystem UUID (`crates/naedoko/src/pipeline/mod.rs:493-497`, `crates/naedoko/src/pipeline/emit.rs:498-501`). The ESP grub stub at `EFI/fedora/grub.cfg` first tries `search --fs-uuid` with that `BOOT_UUID`, and falls back to `search --label boot` (`crates/naedoko/src/pipeline/emit.rs:457`). The fallback now matches the labeled boot partition.
 
 ## Digest forms and kernel arguments
 
@@ -254,11 +280,13 @@ composefs.digest=v1-sha512-12:<128-hex>
 
 V2 uses `composefs=<hex>`. Naedoko emits V1 only.
 
-The full BLS `options` line is:
+The full BLS `options` line for native is
 
 ```
-root=UUID=<uuid> rw [<kargs.d entries>] composefs.digest=v1-sha512-12:<hex> [console=tty0 console=ttyS0,115200n8]
+root=UUID=<uuid> rw [<kargs.d entries>] composefs.digest=v1-sha512-12:<hex> systemd.mount-extra=UUID=<boot-uuid>:/boot:ext4:ro [console=tty0 console=ttyS0,115200n8]
 ```
+
+The `systemd.mount-extra` karg is appended after the digest karg and before the console pair, mirroring `bootc bootc_composefs/boot.rs:849-863` (`crates/naedoko/src/pipeline/boot.rs:681-697`). At boot systemd mounts `UUID=<boot-uuid>` at `/boot` as ext4 read-only.
 
 Image kargs come from `usr/lib/bootc/kargs.d/*.toml` (sorted by
 filename, filtered by `match-architectures` when present), inserted

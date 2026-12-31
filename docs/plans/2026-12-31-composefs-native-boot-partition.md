@@ -25,6 +25,8 @@ subprocesses.
 (option C, with the owner's exclusion of the remote rebuild/KVM
 verification, which the owner runs personally after the merge).
 
+**Status:** executed. Tasks 1 through 8 landed as commits `63f25d8` through `d775c3e` in the `feat/composefs-native-boot-partition` worktree, with the documentation in this final task closing the wave. The two-partition layout for ostree and repoless remains byte-pinned, while the native three-partition layout is re-pinned.
+
 ## Global Constraints
 
 - Byte pins hold for existing modes: the ostree/repoless two-partition
@@ -270,7 +272,7 @@ git commit -m "feat(pipeline): emit the boot image and assemble three partitions
   - `MetaInputs { rootfs_uuid: String, bootfs_uuid: String }` — the
     new field is used only by the native tail; other backends ignore
     it
-  - `OfflineImageMeta` unchanged.
+  - `OfflineImageMeta` carries `bootfs_uuid: String` as well (Task 5 review accepted this deviation from the initial plan, which had listed only `MetaInputs`)
   - mod.rs flow for native: after the seed step,
     `let boot_tree = tree.split_off("/boot")?;` (the seed ran before
     the split, so machine-id kargs land in the boot tree); the ESP

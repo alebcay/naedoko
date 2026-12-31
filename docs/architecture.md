@@ -200,11 +200,11 @@ unwritten clusters are not allocated.
 
 ## Partition layout
 
-Protective MBR plus GPT. Partition 1: ESP, FAT32, 512 MiB, `EFI System
-Partition` label, starts at 1 MiB. Partition 2: Linux root, ext4 or XFS,
-remainder of the disk, `root` label. The bare filesystem sits at the
-partition offset. The filesystem UUID is recorded in the BLS entry
-(`options root=UUID=...`).
+Protective MBR plus GPT. For ostree, composefs and repoless images there are two partitions. Partition 1 is the ESP, FAT32, 512 MiB, `EFI System Partition` label, starts at 1 MiB. Partition 2 is the Linux root, ext4 or XFS, remainder of the disk, `root` label (`crates/naedoko-gpt/src/lib.rs:20-23`, `crates/naedoko-gpt/src/lib.rs:155-178` when no boot partition is present).
+
+For composefs-native there are three partitions. Partition 1 is the ESP as above. Partition 2 is the boot partition, 1 GiB, ext4, volume label `boot`, GPT name `boot`, type GUID `0FC63DAF-8483-4772-8E79-3D69D8477DE4`, starts at 1 MiB + 512 MiB (`crates/naedoko-gpt/src/lib.rs:25-27`, `crates/naedoko-gpt/src/lib.rs:38`, `crates/naedoko-gpt/src/lib.rs:48-52`, `crates/naedoko-gpt/src/lib.rs:192-200`). Partition 3 is the root, ext4 or XFS, remainder minus the 33-sector backup region, `root` label (`crates/naedoko-gpt/src/lib.rs:201-209`). The bare filesystem sits at the partition offset. The filesystem UUIDs are recorded in the BLS entry (`options root=UUID=...` plus `systemd.mount-extra` for the boot mount on native).
+
+The dedicated boot partition exists because FCOS-family images include `coreos-boot-mount-generator`. That generator waits for `/dev/disk/by-label/boot` when no `/etc/fstab` entry for `/boot` exists. The labeled boot partition matches the bootc-image-builder layout and removes the 90-second wait.
 
 ## Filesystem
 
@@ -405,10 +405,12 @@ the new skeleton.
 
 ### Sysroot layout
 
-Native does not produce `ostree/`:
+Native does not produce `ostree/`. The root partition holds the composefs repository and deployment state, and the boot partition holds the boot content.
+
+On the root partition
 
 ```
-/composefs/                        # physical disk root (running: /sysroot/composefs/)
+/composefs/                        # physical disk root partition (running: /sysroot/composefs/)
   meta.json              # algorithm, features, erofs_formats
   objects/<2>/<126>      # content-addressed by SHA-512 fs-verity
   images/<128-hex>       # symlink to ../objects/<2>/<126>
@@ -417,16 +419,27 @@ Native does not produce `ostree/`:
   var -> ../../os/default/var
   <128-hex>.origin       # [origin] [boot] [image]
 /state/os/default/var               # physical (running: /sysroot/state/os/default/var)
-/boot/
-  bootc_composefs-<id>/
-    vmlinuz-<kver>
-    initramfs-<kver>.img
-    .vmlinuz-<kver>.hmac
-    dtb/                 # when present
-  loader/entries/composefs-0.conf
-  loader.0/entries/composefs-0.conf  # compat copy for seed injection
+/boot/                   # empty directory, mountpoint for the boot partition
 /boot/efi                # empty mountpoint placeholder in native mode
 ```
+
+On the boot partition (`crates/naedoko/src/pipeline/mod.rs:477-481`, `crates/naedoko/src/pipeline/emit.rs:605-614`)
+
+```
+/loader/entries/composefs-0.conf
+/loader.0/entries/composefs-0.conf  # compat copy for seed injection
+/bootc_composefs-<id>/
+  vmlinuz-<kver>
+  initramfs-<kver>.img
+  .vmlinuz-<kver>.hmac
+  dtb/                 # when present
+/grub2/
+  grub.cfg
+  bootuuid.cfg          # carries boot filesystem UUID
+  grubenv
+```
+
+At boot the initramfs mounts the root partition at `/sysroot` and systemd mounts the boot partition at `/boot` via `systemd.mount-extra` (`crates/naedoko/src/pipeline/boot.rs:681-697`). The mounted view therefore has `/boot` populated from the boot partition while `/sysroot` contains `composefs` and `state`.
 
 The `meta.json` shape and the `objects/` and `images/` symlink rules are
 pinned in `docs/composefs-native.md` and in
@@ -435,15 +448,17 @@ on the offline disk.
 
 ### Boot tail
 
-The BLS entry carries `composefs.digest=` instead of `ostree=`:
+The BLS entry carries `composefs.digest=` instead of `ostree=` and includes a `systemd.mount-extra` karg that mounts the boot partition at `/boot`:
 
 ```
 title Fedora Linux 41 (composefs:0)
 version 0
-options root=UUID=<uuid> rw [<kargs.d>] composefs.digest=v1-sha512-12:<128-hex> [console=tty0 console=ttyS0,115200n8]
-linux /boot/bootc_composefs-<id>/vmlinuz-<kver>
-initrd /boot/bootc_composefs-<id>/initramfs-<kver>.img
+options root=UUID=<uuid> rw [<kargs.d>] composefs.digest=v1-sha512-12:<128-hex> systemd.mount-extra=UUID=<boot-uuid>:/boot:ext4:ro [console=tty0 console=ttyS0,115200n8]
+linux /bootc_composefs-<id>/vmlinuz-<kver>
+initrd /bootc_composefs-<id>/initramfs-<kver>.img
 ```
+
+BLS `linux` and `initrd` paths are boot-partition-relative with no `/boot` prefix (`crates/naedoko/src/pipeline/boot.rs:778-784`). The `systemd.mount-extra` karg is added after the digest karg and before the console pair, matching `bootc bootc_composefs/boot.rs:849-863` (`crates/naedoko/src/pipeline/boot.rs:681-697`). `grub2/bootuuid.cfg` on the boot partition and `EFI/fedora/bootuuid.cfg` on the ESP both carry the boot filesystem UUID (`crates/naedoko/src/pipeline/boot.rs:820-822`, `crates/naedoko/src/pipeline/mod.rs:493-497`). The ESP grub stub falls back to `search --label boot` (`crates/naedoko/src/pipeline/emit.rs:457`) which now matches the boot partition.
 
 Image kargs come from `usr/lib/bootc/kargs.d/*.toml` (sorted by name,
 arch-filtered by `match-architectures`), inserted after
