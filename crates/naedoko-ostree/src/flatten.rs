@@ -404,7 +404,6 @@ fn apply_layer(
     // accumulated state before the layer's own entries are folded.
     let mut bytes = Vec::new();
     io::copy(&mut source.reader, &mut bytes).map_err(OstreeError::Io)?;
-    let layer_name = source.name;
 
     // Pass 1: whiteouts against the accumulated state.
     {
@@ -421,7 +420,10 @@ fn apply_layer(
                 continue;
             }
             if !valid_rel_path(&name) {
-                return Err(OstreeError::UnsafeEntryPath { path: name });
+                return Err(OstreeError::Entry {
+                    entry: raw_name.clone(),
+                    source: Box::new(OstreeError::UnsafeEntryPath { path: name }),
+                });
             }
             let base = name.rsplit('/').next().unwrap_or(&name).to_string();
             if !is_whiteout_entry(header.entry_type(), &header, &base)? {
@@ -456,10 +458,13 @@ fn apply_layer(
                 continue;
             }
             if !valid_rel_path(&name) {
-                return Err(OstreeError::UnsafeEntryPath { path: name });
+                return Err(OstreeError::Entry {
+                    entry: raw_name.clone(),
+                    source: Box::new(OstreeError::UnsafeEntryPath { path: name }),
+                });
             }
             let base = name.rsplit('/').next().unwrap_or(&name).to_string();
-            if is_whiteout_entry(header.entry_type(), &header, &base).unwrap_or(true) {
+            if is_whiteout_entry(header.entry_type(), &header, &base)? {
                 continue;
             }
             if let Err(e) = apply_entry(tree, &header, &mut entry, stats, &raw_name) {
@@ -470,7 +475,6 @@ fn apply_layer(
             }
         }
     }
-    let _ = layer_name;
     Ok(())
 }
 

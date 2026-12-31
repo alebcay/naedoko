@@ -124,6 +124,39 @@ fn extraction_for_native(
 }
 
 #[test]
+fn native_drops_etc_updated_marker() {
+    // bootc's initialize_state removes etc/.updated so
+    // ConditionNeedsUpdate=|/etc services run on the first boot.
+    let dir = tempfile::tempdir().unwrap();
+    let mut entries = minimal_native_entries(None);
+    entries.insert("usr/etc/.updated".to_string(), b"marker\n".to_vec());
+    entries.insert("usr/etc/hostname".to_string(), b"test-host\n".to_vec());
+    let layer = write_layer_tar(dir.path(), "layer.tar", &entries);
+    let extraction = extraction_for_native(dir.path(), config_with_digest(None), vec![layer]);
+    let meta_inputs = naedoko::pipeline::MetaInputs {
+        rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
+    };
+    let mut log = Vec::new();
+    let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        false,
+        &mut log,
+    )
+    .unwrap();
+    let deploy_etc = format!("/state/deploy/{}/etc", meta.composefs_digest);
+    assert!(
+        !tree.has(&format!("{deploy_etc}/.updated")),
+        "the etc clone must drop the .updated marker"
+    );
+    assert!(
+        tree.has(&format!("{deploy_etc}/hostname")),
+        "the etc clone must keep the other usr/etc files"
+    );
+}
+
+#[test]
 fn native_newline_ref_in_origin_errors() {
     let dir = tempfile::tempdir().unwrap();
     let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));

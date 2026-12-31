@@ -642,9 +642,7 @@ fn collect_kargs_d(flat: &Tree, arch: &str) -> Result<Vec<String>, PipelineError
             // character would inject BLS directives, the same class
             // validate_pretty_name rejects for titles.
             if karg.contains('\n') || karg.contains('\r') || karg.contains('\0') {
-                return Err(PipelineError::Other(format!(
-                    "kargs.d {name:?}: karg contains a control character"
-                )));
+                return Err(PipelineError::InvalidKarg { karg });
             }
             kargs.push(karg);
         }

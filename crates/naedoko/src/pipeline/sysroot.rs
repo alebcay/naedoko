@@ -1236,7 +1236,7 @@ pub fn assemble_native_sysroot_tree(
         // on the first boot; a container image carrying the marker
         // would otherwise suppress them (bootc-src
         // crates/lib/src/bootc_composefs/state.rs:158-167).
-        let _ = tree.delete(&format!("{dst_prefix}/.updated"));
+        let _ = tree.remove(&format!("{dst_prefix}/.updated"));
     } else {
         return Err(PipelineError::Other(
             "image has no /usr/etc to seed /etc from".to_string(),

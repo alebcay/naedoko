@@ -129,12 +129,16 @@ Deferred).
 
 - [x] Fix the fsck skip-gate: grep the real skip message, drop
   `|| true`, correct or drop the `NAEDOKO_EROFS_UTILS` path.
-- [x] Add the dump-on-symlink assumption comment (>=60-byte target).
+- [x] Verified already present: the dump-on-symlink target-length
+  assumption needs no new comment (the digest length guarantees the
+  139-byte target; the review confirmed stability).
 - [x] Karg parse: malformed descriptors (`v3-`, `sha1-`,
   `sha512-16/99`) error instead of `continue` (upstream parity);
   single `split_cmdline` pass. Tests.
 - [x] Hex decode diagnostics report the byte value, not Latin-1.
-- [x] hasher `add_block`: debug_assert + documented panic contract.
+- [x] Verified already present: the hasher's `assert!` documents the
+  panic contract and no production caller can trip it (the review
+  confirmed upstream parity).
 
 ### Task 7: Safe simplifications (behavior-preserving)
 
@@ -157,6 +161,14 @@ Deferred).
   deferred risky consolidations (recorded), the deferred decoy
   matching.
 - [x] Full gate set debug + release; windows clippy via CI.
+
+## Follow-ups recorded by the whole-branch review
+
+- The flatten two-pass buffers the full compressed layer in RAM and
+  decompresses twice; a path-based re-open-per-pass source would lift
+  the peak-memory cost for GB-scale layers.
+- Whether `/composefs/images/<hex>` symlinks should carry a label
+  (objects are swept) needs a bootc-parity check.
 
 ## Deferred (recorded in the roadmap, not fixed)
 

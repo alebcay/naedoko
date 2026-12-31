@@ -99,6 +99,14 @@ pub enum PipelineError {
         reference: String,
     },
 
+    /// A bootc kargs.d value carries a control character that would
+    /// splice BLS directives into the options line.
+    #[error("karg contains a control character: {karg:?}")]
+    InvalidKarg {
+        /// The offending value.
+        karg: String,
+    },
+
     /// Unknown filesystem.
     #[error("unknown filesystem {filesystem:?} (want ext4, xfs or btrfs)")]
     UnknownFilesystem {
