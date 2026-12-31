@@ -293,6 +293,7 @@ fn validate_hardlink_groups_ext4(tree: &Tree, groups: &[Vec<String>]) -> Result<
 fn ext4_format_params(
     size: u64,
     uuid: uuid::Uuid,
+    volume_name: &str,
 ) -> Result<naedoko_ext4::write::FormatParams, EmitError> {
     let block_size: u32 = 4096;
     let blocks = size / u64::from(block_size);
@@ -305,7 +306,7 @@ fn ext4_format_params(
         block_size,
         inode_size: 512,
         inodes: None,
-        volume_name: "root".to_string(),
+        volume_name: volume_name.to_string(),
         ext64bit: true,
         metadata_csum: true,
         has_journal: true,
@@ -323,7 +324,7 @@ pub fn write_ext4_image(
     size: u64,
     uuid: uuid::Uuid,
 ) -> Result<(), EmitError> {
-    let params = ext4_format_params(size, uuid)?;
+    let params = ext4_format_params(size, uuid, "root")?;
 
     // Root from the tree, or default.
     let root_node = tree.node("/").ok_or(EmitError::NoRoot)?;
@@ -597,6 +598,134 @@ pub fn write_root_image_to_device(
     write_to_device(dev, tree, filesystem, size, uuid)
 }
 
+/// Writes the boot filesystem image at `boot_path` from the `tree`.
+///
+/// The boot partition is always ext4 with volume name `boot`. The caller
+/// sizes the image to `BOOT_SIZE_SECTORS * 512` bytes.
+pub fn write_boot_image(
+    boot_path: &Path,
+    tree: &Tree,
+    size: u64,
+    uuid: &str,
+) -> Result<(), EmitError> {
+    let parsed = parse_root_uuid(uuid)?;
+    let mut dev = SparseFile::create(boot_path, size)?;
+    write_boot_image_to_device_inner(&mut dev, tree, size, parsed)
+}
+
+/// Writes the boot filesystem image into `dev` from the `tree`.
+///
+/// Device variant of [`write_boot_image`] for memory-backed tests.
+pub fn write_boot_image_to_device(
+    dev: &mut dyn BlockDevice,
+    tree: &Tree,
+    size: u64,
+    uuid: &str,
+) -> Result<(), EmitError> {
+    let parsed = parse_root_uuid(uuid)?;
+    write_boot_image_to_device_inner(dev, tree, size, parsed)
+}
+
+fn write_boot_image_to_device_inner(
+    dev: &mut dyn BlockDevice,
+    tree: &Tree,
+    size: u64,
+    uuid: uuid::Uuid,
+) -> Result<(), EmitError> {
+    // boot is ext4 only with volume name "boot"
+    let params = ext4_format_params(size, uuid, "boot")?;
+    let root_node = tree.node("/").ok_or(EmitError::NoRoot)?;
+    let root_spec = naedoko_ext4::write::DirSpec {
+        mode: root_node.mode,
+        uid: root_node.uid,
+        gid: root_node.gid,
+        xattrs: xattrs_to_ext4_list(&root_node.xattrs),
+    };
+    let mut writer = naedoko_ext4::write::Writer::format(dev, &params, root_spec)?;
+    let paths = tree.paths();
+    let groups = tree.hardlink_groups();
+    validate_hardlink_groups_ext4(tree, &groups)?;
+    let mut hardlink_rep: BTreeMap<String, String> = BTreeMap::new();
+    for group in &groups {
+        if group.len() < 2 {
+            continue;
+        }
+        let rep = group[0].clone();
+        for member in &group[1..] {
+            hardlink_rep.insert(member.clone(), rep.clone());
+        }
+    }
+    let mut path_to_inode: BTreeMap<String, naedoko_ext4::Inode> = BTreeMap::new();
+    path_to_inode.insert("/".to_string(), naedoko_ext4::Inode(2));
+    for p in &paths {
+        if p == "/" {
+            continue;
+        }
+        let node = tree.node(p).ok_or(EmitError::NoRoot)?;
+        if node.kind != NodeKind::Directory {
+            continue;
+        }
+        let spec = naedoko_ext4::write::DirSpec {
+            mode: node.mode,
+            uid: node.uid,
+            gid: node.gid,
+            xattrs: xattrs_to_ext4_list(&node.xattrs),
+        };
+        let ino = writer.mkdir(p, spec)?;
+        path_to_inode.insert(p.clone(), ino);
+    }
+    for p in &paths {
+        if p == "/" {
+            continue;
+        }
+        let node = tree.node(p).ok_or(EmitError::NoRoot)?;
+        if node.kind == NodeKind::Directory {
+            continue;
+        }
+        if hardlink_rep.contains_key(p) {
+            continue;
+        }
+        match node.kind {
+            NodeKind::File => {
+                let content = naedoko_ext4::write::FileContent {
+                    size: node.content.len() as u64,
+                    runs: vec![(0, std::sync::Arc::clone(&node.content))],
+                };
+                let spec = naedoko_ext4::write::FileSpec {
+                    mode: node.mode,
+                    uid: node.uid,
+                    gid: node.gid,
+                    xattrs: xattrs_to_ext4_list(&node.xattrs),
+                    content,
+                };
+                let ino = writer.write_file(p, spec)?;
+                path_to_inode.insert(p.clone(), ino);
+            }
+            NodeKind::Symlink => {
+                let spec = naedoko_ext4::write::SymlinkSpec {
+                    mode: node.mode,
+                    uid: node.uid,
+                    gid: node.gid,
+                    xattrs: xattrs_to_ext4_list(&node.xattrs),
+                    target: node.target.clone(),
+                };
+                let ino = writer.symlink(p, spec)?;
+                path_to_inode.insert(p.clone(), ino);
+            }
+            NodeKind::Directory => unreachable!(),
+        }
+    }
+    for (member, rep) in &hardlink_rep {
+        let existing = *path_to_inode.get(rep).ok_or_else(|| {
+            EmitError::Esp(format!("hardlink representative {rep:?} not yet created"))
+        })?;
+        let ino = writer.link(existing, member)?;
+        path_to_inode.insert(member.clone(), ino);
+    }
+    writer.finish()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -728,5 +857,34 @@ mod tests {
         let mut dev2 = naedoko_testutil::InMemory::new(10 * 1024 * 1024).unwrap();
         write_root_image_to_device(&mut dev2, &tree, "xfs", 10 * 1024 * 1024, &id.to_string())
             .unwrap();
+    }
+
+    #[test]
+    fn write_boot_image_labels_volume_boot() {
+        let mut tree = Tree::new();
+        tree.add_directory("/boot", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        tree.add_file(
+            "/boot/vmlinuz",
+            Arc::from(b"kernel".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let uuid_str = "11111111-2222-3333-4444-555555555555";
+        let uuid = uuid::Uuid::parse_str(uuid_str).unwrap();
+        let size = 10 * 1024 * 1024u64;
+        let mut dev = naedoko_testutil::InMemory::new(size).unwrap();
+        write_boot_image_to_device(&mut dev, &tree, size, uuid_str).unwrap();
+        // superblock at 1024, s_volume_name at 0x78
+        let mut vol = [0u8; 16];
+        dev.read_at(1024 + 0x78, &mut vol).unwrap();
+        let end = vol.iter().position(|&b| b == 0).unwrap_or(16);
+        assert_eq!(&vol[..end], b"boot");
+        let fs = naedoko_ext4::FileSystem::open(&dev).unwrap();
+        assert_eq!(fs.superblock().uuid(), uuid);
     }
 }

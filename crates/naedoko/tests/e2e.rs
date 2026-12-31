@@ -1799,6 +1799,7 @@ fn e2e_native_layout_tmt_expectations() {
     naedoko::pipeline::disk::assemble_disk(
         &raw_path,
         &esp_path,
+        None,
         &root_path,
         disk_gib,
         root_type,

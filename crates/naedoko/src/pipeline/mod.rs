@@ -504,6 +504,7 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
     crate::pipeline::disk::assemble_disk(
         &raw_path,
         &esp_path,
+        None,
         &root_image,
         disk_gib,
         root_type,

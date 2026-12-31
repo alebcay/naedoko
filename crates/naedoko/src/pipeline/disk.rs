@@ -55,6 +55,17 @@ pub enum DiskError {
     /// QCOW2 error.
     #[error(transparent)]
     Qcow2(#[from] naedoko_qcow2::Qcow2Error),
+
+    /// Boot image has wrong size.
+    #[error("boot image {path} has size {found}, want {want}")]
+    BootSize {
+        /// Path.
+        path: String,
+        /// Found size.
+        found: u64,
+        /// Expected size.
+        want: u64,
+    },
 }
 
 /// Converts a UUID to GPT GUID bytes (mixed-endian).
@@ -189,12 +200,28 @@ pub(crate) fn root_partition_bytes(disk_gib: i64) -> u64 {
         - naedoko_gpt::BACKUP_SECTORS * 512
 }
 
+/// Returns the root partition size in bytes for a disk that also carries a
+/// boot partition.
+pub fn root_partition_bytes_with_boot(disk_gib: i64) -> u64 {
+    let total_bytes = disk_gib as u64 * 1024 * 1024 * 1024;
+    total_bytes
+        - naedoko_gpt::ESP_START_LBA * 512
+        - naedoko_gpt::ESP_SIZE_SECTORS * 512
+        - naedoko_gpt::BOOT_SIZE_SECTORS * 512
+        - naedoko_gpt::BACKUP_SECTORS * 512
+}
+
 /// Assembles the raw GPT disk image at `raw_path` containing the ESP and root.
 ///
-/// `root_type_guid` is the GPT type GUID for the root partition.
+/// With `Some(boot_path)` the GPT carries three partitions (ESP, boot,
+/// root) and the boot image is copied to its LBA; with `None` the layout
+/// is the pinned two-partition form. `root_type_guid` is the GPT type
+/// GUID for the root partition.
+#[allow(clippy::too_many_arguments)]
 pub fn assemble_disk(
     raw_path: &Path,
     esp_path: &Path,
+    boot_path: Option<&Path>,
     root_path: &Path,
     disk_gib: i64,
     root_type_guid: [u8; 16],
@@ -211,10 +238,13 @@ pub fn assemble_disk(
         });
     }
 
-    let root_size = fs::metadata(root_path)?.len();
     let total_bytes = disk_gib as u64 * 1024 * 1024 * 1024;
-    let expected_root = root_partition_bytes(disk_gib);
-
+    let expected_root = if boot_path.is_some() {
+        root_partition_bytes_with_boot(disk_gib)
+    } else {
+        root_partition_bytes(disk_gib)
+    };
+    let root_size = fs::metadata(root_path)?.len();
     if root_size > expected_root {
         return Err(DiskError::RootTooLarge {
             path: root_path.display().to_string(),
@@ -232,14 +262,37 @@ pub fn assemble_disk(
         file.set_len(expected_root)?;
     }
 
+    if let Some(bp) = boot_path {
+        let boot_size = fs::metadata(bp)?.len();
+        let boot_expected = naedoko_gpt::BOOT_SIZE_SECTORS * 512;
+        if boot_size != boot_expected {
+            return Err(DiskError::BootSize {
+                path: bp.display().to_string(),
+                found: boot_size,
+                want: boot_expected,
+            });
+        }
+    }
+
     if verbose {
-        let _ = writeln!(
-            w,
-            "creating GPT disk {} (ESP {} MiB, root {} MiB)",
-            raw_path.display(),
-            esp_expected / 1024 / 1024,
-            expected_root / 1024 / 1024
-        );
+        if boot_path.is_some() {
+            let _ = writeln!(
+                w,
+                "creating GPT disk {} (ESP {} MiB, boot {} MiB, root {} MiB)",
+                raw_path.display(),
+                esp_expected / 1024 / 1024,
+                (naedoko_gpt::BOOT_SIZE_SECTORS * 512) / 1024 / 1024,
+                expected_root / 1024 / 1024
+            );
+        } else {
+            let _ = writeln!(
+                w,
+                "creating GPT disk {} (ESP {} MiB, root {} MiB)",
+                raw_path.display(),
+                esp_expected / 1024 / 1024,
+                expected_root / 1024 / 1024
+            );
+        }
     }
 
     // Create the raw disk.
@@ -248,6 +301,7 @@ pub fn assemble_disk(
     let disk_guid = uuid_to_guid_bytes(uuid::Uuid::new_v4());
     let esp_guid = uuid_to_guid_bytes(uuid::Uuid::new_v4());
     let root_guid = uuid_to_guid_bytes(uuid::Uuid::new_v4());
+    let boot_guid = boot_path.map(|_| uuid_to_guid_bytes(uuid::Uuid::new_v4()));
 
     let layout = naedoko_gpt::DiskLayout {
         total_bytes,
@@ -255,17 +309,46 @@ pub fn assemble_disk(
         esp_guid,
         root_guid,
         root_type_guid,
-        boot_guid: None,
+        boot_guid,
     };
 
-    naedoko_gpt::write_gpt(&mut raw, &layout)?;
+    assemble_disk_with_layout(
+        &mut raw, esp_path, boot_path, root_path, &layout, verbose, w,
+    )
+}
 
-    // Write the partition contents.
+/// Assembles the raw disk into an already-created `raw` device using the
+/// supplied `layout`.
+///
+/// Deterministic test seam: tests pass a fixed `DiskLayout` (known GUIDs)
+/// and an `InMemory` raw device so the byte layout and partition copies
+/// can be pinned without host filesystem side effects.
+pub(crate) fn assemble_disk_with_layout(
+    raw: &mut dyn BlockDevice,
+    esp_path: &Path,
+    boot_path: Option<&Path>,
+    root_path: &Path,
+    layout: &naedoko_gpt::DiskLayout,
+    _verbose: bool,
+    _w: &mut dyn io::Write,
+) -> Result<(), DiskError> {
+    naedoko_gpt::write_gpt(raw, layout)?;
+
     let esp_offset = naedoko_gpt::ESP_START_LBA * 512;
-    copy_at(&mut raw, esp_path, esp_offset)?;
+    copy_at(raw, esp_path, esp_offset)?;
 
-    let root_start = (naedoko_gpt::ESP_START_LBA + naedoko_gpt::ESP_SIZE_SECTORS) * 512;
-    copy_at(&mut raw, root_path, root_start)?;
+    if let Some(bp) = boot_path {
+        let boot_offset = (naedoko_gpt::ESP_START_LBA + naedoko_gpt::ESP_SIZE_SECTORS) * 512;
+        copy_at(raw, bp, boot_offset)?;
+        let root_offset = (naedoko_gpt::ESP_START_LBA
+            + naedoko_gpt::ESP_SIZE_SECTORS
+            + naedoko_gpt::BOOT_SIZE_SECTORS)
+            * 512;
+        copy_at(raw, root_path, root_offset)?;
+    } else {
+        let root_start = (naedoko_gpt::ESP_START_LBA + naedoko_gpt::ESP_SIZE_SECTORS) * 512;
+        copy_at(raw, root_path, root_start)?;
+    }
 
     Ok(())
 }
@@ -425,5 +508,181 @@ mod tests {
         let mut out = vec![0u8; 9];
         dst2.read_at(0, &mut out).unwrap();
         assert_eq!(&out, b"test data");
+    }
+
+    fn make_image(path: &std::path::Path, size: u64, fill: u8) {
+        let data = vec![fill; size as usize];
+        std::fs::write(path, &data).unwrap();
+    }
+
+    #[test]
+    fn assemble_disk_with_boot_places_partitions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let disk_gib = 4;
+        let total_bytes = disk_gib as u64 * 1024 * 1024 * 1024;
+        let esp_expected = naedoko_gpt::ESP_SIZE_SECTORS * 512;
+        let boot_expected = naedoko_gpt::BOOT_SIZE_SECTORS * 512;
+        let root_expected = root_partition_bytes_with_boot(disk_gib);
+
+        let esp_path = tmp.path().join("esp.img");
+        let boot_path = tmp.path().join("boot.img");
+        let root_path = tmp.path().join("root.img");
+        make_image(&esp_path, esp_expected, 0xAA);
+        make_image(&boot_path, boot_expected, 0xBB);
+        make_image(&root_path, root_expected, 0xCC);
+
+        let disk_guid = [0x10u8; 16];
+        let esp_guid = [0x11u8; 16];
+        let boot_guid = [0x22u8; 16];
+        let root_guid = [0x33u8; 16];
+        let layout = naedoko_gpt::DiskLayout {
+            total_bytes,
+            disk_guid,
+            esp_guid,
+            root_guid,
+            root_type_guid: naedoko_gpt::root_partition_type("riscv64", "6.6.0"),
+            boot_guid: Some(boot_guid),
+        };
+
+        let mut raw = naedoko_testutil::InMemory::new(total_bytes).unwrap();
+        let mut out = Vec::new();
+        assemble_disk_with_layout(
+            &mut raw,
+            &esp_path,
+            Some(&boot_path),
+            &root_path,
+            &layout,
+            false,
+            &mut out,
+        )
+        .unwrap();
+
+        // gptman view: three entries at expected LBAs
+        let mut cursor = naedoko_block::BlockCursor::new(&mut raw);
+        let gpt = gptman::GPT::find_from(&mut cursor).unwrap();
+        assert_eq!(gpt[2].partition_name.as_str(), "boot");
+        assert_eq!(
+            gpt[2].starting_lba,
+            naedoko_gpt::ESP_START_LBA + naedoko_gpt::ESP_SIZE_SECTORS
+        );
+        assert_eq!(gpt[3].starting_lba, 3_147_776);
+        assert_eq!(gpt.header.number_of_partition_entries, 128);
+
+        // bytes at boot and root offsets match the source images
+        let boot_offset = (naedoko_gpt::ESP_START_LBA + naedoko_gpt::ESP_SIZE_SECTORS) * 512;
+        let mut boot_buf = vec![0u8; 16];
+        raw.read_at(boot_offset, &mut boot_buf).unwrap();
+        assert_eq!(boot_buf, vec![0xBB; 16]);
+
+        let root_offset = (naedoko_gpt::ESP_START_LBA
+            + naedoko_gpt::ESP_SIZE_SECTORS
+            + naedoko_gpt::BOOT_SIZE_SECTORS)
+            * 512;
+        let mut root_buf = vec![0u8; 16];
+        raw.read_at(root_offset, &mut root_buf).unwrap();
+        assert_eq!(root_buf, vec![0xCC; 16]);
+
+        let mut esp_buf = vec![0u8; 16];
+        raw.read_at(naedoko_gpt::ESP_START_LBA * 512, &mut esp_buf)
+            .unwrap();
+        assert_eq!(esp_buf, vec![0xAA; 16]);
+    }
+
+    #[test]
+    fn assemble_disk_without_boot_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let disk_gib = 4;
+        let total_bytes = disk_gib as u64 * 1024 * 1024 * 1024;
+        let esp_expected = naedoko_gpt::ESP_SIZE_SECTORS * 512;
+        let root_expected = root_partition_bytes(disk_gib);
+
+        let esp_path = tmp.path().join("esp.img");
+        let root_path = tmp.path().join("root.img");
+        make_image(&esp_path, esp_expected, 0x11);
+        make_image(&root_path, root_expected, 0x22);
+
+        let disk_guid = [0xA0u8; 16];
+        let esp_guid = [0xA1u8; 16];
+        let root_guid = [0xA2u8; 16];
+        let layout = naedoko_gpt::DiskLayout {
+            total_bytes,
+            disk_guid,
+            esp_guid,
+            root_guid,
+            root_type_guid: naedoko_gpt::root_partition_type("amd64", "6.0.x86_64"),
+            boot_guid: None,
+        };
+        let mut raw = naedoko_testutil::InMemory::new(total_bytes).unwrap();
+        assemble_disk_with_layout(
+            &mut raw,
+            &esp_path,
+            None,
+            &root_path,
+            &layout,
+            false,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let mut cursor = naedoko_block::BlockCursor::new(&mut raw);
+        let gpt = gptman::GPT::find_from(&mut cursor).unwrap();
+        // two partitions only
+        assert_eq!(gpt[1].partition_name.as_str(), "EFI System Partition");
+        assert_eq!(gpt[2].partition_name.as_str(), "root");
+        for i in 3..=gpt.header.number_of_partition_entries {
+            assert!(gpt[i].is_unused(), "partition {i} should be unused");
+        }
+        // root still at legacy offset
+        let root_offset = (naedoko_gpt::ESP_START_LBA + naedoko_gpt::ESP_SIZE_SECTORS) * 512;
+        let mut buf = vec![0u8; 16];
+        raw.read_at(root_offset, &mut buf).unwrap();
+        assert_eq!(buf, vec![0x22; 16]);
+        // verbose line for None must keep old form — exercised via assemble_disk file path variant
+        let raw_path = tmp.path().join("disk.raw");
+        // need fresh images because assemble_disk will pad/truncate root
+        let mut verbose_out = Vec::new();
+        assemble_disk(
+            &raw_path,
+            &esp_path,
+            None,
+            &root_path,
+            disk_gib,
+            naedoko_gpt::root_partition_type("riscv64", "6.6.0"),
+            true,
+            &mut verbose_out,
+        )
+        .unwrap();
+        let log = String::from_utf8(verbose_out).unwrap();
+        assert!(
+            log.contains("(ESP 512 MiB, root "),
+            "None verbose line changed: {log}"
+        );
+        assert!(
+            !log.contains("boot"),
+            "None line must not mention boot: {log}"
+        );
+        // boot variant verbose line
+        let boot_path = tmp.path().join("boot2.img");
+        make_image(&boot_path, naedoko_gpt::BOOT_SIZE_SECTORS * 512, 0x33);
+        // root for boot variant must be smaller; recreate
+        let root_path2 = tmp.path().join("root2.img");
+        make_image(&root_path2, root_partition_bytes_with_boot(disk_gib), 0x44);
+        let raw_path2 = tmp.path().join("disk2.raw");
+        let mut verbose2 = Vec::new();
+        assemble_disk(
+            &raw_path2,
+            &esp_path,
+            Some(&boot_path),
+            &root_path2,
+            disk_gib,
+            naedoko_gpt::root_partition_type("riscv64", "6.6.0"),
+            true,
+            &mut verbose2,
+        )
+        .unwrap();
+        let log2 = String::from_utf8(verbose2).unwrap();
+        assert!(
+            log2.contains("(ESP 512 MiB, boot 1024 MiB, root "),
+            "Some verbose line wrong: {log2}"
+        );
     }
 }

@@ -419,7 +419,7 @@ fn assemble_disk_padding_rule() {
     let mut log = Vec::new();
     let root_type = naedoko_gpt::root_partition_type("", "");
     naedoko::pipeline::disk::assemble_disk(
-        &raw_path, &esp_path, &root_path, disk_gib, root_type, false, &mut log,
+        &raw_path, &esp_path, None, &root_path, disk_gib, root_type, false, &mut log,
     )
     .unwrap();
 
@@ -439,7 +439,7 @@ fn assemble_disk_padding_rule() {
     fs::write(&root_path, &oversized).unwrap();
     let raw_path2 = dir.path().join("disk2.raw");
     let result = naedoko::pipeline::disk::assemble_disk(
-        &raw_path2, &esp_path, &root_path, disk_gib, root_type, false, &mut log,
+        &raw_path2, &esp_path, None, &root_path, disk_gib, root_type, false, &mut log,
     );
     assert!(result.is_err(), "oversized root should fail");
 }
