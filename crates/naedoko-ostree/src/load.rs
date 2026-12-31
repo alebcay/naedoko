@@ -11,13 +11,28 @@
 #![allow(dead_code)] // demoted items retained for documentation; unused after demotion to pub(crate) but kept for invariant
 
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::OstreeError;
 use crate::store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};
 
-/// A layer source: a name for diagnostics and a reader for the tar.
+/// How a layer's bytes reach the fold.
+///
+/// Path sources re-open the file for each fold pass, so no layer bytes
+/// are buffered; reader sources are single-shot and are buffered once.
+///
+/// Fuzz entry surface consumed by the crate's `flatten` fuzz target and
+/// its own roundtrip tests. Production enters through
+/// [`load_object_store_paths`] and [`flatten_paths`] with paths.
+pub enum LayerInput {
+    /// Re-open the file per pass (production form; no buffering).
+    Path(PathBuf),
+    /// Buffer the reader once, then a cursor per pass (fuzz form).
+    Reader(Box<dyn Read>),
+}
+
+/// A layer source: a name for diagnostics and its input form.
 ///
 /// Fuzz entry surface consumed by the crate's `flatten` fuzz target and
 /// its own roundtrip tests. Production enters through
@@ -25,18 +40,27 @@ use crate::store::{Object, ObjectId, ObjectKind, ObjectStore, RepoMode};
 pub struct LayerSource {
     /// Layer name used in error messages.
     pub name: String,
-    /// Reader for the (possibly gzip-compressed) tar.
-    pub reader: Box<dyn Read>,
+    /// The path or reader form.
+    pub input: LayerInput,
 }
 
 impl LayerSource {
-    /// Creates a new layer source.
+    /// Creates a buffered layer source from a single-shot reader.
     ///
     /// Fuzz entry surface alongside [`LayerSource`] itself.
     pub fn new(name: impl Into<String>, reader: Box<dyn Read>) -> Self {
         Self {
             name: name.into(),
-            reader,
+            input: LayerInput::Reader(reader),
+        }
+    }
+
+    /// Creates a path-backed layer source that re-opens per pass.
+    pub fn from_path(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        Self {
+            name: path.display().to_string(),
+            input: LayerInput::Path(path),
         }
     }
 }
@@ -163,7 +187,17 @@ pub(crate) fn wrap_layer_err(e: OstreeError, name: String) -> OstreeError {
 }
 
 fn load_layer_into(store: &mut ObjectStore, source: LayerSource) -> Result<(), OstreeError> {
-    let reader = maybe_wrap_gzip(source.reader)?;
+    let reader: Box<dyn Read> = match source.input {
+        // The loader is single-pass: one open, no buffering.
+        LayerInput::Path(path) => {
+            let file = std::fs::File::open(&path).map_err(|e| OstreeError::OpenLayer {
+                path: path.display().to_string(),
+                source: e,
+            })?;
+            maybe_wrap_gzip(Box::new(file))?
+        }
+        LayerInput::Reader(r) => maybe_wrap_gzip(r)?,
+    };
     let mut archive = tar::Archive::new(reader);
     let entries = archive.entries().map_err(OstreeError::Io)?;
     for entry_res in entries {
@@ -283,15 +317,7 @@ where
     let mut store = ObjectStore::new();
     for path in layers {
         let path_ref = path.as_ref();
-        let file = std::fs::File::open(path_ref).map_err(|e| OstreeError::OpenLayer {
-            path: path_ref.display().to_string(),
-            source: e,
-        })?;
-        let reader: Box<dyn Read> = Box::new(file);
-        let source = LayerSource {
-            name: path_ref.display().to_string(),
-            reader,
-        };
+        let source = LayerSource::from_path(path_ref);
         if let Err(e) = load_layer_into(&mut store, source) {
             return Err(wrap_layer_err(e, path_ref.display().to_string()));
         }
@@ -370,7 +396,7 @@ mod tests {
     fn layer_source_from_tar(name: &str, tar_bytes: Vec<u8>) -> LayerSource {
         LayerSource {
             name: name.to_string(),
-            reader: Box::new(Cursor::new(tar_bytes)),
+            input: LayerInput::Reader(Box::new(Cursor::new(tar_bytes))),
         }
     }
 
@@ -753,9 +779,16 @@ mod tests {
             msg.contains("nonexistent") || msg.contains(missing.display().to_string().as_str()),
             "error message should contain path, got {msg:?}"
         );
+        // The open happens inside the layer fold, so the error arrives
+        // wrapped with the layer name.
         match err {
-            OstreeError::OpenLayer { path, .. } => assert!(path.contains("nonexistent")),
-            other => panic!("expected OpenLayer, got {other:?}"),
+            OstreeError::Layer { source, .. } => {
+                assert!(
+                    matches!(*source, OstreeError::OpenLayer { .. }),
+                    "got {source:?}"
+                );
+            }
+            other => panic!("expected Layer(OpenLayer), got {other:?}"),
         }
     }
 

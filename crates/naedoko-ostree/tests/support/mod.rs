@@ -97,7 +97,7 @@ pub fn gzip_compress(data: &[u8]) -> Vec<u8> {
 pub fn layer_source(name: &str, tar_bytes: Vec<u8>) -> LayerSource {
     LayerSource {
         name: name.to_string(),
-        reader: Box::new(Cursor::new(tar_bytes)),
+        input: naedoko_ostree::LayerInput::Reader(Box::new(Cursor::new(tar_bytes))),
     }
 }
 

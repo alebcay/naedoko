@@ -1321,7 +1321,7 @@ mod tests {
         let tar_bytes = builder.into_inner().unwrap();
         load_object_store(vec![LayerSource {
             name: "layer0".to_string(),
-            reader: Box::new(std::io::Cursor::new(tar_bytes)),
+            input: crate::load::LayerInput::Reader(Box::new(std::io::Cursor::new(tar_bytes))),
         }])
         .unwrap()
     }

@@ -317,7 +317,9 @@ mod write;
 pub use closure::collect_closure;
 pub use decompress::{MAX_METADATA_BYTES, decompress_object};
 pub use flatten::{FlattenStats, flatten, flatten_paths, normalize_entry_name, valid_rel_path};
-pub use load::{LayerSource, load_object_store, load_object_store_paths, parse_object_path};
+pub use load::{
+    LayerInput, LayerSource, load_object_store, load_object_store_paths, parse_object_path,
+};
 pub use parse::{
     CommitInfo, DirMeta, RelatedRef, TreeEntry, TreeEntryChild, metadata_string, parse_commit,
     parse_dir_meta, parse_dir_tree, parse_xattrs_link,

@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::OstreeError;
-use crate::load::{LayerSource, maybe_wrap_gzip, wrap_layer_err};
+use crate::load::{LayerInput, LayerSource, maybe_wrap_gzip, wrap_layer_err};
 
 /// Statistics for a flatten run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -393,86 +393,105 @@ fn apply_entry<R: Read>(
     }
 }
 
-fn apply_layer(
+/// One fold pass over a layer.
+enum FoldPass {
+    /// Apply the whiteouts to the accumulated lower-layer state.
+    Whiteouts,
+    /// Fold the content, skipping the whiteout entries.
+    Content,
+}
+
+/// Opens a path-backed layer, gzip-sniffed.
+fn open_layer(path: &std::path::Path) -> Result<Box<dyn Read>, OstreeError> {
+    let file = std::fs::File::open(path).map_err(|e| OstreeError::OpenLayer {
+        path: path.display().to_string(),
+        source: e,
+    })?;
+    maybe_wrap_gzip(Box::new(file))
+}
+
+/// Runs one fold pass of [`apply_layer`] over a fresh reader.
+///
+/// The OCI image-spec applies a layer's whiteouts to the lower layers
+/// only, regardless of tar order, so the passes are: whiteouts against
+/// the accumulated state, then the layer's own entries.
+fn fold_pass(
     tree: &mut naedoko_stage::Tree,
-    mut source: LayerSource,
+    reader: Box<dyn Read + '_>,
+    pass: FoldPass,
     stats: &mut FlattenStats,
 ) -> Result<(), OstreeError> {
-    // Buffer the layer so the fold can run two passes: the OCI
-    // image-spec applies a layer's whiteouts to the lower layers only,
-    // regardless of tar order, so the whiteouts must be applied to the
-    // accumulated state before the layer's own entries are folded.
-    let mut bytes = Vec::new();
-    io::copy(&mut source.reader, &mut bytes).map_err(OstreeError::Io)?;
-
-    // Pass 1: whiteouts against the accumulated state.
-    {
-        let cursor: Box<dyn Read + '_> = Box::new(std::io::Cursor::new(&bytes));
-        let reader = maybe_wrap_gzip(cursor)?;
-        let mut archive = tar::Archive::new(reader);
-        let entries = archive.entries().map_err(OstreeError::Io)?;
-        for entry_res in entries {
-            let entry = entry_res.map_err(OstreeError::Io)?;
-            let header = entry.header().clone();
-            let raw_name = decode_entry_name(&entry)?;
-            let name = normalize_entry_name(&raw_name);
-            if name.is_empty() {
-                continue;
+    let mut archive = tar::Archive::new(reader);
+    let entries = archive.entries().map_err(OstreeError::Io)?;
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(OstreeError::Io)?;
+        let header = entry.header().clone();
+        let raw_name = decode_entry_name(&entry)?;
+        let name = normalize_entry_name(&raw_name);
+        if name.is_empty() {
+            continue;
+        }
+        if !valid_rel_path(&name) {
+            return Err(OstreeError::Entry {
+                entry: raw_name.clone(),
+                source: Box::new(OstreeError::UnsafeEntryPath { path: name }),
+            });
+        }
+        let base = name.rsplit('/').next().unwrap_or(&name).to_string();
+        match pass {
+            FoldPass::Whiteouts => {
+                if !is_whiteout_entry(header.entry_type(), &header, &base)? {
+                    continue;
+                }
+                let parent_rel = if let Some(idx) = name.rfind('/') {
+                    name[..idx].to_string()
+                } else {
+                    String::new()
+                };
+                if let Err(e) = apply_whiteout(tree, &name, &base, &parent_rel, stats) {
+                    return Err(OstreeError::Entry {
+                        entry: raw_name.clone(),
+                        source: Box::new(e),
+                    });
+                }
             }
-            if !valid_rel_path(&name) {
-                return Err(OstreeError::Entry {
-                    entry: raw_name.clone(),
-                    source: Box::new(OstreeError::UnsafeEntryPath { path: name }),
-                });
-            }
-            let base = name.rsplit('/').next().unwrap_or(&name).to_string();
-            if !is_whiteout_entry(header.entry_type(), &header, &base)? {
-                continue;
-            }
-            let parent_rel = if let Some(idx) = name.rfind('/') {
-                name[..idx].to_string()
-            } else {
-                String::new()
-            };
-            if let Err(e) = apply_whiteout(tree, &name, &base, &parent_rel, stats) {
-                return Err(OstreeError::Entry {
-                    entry: raw_name.clone(),
-                    source: Box::new(e),
-                });
+            FoldPass::Content => {
+                if is_whiteout_entry(header.entry_type(), &header, &base)? {
+                    continue;
+                }
+                if let Err(e) = apply_entry(tree, &header, &mut entry, stats, &raw_name) {
+                    return Err(OstreeError::Entry {
+                        entry: raw_name.clone(),
+                        source: Box::new(e),
+                    });
+                }
             }
         }
     }
+    Ok(())
+}
 
-    // Pass 2: content, skipping the whiteout entries pass 1 consumed.
-    {
-        let cursor: Box<dyn Read + '_> = Box::new(std::io::Cursor::new(&bytes));
-        let reader = maybe_wrap_gzip(cursor)?;
-        let mut archive = tar::Archive::new(reader);
-        let entries = archive.entries().map_err(OstreeError::Io)?;
-        for entry_res in entries {
-            let mut entry = entry_res.map_err(OstreeError::Io)?;
-            let header = entry.header().clone();
-            let raw_name = decode_entry_name(&entry)?;
-            let name = normalize_entry_name(&raw_name);
-            if name.is_empty() {
-                continue;
-            }
-            if !valid_rel_path(&name) {
-                return Err(OstreeError::Entry {
-                    entry: raw_name.clone(),
-                    source: Box::new(OstreeError::UnsafeEntryPath { path: name }),
-                });
-            }
-            let base = name.rsplit('/').next().unwrap_or(&name).to_string();
-            if is_whiteout_entry(header.entry_type(), &header, &base)? {
-                continue;
-            }
-            if let Err(e) = apply_entry(tree, &header, &mut entry, stats, &raw_name) {
-                return Err(OstreeError::Entry {
-                    entry: raw_name.clone(),
-                    source: Box::new(e),
-                });
-            }
+fn apply_layer(
+    tree: &mut naedoko_stage::Tree,
+    source: LayerSource,
+    stats: &mut FlattenStats,
+) -> Result<(), OstreeError> {
+    match source.input {
+        // Path sources re-open per pass: no layer bytes are buffered,
+        // so a multi-GiB layer costs no peak memory beyond the tree.
+        LayerInput::Path(path) => {
+            fold_pass(tree, open_layer(&path)?, FoldPass::Whiteouts, stats)?;
+            fold_pass(tree, open_layer(&path)?, FoldPass::Content, stats)?;
+        }
+        // Single-shot readers are buffered once; each pass reads a
+        // cursor over the bytes.
+        LayerInput::Reader(mut reader) => {
+            let mut bytes = Vec::new();
+            io::copy(&mut reader, &mut bytes).map_err(OstreeError::Io)?;
+            let cursor: Box<dyn Read + '_> = Box::new(std::io::Cursor::new(&bytes));
+            fold_pass(tree, maybe_wrap_gzip(cursor)?, FoldPass::Whiteouts, stats)?;
+            let cursor: Box<dyn Read + '_> = Box::new(std::io::Cursor::new(&bytes));
+            fold_pass(tree, maybe_wrap_gzip(cursor)?, FoldPass::Content, stats)?;
         }
     }
     Ok(())
@@ -552,15 +571,7 @@ where
     };
     for path in layers {
         let path_ref = path.as_ref();
-        let file = std::fs::File::open(path_ref).map_err(|e| OstreeError::OpenLayer {
-            path: path_ref.display().to_string(),
-            source: e,
-        })?;
-        let reader: Box<dyn Read> = Box::new(file);
-        let source = LayerSource {
-            name: path_ref.display().to_string(),
-            reader,
-        };
+        let source = LayerSource::from_path(path_ref);
         if let Err(e) = apply_layer(&mut tree, source, &mut stats) {
             return Err(wrap_layer_err(e, path_ref.display().to_string()));
         }
@@ -610,7 +621,7 @@ mod tests {
     fn layer_source(name: &str, tar_bytes: Vec<u8>) -> LayerSource {
         LayerSource {
             name: name.to_string(),
-            reader: Box::new(Cursor::new(tar_bytes)),
+            input: LayerInput::Reader(Box::new(Cursor::new(tar_bytes))),
         }
     }
 
@@ -672,6 +683,25 @@ mod tests {
         let tree = res.unwrap();
         assert!(tree.has("/var/lib/x"), "same-layer x hidden by opq");
         assert!(tree.has("/var/lib/y"), "same-layer y hidden by opq");
+    }
+
+    #[test]
+    fn flatten_paths_same_layer_whiteout_after_content_keeps_content() {
+        // The path-backed form re-opens the layer per pass; the OCI
+        // same-layer semantics must hold there too.
+        let dir = tempfile::tempdir().unwrap();
+        let tar_path = dir.path().join("layer.tar");
+        std::fs::write(
+            &tar_path,
+            build_tar(&[("usr/bin/tool", b"data"), (".wh.usr", b"")]),
+        )
+        .unwrap();
+        let (tree, stats) = flatten_paths(&[&tar_path]).unwrap();
+        assert!(
+            tree.has("/usr/bin/tool"),
+            "same-layer content deleted by a later same-layer whiteout"
+        );
+        assert_eq!(stats.layers, 1);
     }
 
     #[test]

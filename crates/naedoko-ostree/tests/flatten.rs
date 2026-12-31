@@ -257,8 +257,13 @@ fn flatten_layer_not_found() {
     assert!(res.is_err(), "missing layer accepted");
     match res {
         Ok(_) => panic!("expected error"),
-        Err(OstreeError::OpenLayer { path, .. }) => assert!(path.contains("missing")),
-        Err(other) => panic!("expected OpenLayer, got {other:?}"),
+        Err(OstreeError::Layer { source, .. }) => {
+            assert!(
+                matches!(*source, OstreeError::OpenLayer { .. }),
+                "got {source:?}"
+            );
+        }
+        Err(other) => panic!("expected Layer(OpenLayer), got {other:?}"),
     }
 }
 
