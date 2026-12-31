@@ -514,27 +514,45 @@ fn module_versions_from_tree(tree: &Tree, path: &str) -> Result<Vec<String>, Pip
     Ok(mods.into_iter().collect())
 }
 
-/// Syncs kernel payloads into `/boot`.
+/// Collects the kernel payload triple from `mod_dir` in `src`.
 ///
-/// Mirrors `syncKernelToTree` in Go.
-fn sync_kernel_to_tree(
-    tree: &mut Tree,
-    deploy_prefix: &str,
+/// Returns `(destination name, node)` pairs for the payloads present
+/// among `vmlinuz`, `initramfs.img` and `.vmlinuz.hmac`; missing
+/// payloads are skipped. The nodes are cloned up front so the ostree
+/// sync can read and later write the same tree.
+fn collect_kernel_payloads(
+    src: &Tree,
     kver: &str,
-    commit: &str,
-) -> Result<(), PipelineError> {
-    let mod_dir = format!("{deploy_prefix}/usr/lib/modules/{kver}");
-    let boot_dir = format!("/boot/ostree/default-{commit}");
-    for (src, dst) in [
+    mod_dir: &str,
+) -> Vec<(String, naedoko_stage::Node)> {
+    let mut payloads = Vec::new();
+    for (src_name, dst_name) in [
         ("vmlinuz", format!("vmlinuz-{kver}")),
         ("initramfs.img", format!("initramfs-{kver}.img")),
         (".vmlinuz.hmac", format!(".vmlinuz-{kver}.hmac")),
     ] {
-        let src_path = format!("{mod_dir}/{src}");
-        let Some(node) = tree.node(&src_path).cloned() else {
-            continue;
-        };
-        let dst_path = format!("{boot_dir}/{dst}");
+        if let Some(node) = src.node(&format!("{mod_dir}/{src_name}")) {
+            payloads.push((dst_name, node.clone()));
+        }
+    }
+    payloads
+}
+
+/// Writes the kernel payloads into `boot_dir`, creating it when missing.
+///
+/// Mode bits are pinned to `0o644` with root ownership; xattrs and
+/// object hashes are preserved from the source nodes.
+fn write_kernel_payloads(
+    tree: &mut Tree,
+    boot_dir: &str,
+    payloads: &[(String, naedoko_stage::Node)],
+) -> Result<(), PipelineError> {
+    for (dst_name, node) in payloads {
+        if !tree.has(boot_dir) {
+            tree.add_directory(boot_dir, 0o755, 0, 0, BTreeMap::new())
+                .map_err(PipelineError::Stage)?;
+        }
+        let dst_path = format!("{boot_dir}/{dst_name}");
         tree.add_file(
             &dst_path,
             Arc::clone(&node.content),
@@ -546,6 +564,22 @@ fn sync_kernel_to_tree(
         )
         .map_err(PipelineError::Stage)?;
     }
+    Ok(())
+}
+
+/// Syncs kernel payloads into `/boot`.
+///
+/// Mirrors `syncKernelToTree` in Go.
+fn sync_kernel_to_tree(
+    tree: &mut Tree,
+    deploy_prefix: &str,
+    kver: &str,
+    commit: &str,
+) -> Result<(), PipelineError> {
+    let mod_dir = format!("{deploy_prefix}/usr/lib/modules/{kver}");
+    let boot_dir = format!("/boot/ostree/default-{commit}");
+    let payloads = collect_kernel_payloads(tree, kver, &mod_dir);
+    write_kernel_payloads(tree, &boot_dir, &payloads)?;
     if tree.has(&format!("{mod_dir}/dtb")) {
         tree.clone_subtree(&format!("{mod_dir}/dtb"), &format!("{boot_dir}/dtb"))
             .map_err(PipelineError::Stage)?;
@@ -929,6 +963,146 @@ pub fn assemble_sysroot_tree(
     Ok(tree)
 }
 
+/// Creates the missing parent directories of `path`.
+///
+/// The walk is outermost-first with mode `0o755` and root ownership,
+/// mirroring the implicit parent creation inside the stage tree's add
+/// operations; the staging loops call it before their kind match.
+fn ensure_parents(tree: &mut Tree, path: &str) -> Result<(), PipelineError> {
+    if let Some(parent) = naedoko_util::parent_of(path)
+        && parent != "/"
+        && !tree.has(&parent)
+    {
+        // Recursively ensure grandparents.
+        let mut to_create: Vec<String> = Vec::new();
+        let mut cur = parent.clone();
+        while cur != "/" && !tree.has(&cur) {
+            to_create.push(cur.clone());
+            if let Some(p) = naedoko_util::parent_of(&cur) {
+                cur = p;
+            } else {
+                break;
+            }
+        }
+        to_create.reverse();
+        for d in to_create {
+            tree.add_directory(&d, 0o755, 0, 0, BTreeMap::new())
+                .map_err(PipelineError::Stage)?;
+        }
+    }
+    Ok(())
+}
+
+/// Stages composefs repository or deployment entries under `dest_prefix`.
+///
+/// The repository and the deployment state come from the same writer and
+/// differ only in where they root on the disk: the repository lives
+/// under `/composefs`, the deployment at the disk root.
+fn stage_repo_entries(
+    tree: &mut Tree,
+    entries: &BTreeMap<String, naedoko_erofs::repo::RepoEntry>,
+    dest_prefix: &str,
+) -> Result<(), PipelineError> {
+    for (rel, entry) in entries {
+        let dest = format!("{dest_prefix}/{rel}");
+        ensure_parents(tree, &dest)?;
+        match entry.kind {
+            naedoko_erofs::repo::RepoEntryKind::Directory => {
+                tree.add_directory(&dest, u32::from(entry.mode), 0, 0, BTreeMap::new())
+                    .map_err(PipelineError::Stage)?;
+            }
+            naedoko_erofs::repo::RepoEntryKind::File => {
+                if let naedoko_erofs::repo::RepoContent::File(data) = &entry.content {
+                    tree.add_file(
+                        &dest,
+                        Arc::from(data.clone()),
+                        u32::from(entry.mode),
+                        0,
+                        0,
+                        BTreeMap::new(),
+                        None,
+                    )
+                    .map_err(PipelineError::Stage)?;
+                }
+            }
+            naedoko_erofs::repo::RepoEntryKind::Symlink => {
+                if let naedoko_erofs::repo::RepoContent::Symlink(target) = &entry.content {
+                    tree.add_symlink(&dest, target, 0, 0, BTreeMap::new(), None)
+                        .map_err(PipelineError::Stage)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copies the subtree at `src_prefix` in `src` into `tree` at `dst_prefix`.
+///
+/// Children are copied in sorted path order with their mode, ownership
+/// and xattrs; files stage from content and drop the object hash (the
+/// copy is cross-tree). `create_root` selects the root handling: the
+/// efi and dtb payloads create the destination root as a `0o755`
+/// root-owned directory when missing, while etc and var skip the root
+/// because their destination roots are staged elsewhere.
+fn copy_subtree(
+    src: &Tree,
+    tree: &mut Tree,
+    src_prefix: &str,
+    dst_prefix: &str,
+    create_root: bool,
+) -> Result<(), PipelineError> {
+    for p in src.paths() {
+        if p != src_prefix && !p.starts_with(&format!("{src_prefix}/")) {
+            continue;
+        }
+        if p == src_prefix {
+            if create_root && !tree.has(dst_prefix) {
+                tree.add_directory(dst_prefix, 0o755, 0, 0, BTreeMap::new())
+                    .map_err(PipelineError::Stage)?;
+            }
+            continue;
+        }
+        let rel = &p[src_prefix.len()..];
+        let dst = format!("{dst_prefix}{rel}");
+        let Some(node) = src.node(&p).cloned() else {
+            continue;
+        };
+        ensure_parents(tree, &dst)?;
+        match node.kind {
+            NodeKind::Directory => {
+                if !tree.has(&dst) {
+                    tree.add_directory(&dst, node.mode, node.uid, node.gid, node.xattrs.clone())
+                        .map_err(PipelineError::Stage)?;
+                }
+            }
+            NodeKind::File => {
+                tree.add_file(
+                    &dst,
+                    Arc::clone(&node.content),
+                    node.mode,
+                    node.uid,
+                    node.gid,
+                    node.xattrs.clone(),
+                    None,
+                )
+                .map_err(PipelineError::Stage)?;
+            }
+            NodeKind::Symlink => {
+                tree.add_symlink(
+                    &dst,
+                    &node.target,
+                    node.uid,
+                    node.gid,
+                    node.xattrs.clone(),
+                    None,
+                )
+                .map_err(PipelineError::Stage)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Assembles the sysroot tree for the composefs-native backend.
 ///
 /// Takes the flattened container filesystem (`flat`) which has already been
@@ -936,8 +1110,9 @@ pub fn assemble_sysroot_tree(
 /// image via the first-party emitter with `FsVerityObject` payloads,
 /// verifies the digest against the image's precomputed label (ruling 2),
 /// builds the repository layout via `naedoko_erofs::repo`, and populates
-/// the deployment state. Reuses the backend-agnostic stages for `/etc`
-/// seeding, var handling, kernel sync, and boot tail (with native kargs).
+/// the deployment state. The subtree copies and the kernel sync share
+/// helpers with the ostree pipeline; the boot tail is native (composefs
+/// kargs, no ostree refs).
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_native_sysroot_tree(
     flat: Tree,
@@ -1058,95 +1233,11 @@ pub fn assemble_native_sysroot_tree(
         }
     }
 
-    // Helper to ensure parent directories for a path.
-    let ensure_parents = |tree: &mut Tree, path: &str| -> Result<(), PipelineError> {
-        if let Some(parent) = naedoko_util::parent_of(path)
-            && parent != "/"
-            && !tree.has(&parent)
-        {
-            // Recursively ensure grandparents.
-            let mut to_create: Vec<String> = Vec::new();
-            let mut cur = parent.clone();
-            while cur != "/" && !tree.has(&cur) {
-                to_create.push(cur.clone());
-                if let Some(p) = naedoko_util::parent_of(&cur) {
-                    cur = p;
-                } else {
-                    break;
-                }
-            }
-            to_create.reverse();
-            for d in to_create {
-                tree.add_directory(&d, 0o755, 0, 0, BTreeMap::new())
-                    .map_err(PipelineError::Stage)?;
-            }
-        }
-        Ok(())
-    };
-
     // Stage repository entries at /composefs/<repo-relative> (physical disk root).
-    for (rel, entry) in repo.entries() {
-        let dest = format!("/composefs/{rel}");
-        ensure_parents(&mut tree, &dest)?;
-        match entry.kind {
-            naedoko_erofs::repo::RepoEntryKind::Directory => {
-                tree.add_directory(&dest, u32::from(entry.mode), 0, 0, BTreeMap::new())
-                    .map_err(PipelineError::Stage)?;
-            }
-            naedoko_erofs::repo::RepoEntryKind::File => {
-                if let naedoko_erofs::repo::RepoContent::File(data) = &entry.content {
-                    tree.add_file(
-                        &dest,
-                        Arc::from(data.clone()),
-                        u32::from(entry.mode),
-                        0,
-                        0,
-                        BTreeMap::new(),
-                        None,
-                    )
-                    .map_err(PipelineError::Stage)?;
-                }
-            }
-            naedoko_erofs::repo::RepoEntryKind::Symlink => {
-                if let naedoko_erofs::repo::RepoContent::Symlink(target) = &entry.content {
-                    tree.add_symlink(&dest, target, 0, 0, BTreeMap::new(), None)
-                        .map_err(PipelineError::Stage)?;
-                }
-            }
-        }
-    }
+    stage_repo_entries(&mut tree, repo.entries(), "/composefs")?;
 
     // Stage deployment entries at /<deployment-relative> (physical disk root).
-    for (rel, entry) in deployment.entries() {
-        let dest = format!("/{rel}");
-        ensure_parents(&mut tree, &dest)?;
-        match entry.kind {
-            naedoko_erofs::repo::RepoEntryKind::Directory => {
-                tree.add_directory(&dest, u32::from(entry.mode), 0, 0, BTreeMap::new())
-                    .map_err(PipelineError::Stage)?;
-            }
-            naedoko_erofs::repo::RepoEntryKind::File => {
-                if let naedoko_erofs::repo::RepoContent::File(data) = &entry.content {
-                    tree.add_file(
-                        &dest,
-                        Arc::from(data.clone()),
-                        u32::from(entry.mode),
-                        0,
-                        0,
-                        BTreeMap::new(),
-                        None,
-                    )
-                    .map_err(PipelineError::Stage)?;
-                }
-            }
-            naedoko_erofs::repo::RepoEntryKind::Symlink => {
-                if let naedoko_erofs::repo::RepoContent::Symlink(target) = &entry.content {
-                    tree.add_symlink(&dest, target, 0, 0, BTreeMap::new(), None)
-                        .map_err(PipelineError::Stage)?;
-                }
-            }
-        }
-    }
+    stage_repo_entries(&mut tree, deployment.entries(), "")?;
 
     // Stage shared var directory (leaf only per T3) at disk root.
     {
@@ -1157,11 +1248,13 @@ pub fn assemble_native_sysroot_tree(
             .map_err(PipelineError::Stage)?;
     }
 
-    // Deliberately separate from ostree pipeline to preserve byte pins; keep in sync manually.
     // Populate /state/deploy/<id>/etc from flat's /usr/etc, falling back
     // to the container's /etc when the image ships no pristine copy
     // (bootc's own images carry both; plain containers may carry only
-    // /etc — the composefs-native image keeps it in place).
+    // /etc; the composefs-native image keeps it in place). The copy
+    // mechanics are shared with the other native staging loops; the
+    // seeding itself stays native: the ostree pipeline clones usr/etc
+    // inside its assembled tree instead.
     let deploy_prefix = format!("/state/deploy/{}", deployment_id.as_str());
     let usr_etc = if flat.has("/usr/etc") {
         "/usr/etc"
@@ -1169,67 +1262,8 @@ pub fn assemble_native_sysroot_tree(
         "/etc"
     };
     if flat.has(usr_etc) {
-        // Clone subtree from flat into tree at deploy_prefix/etc
-        let src_prefix = usr_etc;
         let dst_prefix = format!("{deploy_prefix}/etc");
-        for p in flat.paths() {
-            if p == src_prefix || p.starts_with(&format!("{src_prefix}/")) {
-                let rel = if p == src_prefix {
-                    String::new()
-                } else {
-                    p[src_prefix.len()..].to_string()
-                };
-                let dst = if rel.is_empty() {
-                    dst_prefix.clone()
-                } else {
-                    format!("{dst_prefix}{rel}")
-                };
-                if p == src_prefix {
-                    continue;
-                }
-                let Some(node) = flat.node(&p).cloned() else {
-                    continue;
-                };
-                ensure_parents(&mut tree, &dst)?;
-                match node.kind {
-                    NodeKind::Directory => {
-                        if !tree.has(&dst) {
-                            tree.add_directory(
-                                &dst,
-                                node.mode,
-                                node.uid,
-                                node.gid,
-                                node.xattrs.clone(),
-                            )
-                            .map_err(PipelineError::Stage)?;
-                        }
-                    }
-                    NodeKind::File => {
-                        tree.add_file(
-                            &dst,
-                            Arc::clone(&node.content),
-                            node.mode,
-                            node.uid,
-                            node.gid,
-                            node.xattrs.clone(),
-                            None,
-                        )
-                        .map_err(PipelineError::Stage)?;
-                    }
-                    NodeKind::Symlink => {
-                        tree.add_symlink(
-                            &dst,
-                            &node.target,
-                            node.uid,
-                            node.gid,
-                            node.xattrs.clone(),
-                            None,
-                        )
-                        .map_err(PipelineError::Stage)?;
-                    }
-                }
-            }
-        }
+        copy_subtree(&flat, &mut tree, usr_etc, &dst_prefix, false)?;
         let _ = tree.strip_object_hash(&dst_prefix);
         // bootc's initialize_state removes etc/.updated so that
         // ConditionNeedsUpdate=|/etc services (sysusers, tmpfiles) run
@@ -1244,123 +1278,20 @@ pub fn assemble_native_sysroot_tree(
     }
 
     // Populate shared var from flat's /var (if present).
-    let flat_var = "/var";
-    if flat.has(flat_var) {
-        let src_prefix = flat_var;
-        let dst_prefix = "/state/os/default/var".to_string();
-        for p in flat.paths() {
-            if p == src_prefix || p.starts_with(&format!("{src_prefix}/")) {
-                if p == src_prefix {
-                    continue;
-                }
-                let rel = p[src_prefix.len()..].to_string();
-                let dst = format!("{dst_prefix}{rel}");
-                let Some(node) = flat.node(&p).cloned() else {
-                    continue;
-                };
-                ensure_parents(&mut tree, &dst)?;
-                match node.kind {
-                    NodeKind::Directory => {
-                        if !tree.has(&dst) {
-                            tree.add_directory(
-                                &dst,
-                                node.mode,
-                                node.uid,
-                                node.gid,
-                                node.xattrs.clone(),
-                            )
-                            .map_err(PipelineError::Stage)?;
-                        }
-                    }
-                    NodeKind::File => {
-                        tree.add_file(
-                            &dst,
-                            Arc::clone(&node.content),
-                            node.mode,
-                            node.uid,
-                            node.gid,
-                            node.xattrs.clone(),
-                            None,
-                        )
-                        .map_err(PipelineError::Stage)?;
-                    }
-                    NodeKind::Symlink => {
-                        tree.add_symlink(
-                            &dst,
-                            &node.target,
-                            node.uid,
-                            node.gid,
-                            node.xattrs.clone(),
-                            None,
-                        )
-                        .map_err(PipelineError::Stage)?;
-                    }
-                }
-            }
-        }
+    if flat.has("/var") {
+        copy_subtree(&flat, &mut tree, "/var", "/state/os/default/var", false)?;
     }
 
     // Copy EFI payloads from flat's /usr/lib/efi into deployment's /usr/lib/efi for ESP building.
     // The ESP builder will look at deploy_prefix/usr/lib/efi in the final tree.
-    let efi_src = "/usr/lib/efi";
-    if flat.has(efi_src) {
-        for p in flat.paths() {
-            if p == efi_src || p.starts_with(&format!("{efi_src}/")) {
-                if p == efi_src {
-                    // Ensure parent dir exists at dest
-                    let dst_dir = format!("{deploy_prefix}/usr/lib/efi");
-                    ensure_parents(&mut tree, &dst_dir)?;
-                    if !tree.has(&dst_dir) {
-                        tree.add_directory(&dst_dir, 0o755, 0, 0, BTreeMap::new())
-                            .map_err(PipelineError::Stage)?;
-                    }
-                    continue;
-                }
-                let rel = p[efi_src.len()..].to_string();
-                let dst = format!("{deploy_prefix}/usr/lib/efi{rel}");
-                let Some(node) = flat.node(&p).cloned() else {
-                    continue;
-                };
-                ensure_parents(&mut tree, &dst)?;
-                match node.kind {
-                    NodeKind::Directory => {
-                        if !tree.has(&dst) {
-                            tree.add_directory(
-                                &dst,
-                                node.mode,
-                                node.uid,
-                                node.gid,
-                                node.xattrs.clone(),
-                            )
-                            .map_err(PipelineError::Stage)?;
-                        }
-                    }
-                    NodeKind::File => {
-                        tree.add_file(
-                            &dst,
-                            Arc::clone(&node.content),
-                            node.mode,
-                            node.uid,
-                            node.gid,
-                            node.xattrs.clone(),
-                            None,
-                        )
-                        .map_err(PipelineError::Stage)?;
-                    }
-                    NodeKind::Symlink => {
-                        tree.add_symlink(
-                            &dst,
-                            &node.target,
-                            node.uid,
-                            node.gid,
-                            node.xattrs.clone(),
-                            None,
-                        )
-                        .map_err(PipelineError::Stage)?;
-                    }
-                }
-            }
-        }
+    if flat.has("/usr/lib/efi") {
+        copy_subtree(
+            &flat,
+            &mut tree,
+            "/usr/lib/efi",
+            &format!("{deploy_prefix}/usr/lib/efi"),
+            true,
+        )?;
     }
 
     // Sync kernel to /boot (native layout: /boot/bootc_composefs-<id>/).
@@ -1398,101 +1329,18 @@ fn sync_kernel_to_tree_native(
 ) -> Result<(), PipelineError> {
     let mod_dir = format!("/usr/lib/modules/{kver}");
     let boot_dir = format!("/boot/bootc_composefs-{deployment_id}");
-    for (src, dst_name) in [
-        ("vmlinuz", format!("vmlinuz-{kver}")),
-        ("initramfs.img", format!("initramfs-{kver}.img")),
-        (".vmlinuz.hmac", format!(".vmlinuz-{kver}.hmac")),
-    ] {
-        let src_path = format!("{mod_dir}/{src}");
-        let Some(node) = flat.node(&src_path).cloned() else {
-            continue;
-        };
-        let dst_path = format!("{boot_dir}/{dst_name}");
-        // Ensure boot dir exists.
-        if !tree.has(&boot_dir) {
-            tree.add_directory(&boot_dir, 0o755, 0, 0, BTreeMap::new())
-                .map_err(PipelineError::Stage)?;
-        }
-        tree.add_file(
-            &dst_path,
-            Arc::clone(&node.content),
-            0o644,
-            0,
-            0,
-            node.xattrs.clone(),
-            node.object_hash.clone(),
-        )
-        .map_err(PipelineError::Stage)?;
-    }
+    let payloads = collect_kernel_payloads(flat, kver, &mod_dir);
+    write_kernel_payloads(tree, &boot_dir, &payloads)?;
     if flat.has(&format!("{mod_dir}/dtb")) {
-        let src_dtb = format!("{mod_dir}/dtb");
-        let dst_dtb = format!("{boot_dir}/dtb");
-        // Clone subtree for dtb directory.
-        for p in flat.paths() {
-            if p == src_dtb || p.starts_with(&format!("{src_dtb}/")) {
-                let rel = if p == src_dtb {
-                    String::new()
-                } else {
-                    p[src_dtb.len()..].to_string()
-                };
-                let dst = if rel.is_empty() {
-                    dst_dtb.clone()
-                } else {
-                    format!("{dst_dtb}{rel}")
-                };
-                if p == src_dtb {
-                    if !tree.has(&dst) {
-                        tree.add_directory(&dst, 0o755, 0, 0, BTreeMap::new())
-                            .map_err(PipelineError::Stage)?;
-                    }
-                    continue;
-                }
-                let Some(node) = flat.node(&p).cloned() else {
-                    continue;
-                };
-                if let Some(parent) = naedoko_util::parent_of(&dst)
-                    && !tree.has(&parent)
-                {
-                    tree.add_directory(&parent, 0o755, 0, 0, BTreeMap::new())
-                        .map_err(PipelineError::Stage)?;
-                }
-                match node.kind {
-                    NodeKind::Directory => {
-                        tree.add_directory(
-                            &dst,
-                            node.mode,
-                            node.uid,
-                            node.gid,
-                            node.xattrs.clone(),
-                        )
-                        .map_err(PipelineError::Stage)?;
-                    }
-                    NodeKind::File => {
-                        tree.add_file(
-                            &dst,
-                            Arc::clone(&node.content),
-                            node.mode,
-                            node.uid,
-                            node.gid,
-                            node.xattrs.clone(),
-                            None,
-                        )
-                        .map_err(PipelineError::Stage)?;
-                    }
-                    NodeKind::Symlink => {
-                        tree.add_symlink(
-                            &dst,
-                            &node.target,
-                            node.uid,
-                            node.gid,
-                            node.xattrs.clone(),
-                            None,
-                        )
-                        .map_err(PipelineError::Stage)?;
-                    }
-                }
-            }
-        }
+        // The dtb subtree crosses trees, so it uses the subtree copier
+        // where the ostree sync clones inside one tree.
+        copy_subtree(
+            flat,
+            tree,
+            &format!("{mod_dir}/dtb"),
+            &format!("{boot_dir}/dtb"),
+            true,
+        )?;
     }
     Ok(())
 }
