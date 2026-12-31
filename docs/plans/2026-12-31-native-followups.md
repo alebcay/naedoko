@@ -24,14 +24,17 @@ of the review wave.
 **Status:** executed. Task 1 re-pinned the native disks once more to
 `0b60e1b2…` (ext4) and `6876cb55…` (xfs); Task 2 landed as
 `46abf76`, Tasks 3 and 4 as `6c1596f` and `101a14c` with every pin
-holding at both commits.
+holding at both commits. Task 4 landed in a reshaped form: the
+kernel sync became a collect/write split (what avoids the same-tree
+aliasing) and the loader-entry params struct is `LoaderEntryParams`
+rather than the `BlsParams` sketched in the step text.
 
 ## Global Constraints
 
-- Pins hold at every commit: ostree `26aec091…`, native ext4
-  `c2621f07…`, native xfs `a2b333a1…`, composefs digest `8ab1345f…`,
-  the ext4 golden writer digest, the three log lines, both
-  staging-line forms.
+- Pins hold at every commit: ostree `26aec091…`, composefs digest
+  `8ab1345f…`, the ext4 golden writer digest, the three log lines,
+  both staging-line forms. The native pins `c2621f07…`/`a2b333a1…`
+  entering this wave were superseded by Task 1's label sweep.
 - Tests memory-backed; no new `std::process::Command`; AGENTS.md gate
   set on the tip in debug AND release.
 

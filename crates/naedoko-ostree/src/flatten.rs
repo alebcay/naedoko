@@ -402,7 +402,7 @@ enum FoldPass {
 }
 
 /// Opens a path-backed layer, gzip-sniffed.
-fn open_layer(path: &std::path::Path) -> Result<Box<dyn Read>, OstreeError> {
+fn open_layer(path: &Path) -> Result<Box<dyn Read>, OstreeError> {
     let file = std::fs::File::open(path).map_err(|e| OstreeError::OpenLayer {
         path: path.display().to_string(),
         source: e,

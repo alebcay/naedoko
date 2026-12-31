@@ -177,8 +177,9 @@ pub(crate) fn maybe_wrap_gzip<'a>(
 }
 
 /// Wraps a layer-processing failure with the layer name for context,
-/// matching Go's `layer %d (%s): %w` framing. Open errors surface
-/// before this wrap through `?` and never carry a layer name twice.
+/// matching Go's `layer %d (%s): %w` framing. Opens happen inside the
+/// fold, so open errors arrive wrapped with the layer name too; for
+/// path sources the name and the OpenLayer path coincide.
 pub(crate) fn wrap_layer_err(e: OstreeError, name: String) -> OstreeError {
     OstreeError::Layer {
         name,
