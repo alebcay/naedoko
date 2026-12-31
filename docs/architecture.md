@@ -239,10 +239,12 @@ objects:
   `ostree/container/blob/` and `ostree/container/image/` refs point at
   the deployment commit so `bootc upgrade` and `bootc switch` resolve.
 - The ESP is assembled from the shim and GRUB2 payloads found under
-  `/usr/lib/efi` in the image. `crates/naedoko-fat` writes a FAT32
-  image with 8.3 names; the ESP layout matches what `bootc install`
-  produces. GRUB config carries the `load_video` definition required on
-  x86_64 and the BLS `blscfg` include.
+  `/usr/lib/efi` in the image, or from systemd-boot under
+  `/usr/lib/systemd/boot/efi` for UKI images. `crates/naedoko-fat`
+  writes a FAT32 image with LFN long-name support for the UKI's
+  `bootc_composefs-<hex>.efi` name; the ESP layout matches what
+  `bootc install` produces. GRUB config carries the `load_video`
+  definition required on x86_64 and the BLS `blscfg` include.
 - Composefs images carry `.ostree.cfs` (an EROFS image of the deployment)
   next to `.origin`. The composefs header at offset 0 and the chunk-based
   file layout are described in `docs/erofs.md`.

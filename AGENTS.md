@@ -121,8 +121,9 @@ the pull request title against this format with commitlint.
 - `crates/naedoko-ext4/`: first-party ext4 writer and reader
 - `crates/naedoko-xfs/`: first-party XFS writer and verifier
 - `crates/naedoko-erofs/`: EROFS/composefs reader and emitter
-- `crates/naedoko-fat/`: FAT32 writer for the ESP
+- `crates/naedoko-fat/`: FAT32 writer for the ESP with LFN long-name support
 - `crates/naedoko-gpt/`: GPT partition writer
+- `crates/naedoko-uki/`: PE section reader for UKI images
 - `crates/naedoko-qcow2/`: qcow2 writer and reader
 - `crates/naedoko-block/`: block-device abstraction over a host file
 - `crates/naedoko-block-core/`: `BlockDevice` trait shared by `naedoko-block` and `naedoko-testutil`
