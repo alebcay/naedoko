@@ -14,7 +14,7 @@
 //! `PRETTY_NAME` (fallback `NAME`, then `ID`) plus optional `VERSION_ID`
 //! (fallback `VERSION`), dequoted per POSIX shell rules.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Errors from PE parsing and boot-label derivation.
@@ -281,13 +281,13 @@ fn dequote(value: &str) -> Option<String> {
 /// Parsed os-release information.
 #[derive(Debug)]
 struct OsReleaseInfo<'a> {
-    map: HashMap<&'a str, &'a str>,
+    map: BTreeMap<&'a str, &'a str>,
 }
 
 impl<'a> OsReleaseInfo<'a> {
     /// Parse os-release content.
     fn parse(content: &'a str) -> Self {
-        let map = HashMap::from_iter(
+        let map = BTreeMap::from_iter(
             content
                 .lines()
                 .filter(|line| !line.trim().starts_with('#'))
