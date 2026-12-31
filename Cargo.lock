@@ -705,6 +705,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "naedoko-uki"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "naedoko-util"
 version = "0.1.0"
 dependencies = [
