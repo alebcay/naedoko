@@ -1676,13 +1676,11 @@ match-architectures = ["x86_64"]"#
         let mut tree = Tree::new();
         write_bootc_storage_skeleton_tree_native(&mut tree).unwrap();
         // Physical location must exist
-        assert!(tree.has("/sysroot/composefs/bootc/storage"));
-        assert!(tree.has("/sysroot/composefs/bootc/storage/libpod"));
-        assert!(tree.has("/sysroot/composefs/bootc/storage/.bootc_labeled"));
+        assert!(tree.has("/composefs/bootc/storage"));
+        assert!(tree.has("/composefs/bootc/storage/libpod"));
+        assert!(tree.has("/composefs/bootc/storage/.bootc_labeled"));
         // Compat symlink
-        let link = tree
-            .node("/sysroot/ostree/bootc")
-            .expect("compat symlink missing");
+        let link = tree.node("/ostree/bootc").expect("compat symlink missing");
         assert_eq!(link.kind, NodeKind::Symlink);
         assert_eq!(link.target, "../composefs/bootc");
         // Classic /ostree/bootc/storage must NOT exist (brief's "No /ostree anything")
@@ -1690,9 +1688,7 @@ match-architectures = ["x86_64"]"#
             !tree.has("/ostree/bootc/storage"),
             "native must not have classic /ostree/bootc/storage"
         );
-        assert!(
-            !tree.has("/ostree/bootc"),
-            "native must not have classic /ostree/bootc dir"
-        );
+        // The compat symlink IS at /ostree/bootc (podstorage.rs:7-10);
+        // only the physical storage directory must be absent beneath it.
     }
 }

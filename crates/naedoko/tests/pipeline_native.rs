@@ -21,7 +21,7 @@ const KVER: &str = "6.12.9-200.fc41.x86_64";
 /// is deterministic because the fixture's file set, modes and xattrs are
 /// pinned; the pipeline's emission must reproduce it for both the
 /// Absent-compute and Present-verify paths.
-const EXPECTED_NATIVE_DIGEST: &str = "a1c9ba04ca134465852685b7bbb17041409db96ddbb2890f37171854711687611000b7991c510438ff48489668d723c5db07c6a6d1f6851780c6cb0b1904a248";
+const EXPECTED_NATIVE_DIGEST: &str = "8ab1345f1689760244e433e9d18b6edc7d7e1b57f62f1cbfa8fcba7f67fa2d0c84c42d5e293861f133017d3caecdb03bc27f30375039df7f09944bd21b6e9545";
 
 fn write_layer_tar(
     dir: &std::path::Path,

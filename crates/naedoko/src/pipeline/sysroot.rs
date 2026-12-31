@@ -1207,9 +1207,16 @@ pub fn assemble_native_sysroot_tree(
     // twin's bytes and risk the existing ext4/erofs pins. Keep them in
     // sync manually; see `crates/naedoko-erofs/src/emit/collect.rs` for
     // the same rationale on `collect` vs `collect_native`.
-    // Populate /state/deploy/<id>/etc from flat's /usr/etc (disk root).
+    // Populate /state/deploy/<id>/etc from flat's /usr/etc, falling back
+    // to the container's /etc when the image ships no pristine copy
+    // (bootc's own images carry both; plain containers may carry only
+    // /etc — the composefs-native image keeps it in place).
     let deploy_prefix = format!("/state/deploy/{}", deployment_id.as_str());
-    let usr_etc = "/usr/etc";
+    let usr_etc = if flat.has("/usr/etc") {
+        "/usr/etc"
+    } else {
+        "/etc"
+    };
     if flat.has(usr_etc) {
         // Clone subtree from flat into tree at deploy_prefix/etc
         let src_prefix = usr_etc;

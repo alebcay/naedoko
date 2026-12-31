@@ -734,17 +734,54 @@ pub fn label_repoless_tree(
 }
 
 /// Applies the bootc commit-tree semantics to the flattened tree.
+///
+/// `remap_etc` follows the ostree commit-tree convention (the container
+/// `/etc` moves to `/usr/etc`); the composefs-native image keeps the
+/// container `/etc` in place — bootc's `transform_for_boot` empties only
+/// `/boot`, `/sysroot` and `/run` (composefs-rs `crates/composefs-oci/src/
+/// design.rs`, "Emptied directories for boot"), so the image's `/etc` is
+/// the lowerdir that `bootc-root-setup.service` overlays for the transient
+/// `[etc]` mount (bootc-src `crates/initramfs/src/lib.rs`,
+/// `MountType::Transient` opens `etc` on the mounted image).
 pub fn repoless_commit_tree(
     tree: &mut Tree,
     verbose: bool,
     w: &mut dyn Write,
 ) -> Result<(), PipelineError> {
+    commit_tree_with(tree, verbose, w, true)
+}
+
+/// The composefs-native variant: the container `/etc` stays in the image.
+pub fn native_commit_tree(
+    tree: &mut Tree,
+    verbose: bool,
+    w: &mut dyn Write,
+) -> Result<(), PipelineError> {
+    commit_tree_with(tree, verbose, w, false)
+}
+
+fn commit_tree_with(
+    tree: &mut Tree,
+    verbose: bool,
+    w: &mut dyn Write,
+    remap_etc: bool,
+) -> Result<(), PipelineError> {
+    if !remap_etc && !tree.has("/etc") && !tree.has("/usr/etc") {
+        return Err(PipelineError::Other(
+            "image has neither /etc nor /usr/etc; there is no deployment configuration".to_string(),
+        ));
+    }
     match (tree.has("/etc"), tree.has("/usr/etc")) {
-        (true, true) => {
+        (true, true) if remap_etc => {
             return Err(PipelineError::Other(
                 "image carries both /etc and /usr/etc; cannot decide which is the deployment configuration".to_string(),
             ));
         }
+        // Native mode keeps the container's /etc; a /usr/etc alongside it
+        // is the shipped pristine copy, which bootc's own images also carry.
+        (true, true) => {}
+        // Native mode with only /etc: nothing to remap.
+        (true, false) if !remap_etc => {}
         (true, false) => {
             let Some(n) = tree.node("/etc") else {
                 return Err(PipelineError::Other("/etc missing".to_string()));
@@ -766,7 +803,10 @@ pub fn repoless_commit_tree(
         _ => {}
     }
 
-    if !tree.has("/usr/etc") {
+    // The ostree commit tree requires /usr/etc; the composefs-native image
+    // may carry only the container's /etc, which the deployment-state
+    // seeding falls back to.
+    if remap_etc && !tree.has("/usr/etc") {
         return Err(PipelineError::Other(
             "image has neither /etc nor /usr/etc; there is no deployment configuration to seed /etc from".to_string(),
         ));
@@ -1129,7 +1169,7 @@ fn build_native_offline_tree(
     // `What=/sysroot/ostree/deploy/default/var` and `/sysroot/boot`
     // bind would be wrong for native.
     label_repoless_tree(&mut flat, verbose, w)?;
-    repoless_commit_tree(&mut flat, verbose, w)?;
+    native_commit_tree(&mut flat, verbose, w)?;
     let kernel = labels.get("ostree.linux").cloned().unwrap_or_default();
     let mut meta = OfflineImageMeta {
         commit: String::new(),
