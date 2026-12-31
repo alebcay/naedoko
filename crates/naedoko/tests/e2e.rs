@@ -294,24 +294,16 @@ fn gpt_partitions_native_from_reader(dev: &dyn BlockDevice) -> Result<NativePart
                 esp_size = part_size;
             }
             0x0fc63daf => {
+                // The writer names the boot partition; a layout that
+                // carries anything else under this type is a bug, so
+                // fail here instead of guessing by position.
                 if name == "boot" {
                     boot_start = first;
                     boot_size = part_size;
-                } else if name == "root" {
-                    root_start = first;
-                    root_size = part_size;
-                } else if first == 1050624 {
-                    boot_start = first;
-                    boot_size = part_size;
-                } else if first == 3147776 {
-                    root_start = first;
-                    root_size = part_size;
-                } else if boot_start == 0 {
-                    boot_start = first;
-                    boot_size = part_size;
                 } else {
-                    root_start = first;
-                    root_size = part_size;
+                    return Err(format!(
+                        "unexpected Linux-filesystem partition {name:?} at LBA {first}"
+                    ));
                 }
             }
             0x4f68bce3 | 0xb921b045 => {
