@@ -1886,8 +1886,8 @@ match-architectures = ["x86_64"]"#
             "bootuuid must carry boot fs uuid: {content}"
         );
         assert!(
-            !content.contains(root_uuid) || content.contains(boot_uuid) && boot_uuid != root_uuid,
-            "bootuuid must not be root uuid alone: {content}"
+            !content.contains(root_uuid),
+            "bootuuid must not carry the root uuid: {content}"
         );
     }
 

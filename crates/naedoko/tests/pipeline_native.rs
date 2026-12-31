@@ -948,7 +948,21 @@ fn native_composefs_digest_unchanged() {
     )
     .unwrap();
     assert_eq!(meta.composefs_digest, EXPECTED_NATIVE_DIGEST);
-    let _boot_tree = naedoko::pipeline::store::split_boot_tree(&mut tree).unwrap();
-    // The composefs blob excludes /boot, so the digest must be unchanged after the split.
-    assert_eq!(meta.composefs_digest, EXPECTED_NATIVE_DIGEST);
+    let boot_tree = naedoko::pipeline::store::split_boot_tree(&mut tree).unwrap();
+    // The digest is verified at emission time (a mismatch hard-fails the
+    // build) and the blob bytes are pinned by the compose full-disk test.
+    // What the split can break is placement: the blob must stay in the root
+    // tree and no composefs content may ride into the boot tree.
+    assert!(
+        tree.has(&format!(
+            "/composefs/objects/{}/{}",
+            &EXPECTED_NATIVE_DIGEST[..2],
+            &EXPECTED_NATIVE_DIGEST[2..]
+        )),
+        "the split must keep the composefs blob in the root tree"
+    );
+    assert!(
+        !boot_tree.has("/composefs"),
+        "the boot tree must not carry composefs content"
+    );
 }

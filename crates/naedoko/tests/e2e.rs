@@ -1817,9 +1817,22 @@ fn e2e_native_layout_tmt_expectations() {
     .unwrap();
     assert_eq!(meta.composefs_digest, EXPECTED_NATIVE_DIGEST_TMT);
     assert_eq!(meta.kernel, NATIVE_KVER);
-    // Split must not change the digest (composefs blob excludes /boot).
+    // The split moves only /boot: the composefs blob stays in the root tree
+    // and the boot tree carries no composefs content. The blob bytes are
+    // digest-verified against the staging digest in the full-disk phase.
     let boot_tree = naedoko::pipeline::store::split_boot_tree(&mut tree).unwrap();
-    assert_eq!(meta.composefs_digest, EXPECTED_NATIVE_DIGEST_TMT);
+    assert!(
+        tree.has(&format!(
+            "/composefs/objects/{}/{}",
+            &EXPECTED_NATIVE_DIGEST_TMT[..2],
+            &EXPECTED_NATIVE_DIGEST_TMT[2..]
+        )),
+        "the split must keep the composefs blob in the root tree"
+    );
+    assert!(
+        !boot_tree.has("/composefs"),
+        "the boot tree must not carry composefs content"
+    );
 
     // meta.json: algorithm, erofs_formats, pretty-printed with trailing newline.
     let meta_json = tree
@@ -2172,6 +2185,25 @@ fn e2e_native_layout_tmt_expectations() {
             "on-disk root ext4 missing {p}"
         );
         let _ = ino;
+    }
+    // The carved blob's digest must equal the staging digest: the split
+    // and the disk emission leave the composefs image intact.
+    {
+        let mut cur = naedoko_ext4::Inode(2);
+        for comp in [
+            "composefs",
+            "objects",
+            &EXPECTED_NATIVE_DIGEST_TMT[..2],
+            &EXPECTED_NATIVE_DIGEST_TMT[2..],
+        ] {
+            cur = fsys.lookup(cur, comp.as_bytes()).unwrap();
+        }
+        let blob = fsys.read_file(cur).unwrap();
+        let on_disk = naedoko_erofs::digest::ImageDigest::of_image(&blob).to_hex();
+        assert_eq!(
+            on_disk, EXPECTED_NATIVE_DIGEST_TMT,
+            "carved composefs blob digest mismatch"
+        );
     }
     // /boot exists and is empty on root.
     {
