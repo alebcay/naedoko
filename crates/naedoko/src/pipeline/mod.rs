@@ -53,6 +53,60 @@ pub struct OfflineImageMeta {
     pub architecture: String,
     /// Image labels.
     pub labels: std::collections::BTreeMap<String, String>,
+    /// The image's sealed UKI. Present only for the composefs-native
+    /// backend, and only when detection found a UKI under
+    /// `/boot/EFI/Linux` and the composefs digest gate verified it.
+    pub uki: Option<UkiInfo>,
+}
+
+impl OfflineImageMeta {
+    /// The composefs-native boot flavor.
+    ///
+    /// [`BootFlavor::Uki`] when the image carries a verified sealed UKI,
+    /// [`BootFlavor::Bls`] otherwise. Non-native backends never carry a
+    /// UKI, so they are always `Bls`.
+    pub fn boot_flavor(&self) -> BootFlavor {
+        if self.uki.is_some() {
+            BootFlavor::Uki
+        } else {
+            BootFlavor::Bls
+        }
+    }
+}
+
+/// How the composefs-native backend boots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BootFlavor {
+    /// BLS loader entries on a boot partition; the default when the
+    /// image ships no UKI.
+    #[default]
+    Bls,
+    /// A sealed UKI on the ESP; the UKI's embedded composefs digest is
+    /// verified against the staged image.
+    Uki,
+}
+
+/// The image's sealed UKI, recorded by detection and verified by the
+/// composefs digest gate.
+#[derive(Debug, Clone)]
+pub struct UkiInfo {
+    /// Image-relative path where detection found the UKI, for example
+    /// `boot/EFI/Linux/foo.efi`.
+    pub path: String,
+    /// Raw PE bytes, carried for the ESP copy in the UKI flavor.
+    pub bytes: Vec<u8>,
+    /// Boot label from the `.osrel` section (composefs-boot
+    /// `get_boot_label`: `PRETTY_NAME`, then `NAME`, then `ID`, plus the
+    /// version).
+    pub boot_label: String,
+    /// Version from the `.osrel` section (`VERSION_ID`, then `VERSION`),
+    /// `None` when the section carries neither.
+    pub version: Option<String>,
+    /// The composefs digest sealed in the `.cmdline` section
+    /// (`composefs.digest=v1-sha512-12:<hex>`), lowercase 128-hex. The
+    /// digest gate requires it to match the staged image; the computed
+    /// digest stays the deployment id.
+    pub composefs_digest: String,
 }
 
 /// Errors from the pipeline.

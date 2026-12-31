@@ -516,6 +516,7 @@ dependencies = [
  "naedoko-selinux",
  "naedoko-stage",
  "naedoko-testutil",
+ "naedoko-uki",
  "naedoko-util",
  "naedoko-xfs",
  "serde",

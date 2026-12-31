@@ -257,6 +257,18 @@ precomputed digest the image ships. When the image label
 it; when absent it computes the digest at staging time. A mismatch is a
 hard error and the build fails.
 
+A sealed UKI is a second seal of the same digest. Detection records the
+first non-addon `/boot/EFI/Linux/*.efi` (bootc `find_uki_path`
+semantics, `crates/lib/src/kernel.rs`) only for the composefs-native
+backend, so non-native backends never see a UKI. The pipeline reads the
+UKI from the flattened tree before `/boot` is emptied and requires its
+`.cmdline` to carry `composefs.digest=v1-sha512-12:<128-hex>` matching
+the staged image. The legacy `composefs=<hex>` form is read but not
+verified (bootc embeds both for legacy clients). A missing digest, a
+mismatch, or a `?`-prefixed insecure digest is a hard error; the
+computed digest stays the deployment id. The boot label and version
+come from the UKI's `.osrel` section.
+
 Acceptance forms for the precomputed value in
 `crates/naedoko-oci-image/src/composefs_digest.rs`:
 

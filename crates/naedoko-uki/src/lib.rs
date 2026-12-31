@@ -338,6 +338,16 @@ pub fn get_boot_label(data: &[u8]) -> Result<String, UkiError> {
     boot_label_from_osrel(osrel)
 }
 
+/// Derive the version from os-release text.
+///
+/// Mirrors `composefs-boot::os_release::OsReleaseInfo::get_version`
+/// (`VERSION_ID`, then `VERSION`); bootc records it as the UKI's version
+/// for the loader entry (`bootc_composefs/boot.rs:1309`). Returns `None`
+/// when neither key is present.
+pub fn version_from_osrel(osrel: &str) -> Option<String> {
+    OsReleaseInfo::parse(osrel).get_version()
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -699,6 +709,24 @@ mod tests {
         );
         let osrel2 = "PRETTY_NAME=\"a \\\"b\\\" c\"\n";
         assert_eq!(boot_label_from_osrel(osrel2).unwrap(), "a \"b\" c");
+    }
+
+    #[test]
+    fn version_from_osrel_prefers_version_id() {
+        assert_eq!(
+            version_from_osrel("PRETTY_NAME=\"Foo\"\nVERSION_ID=41\nVERSION=40\n"),
+            Some("41".to_string())
+        );
+        assert_eq!(
+            version_from_osrel("PRETTY_NAME=\"Foo\"\nVERSION=1.0\n"),
+            Some("1.0".to_string())
+        );
+        assert_eq!(version_from_osrel("PRETTY_NAME=\"Foo\"\n"), None);
+        // Comments are skipped, values are dequoted.
+        assert_eq!(
+            version_from_osrel("# VERSION_ID=old\nVERSION_ID=\"rawhide\"\n"),
+            Some("rawhide".to_string())
+        );
     }
 
     #[test]

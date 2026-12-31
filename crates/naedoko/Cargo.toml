@@ -24,6 +24,7 @@ naedoko-qcow2 = { path = "../naedoko-qcow2" }
 naedoko-selinux = { path = "../naedoko-selinux" }
 naedoko-stage = { path = "../naedoko-stage" }
 naedoko-seed = { path = "../naedoko-seed" }
+naedoko-uki = { path = "../naedoko-uki" }
 serde.workspace = true
 serde_json.workspace = true
 tar.workspace = true

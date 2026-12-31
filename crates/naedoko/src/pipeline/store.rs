@@ -23,7 +23,7 @@ use naedoko_ostree::{
 };
 use naedoko_stage::{NodeKind, Tree};
 
-use crate::pipeline::{MetaInputs, OfflineImageMeta, PipelineError};
+use crate::pipeline::{MetaInputs, OfflineImageMeta, PipelineError, UkiInfo};
 
 /// Fallback timestamp when the image config carries no `created` time.
 ///
@@ -834,6 +834,17 @@ fn commit_tree_with(
             return Err(PipelineError::Other(format!("/{name} is not a directory")));
         }
         let dropped = tree.remove_children(&p);
+        // Upstream parity: composefs-boot's `empty_toplevel_dirs`
+        // (0.10.0 `src/integration.rs:13-45`; composefs-oci `design.rs`,
+        // "Emptied directories for boot") sets the emptied `/boot` and
+        // `/sysroot` mtimes to `/usr`'s, so a container build's `/boot`
+        // timestamps cannot leak into the sealed digest. naedoko's stage
+        // model carries no mtime at all (naedoko-stage `Node` has none;
+        // the EROFS emitter serializes every inode with mtime 0,
+        // `emit/render.rs`), so `/usr` has no mtime to copy and the
+        // fallback applies permanently: the emptied dirs keep their
+        // mtime untouched, which is already the uniform-zero form the
+        // emitter writes.
         if dropped > 0 && verbose {
             let _ = writeln!(
                 w,
@@ -979,7 +990,8 @@ pub fn build_offline_tree_from_layers(
     let layer_paths = &extraction.layer_paths;
 
     // 0. Detect backend.
-    let backend = detect(layer_paths).map_err(|e| PipelineError::Backend(e.to_string()))?;
+    let detection = detect(layer_paths).map_err(|e| PipelineError::Backend(e.to_string()))?;
+    let backend = detection.backend;
     if verbose {
         let _ = writeln!(w, "image backend: {backend}");
     }
@@ -992,6 +1004,7 @@ pub fn build_offline_tree_from_layers(
             w,
             &labels,
             &architecture,
+            detection.uki,
         );
     }
 
@@ -1122,6 +1135,7 @@ pub fn build_offline_tree_from_layers(
         canonical_ref: extraction.canonical_ref.clone(),
         architecture,
         labels,
+        uki: None,
     };
 
     // Retain store/closure/merge data to avoid re-derivation.
@@ -1174,6 +1188,228 @@ fn native_etc_transient(flat: &Tree) -> Result<bool, PipelineError> {
     })
 }
 
+/// One composefs digest candidate parsed from a UKI `.cmdline` section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UkiCandidate {
+    /// Lowercase 128-hex fs-verity digest.
+    hex: String,
+    /// Whether the karg carried the `?` insecure marker.
+    insecure: bool,
+    /// Whether the karg is the verified V1 form
+    /// (`composefs.digest=v1-sha512-12:<hex>`). The legacy
+    /// `composefs=<hex>` shorthand and the explicit v2 descriptor are
+    /// read but not verified: naedoko emits V1 images, and bootc embeds
+    /// both forms for legacy clients (bootc-src
+    /// `crates/lib/src/boot_artifact.rs:184-200`).
+    v1: bool,
+}
+
+/// Splits a kernel command line on unquoted whitespace, mirroring
+/// composefs-boot 0.10.0 `cmdline::split_cmdline`: double quotes toggle
+/// quoting, and whitespace inside quotes stays part of the token.
+fn split_kernel_cmdline(cmdline: &str) -> impl Iterator<Item = &str> {
+    let mut in_quotes = false;
+    cmdline.split(move |c: char| {
+        if c == '"' {
+            in_quotes = !in_quotes;
+        }
+        !in_quotes && c.is_ascii_whitespace()
+    })
+}
+
+/// Validates a 128-character hex digest, lowercasing it.
+fn uki_validate_hex(value: &str, path: &str) -> Result<String, PipelineError> {
+    if value.len() != 128 || !value.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(PipelineError::Other(format!(
+            "the UKI at /{path} carries an invalid composefs digest karg: {value:?} is not 128 hex characters"
+        )));
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+/// Parses one `composefs.digest=[?]<descriptor>:<hex>` value.
+///
+/// Mirrors composefs-boot 0.10.0 `cmdline::parse_digest_value` plus its
+/// sha512-compatibility skip: an unknown version, hash or block size, or
+/// a bad hex digest hard-fails; a sha256 descriptor is a different
+/// client's karg and is skipped.
+fn parse_digest_karg_value(
+    value: &str,
+    insecure: bool,
+    path: &str,
+) -> Result<Option<UkiCandidate>, PipelineError> {
+    let Some((descriptor, hex)) = value.split_once(':') else {
+        return Err(PipelineError::Other(format!(
+            "the UKI at /{path} carries an invalid composefs.digest= value: {value:?} (expected '<version>-<hash>-<blocksize>:<hex>')"
+        )));
+    };
+    let Some((version, hash_and_bs)) = descriptor.split_once('-') else {
+        return Err(PipelineError::Other(format!(
+            "the UKI at /{path} carries an invalid composefs.digest= descriptor: {descriptor:?} (expected 'v<N>-<hash>-<blocksize>')"
+        )));
+    };
+    let v1 = match version {
+        "v1" => true,
+        "v2" => false,
+        other => {
+            return Err(PipelineError::Other(format!(
+                "the UKI at /{path} carries an unsupported composefs format version {other:?} in {value:?}"
+            )));
+        }
+    };
+    let Some((hash, blocksize)) = hash_and_bs.rsplit_once('-') else {
+        return Err(PipelineError::Other(format!(
+            "the UKI at /{path} carries an invalid composefs.digest= algorithm: {hash_and_bs:?}"
+        )));
+    };
+    let blocksize: u8 = blocksize.parse().map_err(|_| {
+        PipelineError::Other(format!(
+            "the UKI at /{path} carries an invalid composefs.digest= block size {blocksize:?}"
+        ))
+    })?;
+    if blocksize != 12 {
+        return Err(PipelineError::Other(format!(
+            "the UKI at /{path} carries an unsupported composefs.digest= block size {blocksize} (only 12 is supported)"
+        )));
+    }
+    match hash {
+        // A sha256 digest is a different client's karg: composefs-boot's
+        // from_cmdline skips algorithm-incompatible descriptors instead
+        // of failing, so a dual-algorithm UKI still seals its sha512
+        // form.
+        "sha256" => Ok(None),
+        "sha512" => Ok(Some(UkiCandidate {
+            hex: uki_validate_hex(hex, path)?,
+            insecure,
+            v1,
+        })),
+        other => Err(PipelineError::Other(format!(
+            "the UKI at /{path} carries an unsupported composefs.digest= hash {other:?} (expected sha256 or sha512)"
+        ))),
+    }
+}
+
+/// Parses every composefs digest karg from a UKI `.cmdline` section.
+///
+/// Mirrors bootc's `parse_uki_composefs_candidates` (bootc-src
+/// `crates/lib/src/bootc_composefs/boot.rs:1090-1135`): both
+/// `composefs.digest=` and the legacy `composefs=` record candidates; a
+/// karg without a value, a duplicate legacy karg, or a malformed value
+/// hard-fails.
+fn parse_composefs_candidates(
+    cmdline: &str,
+    path: &str,
+) -> Result<Vec<UkiCandidate>, PipelineError> {
+    let mut candidates = Vec::new();
+    let mut seen_legacy = false;
+    for token in split_kernel_cmdline(cmdline) {
+        let (legacy, value) = if let Some(value) = token.strip_prefix("composefs.digest=") {
+            (false, value)
+        } else if let Some(value) = token.strip_prefix("composefs=") {
+            (true, value)
+        } else if token == "composefs.digest" || token == "composefs" {
+            return Err(PipelineError::Other(format!(
+                "the UKI at /{path} carries a composefs kernel argument without a value"
+            )));
+        } else {
+            continue;
+        };
+        if legacy {
+            if seen_legacy {
+                return Err(PipelineError::Other(format!(
+                    "the UKI at /{path} carries a duplicate composefs= kernel argument"
+                )));
+            }
+            seen_legacy = true;
+        }
+        let (value, insecure) = match value.strip_prefix('?') {
+            Some(rest) => (rest, true),
+            None => (value, false),
+        };
+        let candidate = if legacy {
+            Some(UkiCandidate {
+                hex: uki_validate_hex(value, path)?,
+                insecure,
+                v1: false,
+            })
+        } else {
+            parse_digest_karg_value(value, insecure, path)?
+        };
+        if let Some(candidate) = candidate {
+            candidates.push(candidate);
+        }
+    }
+    Ok(candidates)
+}
+
+/// Reads and validates the image's sealed UKI from the flattened tree.
+///
+/// Runs before [`native_commit_tree`] empties `/boot`, so the UKI bytes
+/// come from the filesystem the image shipped; the emptied composefs
+/// image therefore never embeds them, which is how the embedded digest
+/// stays valid (composefs-oci `design.rs`, "Emptied directories for
+/// boot"). Every failure closes the build: a missing `.cmdline` section,
+/// a `.cmdline` without composefs candidates, an insecure `?`-prefixed
+/// digest (naedoko has no opt-in), or a UKI without the verified
+/// `composefs.digest=v1-sha512-12` form (bootc parity: "No composefs
+/// cmdline found in UKI", `bootc_composefs/boot.rs:2101`).
+fn extract_uki(flat: &Tree, path: &str) -> Result<UkiInfo, PipelineError> {
+    let abs = format!("/{path}");
+    let Some(node) = flat.node(&abs) else {
+        return Err(PipelineError::Other(format!(
+            "detection recorded a UKI at {abs} but the flattened image does not carry it"
+        )));
+    };
+    if node.kind != NodeKind::File {
+        return Err(PipelineError::Other(format!(
+            "the UKI at {abs} is not a regular file"
+        )));
+    }
+    let bytes = node.content.to_vec();
+    let cmdline = match naedoko_uki::get_cmdline(&bytes) {
+        Ok(cmdline) => cmdline,
+        Err(naedoko_uki::UkiError::MissingSection { .. }) => {
+            return Err(PipelineError::Other(format!(
+                "no composefs cmdline found in the UKI at {abs}: the .cmdline section is missing"
+            )));
+        }
+        Err(e) => {
+            return Err(PipelineError::Other(format!("read the UKI at {abs}: {e}")));
+        }
+    };
+    let candidates = parse_composefs_candidates(cmdline, path)?;
+    if candidates.is_empty() {
+        return Err(PipelineError::Other(format!(
+            "no composefs cmdline found in the UKI at {abs}: the .cmdline section carries no composefs digest karg"
+        )));
+    }
+    if candidates.iter().any(|c| c.insecure) {
+        return Err(PipelineError::Other(format!(
+            "the UKI at {abs} requests insecure composefs operation (a ?-prefixed digest); naedoko has no opt-in"
+        )));
+    }
+    // naedoko verifies only the v1 form: the legacy and v2 forms are
+    // read (the insecure check above covers them) but never verified,
+    // because naedoko emits V1 images.
+    let Some(v1) = candidates.iter().find(|c| c.v1) else {
+        return Err(PipelineError::Other(format!(
+            "the UKI at {abs} seals no composefs.digest=v1-sha512-12 karg; naedoko verifies only the v1 form"
+        )));
+    };
+    let osrel = naedoko_uki::get_osrel(&bytes)
+        .map_err(|e| PipelineError::Other(format!("read the UKI boot label at {abs}: {e}")))?;
+    let boot_label = naedoko_uki::boot_label_from_osrel(osrel)
+        .map_err(|e| PipelineError::Other(format!("read the UKI boot label at {abs}: {e}")))?;
+    let version = naedoko_uki::version_from_osrel(osrel);
+    Ok(UkiInfo {
+        path: path.to_string(),
+        bytes,
+        boot_label,
+        version,
+        composefs_digest: v1.hex.clone(),
+    })
+}
+
 /// Builds the offline tree for the composefs-native backend.
 ///
 /// Flattens layers directly, applies the repoless fstab and labeling stages,
@@ -1181,6 +1417,10 @@ fn native_etc_transient(flat: &Tree) -> Result<bool, PipelineError> {
 /// image, verifies the digest (ruling 2) and builds the repository layout.
 /// The `expected` digest is the image's precomputed `composefs.digest`
 /// label when present; the native sysroot verifier hard-fails on mismatch.
+/// The `uki` path comes from detection; when present the UKI is read from
+/// the flattened tree before `native_commit_tree` empties `/boot`, and the
+/// native sysroot assembly verifies its embedded composefs digest.
+#[allow(clippy::too_many_arguments)]
 fn build_native_offline_tree(
     extraction: &Extraction,
     meta_inputs: &MetaInputs,
@@ -1188,6 +1428,7 @@ fn build_native_offline_tree(
     w: &mut dyn Write,
     labels: &BTreeMap<String, String>,
     architecture: &str,
+    uki_path: Option<String>,
 ) -> Result<(Tree, OfflineImageMeta), PipelineError> {
     let layer_paths = &extraction.layer_paths;
     let expected = match naedoko_oci_image::read_composefs_digest(&extraction.config_json) {
@@ -1203,6 +1444,12 @@ fn build_native_offline_tree(
             stats.layers, stats.directories, stats.files, stats.symlinks, stats.hardlinks
         );
     }
+    // The UKI must be read before native_commit_tree empties /boot below;
+    // after that the bytes are gone from the staged tree.
+    let uki = match &uki_path {
+        Some(path) => Some(extract_uki(&flat, path)?),
+        None => None,
+    };
     // Do not inject the repoless fstab opt-out for native: bootc-native
     // has no `var.mount` unit (generator.rs:180-181: "neither
     // ostree-remount nor a var.mount unit exist" on native) and handles
@@ -1226,9 +1473,10 @@ fn build_native_offline_tree(
         canonical_ref: extraction.canonical_ref.clone(),
         architecture: architecture.to_string(),
         labels: labels.clone(),
+        uki: None,
     };
     let tree = crate::pipeline::sysroot::assemble_native_sysroot_tree(
-        flat, expected, &mut meta, verbose, w,
+        flat, expected, uki, &mut meta, verbose, w,
     )?;
     Ok((tree, meta))
 }

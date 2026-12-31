@@ -19,7 +19,7 @@ use naedoko_ostree::{ObjectId, ObjectKind, ObjectStore, decompress_object, parse
 use naedoko_stage::{NodeKind, Tree};
 
 use crate::pipeline::materialize;
-use crate::pipeline::{OfflineImageMeta, PipelineError};
+use crate::pipeline::{OfflineImageMeta, PipelineError, UkiInfo};
 ///
 /// Mirrors `bareRepoConfig` in Go: mode=bare plus sysroot bootloader keys.
 const BARE_REPO_CONFIG: &str =
@@ -1108,7 +1108,8 @@ fn copy_subtree(
 /// Takes the flattened container filesystem (`flat`) which has already been
 /// labeled and had its `/etc` remapped to `/usr/etc`. Emits the composefs
 /// image via the first-party emitter with `FsVerityObject` payloads,
-/// verifies the digest against the image's precomputed label (ruling 2),
+/// verifies the digest against the image's precomputed label (ruling 2)
+/// and against the sealed UKI's embedded digest when the image ships one,
 /// builds the repository layout via `naedoko_erofs::repo`, and populates
 /// the deployment state. The subtree copies and the kernel sync share
 /// helpers with the ostree pipeline; the boot tail is native (composefs
@@ -1117,6 +1118,7 @@ fn copy_subtree(
 pub fn assemble_native_sysroot_tree(
     flat: Tree,
     expected_digest: Option<String>,
+    uki: Option<UkiInfo>,
     meta: &mut OfflineImageMeta,
     verbose: bool,
     w: &mut dyn Write,
@@ -1158,7 +1160,26 @@ pub fn assemble_native_sysroot_tree(
     } else if verbose {
         let _ = writeln!(w, "computed composefs digest {hex} (no label present)");
     }
+    // The UKI digest gate (fail closed): a sealed UKI must embed the
+    // digest of the staged image. The computed digest stays the
+    // deployment id; the UKI's seal only gates the build.
+    if let Some(uki) = &uki {
+        if uki.composefs_digest != hex {
+            return Err(PipelineError::Other(format!(
+                "UKI composefs digest mismatch: the UKI at /{} seals {} but the staged image is {hex}",
+                uki.path, uki.composefs_digest
+            )));
+        }
+        if verbose {
+            let _ = writeln!(
+                w,
+                "verified composefs digest {hex} against the UKI at /{}",
+                uki.path
+            );
+        }
+    }
     meta.composefs_digest = hex.clone();
+    meta.uki = uki;
 
     // Build per-file object store (fs-verity SHA-512 of each file's content).
     let mut objects: BTreeMap<ErofsObjectDigest, Vec<u8>> = BTreeMap::new();

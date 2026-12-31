@@ -188,8 +188,10 @@ fn native_newline_ref_in_origin_errors() {
 fn detect_composefs_native() {
     let dir = tempfile::tempdir().unwrap();
     let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));
-    let backend = detect(&[layer]).unwrap();
-    assert_eq!(backend, Backend::ComposefsNative);
+    let detection = detect(&[layer]).unwrap();
+    assert_eq!(detection.backend, Backend::ComposefsNative);
+    // No UKI in the fixture: the flavor stays BLS.
+    assert_eq!(detection.uki, None);
 }
 
 #[test]
@@ -204,8 +206,8 @@ fn detect_native_requires_no_prepare_root() {
     let result = detect(&[layer]);
     // With prepare-root.conf present, native marker is ignored, so detection
     // should not be ComposefsNative (either other backend or error).
-    if let Ok(backend) = result {
-        assert_ne!(backend, Backend::ComposefsNative);
+    if let Ok(detection) = result {
+        assert_ne!(detection.backend, Backend::ComposefsNative);
     } else {
         // NoRepoOrBootc is expected when neither repo nor bootc marker present
         // and native is suppressed.
@@ -408,6 +410,302 @@ fn pipeline_native_present_mismatch_hard_fails() {
         msg.contains("mismatch") || msg.contains("digest mismatch"),
         "should hard-fail on digest mismatch, got {msg:?}"
     );
+}
+
+/// Minimal UKI PE with `.cmdline` and `.osrel` sections, mirroring the
+/// PE builder in naedoko-uki's tests (which mirrors bootc's
+/// `create_minimal_pe`).
+fn build_uki_pe(cmdline: Option<&[u8]>, osrel: &[u8]) -> Vec<u8> {
+    let cmdline = cmdline.unwrap_or_default();
+    let mut pe = Vec::new();
+    pe.extend_from_slice(b"MZ");
+    pe.extend_from_slice(&[0u8; 58]);
+    pe.extend_from_slice(&0x80u32.to_le_bytes());
+    pe.resize(0x80, 0);
+    pe.extend_from_slice(b"PE\0\0");
+    pe.extend_from_slice(&0x8664u16.to_le_bytes());
+    let section_count: u16 = if cmdline.is_empty() { 1 } else { 2 };
+    pe.extend_from_slice(&section_count.to_le_bytes());
+    pe.extend_from_slice(&0u32.to_le_bytes());
+    pe.extend_from_slice(&0u32.to_le_bytes());
+    pe.extend_from_slice(&0u32.to_le_bytes());
+    pe.extend_from_slice(&0xF0u16.to_le_bytes());
+    pe.extend_from_slice(&0x2022u16.to_le_bytes());
+    pe.extend_from_slice(&0x020Bu16.to_le_bytes());
+    pe.extend_from_slice(&[0u8; 0xF0 - 2]);
+    let data_offset = 0x200u32;
+    let cmdline_off = data_offset;
+    let osrel_off = cmdline_off + cmdline.len() as u32;
+    let sections: Vec<(&[u8], &[u8], u32)> = match cmdline.is_empty() {
+        true => vec![(b".osrel\0\0", osrel, osrel_off)],
+        false => vec![
+            (b".cmdline", cmdline, cmdline_off),
+            (b".osrel\0\0", osrel, osrel_off),
+        ],
+    };
+    for (name, data, off) in sections {
+        let mut hdr = [0u8; 40];
+        hdr[..8].copy_from_slice(name);
+        hdr[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        hdr[12..16].copy_from_slice(&0x1000u32.to_le_bytes());
+        hdr[16..20].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        hdr[20..24].copy_from_slice(&off.to_le_bytes());
+        hdr[36..40].copy_from_slice(&0x40000040u32.to_le_bytes());
+        pe.extend_from_slice(&hdr);
+    }
+    pe.resize(data_offset as usize, 0);
+    if !cmdline.is_empty() {
+        pe.extend_from_slice(cmdline);
+    }
+    pe.extend_from_slice(osrel);
+    pe
+}
+
+const UKI_OSREL: &[u8] = b"PRETTY_NAME=\"Fedora Linux\"\nVERSION_ID=41\n";
+const UKI_PATH: &str = "boot/EFI/Linux/test.efi";
+
+fn native_entries_with_uki(cmdline: &str) -> BTreeMap<String, Vec<u8>> {
+    let mut entries = minimal_native_entries(None);
+    entries.insert(
+        UKI_PATH.to_string(),
+        build_uki_pe(Some(cmdline.as_bytes()), UKI_OSREL),
+    );
+    entries
+}
+
+/// The fixture shape the UKI build sees: `/boot` exists in the container,
+/// so the emptied directory lands in the composefs image and moves the
+/// digest relative to the bare fixture. A non-`.efi` placeholder creates
+/// the same shape without triggering UKI detection, so the staged digest
+/// can be learned before the UKI is sealed.
+fn native_entries_with_boot_placeholder() -> BTreeMap<String, Vec<u8>> {
+    let mut entries = minimal_native_entries(None);
+    entries.insert("boot/EFI/Linux/placeholder".to_string(), b"x".to_vec());
+    entries
+}
+
+fn meta_inputs() -> MetaInputs {
+    MetaInputs {
+        rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
+    }
+}
+
+/// Builds and returns the error; `Tree` is not `Debug`, so the failure
+/// path cannot use `unwrap_err` on the build result.
+fn build_err(
+    extraction: &naedoko_oci_image::Extraction,
+    meta_inputs: &MetaInputs,
+) -> naedoko::pipeline::PipelineError {
+    match naedoko::pipeline::store::build_offline_tree_from_layers(
+        extraction,
+        meta_inputs,
+        false,
+        &mut Vec::new(),
+    ) {
+        Ok(_) => panic!("the UKI gate should have hard-failed"),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn uki_present_is_uki_flavor_absent_is_bls() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta_inputs = meta_inputs();
+    // Without a UKI the flavor is BLS.
+    let base_layer = write_layer_tar(dir.path(), "base.tar", &minimal_native_entries(None));
+    let extraction = extraction_for_native(
+        dir.path(),
+        config_with_digest(None),
+        vec![base_layer.clone()],
+    );
+    let (_tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        false,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(meta.boot_flavor(), naedoko::pipeline::BootFlavor::Bls);
+    assert!(meta.uki.is_none());
+
+    // Learn the staged digest for the /boot-carrying shape (the UKI is
+    // emptied out of the composefs image, but the emptied /boot dir
+    // itself lands in it).
+    let placeholder_layer = write_layer_tar(
+        dir.path(),
+        "placeholder.tar",
+        &native_entries_with_boot_placeholder(),
+    );
+    let extraction = extraction_for_native(
+        dir.path(),
+        config_with_digest(None),
+        vec![placeholder_layer],
+    );
+    let (_tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        false,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let hex = meta.composefs_digest.clone();
+
+    // Seal a UKI with that digest; bootc embeds the legacy v2 form too,
+    // and the gate must accept both while verifying only the v1 form.
+    let cmdline = format!("quiet composefs.digest=v1-sha512-12:{hex} composefs={hex}");
+    let layer = write_layer_tar(dir.path(), "uki.tar", &native_entries_with_uki(&cmdline));
+    let extraction =
+        extraction_for_native(dir.path(), config_with_digest(None), vec![layer.clone()]);
+    let mut log = Vec::new();
+    let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        true,
+        &mut log,
+    )
+    .unwrap();
+    assert_eq!(meta.boot_flavor(), naedoko::pipeline::BootFlavor::Uki);
+    let uki = meta.uki.as_ref().expect("uki info missing");
+    assert_eq!(uki.path, UKI_PATH);
+    assert_eq!(uki.composefs_digest, hex);
+    assert_eq!(uki.boot_label, "Fedora Linux 41");
+    assert_eq!(uki.version.as_deref(), Some("41"));
+    // The computed digest remains the deployment id.
+    assert_eq!(meta.composefs_digest, hex);
+    let log_str = String::from_utf8_lossy(&log);
+    assert!(
+        log_str.contains(&format!(
+            "verified composefs digest {hex} against the UKI at /{UKI_PATH}"
+        )),
+        "missing UKI verify line: {log_str}"
+    );
+    // The UKI itself never entered the composefs image; /boot is emptied.
+    assert!(
+        !tree.has(&format!("/{UKI_PATH}")),
+        "the UKI must not survive in the sysroot tree"
+    );
+}
+
+#[test]
+fn uki_missing_digest_hard_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    // A .cmdline without a composefs karg, and a UKI without .cmdline
+    // at all, both fail closed (bootc parity: "No composefs cmdline
+    // found in UKI").
+    for (name, entries) in [
+        ("no-karg", native_entries_with_uki("quiet splash rw")),
+        ("no-section", {
+            let mut entries = minimal_native_entries(None);
+            entries.insert(UKI_PATH.to_string(), build_uki_pe(None, UKI_OSREL));
+            entries
+        }),
+    ] {
+        let layer = write_layer_tar(dir.path(), "layer.tar", &entries);
+        let extraction = extraction_for_native(dir.path(), config_with_digest(None), vec![layer]);
+        let msg = build_err(&extraction, &meta_inputs()).to_string();
+        assert!(
+            msg.contains("no composefs cmdline found in the UKI"),
+            "{name}: should hard-fail on a missing composefs digest, got {msg:?}"
+        );
+    }
+}
+
+#[test]
+fn uki_digest_mismatch_hard_fails_naming_both() {
+    let dir = tempfile::tempdir().unwrap();
+    // Learn the staged digest for the /boot-carrying shape, then seal a
+    // different one.
+    let placeholder_layer = write_layer_tar(
+        dir.path(),
+        "placeholder.tar",
+        &native_entries_with_boot_placeholder(),
+    );
+    let extraction = extraction_for_native(
+        dir.path(),
+        config_with_digest(None),
+        vec![placeholder_layer],
+    );
+    let (_tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs(),
+        false,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let staged = meta.composefs_digest.clone();
+    let sealed = "ab".repeat(64);
+
+    let cmdline = format!("composefs.digest=v1-sha512-12:{sealed}");
+    let layer = write_layer_tar(dir.path(), "uki.tar", &native_entries_with_uki(&cmdline));
+    let extraction = extraction_for_native(dir.path(), config_with_digest(None), vec![layer]);
+    let msg = build_err(&extraction, &meta_inputs()).to_string();
+    assert!(
+        msg.contains("mismatch"),
+        "should hard-fail on digest mismatch, got {msg:?}"
+    );
+    assert!(msg.contains(&sealed), "missing sealed digest: {msg:?}");
+    assert!(msg.contains(&staged), "missing staged digest: {msg:?}");
+}
+
+#[test]
+fn uki_insecure_digest_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let hex = "cd".repeat(64);
+    // The insecure marker on either form is refused; naedoko has no
+    // opt-in (bootc's --allow-missing-verity does not exist here).
+    for (name, cmdline) in [
+        ("v1", format!("composefs.digest=?v1-sha512-12:{hex}")),
+        (
+            "legacy",
+            format!("composefs.digest=v1-sha512-12:{hex} composefs=?{hex}"),
+        ),
+    ] {
+        let layer = write_layer_tar(dir.path(), "layer.tar", &native_entries_with_uki(&cmdline));
+        let extraction = extraction_for_native(dir.path(), config_with_digest(None), vec![layer]);
+        let msg = build_err(&extraction, &meta_inputs()).to_string();
+        assert!(
+            msg.contains("insecure composefs operation"),
+            "{name}: insecure digest must be refused, got {msg:?}"
+        );
+    }
+}
+
+#[test]
+fn uki_without_v1_form_hard_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    // Only the legacy v2 form: read, but nothing verifiable; the gate
+    // requires the v1 form (ruling: V1 only).
+    let hex = "ef".repeat(64);
+    let cmdline = format!("composefs={hex}");
+    let layer = write_layer_tar(dir.path(), "layer.tar", &native_entries_with_uki(&cmdline));
+    let extraction = extraction_for_native(dir.path(), config_with_digest(None), vec![layer]);
+    let msg = build_err(&extraction, &meta_inputs()).to_string();
+    assert!(
+        msg.contains("seals no composefs.digest=v1-sha512-12 karg"),
+        "should require the v1 form, got {msg:?}"
+    );
+}
+
+#[test]
+fn uki_malformed_karg_hard_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let hex = "99".repeat(64);
+    for (name, cmdline) in [
+        ("version", format!("composefs.digest=v3-sha512-12:{hex}")),
+        ("blocksize", format!("composefs.digest=v1-sha512-8:{hex}")),
+        ("hash", format!("composefs.digest=v1-md5-12:{hex}")),
+        ("hex", "composefs.digest=v1-sha512-12:nothex".to_string()),
+        ("valueless", "composefs.digest".to_string()),
+    ] {
+        let layer = write_layer_tar(dir.path(), "layer.tar", &native_entries_with_uki(&cmdline));
+        let extraction = extraction_for_native(dir.path(), config_with_digest(None), vec![layer]);
+        let msg = build_err(&extraction, &meta_inputs()).to_string();
+        assert!(
+            msg.contains(&format!("the UKI at /{UKI_PATH}")),
+            "{name}: malformed karg must hard-fail, got {msg:?}"
+        );
+    }
 }
 
 #[test]

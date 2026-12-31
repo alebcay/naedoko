@@ -70,6 +70,20 @@ impl std::fmt::Display for NotBootcReason {
     }
 }
 
+/// The detection result: the backend plus the UKI found in the same scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Detection {
+    /// The detected backend.
+    pub backend: Backend,
+    /// The first non-addon `/boot/EFI/Linux/*.efi` in the merged image,
+    /// image-relative (for example `boot/EFI/Linux/foo.efi`).
+    ///
+    /// Recorded only for [`Backend::ComposefsNative`]: the UKI boot
+    /// flavor exists only in the composefs-native path, so non-native
+    /// backends never see a UKI.
+    pub uki: Option<String>,
+}
+
 /// Classifies the image backend from its layer tar headers.
 ///
 /// The scan reads tar headers only, gzip-sniffed, with no extraction to
@@ -84,16 +98,18 @@ struct MarkerSets {
     bootc: BTreeSet<String>,
     native: BTreeSet<String>,
     prepare: BTreeSet<String>,
+    uki: BTreeSet<String>,
 }
 
 impl MarkerSets {
-    fn as_mut_array(&mut self) -> [&mut BTreeSet<String>; 5] {
+    fn as_mut_array(&mut self) -> [&mut BTreeSet<String>; 6] {
         [
             &mut self.config,
             &mut self.composefs,
             &mut self.bootc,
             &mut self.native,
             &mut self.prepare,
+            &mut self.uki,
         ]
     }
 
@@ -124,7 +140,8 @@ impl MarkerSets {
     }
 }
 
-/// Classifies the image backend from its layer tar headers.
+/// Classifies the image backend from its layer tar headers and records
+/// the image's UKI when one is present.
 ///
 /// The scan reads tar headers only, gzip-sniffed, with no extraction to
 /// disk. The rules follow `internal/backend/detect.go`: composefs
@@ -133,7 +150,11 @@ impl MarkerSets {
 /// without a repo is repoless; the native marker without a repo and
 /// without `prepare-root.conf` is composefs-native. Whiteouts fold per
 /// the OCI layer model: a layer's markers apply to lower layers only.
-pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
+///
+/// The UKI discovery mirrors bootc's `find_uki_path`
+/// (bootc-src `crates/lib/src/kernel.rs:367-394`): any non-addon
+/// `.efi` directly under `boot/EFI/Linux`, first in sorted order.
+pub fn detect(layer_paths: &[PathBuf]) -> Result<Detection, ImageError> {
     let mut markers = MarkerSets::default();
 
     for path in layer_paths {
@@ -212,6 +233,9 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
             if is_prepare_root_conf(name) {
                 markers.prepare.insert(name.clone());
             }
+            if is_uki_entry(name, *entry_type) {
+                markers.uki.insert(name.clone());
+            }
         }
     }
 
@@ -221,30 +245,37 @@ pub fn detect(layer_paths: &[PathBuf]) -> Result<Backend, ImageError> {
     let found_composefs_native_marker = !markers.native.is_empty();
     let found_prepare_root = !markers.prepare.is_empty();
 
-    if found_composefs && found_config {
-        return Ok(Backend::Composefs);
-    }
-    if found_composefs {
+    let backend = if found_composefs && found_config {
+        Backend::Composefs
+    } else if found_composefs {
         return Err(ImageError::NotBootcImage {
             reason: NotBootcReason::ComposefsWithoutRepo,
         });
-    }
-    if found_config {
-        return Ok(Backend::Ostree);
-    }
-    // Composefs-native: marker present, no repo, no prepare-root.conf,
-    // no composefs artifact. An artifact without a repo is already
-    // handled above as ComposefsWithoutRepo; a native image has no
-    // artifact so that error stands unchanged.
-    if found_composefs_native_marker && !found_prepare_root {
-        return Ok(Backend::ComposefsNative);
-    }
-    if found_bootc {
-        return Ok(Backend::Repoless);
-    }
-    Err(ImageError::NotBootcImage {
-        reason: NotBootcReason::NoRepoOrBootc,
-    })
+    } else if found_config {
+        Backend::Ostree
+        // Composefs-native: marker present, no repo, no prepare-root.conf,
+        // no composefs artifact. An artifact without a repo is already
+        // handled above as ComposefsWithoutRepo; a native image has no
+        // artifact so that error stands unchanged.
+    } else if found_composefs_native_marker && !found_prepare_root {
+        Backend::ComposefsNative
+    } else if found_bootc {
+        Backend::Repoless
+    } else {
+        return Err(ImageError::NotBootcImage {
+            reason: NotBootcReason::NoRepoOrBootc,
+        });
+    };
+
+    // The UKI boot flavor exists only in the composefs-native path, so
+    // the recorded UKI stays None for every other backend.
+    let uki = if backend == Backend::ComposefsNative {
+        markers.uki.first().cloned()
+    } else {
+        None
+    };
+
+    Ok(Detection { backend, uki })
 }
 
 fn alias_for_path(path: &str) -> Option<String> {
@@ -329,6 +360,28 @@ fn is_prepare_root_conf(name: &str) -> bool {
         || name.ends_with("/etc/ostree/prepare-root.conf")
 }
 
+/// A UKI candidate: a non-addon `.efi` directly under `boot/EFI/Linux`,
+/// mirroring bootc's `find_uki_path` (bootc-src `crates/lib/src/kernel.rs:
+/// 367-394`). The extension check is case-sensitive (`foo.EFI` is not a
+/// UKI), a bare `.efi` has no stem and does not count, and only regular
+/// files and hardlinks count, so a same-named directory cannot flip the
+/// flavor (the same rule the composefs-artifact check applies).
+fn is_uki_entry(name: &str, entry_type: tar::EntryType) -> bool {
+    if !(entry_type.is_file() || entry_type.is_hard_link()) {
+        return false;
+    }
+    let Some((dir, base)) = name.rsplit_once('/') else {
+        return false;
+    };
+    if dir != "boot/EFI/Linux" {
+        return false;
+    }
+    let Some((stem, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    ext == "efi" && !stem.is_empty() && !base.ends_with(".addon.efi")
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -411,7 +464,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer]).unwrap();
-        assert_eq!(got, Backend::Ostree);
+        assert_eq!(got.backend, Backend::Ostree);
     }
 
     #[test]
@@ -427,7 +480,7 @@ mod tests {
             true,
         );
         let got = detect(&[layer]).unwrap();
-        assert_eq!(got, Backend::Ostree);
+        assert_eq!(got.backend, Backend::Ostree);
     }
 
     #[test]
@@ -446,7 +499,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer]).unwrap();
-        assert_eq!(got, Backend::Composefs);
+        assert_eq!(got.backend, Backend::Composefs);
     }
 
     #[test]
@@ -468,7 +521,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer]).unwrap();
-        assert_eq!(got, Backend::Composefs);
+        assert_eq!(got.backend, Backend::Composefs);
     }
 
     #[test]
@@ -508,7 +561,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer]).unwrap();
-        assert_eq!(got, Backend::Ostree);
+        assert_eq!(got.backend, Backend::Ostree);
     }
 
     #[test]
@@ -527,7 +580,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer]).unwrap();
-        assert_eq!(got, Backend::Composefs);
+        assert_eq!(got.backend, Backend::Composefs);
     }
 
     #[test]
@@ -540,8 +593,8 @@ mod tests {
             false,
         );
         let got = detect(&[layer]).unwrap();
-        assert_eq!(got, Backend::Repoless);
-        assert_eq!(got.to_string(), "repoless");
+        assert_eq!(got.backend, Backend::Repoless);
+        assert_eq!(got.backend.to_string(), "repoless");
     }
 
     #[test]
@@ -554,7 +607,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer]).unwrap();
-        assert_eq!(got, Backend::Repoless);
+        assert_eq!(got.backend, Backend::Repoless);
     }
 
     #[test]
@@ -573,7 +626,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer]).unwrap();
-        assert_eq!(got, Backend::Ostree);
+        assert_eq!(got.backend, Backend::Ostree);
     }
 
     #[test]
@@ -634,7 +687,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer1, layer2]).unwrap();
-        assert_eq!(got, Backend::Ostree);
+        assert_eq!(got.backend, Backend::Ostree);
     }
 
     // Regression: one-level composefs artifacts under ostree/ or sysroot/
@@ -696,7 +749,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer]).unwrap();
-        assert_eq!(got, Backend::Composefs);
+        assert_eq!(got.backend, Backend::Composefs);
     }
 
     #[test]
@@ -727,7 +780,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer]).unwrap();
-        assert_eq!(got, Backend::ComposefsNative);
+        assert_eq!(got.backend, Backend::ComposefsNative);
     }
 
     #[test]
@@ -747,7 +800,7 @@ mod tests {
         );
         let got = detect(&[layer]).unwrap();
         // Repo config takes precedence over native marker (priority ordering).
-        assert_eq!(got, Backend::Ostree);
+        assert_eq!(got.backend, Backend::Ostree);
     }
 
     #[test]
@@ -789,7 +842,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer_a, layer_b, layer_c]).unwrap();
-        assert_eq!(got, Backend::ComposefsNative);
+        assert_eq!(got.backend, Backend::ComposefsNative);
     }
 
     #[test]
@@ -811,7 +864,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer]).unwrap();
-        assert_eq!(got, Backend::Repoless);
+        assert_eq!(got.backend, Backend::Repoless);
     }
 
     #[test]
@@ -830,7 +883,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer]).unwrap();
-        assert_eq!(got, Backend::ComposefsNative);
+        assert_eq!(got.backend, Backend::ComposefsNative);
     }
 
     #[test]
@@ -846,7 +899,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer]).unwrap();
-        assert_eq!(got, Backend::Ostree);
+        assert_eq!(got.backend, Backend::Ostree);
     }
 
     #[test]
@@ -879,7 +932,7 @@ mod tests {
         let bytes = builder.into_inner().unwrap();
         std::fs::write(&path, bytes).unwrap();
         let got = detect(&[path]).unwrap();
-        assert_eq!(got, Backend::Composefs);
+        assert_eq!(got.backend, Backend::Composefs);
     }
 
     #[test]
@@ -941,7 +994,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer_a, layer_b, layer_c]).unwrap();
-        assert_eq!(got, Backend::Repoless);
+        assert_eq!(got.backend, Backend::Repoless);
     }
 
     #[test]
@@ -971,7 +1024,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer_a, layer_b]).unwrap();
-        assert_eq!(got, Backend::ComposefsNative);
+        assert_eq!(got.backend, Backend::ComposefsNative);
     }
 
     #[test]
@@ -999,7 +1052,7 @@ mod tests {
             false,
         );
         let got = detect(&[layer_a, layer_b]).unwrap();
-        assert_eq!(got, Backend::Ostree);
+        assert_eq!(got.backend, Backend::Ostree);
     }
 
     #[test]
@@ -1030,5 +1083,192 @@ mod tests {
             }
             other => panic!("want NoRepoOrBootc, got {other:?}"),
         }
+    }
+
+    fn native_entries_with(extra: &[(&str, &[u8])]) -> BTreeMap<String, Vec<u8>> {
+        let mut m = entries(&[("usr/lib/composefs/setup-root-conf.toml", b"")]);
+        for (k, v) in extra {
+            m.insert((*k).to_string(), v.to_vec());
+        }
+        m
+    }
+
+    #[test]
+    fn detect_native_records_uki() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &native_entries_with(&[("boot/EFI/Linux/fedora-6.12.0.efi", b"PE")]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got.backend, Backend::ComposefsNative);
+        assert_eq!(got.uki.as_deref(), Some("boot/EFI/Linux/fedora-6.12.0.efi"));
+    }
+
+    #[test]
+    fn detect_native_uki_first_in_sorted_order() {
+        // bootc sorts the candidates and takes the first, for determinism
+        // when several UKIs ship in one image.
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &native_entries_with(&[
+                ("boot/EFI/Linux/zzz.efi", b"PE"),
+                ("boot/EFI/Linux/aaa.efi", b"PE"),
+                ("boot/EFI/Linux/mmm.efi", b"PE"),
+            ]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got.uki.as_deref(), Some("boot/EFI/Linux/aaa.efi"));
+    }
+
+    #[test]
+    fn detect_native_uki_excludes_addon_and_non_efi() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &native_entries_with(&[
+                ("boot/EFI/Linux/000.addon.efi", b"PE"),
+                ("boot/EFI/Linux/kernel.EFI", b"PE"),
+                ("boot/EFI/Linux/notes.txt", b"x"),
+                ("boot/EFI/Linux/.efi", b"PE"),
+            ]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got.backend, Backend::ComposefsNative);
+        assert_eq!(got.uki, None);
+    }
+
+    #[test]
+    fn detect_native_uki_direct_children_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &native_entries_with(&[("boot/EFI/Linux/sub/kernel.efi", b"PE")]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got.uki, None);
+    }
+
+    #[test]
+    fn detect_native_uki_directory_is_not_a_uki() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layer.tar");
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, entry_type, data) in [
+            (
+                "usr/lib/composefs/setup-root-conf.toml",
+                tar::EntryType::Regular,
+                &b""[..],
+            ),
+            (
+                "boot/EFI/Linux/evil.efi",
+                tar::EntryType::Directory,
+                &b""[..],
+            ),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(entry_type);
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_path(name).unwrap();
+            header.set_cksum();
+            builder.append(&header, data).unwrap();
+        }
+        let bytes = builder.into_inner().unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let got = detect(&[path]).unwrap();
+        assert_eq!(got.uki, None);
+    }
+
+    #[test]
+    fn detect_native_uki_whiteouted_in_upper_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_a = write_layer_tar(
+            dir.path(),
+            "layer-a.tar",
+            &native_entries_with(&[("boot/EFI/Linux/kernel.efi", b"PE")]),
+            false,
+        );
+        let layer_b = write_layer_tar(
+            dir.path(),
+            "layer-b.tar",
+            &entries(&[("boot/EFI/Linux/.wh.kernel.efi", b"")]),
+            false,
+        );
+        let got = detect(&[layer_a, layer_b]).unwrap();
+        assert_eq!(got.uki, None);
+    }
+
+    #[test]
+    fn detect_native_uki_opaque_boot_in_upper_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_a = write_layer_tar(
+            dir.path(),
+            "layer-a.tar",
+            &native_entries_with(&[("boot/EFI/Linux/kernel.efi", b"PE")]),
+            false,
+        );
+        let layer_b = write_layer_tar(
+            dir.path(),
+            "layer-b.tar",
+            &entries(&[("boot/.wh..wh..opq", b"")]),
+            false,
+        );
+        let got = detect(&[layer_a, layer_b]).unwrap();
+        assert_eq!(got.uki, None);
+    }
+
+    #[test]
+    fn detect_native_uki_re_added_in_upper_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_a = write_layer_tar(
+            dir.path(),
+            "layer-a.tar",
+            &native_entries_with(&[("boot/EFI/Linux/old.efi", b"PE")]),
+            false,
+        );
+        let layer_b = write_layer_tar(
+            dir.path(),
+            "layer-b.tar",
+            &entries(&[
+                ("boot/EFI/Linux/.wh.old.efi", b""),
+                ("boot/EFI/Linux/new.efi", b"PE"),
+            ]),
+            false,
+        );
+        let got = detect(&[layer_a, layer_b]).unwrap();
+        assert_eq!(got.uki.as_deref(), Some("boot/EFI/Linux/new.efi"));
+    }
+
+    #[test]
+    fn detect_non_native_never_sees_a_uki() {
+        // An ostree image may well carry a UKI in /boot; the flavor
+        // exists only in the composefs-native path, so detection
+        // records nothing for it.
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_layer_tar(
+            dir.path(),
+            "layer.tar",
+            &entries(&[
+                (
+                    "sysroot/ostree/repo/config",
+                    b"[core]\nrepo_version=1\nmode=bare\n",
+                ),
+                ("boot/EFI/Linux/kernel.efi", b"PE"),
+            ]),
+            false,
+        );
+        let got = detect(&[layer]).unwrap();
+        assert_eq!(got.backend, Backend::Ostree);
+        assert_eq!(got.uki, None);
     }
 }
