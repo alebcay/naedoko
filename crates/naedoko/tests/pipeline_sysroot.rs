@@ -322,6 +322,7 @@ fn sysroot_deployment_support_dirs_created() {
 
     let meta_inputs = naedoko::pipeline::MetaInputs {
         rootfs_uuid: "test-uuid".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let (out_tree, _meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
@@ -366,6 +367,7 @@ fn sysroot_etc_seeded_and_var_populated() {
 
     let meta_inputs = naedoko::pipeline::MetaInputs {
         rootfs_uuid: "test-uuid".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let (out_tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
@@ -450,6 +452,7 @@ fn sysroot_kernel_sync_with_module_dirs() {
 
     let meta_inputs = naedoko::pipeline::MetaInputs {
         rootfs_uuid: "test-uuid".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let (out_tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
@@ -501,6 +504,7 @@ fn sysroot_kernel_version_detected_from_modules_when_label_missing() {
 
     let meta_inputs = naedoko::pipeline::MetaInputs {
         rootfs_uuid: "test-uuid".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let (out_tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
@@ -567,6 +571,7 @@ fn sysroot_repo_objects_staged_with_pruning_and_xattrs() {
 
     let meta_inputs = naedoko::pipeline::MetaInputs {
         rootfs_uuid: "test-uuid".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let (out_tree, _meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
@@ -848,6 +853,7 @@ fn sysroot_composefs_deployment_via_erofs() {
 
     let meta_inputs = naedoko::pipeline::MetaInputs {
         rootfs_uuid: "test-uuid".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let (out_tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(

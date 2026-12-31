@@ -163,6 +163,7 @@ fn pipeline_native_absent_computes_digest() {
     let extraction = extraction_for_native(dir.path(), config, vec![layer]);
     let meta_inputs = MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
@@ -267,6 +268,7 @@ fn pipeline_native_present_verifies() {
     let extraction_absent = extraction_for_native(dir.path(), config_absent, vec![layer.clone()]);
     let meta_inputs = MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let (_tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
@@ -311,6 +313,7 @@ fn pipeline_native_present_mismatch_hard_fails() {
     let extraction = extraction_for_native(dir.path(), config, vec![layer]);
     let meta_inputs = MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let err = match naedoko::pipeline::store::build_offline_tree_from_layers(
@@ -337,6 +340,7 @@ fn pipeline_native_boot_tail_no_ostree_refs() {
     let extraction = extraction_for_native(dir.path(), config, vec![layer]);
     let meta_inputs = MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let (tree, _meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
@@ -369,6 +373,7 @@ fn pipeline_native_esp_uses_native_deploy_prefix() {
     let extraction = extraction_for_native(dir.path(), config, vec![layer]);
     let meta_inputs = MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
@@ -395,6 +400,7 @@ fn pipeline_native_full_disk_staging_line_pinned() {
     let extraction = extraction_for_native(dir.path(), config, vec![layer]);
     let meta_inputs = MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let (_tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
@@ -445,6 +451,7 @@ fn pipeline_native_kargs_d_propagated_to_bls() {
     let extraction = extraction_for_native(dir.path(), config, vec![layer]);
     let meta_inputs = MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
@@ -513,6 +520,7 @@ fn pipeline_native_kargs_d_arch_filtering() {
     let extraction = extraction_for_native(dir.path(), config, vec![layer]);
     let meta_inputs = MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let (tree, _meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
@@ -547,6 +555,7 @@ fn pipeline_native_storage_skeleton_no_classic_ostree() {
     let extraction = extraction_for_native(dir.path(), config, vec![layer]);
     let meta_inputs = MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let (tree, _meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
@@ -593,6 +602,7 @@ fn native_fixture_both_variants_and_pinned_digest() {
     let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));
     let meta_inputs = MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     // Absent: pipeline computes digest
     let config_absent = config_with_digest(None);
@@ -641,6 +651,7 @@ fn native_fixture_digest_mismatch_is_named_hard_error() {
     let extraction = extraction_for_native(dir.path(), config, vec![layer]);
     let meta_inputs = MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let err = match naedoko::pipeline::store::build_offline_tree_from_layers(
@@ -773,6 +784,7 @@ fn native_fsck_erofs_on_emitted_blob() {
     let extraction = extraction_for_native(dir.path(), config, vec![layer]);
     let meta_inputs = MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
@@ -855,4 +867,63 @@ fn native_fsck_erofs_on_emitted_blob() {
         !combined.contains("failed to read superblock"),
         "fsck success must not contain failure wording: stdout: {stdout} stderr: {stderr}"
     );
+}
+
+#[test]
+fn native_split_leaves_empty_boot_and_moved_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));
+    let config = config_with_digest(None);
+    let extraction = extraction_for_native(dir.path(), config, vec![layer]);
+    let meta_inputs = MetaInputs {
+        rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
+    };
+    let mut log = Vec::new();
+    let (mut tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        false,
+        &mut log,
+    )
+    .unwrap();
+    let digest = meta.composefs_digest.clone();
+    let boot_tree = naedoko::pipeline::store::split_boot_tree(&mut tree).unwrap();
+    assert!(
+        boot_tree.has("/loader/entries/composefs-0.conf"),
+        "boot tree missing /loader/entries/composefs-0.conf"
+    );
+    let vmlinuz = format!("/bootc_composefs-{digest}/vmlinuz-{KVER}");
+    assert!(boot_tree.has(&vmlinuz), "boot tree missing {vmlinuz}");
+    assert!(tree.has("/boot"), "root tree missing /boot mountpoint");
+    for p in tree.paths() {
+        assert!(
+            !p.starts_with("/boot/"),
+            "root tree still has child {p} under /boot"
+        );
+    }
+}
+
+#[test]
+fn native_composefs_digest_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = write_layer_tar(dir.path(), "layer.tar", &minimal_native_entries(None));
+    let config = config_with_digest(None);
+    let extraction = extraction_for_native(dir.path(), config, vec![layer]);
+    let meta_inputs = MetaInputs {
+        rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
+    };
+    let mut log = Vec::new();
+    let (mut tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        false,
+        &mut log,
+    )
+    .unwrap();
+    assert_eq!(meta.composefs_digest, EXPECTED_NATIVE_DIGEST);
+    let _boot_tree = naedoko::pipeline::store::split_boot_tree(&mut tree).unwrap();
+    // The composefs blob excludes /boot, so the digest must be unchanged after the split.
+    assert_eq!(meta.composefs_digest, EXPECTED_NATIVE_DIGEST);
 }

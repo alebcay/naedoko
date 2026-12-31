@@ -326,6 +326,7 @@ fn build_native_full(dir: &Path) -> (PathBuf, PathBuf) {
     );
     let meta_inputs = naedoko::pipeline::MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(

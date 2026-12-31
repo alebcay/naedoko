@@ -260,6 +260,8 @@ pub(crate) fn validate_kver(kver: &str) -> Result<(), PipelineError> {
 pub struct MetaInputs {
     /// Root filesystem UUID.
     pub rootfs_uuid: String,
+    /// Boot filesystem UUID (only used by the composefs-native backend).
+    pub bootfs_uuid: String,
 }
 
 /// The pipeline entry: image ref → qcow2 at the output path.
@@ -383,8 +385,9 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
         extraction,
         work_path,
     } = args;
-    // Generate the root filesystem UUID up front.
+    // Generate the root and boot filesystem UUIDs up front.
     let rootfs_uuid = uuid::Uuid::new_v4().to_string();
+    let bootfs_uuid = uuid::Uuid::new_v4().to_string();
     if verbose {
         let _ = writeln!(w, "root filesystem UUID {rootfs_uuid}");
     }
@@ -392,6 +395,7 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
     // 3. Build the sysroot tree entirely in memory.
     let meta_inputs = MetaInputs {
         rootfs_uuid: rootfs_uuid.clone(),
+        bootfs_uuid: bootfs_uuid.clone(),
     };
     let (mut tree, meta) =
         store::build_offline_tree_from_layers(extraction, &meta_inputs, verbose, w)?;
@@ -409,6 +413,9 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
                 meta.commit, meta.kernel
             );
         }
+    }
+    if verbose && !meta.composefs_digest.is_empty() {
+        let _ = writeln!(w, "boot filesystem UUID {bootfs_uuid}");
     }
 
     // 3a. Seed the machine identity.
@@ -463,6 +470,14 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
         }
     }
 
+    // Split the boot subtree after the seed so seed-injected BLS kargs land
+    // in the boot tree.
+    let boot_tree = if !meta.composefs_digest.is_empty() {
+        Some(store::split_boot_tree(&mut tree)?)
+    } else {
+        None
+    };
+
     // 4. Build the ESP from the image's EFI payloads.
     let deploy_prefix = if !meta.composefs_digest.is_empty() {
         format!("/state/deploy/{}", meta.composefs_digest)
@@ -473,12 +488,34 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
     if verbose {
         let _ = writeln!(w, "building EFI system partition");
     }
-    crate::pipeline::emit::write_esp_image(&esp_path, &tree, &deploy_prefix, &rootfs_uuid)
+    let esp_uuid = if !meta.composefs_digest.is_empty() {
+        &bootfs_uuid
+    } else {
+        &rootfs_uuid
+    };
+    crate::pipeline::emit::write_esp_image(&esp_path, &tree, &deploy_prefix, esp_uuid)
         .map_err(|e| PipelineError::Other(format!("build ESP: {e}")))?;
 
+    // 4a. Write the boot filesystem (native only).
+    let boot_image_path: Option<PathBuf> = if let Some(ref bt) = boot_tree {
+        let path = work_path.join("boot.img");
+        if verbose {
+            let _ = writeln!(w, "writing ext4 boot filesystem");
+        }
+        let boot_size = naedoko_gpt::BOOT_SIZE_SECTORS * 512;
+        crate::pipeline::emit::write_boot_image(&path, bt, boot_size, &bootfs_uuid)
+            .map_err(|e| PipelineError::Other(format!("write boot filesystem: {e}")))?;
+        Some(path)
+    } else {
+        None
+    };
+
     // 5. Write the bare root filesystem at the exact partition size.
-    let root_sectors = root_partition_sectors(disk_gib);
-    let root_size = root_sectors * 512;
+    let root_size = if !meta.composefs_digest.is_empty() {
+        crate::pipeline::disk::root_partition_bytes_with_boot(disk_gib)
+    } else {
+        root_partition_sectors(disk_gib) * 512
+    };
     let root_image = work_path.join("root.img");
     if verbose {
         let _ = writeln!(
@@ -504,7 +541,7 @@ fn run_inner(args: RunInnerArgs<'_>) -> Result<(), PipelineError> {
     crate::pipeline::disk::assemble_disk(
         &raw_path,
         &esp_path,
-        None,
+        boot_image_path.as_deref(),
         &root_image,
         disk_gib,
         root_type,

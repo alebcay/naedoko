@@ -1194,6 +1194,14 @@ fn build_native_offline_tree(
     Ok((tree, meta))
 }
 
+/// Splits the `/boot` subtree off into a new tree.
+///
+/// The split runs after the seed step so seed-injected BLS kargs land in
+/// the boot tree.
+pub fn split_boot_tree(tree: &mut Tree) -> Result<Tree, PipelineError> {
+    tree.split_off("/boot").map_err(PipelineError::Stage)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

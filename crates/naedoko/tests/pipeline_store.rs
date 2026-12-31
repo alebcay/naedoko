@@ -902,6 +902,7 @@ fn build_offline_tree_selects_commit_and_logs() {
     let mut log = Vec::new();
     let meta_inputs = naedoko::pipeline::MetaInputs {
         rootfs_uuid: "uuid-1".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let (_tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
         &extraction2,
@@ -1084,6 +1085,7 @@ fn repoless_dispatch_via_extraction() {
     let mut log = Vec::new();
     let inputs = naedoko::pipeline::MetaInputs {
         rootfs_uuid: "uuid-2".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let (_tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
         &extraction,

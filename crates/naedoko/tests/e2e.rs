@@ -453,6 +453,7 @@ fn e2e_ucore_image_tree_matches_container() {
     // Build offline tree via pipeline store seam
     let meta_inputs = naedoko::pipeline::MetaInputs {
         rootfs_uuid: uuid::Uuid::new_v4().to_string(),
+        bootfs_uuid: uuid::Uuid::new_v4().to_string(),
     };
     let (tree, meta) = match naedoko::pipeline::store::build_offline_tree_from_layers(
         &extraction,
@@ -1627,6 +1628,7 @@ fn e2e_native_layout_tmt_expectations() {
     );
     let meta_inputs = naedoko::pipeline::MetaInputs {
         rootfs_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+        bootfs_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
     };
     let mut log = Vec::new();
     let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
