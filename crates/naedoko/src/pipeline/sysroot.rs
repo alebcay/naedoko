@@ -1560,7 +1560,7 @@ fn finish_native_boot_tail(
         flat,
     )?;
     // Boot symlinks are not needed for native (no ostree boot.0), but keep a minimal.
-    // The bootc storage skeleton is at /sysroot/composefs/bootc/storage with compat symlink.
+    // The bootc storage skeleton is at /composefs/bootc/storage (physical) with compat symlink.
     crate::pipeline::boot::write_aleph_json_tree(
         tree,
         &meta.manifest_sha256,
