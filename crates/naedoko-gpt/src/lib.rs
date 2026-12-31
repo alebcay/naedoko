@@ -3,8 +3,10 @@
 //! The layout is pinned by `internal/pipeline/offline_disk.go`:
 //! an ESP at LBA 2048, 512 MiB, and a root partition at LBA 1050624
 //! that fills the remainder of the disk minus the 33-sector backup
-//! region. The writer delegates the encoding to [`gptman`] and adopts
-//! its protective-MBR writer.
+//! region. The composefs-native backend inserts a 1 GiB boot
+//! partition between them (`DiskLayout::boot_guid`); every other
+//! backend keeps the two-partition layout. The writer delegates the
+//! encoding to [`gptman`] and adopts its protective-MBR writer.
 
 use std::io;
 
@@ -123,8 +125,9 @@ pub enum GptError {
     Io(#[from] io::Error),
 }
 
-/// Writes the protective MBR, the two partition entries, and the primary
-/// and backup GPT headers and entry arrays at the fixed naedoko LBAs.
+/// Writes the protective MBR, the partition entries (two, or three
+/// when the layout carries a boot partition), and the primary and
+/// backup GPT headers and entry arrays at the fixed naedoko LBAs.
 pub fn write_gpt<D: BlockDevice + ?Sized>(
     dst: &mut D,
     layout: &DiskLayout,
