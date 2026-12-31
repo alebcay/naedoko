@@ -1702,4 +1702,112 @@ fn ukify_oracle_e2e_converts_with_matching_digest() {
     assert_eq!(files[&uki_dest], uki_bytes);
     assert!(files.contains_key("EFI/systemd/systemd-bootx64.efi"));
     assert!(files.contains_key("EFI/BOOT/BOOTX64.EFI"));
+
+    // Extend to full disk: write ESP and root, assemble GPT, verify layout and UKI bytes on disk.
+    let esp_path = dir.path().join("esp-ukify-oracle.img");
+    naedoko::pipeline::emit::write_esp_image_uki(
+        &esp_path,
+        &tree,
+        &deploy_prefix,
+        meta2.uki.as_ref().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::metadata(&esp_path).unwrap().len(),
+        naedoko::pipeline::emit::esp_size(true)
+    );
+    let root_size = naedoko::pipeline::disk::root_partition_bytes_uki(2);
+    let root_path = dir.path().join("root-ukify-oracle.img");
+    naedoko::pipeline::emit::write_root_image(
+        &root_path,
+        &tree,
+        "ext4",
+        root_size,
+        &meta2.rootfs_uuid,
+    )
+    .unwrap();
+    let raw_path = dir.path().join("raw-ukify-oracle.img");
+    naedoko::pipeline::disk::assemble_disk_with_uki(
+        &raw_path,
+        &esp_path,
+        None,
+        &root_path,
+        2,
+        naedoko_gpt::root_partition_type("amd64", ""),
+        true,
+        false,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    // Verify GPT is the two-partition UKI layout: ESP 1 GiB, root remainder, no boot.
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&raw_path)
+            .unwrap();
+        let gpt = gptman::GPT::find_from(&mut file).unwrap();
+        assert_eq!(
+            gpt[1].partition_name.as_str(),
+            "EFI System Partition"
+        );
+        assert_eq!(
+            gpt[1].size().unwrap(),
+            naedoko_gpt::ESP_SIZE_SECTORS_UKI
+        );
+        assert_eq!(gpt[2].partition_name.as_str(), "root");
+        assert_eq!(
+            gpt[2].starting_lba,
+            naedoko_gpt::ESP_START_LBA + naedoko_gpt::ESP_SIZE_SECTORS_UKI
+        );
+        for i in 3..=gpt.header.number_of_partition_entries {
+            assert!(
+                gpt[i].is_unused(),
+                "partition {i} should be unused for UKI"
+            );
+        }
+    }
+    // Verify UKI bytes land on the disk: the ESP partition bytes equal the written ESP image.
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        use sha2::{Digest, Sha256};
+        let esp_hash = {
+            let mut f = std::fs::File::open(&esp_path).unwrap();
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = f.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            hex::encode(hasher.finalize())
+        };
+        let carved_hash = {
+            let mut f = std::fs::File::open(&raw_path).unwrap();
+            f.seek(SeekFrom::Start(
+                naedoko_gpt::ESP_START_LBA * 512,
+            ))
+            .unwrap();
+            let mut hasher = Sha256::new();
+            let mut remaining = naedoko_gpt::ESP_SIZE_SECTORS_UKI * 512;
+            let mut buf = [0u8; 8192];
+            while remaining > 0 {
+                let to_read = std::cmp::min(remaining as usize, buf.len());
+                let n = f.read(&mut buf[..to_read]).unwrap();
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                remaining -= n as u64;
+            }
+            hex::encode(hasher.finalize())
+        };
+        assert_eq!(
+            carved_hash, esp_hash,
+            "carved ESP from raw must equal written ESP image"
+        );
+        // ESP image already asserted to contain the UKI bytes, so the UKI is on disk.
+        assert!(files.contains_key(&uki_dest));
+    }
 }
