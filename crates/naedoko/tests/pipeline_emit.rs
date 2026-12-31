@@ -734,6 +734,7 @@ fn synthetic_composed_disk_gpt_layout() {
         esp_guid,
         root_guid,
         root_type_guid: naedoko_gpt::root_partition_type("", ""),
+        boot_guid: None,
     };
     naedoko_gpt::write_gpt(&mut disk_dev, &layout).unwrap();
 

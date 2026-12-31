@@ -255,6 +255,7 @@ pub fn assemble_disk(
         esp_guid,
         root_guid,
         root_type_guid,
+        boot_guid: None,
     };
 
     naedoko_gpt::write_gpt(&mut raw, &layout)?;

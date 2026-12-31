@@ -126,6 +126,7 @@ fn build_canonical_disk_inner() -> InMemory {
         esp_guid: uuid_to_guid_bytes(uuid::Uuid::new_v4()),
         root_guid: uuid_to_guid_bytes(uuid::Uuid::new_v4()),
         root_type_guid: naedoko_gpt::root_partition_type("", ""),
+        boot_guid: None,
     };
     naedoko_gpt::write_gpt(&mut disk_dev, &layout).unwrap();
 
