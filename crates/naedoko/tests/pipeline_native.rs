@@ -1744,30 +1744,21 @@ fn ukify_oracle_e2e_converts_with_matching_digest() {
             .open(&raw_path)
             .unwrap();
         let gpt = gptman::GPT::find_from(&mut file).unwrap();
-        assert_eq!(
-            gpt[1].partition_name.as_str(),
-            "EFI System Partition"
-        );
-        assert_eq!(
-            gpt[1].size().unwrap(),
-            naedoko_gpt::ESP_SIZE_SECTORS_UKI
-        );
+        assert_eq!(gpt[1].partition_name.as_str(), "EFI System Partition");
+        assert_eq!(gpt[1].size().unwrap(), naedoko_gpt::ESP_SIZE_SECTORS_UKI);
         assert_eq!(gpt[2].partition_name.as_str(), "root");
         assert_eq!(
             gpt[2].starting_lba,
             naedoko_gpt::ESP_START_LBA + naedoko_gpt::ESP_SIZE_SECTORS_UKI
         );
         for i in 3..=gpt.header.number_of_partition_entries {
-            assert!(
-                gpt[i].is_unused(),
-                "partition {i} should be unused for UKI"
-            );
+            assert!(gpt[i].is_unused(), "partition {i} should be unused for UKI");
         }
     }
     // Verify UKI bytes land on the disk: the ESP partition bytes equal the written ESP image.
     {
-        use std::io::{Read, Seek, SeekFrom};
         use sha2::{Digest, Sha256};
+        use std::io::{Read, Seek, SeekFrom};
         let esp_hash = {
             let mut f = std::fs::File::open(&esp_path).unwrap();
             let mut hasher = Sha256::new();
@@ -1783,10 +1774,8 @@ fn ukify_oracle_e2e_converts_with_matching_digest() {
         };
         let carved_hash = {
             let mut f = std::fs::File::open(&raw_path).unwrap();
-            f.seek(SeekFrom::Start(
-                naedoko_gpt::ESP_START_LBA * 512,
-            ))
-            .unwrap();
+            f.seek(SeekFrom::Start(naedoko_gpt::ESP_START_LBA * 512))
+                .unwrap();
             let mut hasher = Sha256::new();
             let mut remaining = naedoko_gpt::ESP_SIZE_SECTORS_UKI * 512;
             let mut buf = [0u8; 8192];
