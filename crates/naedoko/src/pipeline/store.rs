@@ -37,8 +37,18 @@ const SYNTH_SUBJECT: &str = "naedoko synthesized deployment";
 /// fstab opt-out.
 const COREOS_GENERATOR: &str = "/usr/lib/systemd/system-generators/coreos-boot-mount-generator";
 
-/// Runtime toplevels whose children are dropped in the commit.
-const EXCLUDED_TOPLEVELS: &[&str] = &["run", "tmp", "proc", "sys", "dev"];
+/// Runtime and boot toplevels whose children are dropped in the commit.
+///
+/// Upstream `transform_for_boot` empties `/boot`, `/sysroot` and `/run`
+/// (composefs-oci `crates/composefs-oci/src/design.rs`, "Emptied directories
+/// for boot"; composefs-boot `crates/composefs-boot/src/integration.rs`
+/// `REQUIRED_TOPLEVEL_TO_EMPTY_DIRS`). `/boot` is emptied to avoid a
+/// circular dependency with the UKI-embedded composefs digest, `/sysroot`
+/// to avoid traversing ostree-container content during labeling. naedoko
+/// keeps the wider ostree-ext list (`tmp`, `proc`, `sys`, `dev`) alongside
+/// them for deployment correctness; those are not part of upstream's boot
+/// transform and are a deliberate divergence.
+const EXCLUDED_TOPLEVELS: &[&str] = &["run", "tmp", "proc", "sys", "dev", "boot", "sysroot"];
 
 /// Metadata describing the synthesized commit for repoless images and the
 /// management keys stamped on the merge commit.
@@ -1295,5 +1305,145 @@ mod tests {
     #[test]
     fn native_etc_transient_rejects_garbage() {
         assert!(native_etc_transient(&marker_tree(b"not toml {{{")).is_err());
+    }
+
+    fn commit_tree_with_boot_sysroot_fixture(remap_etc: bool) -> Tree {
+        let mut t = Tree::new();
+        // Minimal /etc layout to satisfy commit_tree_with preconditions.
+        if remap_etc {
+            t.add_directory("/etc", 0o755, 0, 0, BTreeMap::new())
+                .unwrap();
+            t.add_file(
+                "/etc/hosts",
+                Arc::from(b"127.0.0.1 localhost\n".as_slice()),
+                0o644,
+                0,
+                0,
+                BTreeMap::new(),
+                None,
+            )
+            .unwrap();
+        } else {
+            t.add_directory("/etc", 0o755, 0, 0, BTreeMap::new())
+                .unwrap();
+            t.add_file(
+                "/etc/hostname",
+                Arc::from(b"test\n".as_slice()),
+                0o644,
+                0,
+                0,
+                BTreeMap::new(),
+                None,
+            )
+            .unwrap();
+            // Native images may carry both; keep one to exercise the keep-both branch.
+            t.add_directory("/usr", 0o755, 0, 0, BTreeMap::new())
+                .unwrap();
+            t.add_directory("/usr/etc", 0o755, 0, 0, BTreeMap::new())
+                .unwrap();
+        }
+        for dir in ["/boot", "/sysroot", "/run", "/tmp", "/proc", "/sys", "/dev"] {
+            t.add_directory(dir, 0o755, 0, 0, BTreeMap::new()).unwrap();
+        }
+        // Leftover content that must be removed from the composefs image.
+        for (path, data) in [
+            ("/boot/leftover", b"uki-bytes" as &[u8]),
+            ("/boot/EFI/Linux/uki.efi", b"efi" as &[u8]),
+            ("/sysroot/leftover", b"ostree-content" as &[u8]),
+            ("/run/leftover", b"runtime" as &[u8]),
+            ("/tmp/cache", b"tmp" as &[u8]),
+        ] {
+            // Ensure parents exist for nested paths.
+            if let Some(parent) = naedoko_util::parent_of(path)
+                && parent != "/"
+                && !t.has(&parent)
+            {
+                t.add_directory(&parent, 0o755, 0, 0, BTreeMap::new())
+                    .unwrap();
+            }
+            t.add_file(path, Arc::from(data), 0o644, 0, 0, BTreeMap::new(), None)
+                .unwrap();
+        }
+        // A file that must survive the emptying.
+        t.add_directory("/usr", 0o755, 0, 0, BTreeMap::new())
+            .unwrap_or(());
+        t.add_file(
+            "/usr/lib/os-release",
+            Arc::from(b"ID=fedora\n".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        t
+    }
+
+    #[test]
+    fn commit_tree_empties_boot_and_sysroot_native() {
+        let mut tree = commit_tree_with_boot_sysroot_fixture(false);
+        let mut log = Vec::new();
+        native_commit_tree(&mut tree, false, &mut log).unwrap();
+        for dir in ["/boot", "/sysroot", "/run", "/tmp", "/proc", "/sys", "/dev"] {
+            assert!(tree.has(dir), "{dir} must remain as empty directory");
+            let node = tree.node(dir).unwrap();
+            assert_eq!(
+                node.kind,
+                NodeKind::Directory,
+                "{dir} must stay a directory"
+            );
+            assert!(
+                !tree.has(&format!("{dir}/leftover")),
+                "{dir}/leftover must be removed"
+            );
+        }
+        assert!(
+            !tree.has("/boot/EFI/Linux/uki.efi"),
+            "nested boot content must be removed"
+        );
+        assert!(
+            tree.has("/usr/lib/os-release"),
+            "non-emptied content must survive"
+        );
+        assert!(
+            tree.has("/etc/hostname"),
+            "container /etc must survive in native mode"
+        );
+    }
+
+    #[test]
+    fn commit_tree_empties_boot_and_sysroot_repoless() {
+        let mut tree = commit_tree_with_boot_sysroot_fixture(true);
+        // Add /usr/lib/modules for repoless path completeness (not required by commit_tree_with itself,
+        // but ensures subsequent stages would succeed).
+        tree.add_directory("/usr", 0o755, 0, 0, BTreeMap::new())
+            .unwrap_or(());
+        tree.add_directory("/usr/lib", 0o755, 0, 0, BTreeMap::new())
+            .unwrap_or(());
+        tree.add_directory("/usr/lib/modules", 0o755, 0, 0, BTreeMap::new())
+            .unwrap_or(());
+        let mut log = Vec::new();
+        repoless_commit_tree(&mut tree, false, &mut log).unwrap();
+        for dir in ["/boot", "/sysroot", "/run"] {
+            assert!(tree.has(dir), "{dir} must remain as empty directory");
+            assert!(
+                !tree.has(&format!("{dir}/leftover")),
+                "{dir}/leftover must be removed"
+            );
+        }
+        assert!(
+            !tree.has("/boot/EFI/Linux/uki.efi"),
+            "nested boot content must be removed"
+        );
+        // /etc is remapped to /usr/etc in repoless mode.
+        assert!(
+            !tree.has("/etc"),
+            "/etc must be moved to /usr/etc in repoless mode"
+        );
+        assert!(
+            tree.has("/usr/etc/hosts"),
+            "/usr/etc must contain remapped content"
+        );
     }
 }
