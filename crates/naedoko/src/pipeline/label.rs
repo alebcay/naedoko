@@ -309,15 +309,15 @@ pub fn apply_native_sysroot_labels(
         "system_u:object_r:var_t:s0",
     )?;
 
-    // The repository store mirrors the ostree pass: shard directories
-    // and the fs-verity payload files under them carry system_conf_t,
-    // as does the images/ symlink directory.
+    // The repository store mirrors the ostree pass: shard directories,
+    // the fs-verity payload files, and the images/ entry symlinks
+    // carry system_conf_t, so an enforcing domain can follow them.
     let mut repo_paths: Vec<String> = vec![
         "/composefs/objects".to_string(),
         "/composefs/images".to_string(),
     ];
     for p in tree.paths() {
-        if p.starts_with("/composefs/objects/") {
+        if p.starts_with("/composefs/objects/") || p.starts_with("/composefs/images/") {
             repo_paths.push(p.clone());
         }
     }
