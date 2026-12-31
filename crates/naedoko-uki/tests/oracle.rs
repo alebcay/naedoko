@@ -44,13 +44,17 @@ fn run_ukify_build(tmp: &Path, podman: &Path) -> Option<PathBuf> {
     let script = r#"
 set -e
 dnf -y install systemd-boot systemd-ukify >/dev/null 2>&1 || dnf -y install systemd systemd-ukify >/dev/null 2>&1
-STUB=/usr/lib/systemd/boot/efi/linuxx64.efi.stub
-if [ ! -f "$STUB" ]; then
-  STUB=/usr/lib/systemd/boot/efi/systemd-bootx64.efi.stub
-fi
-if [ ! -f "$STUB" ]; then
+STUB=""
+for cand in /usr/lib/systemd/boot/efi/linuxx64.efi.stub /usr/lib/systemd/boot/efi/linuxaa64.efi.stub /usr/lib/systemd/boot/efi/systemd-bootx64.efi.stub /usr/lib/systemd/boot/efi/systemd-bootaa64.efi.stub /usr/lib/systemd/boot/efi/*.stub; do
+  if [ -f "$cand" ]; then
+    STUB="$cand"
+    break
+  fi
+done
+if [ -z "$STUB" ]; then
   echo "no stub found" >&2; exit 1
 fi
+echo "using stub: $STUB" >&2
 ukify build --linux=/mnt/linux --initrd=/mnt/initrd --cmdline="@/mnt/cmdline" --os-release="@/mnt/os-release" --uname="6.11.0-test" --output=/mnt/uki.efi --stub="$STUB" --measure >/dev/null 2>&1 || ukify build --linux=/mnt/linux --initrd=/mnt/initrd --cmdline="@/mnt/cmdline" --os-release="@/mnt/os-release" --uname="6.11.0-test" --output=/mnt/uki.efi --stub="$STUB"
 ls -lh /mnt/uki.efi
 "#;
@@ -82,22 +86,29 @@ ls -lh /mnt/uki.efi
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        // Podman image pull failures (125) or missing tools are skips, not failures.
+        // Podman image pull failures (125) or missing system tools are skips.
         if out.status.code() == Some(125)
             || stderr.contains("no stub found")
             || stderr.contains("dnf")
+            || stderr.contains("image not known")
+            || stderr.contains("unable to find image")
         {
             println!("skip: ukify container not available: stdout={stdout} stderr={stderr}");
             return None;
         }
-        println!("skip: ukify build failed (may be missing deps): stdout={stdout} stderr={stderr}");
-        return None;
+        // Container was available but ukify build itself failed: hard failure.
+        panic!(
+            "ukify build failed {} stdout: {stdout} stderr: {stderr}",
+            out.status
+        );
     }
 
     let uki_path = tmp.join("uki.efi");
     if !uki_path.is_file() {
-        println!("skip: uki.efi not produced");
-        return None;
+        panic!(
+            "ukify succeeded but uki.efi not produced at {}",
+            uki_path.display()
+        );
     }
     Some(uki_path)
 }
