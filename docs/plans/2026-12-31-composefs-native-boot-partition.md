@@ -232,7 +232,7 @@ git commit -m "feat(gpt): add the optional boot partition to the disk layout"
   superblock volume name and assert `boot`, and assert the UUID.
 - `assemble_disk_with_boot_places_partitions`: assemble with
   `Some(boot_path)` on an `InMemory`/sparse raw device; parse with
-  `gptman`: three entries, boot bytes at offset `3147776*512` match
+  `gptman`: three entries, boot bytes at offset `1050624*512` match
   the boot image, root at `root_start`.
 - `assemble_disk_without_boot_unchanged`: existing assembly test
   output byte-compared against a golden assembled without this change
@@ -385,7 +385,8 @@ paths); the root tree keeps `/state`, `/composefs`, and an empty
 tuple for ostree; add a native variant that returns all three
 (start/size per partition by type GUID) and use it in the
 `NAEDOKO_NATIVE_E2E` full-disk path: assert boot partition start
-`3147776`, size `2097152`, the boot fs volume name `boot` via the
+`1050624`, size `2097152`, root start `3147776`, the boot fs volume
+  name `boot` via the
 ext4 reader, the root `/boot` empty, and the BLS content on the boot
 fs.
 
