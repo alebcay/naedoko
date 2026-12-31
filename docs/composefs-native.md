@@ -218,6 +218,7 @@ On the boot partition the layout is
 /grub2/grub.cfg
 /grub2/bootuuid.cfg
 /grub2/grubenv
+/efi                   # ESP mountpoint (running: /boot/efi)
 ```
 
 The compat copy at `loader.0` exists because seed injection writes via `loader.0` for ostree modes. Native writes both paths so the seed step can inject machine-id kargs before the split lands in the boot tree (`crates/naedoko/src/pipeline/mod.rs:420`, `crates/naedoko/src/pipeline/boot.rs:726-740`).

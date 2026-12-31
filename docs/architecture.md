@@ -420,7 +420,6 @@ On the root partition
   <128-hex>.origin       # [origin] [boot] [image]
 /state/os/default/var               # physical (running: /sysroot/state/os/default/var)
 /boot/                   # empty directory, mountpoint for the boot partition
-/boot/efi                # empty mountpoint placeholder in native mode
 ```
 
 On the boot partition (`crates/naedoko/src/pipeline/mod.rs:477-481`, `crates/naedoko/src/pipeline/emit.rs:605-614`)
@@ -437,6 +436,7 @@ On the boot partition (`crates/naedoko/src/pipeline/mod.rs:477-481`, `crates/nae
   grub.cfg
   bootuuid.cfg          # carries boot filesystem UUID
   grubenv
+/efi                    # ESP mountpoint (running: /boot/efi)
 ```
 
 At boot the initramfs mounts the root partition at `/sysroot` and systemd mounts the boot partition at `/boot` via `systemd.mount-extra` (`crates/naedoko/src/pipeline/boot.rs:681-697`). The mounted view therefore has `/boot` populated from the boot partition while `/sysroot` contains `composefs` and `state`.
