@@ -29,3 +29,10 @@ crates/naedoko-xfs/testdata/** -text
 
 # The erofs fixtures follow the same xfs/ext4 precedent.
 crates/naedoko-erofs/testdata/** -text
+
+# The composefs parity fixtures follow the same precedent: the .tar is
+# byte-precise test input, and the line-based .dump the emitter pins
+# must stay in the LF form the generator writes on every checkout
+# (the dumpfile test compares the emitted text exactly).
+crates/naedoko/testdata/*.tar  -text
+crates/naedoko/testdata/*.dump text eol=lf
