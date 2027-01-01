@@ -273,10 +273,7 @@ pub fn print_usage(w: &mut impl std::io::Write, prog: &str) {
         w,
         "assembled from the EFI payloads found inside the image (shim and"
     );
-    let _ = writeln!(
-        w,
-        "GRUB2 for BLS, systemd-boot for UKI)."
-    );
+    let _ = writeln!(w, "GRUB2 for BLS, systemd-boot for UKI).");
     let _ = writeln!(w);
     let _ = writeln!(
         w,

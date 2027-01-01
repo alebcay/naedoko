@@ -33,24 +33,30 @@ const EXPECTED_QCOW2_SHA256: &str =
     "26aec0911e99419cae275664fb8ee4a879395fa9b2ae4575d93497105003e7b0";
 
 /// Pinned SHA-256 of the native disk (ESP + boot + ext4 root). Re-pinned for the
-/// digest parity wave: real mtimes, narrowed transform to boot/sysroot/run, xattr
-/// parity (security.selinux via policy with l-code, no trailing NUL), and hardlink
-/// nid sharing.
+/// digest parity wave (real mtimes, narrowed transform to boot/sysroot/run, xattr
+/// parity via policy with l-code without trailing NUL, hardlink nid sharing):
+/// old `0b60e1b2b77fedc491b010b63ca91e07adda857f7bec3fa30bdcb996b526216d` →
+/// `d418f24f081ca69058d17d49f537a8f1684392e3b68b65ac69158ea05c4a1c5e`.
 const EXPECTED_QCOW2_SHA256_NATIVE: &str =
-    "0b60e1b2b77fedc491b010b63ca91e07adda857f7bec3fa30bdcb996b526216d";
+    "d418f24f081ca69058d17d49f537a8f1684392e3b68b65ac69158ea05c4a1c5e";
 
 /// Pinned SHA-256 of the xfs-root native disk (ESP + boot + xfs root). Re-pinned
-/// for the digest parity wave: real mtimes, narrowed transform, xattr parity, and
-/// hardlink nid sharing.
+/// for the digest parity wave (real mtimes, narrowed transform, xattr parity via
+/// policy l-code without trailing NUL, hardlink nid sharing): old
+/// `6876cb55deda78a01144326e9fec6e1ba8e91bd5a7e36097d86cec7af265bc11` →
+/// `f2f88775e4ab8f2c61fb2e0d54316b918deee870c3b079d149f0c026fe1d692f`.
 const EXPECTED_QCOW2_SHA256_NATIVE_XFS: &str =
-    "6876cb55deda78a01144326e9fec6e1ba8e91bd5a7e36097d86cec7af265bc11";
+    "f2f88775e4ab8f2c61fb2e0d54316b918deee870c3b079d149f0c026fe1d692f";
 
 /// Pinned SHA-256 of the UKI disk (1 GiB ESP, no boot, UKI at EFI/Linux/bootc/).
 /// The fixture is the minimal PE with the correct embedded digest, through the full
-/// pipeline; two builds are byte-identical. Re-pinned for the digest parity wave:
-/// real mtimes, narrowed transform, xattr parity, and hardlink nid sharing.
+/// pipeline; two builds are byte-identical. Re-pinned for the digest parity wave
+/// (real mtimes, narrowed transform to boot/sysroot/run, xattr parity via policy
+/// l-code without trailing NUL, hardlink nid sharing): old
+/// `7d2dc4f13b0877c72699a30720ec34df3e0610485724b0dae07af06b097755fa` →
+/// `a359a1ca1684653b6586de96b450dde89744b5cbc173c51657d2ee87e7e7832b`.
 const EXPECTED_QCOW2_SHA256_UKI: &str =
-    "7d2dc4f13b0877c72699a30720ec34df3e0610485724b0dae07af06b097755fa";
+    "a359a1ca1684653b6586de96b450dde89744b5cbc173c51657d2ee87e7e7832b";
 
 const UKI_OSREL: &[u8] = b"PRETTY_NAME=\"Fedora Linux\"\nVERSION_ID=41\n";
 const UKI_PATH: &str = "boot/EFI/Linux/fedora.efi";

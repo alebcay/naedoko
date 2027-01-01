@@ -1716,9 +1716,12 @@ fn regression_tar_long_symlink_pax_roundtrip() {
 
 const NATIVE_KVER: &str = "6.12.9-200.fc41.x86_64";
 const NATIVE_FILE_CONTEXTS: &str = "/.* system_u:object_r:usr_t:s0\n/etc(/.*)? system_u:object_r:etc_t:s0\n/ -d system_u:object_r:root_t:s0\n";
-/// Pinned native digest for the TMT fixture. Re-pinned for the digest parity wave:
-/// real mtimes, narrowed transform, xattr parity, and hardlink nid sharing.
-const EXPECTED_NATIVE_DIGEST_TMT: &str = "8ab1345f1689760244e433e9d18b6edc7d7e1b57f62f1cbfa8fcba7f67fa2d0c84c42d5e293861f133017d3caecdb03bc27f30375039df7f09944bd21b6e9545";
+/// Pinned native digest for the TMT fixture. Re-pinned for the digest parity wave
+/// (real mtimes, narrowed transform to boot/sysroot/run, xattr parity via
+/// policy l-code without trailing NUL, hardlink nid sharing): old
+/// `8ab1345f1689760244e433e9d18b6edc7d7e1b57f62f1cbfa8fcba7f67fa2d0c84c42d5e293861f133017d3caecdb03bc27f30375039df7f09944bd21b6e9545` →
+/// `c59fbd0f787de03e0b3b2cbbfc01b31ac45ad3776ddb85cdb7369acf29949251a54ba9bc0be2d24cdd2e78220034e9fb24101b45813c3ce18beae22378b1badd`.
+const EXPECTED_NATIVE_DIGEST_TMT: &str = "c59fbd0f787de03e0b3b2cbbfc01b31ac45ad3776ddb85cdb7369acf29949251a54ba9bc0be2d24cdd2e78220034e9fb24101b45813c3ce18beae22378b1badd";
 
 fn native_tmt_entries() -> BTreeMap<String, Vec<u8>> {
     let mut m = BTreeMap::new();
