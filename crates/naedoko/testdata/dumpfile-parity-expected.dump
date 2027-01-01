@@ -1,6 +1,7 @@
 / 0 40755 12 0 0 0 1798243200.0 - - - security.selinux=system_u:object_r:root_t:s0\x00
 /boot 0 40755 2 0 0 0 1798243200.0 - - - security.selinux=system_u:object_r:boot_t:s0\x00
 /dev 0 40755 2 0 0 0 1790000310.0 - - - security.selinux=system_u:object_r:device_t:s0\x00
+/dev/note 2 100644 1 0 0 0 1790000313.0 - d\n - security.selinux=system_u:object_r:device_t:s0\x00
 /etc 0 40755 3 0 0 0 1790000100.0 - - - security.selinux=system_u:object_r:etc_t:s0\x00
 /etc/selinux 0 40755 3 0 0 0 1790000101.0 - - - security.selinux=system_u:object_r:etc_t:s0\x00
 /etc/selinux/config 39 100644 1 0 0 0 1790000102.0 - SELINUX=enforcing\nSELINUXTYPE=targeted\n - security.selinux=system_u:object_r:etc_t:s0\x00
@@ -10,10 +11,13 @@
 /etc/selinux/targeted/contexts/files/file_contexts 495 100644 1 0 0 0 1790000106.0 ff/ecaad8b3cdc59cdacb1d009283a5d53ea2e7326758724227a8a4587efef43158a2cebd12bfb72769c7861c37ccfdb22d597a7658f9efccce4582b4ba16f3ce - ffecaad8b3cdc59cdacb1d009283a5d53ea2e7326758724227a8a4587efef43158a2cebd12bfb72769c7861c37ccfdb22d597a7658f9efccce4582b4ba16f3ce security.selinux=system_u:object_r:etc_t:s0\x00
 /etc/selinux/targeted/contexts/files/file_contexts.local 53 100644 1 0 0 0 1790000107.0 - /usr/bin/hello.sh\t\tsystem_u:object_r:shell_exec_t:s0\n - security.selinux=system_u:object_r:etc_t:s0\x00
 /proc 0 40555 2 0 0 0 1790000308.0 - - - security.selinux=system_u:object_r:proc_t:s0\x00
+/proc/note 2 100644 1 0 0 0 1790000311.0 - p\n - security.selinux=system_u:object_r:proc_t:s0\x00
 /run 0 40755 2 0 0 0 1798243200.0 - - - security.selinux=system_u:object_r:var_run_t:s0\x00
 /sys 0 40555 2 0 0 0 1790000309.0 - - - security.selinux=system_u:object_r:sysfs_t:s0\x00
+/sys/note 2 100644 1 0 0 0 1790000312.0 - s\n - security.selinux=system_u:object_r:sysfs_t:s0\x00
 /sysroot 0 40755 2 0 0 0 1798243200.0 - - - security.selinux=system_u:object_r:default_t:s0\x00
 /tmp 0 41777 2 0 0 0 1790000306.0 - - - security.selinux=system_u:object_r:tmp_t:s0\x00
+/tmp/leftover 2 100644 1 0 0 0 1790000307.0 - t\n - security.selinux=system_u:object_r:tmp_t:s0\x00
 /usr 0 40755 3 0 0 0 1798243200.0 - - - security.selinux=system_u:object_r:usr_t:s0\x00
 /usr/bin 0 40755 2 0 0 0 1790000200.0 - - - security.selinux=system_u:object_r:bin_t:s0\x00
 /usr/bin/big.bin 5000 100644 1 0 0 0 1790000205.0 89/066e36ab63df1c9059e3e66b4838aa427fbdfb662116cfe6557197b0488b831680bf95038063f209718ad9e47a10aa4c0cd8eae4a830a9db153181c467571e - 89066e36ab63df1c9059e3e66b4838aa427fbdfb662116cfe6557197b0488b831680bf95038063f209718ad9e47a10aa4c0cd8eae4a830a9db153181c467571e security.selinux=system_u:object_r:bin_t:s0\x00

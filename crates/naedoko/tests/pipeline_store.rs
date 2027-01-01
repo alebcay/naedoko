@@ -268,7 +268,7 @@ fn repoless_etc_neither_errors() {
 fn repoless_excluded_toplevels_non_dir_errors() {
     let mut tree = simple_tree_with_etc();
     tree.add_file(
-        "/tmp",
+        "/run",
         Arc::from(b"x".as_slice()),
         0o644,
         0,
@@ -280,7 +280,7 @@ fn repoless_excluded_toplevels_non_dir_errors() {
     let mut out = Vec::new();
     let err = repoless_commit_tree(&mut tree, false, &mut out).unwrap_err();
     assert!(
-        err.to_string().contains("/tmp is not a directory"),
+        err.to_string().contains("/run is not a directory"),
         "got {err:?}"
     );
 }
@@ -483,6 +483,18 @@ fn repoless_commit_tree_shape() {
         None,
     )
     .unwrap();
+    for p in ["/dev/child", "/proc/child", "/sys/child"] {
+        tree.add_file(
+            p,
+            Arc::from(b"x".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    }
     tree.add_file(
         "/usr/bin/bash",
         Arc::from(b"bash".as_slice()),
@@ -497,9 +509,15 @@ fn repoless_commit_tree_shape() {
     repoless_commit_tree(&mut tree, false, &mut out).unwrap();
     assert!(!tree.has("/etc"));
     assert!(tree.has("/usr/etc/hostname"));
-    for d in ["/run", "/tmp", "/dev", "/proc", "/sys"] {
+    // Task 3 reverses the UKI wave's wider ostree-ext list: only
+    // boot, sysroot and run are emptied (composefs-oci parity, ledger
+    // item 6); tmp, proc, sys, dev keep their content. This was the
+    // deferred minor from the UKI wave.
+    assert!(tree.has("/run"), "/run toplevel should stay");
+    assert!(!tree.has("/run/child"), "/run children dropped");
+    for d in ["/tmp", "/dev", "/proc", "/sys"] {
         assert!(tree.has(d), "{d} toplevel should stay");
-        assert!(!tree.has(&format!("{d}/child")), "{d} children dropped");
+        assert!(tree.has(&format!("{d}/child")), "{d} children must survive");
     }
     assert!(tree.has("/ostree"));
 }

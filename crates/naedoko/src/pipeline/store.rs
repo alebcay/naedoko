@@ -37,18 +37,20 @@ const SYNTH_SUBJECT: &str = "naedoko synthesized deployment";
 /// fstab opt-out.
 const COREOS_GENERATOR: &str = "/usr/lib/systemd/system-generators/coreos-boot-mount-generator";
 
-/// Runtime and boot toplevels whose children are dropped in the commit.
+/// Toplevels whose children are dropped in the commit.
 ///
-/// Upstream `transform_for_boot` empties `/boot`, `/sysroot` and `/run`
-/// (composefs-oci `crates/composefs-oci/src/design.rs`, "Emptied directories
-/// for boot"; composefs-boot `crates/composefs-boot/src/integration.rs`
-/// `REQUIRED_TOPLEVEL_TO_EMPTY_DIRS`). `/boot` is emptied to avoid a
-/// circular dependency with the UKI-embedded composefs digest, `/sysroot`
-/// to avoid traversing ostree-container content during labeling. naedoko
-/// keeps the wider ostree-ext list (`tmp`, `proc`, `sys`, `dev`) alongside
-/// them for deployment correctness; those are not part of upstream's boot
-/// transform and are a deliberate divergence.
-const EXCLUDED_TOPLEVELS: &[&str] = &["run", "tmp", "proc", "sys", "dev", "boot", "sysroot"];
+/// Matches the composefs transform exactly: `transform_for_oci` empties
+/// `/run` (`composefs/src/generic_tree.rs:936-959`, `canonicalize_run`) and
+/// `transform_for_boot` empties `/boot` and `/sysroot`
+/// (`composefs-boot/src/integration.rs:29-45`,
+/// `REQUIRED_TOPLEVEL_TO_EMPTY_DIRS`). No other toplevel is touched:
+/// `/tmp`, `/proc`, `/sys`, `/dev` keep their content and own mtimes
+/// (measured ground truth 2026-12-31, `docs/composefs-parity.md` transform
+/// rules and ledger item 6). The UKI wave kept the wider ostree-ext list
+/// (`tmp`, `proc`, `sys`, `dev`) as a deliberate divergence for deployment
+/// correctness; this wave reverses it to match `composefs-oci` byte for
+/// byte.
+const EXCLUDED_TOPLEVELS: &[&str] = &["boot", "sysroot", "run"];
 
 /// Metadata describing the synthesized commit for repoless images and the
 /// management keys stamped on the merge commit.
@@ -837,8 +839,12 @@ fn commit_tree_with(
             return Err(PipelineError::Other(format!("/{name} is not a directory")));
         }
         let dropped = tree.remove_children(&p);
-        // For native path, empty_toplevel_dirs semantics: /boot, /sysroot, /run get /usr's mtime.
-        // Ostree/repoless keeps uniform-zero (no copy). Only native (remap_etc=false) copies.
+        // Bootc empties only /boot, /sysroot, /run and sets each to /usr's
+        // mtime (composefs-boot integration.rs:29-45, generic_tree.rs:936-959).
+        // Task 3 narrowed EXCLUDED_TOPLEVELS to those three (reversing the
+        // UKI wave's wider ostree-ext list); /tmp, /proc, /sys, /dev are no
+        // longer emptied. Only the native path carries real mtimes, so only
+        // it copies /usr's mtime (ostree/repoless keep uniform zero).
         if !remap_etc {
             if matches!(name, &"boot" | &"sysroot" | &"run") {
                 if let Some((sec, nsec)) = usr_mtime {
@@ -1601,13 +1607,20 @@ mod tests {
         for dir in ["/boot", "/sysroot", "/run", "/tmp", "/proc", "/sys", "/dev"] {
             t.add_directory(dir, 0o755, 0, 0, BTreeMap::new()).unwrap();
         }
-        // Leftover content that must be removed from the composefs image.
+        // Content under the emptied three must be removed; content under the
+        // surviving four must survive (ground truth: only boot, sysroot, run
+        // are emptied, docs/composefs-parity.md transform rules, ledger
+        // item 6). This reverses the UKI wave's wider ostree-ext list.
         for (path, data) in [
             ("/boot/leftover", b"uki-bytes" as &[u8]),
             ("/boot/EFI/Linux/uki.efi", b"efi" as &[u8]),
             ("/sysroot/leftover", b"ostree-content" as &[u8]),
             ("/run/leftover", b"runtime" as &[u8]),
             ("/tmp/cache", b"tmp" as &[u8]),
+            ("/tmp/leftover", b"tmp-keep" as &[u8]),
+            ("/proc/note", b"proc" as &[u8]),
+            ("/sys/note", b"sys" as &[u8]),
+            ("/dev/note", b"dev" as &[u8]),
         ] {
             // Ensure parents exist for nested paths.
             if let Some(parent) = naedoko_util::parent_of(path)
@@ -1633,6 +1646,23 @@ mod tests {
             None,
         )
         .unwrap();
+        // Set distinct mtimes so the transform's mtime normalization is
+        // observable: /usr is the source, emptied dirs must inherit it,
+        // survivors keep their own. Mirrors the fixture tar's mtimes.
+        let _ = t.set_mtime("/", 1, 0);
+        let _ = t.set_mtime("/usr", 1798243200, 0);
+        let _ = t.set_mtime("/boot", 1790000300, 0);
+        let _ = t.set_mtime("/sysroot", 1790000302, 0);
+        let _ = t.set_mtime("/run", 1790000304, 0);
+        let _ = t.set_mtime("/tmp", 1790000306, 0);
+        let _ = t.set_mtime("/proc", 1790000308, 0);
+        let _ = t.set_mtime("/sys", 1790000309, 0);
+        let _ = t.set_mtime("/dev", 1790000310, 0);
+        // File mtimes for the surviving content (kept verbatim).
+        let _ = t.set_mtime("/tmp/leftover", 1790000307, 0);
+        let _ = t.set_mtime("/proc/note", 1790000311, 0);
+        let _ = t.set_mtime("/sys/note", 1790000312, 0);
+        let _ = t.set_mtime("/dev/note", 1790000313, 0);
         t
     }
 
@@ -1641,7 +1671,9 @@ mod tests {
         let mut tree = commit_tree_with_boot_sysroot_fixture(false);
         let mut log = Vec::new();
         native_commit_tree(&mut tree, false, &mut log).unwrap();
-        for dir in ["/boot", "/sysroot", "/run", "/tmp", "/proc", "/sys", "/dev"] {
+        // Emptied toplevels: boot, sysroot, run — content removed and mtime
+        // normalized to /usr's (generic_tree.rs:936-959, integration.rs:29-45).
+        for dir in ["/boot", "/sysroot", "/run"] {
             assert!(tree.has(dir), "{dir} must remain as empty directory");
             let node = tree.node(dir).unwrap();
             assert_eq!(
@@ -1653,11 +1685,40 @@ mod tests {
                 !tree.has(&format!("{dir}/leftover")),
                 "{dir}/leftover must be removed"
             );
+            assert_eq!(
+                (node.mtime_sec, node.mtime_nsec),
+                (1798243200, 0),
+                "{dir} must carry /usr's mtime"
+            );
         }
         assert!(
             !tree.has("/boot/EFI/Linux/uki.efi"),
             "nested boot content must be removed"
         );
+        // Root inherits /usr's mtime (generic_tree.rs:851-871).
+        let root = tree.node("/").unwrap();
+        assert_eq!((root.mtime_sec, root.mtime_nsec), (1798243200, 0));
+        // Survivors: tmp, proc, sys, dev keep content and own mtimes (ledger
+        // item 6, ground truth 2026-12-31: bootc does not empty them).
+        for (dir, file, mtime) in [
+            ("/tmp", "/tmp/leftover", 1790000306u64),
+            ("/proc", "/proc/note", 1790000308u64),
+            ("/sys", "/sys/note", 1790000309u64),
+            ("/dev", "/dev/note", 1790000310u64),
+        ] {
+            assert!(tree.has(dir), "{dir} must remain");
+            let node = tree.node(dir).unwrap();
+            assert_eq!(node.kind, NodeKind::Directory);
+            assert_eq!(
+                (node.mtime_sec, node.mtime_nsec),
+                (mtime, 0),
+                "{dir} must keep its own mtime"
+            );
+            assert!(tree.has(file), "{file} must survive the transform");
+        }
+        // File mtimes of survivors are preserved verbatim.
+        assert_eq!(tree.node("/tmp/leftover").unwrap().mtime_sec, 1790000307);
+        assert_eq!(tree.node("/proc/note").unwrap().mtime_sec, 1790000311);
         assert!(
             tree.has("/usr/lib/os-release"),
             "non-emptied content must survive"
@@ -1692,6 +1753,12 @@ mod tests {
             !tree.has("/boot/EFI/Linux/uki.efi"),
             "nested boot content must be removed"
         );
+        // Survivors: tmp, proc, sys, dev were the deferred minor — the UKI
+        // wave emptied all seven, Task 3 narrows to boot, sysroot, run to
+        // match composefs-oci (ledger item 6).
+        for file in ["/tmp/leftover", "/proc/note", "/sys/note", "/dev/note"] {
+            assert!(tree.has(file), "{file} must survive in repoless mode");
+        }
         // /etc is remapped to /usr/etc in repoless mode.
         assert!(
             !tree.has("/etc"),
