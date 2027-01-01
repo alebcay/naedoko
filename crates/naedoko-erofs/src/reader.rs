@@ -325,15 +325,11 @@ fn read_inode_meta(image: &[u8], sb: &SuperblockInfo, nid: u64) -> Result<InodeM
         let nsec = read_u32_le(image, off + 40).unwrap_or(0);
         (sec, nsec)
     } else {
-        let sec = read_u32_le(image, off + 12).unwrap_or(0) as u64;
-        // For compact, nsec is implicit via superblock build_time_nsec when sec == build_time
-        // Our emitter stores nsec only in superblock; if sec matches build_time, use its nsec, else 0.
-        let nsec = if sec == sb.build_time as u64 {
-            sb.build_time_nsec
-        } else {
-            0
-        };
-        (sec, nsec)
+        // Compact inodes carry no mtime of their own: the kernel reads
+        // the superblock build_time (fs/erofs/inode.c erofs_fill_inode),
+        // which the composefs V1 writer sets to the minimum mtime
+        // (writer.rs:1784-1788).
+        (sb.build_time, sb.build_time_nsec)
     };
     Ok(InodeMeta {
         i_format,
@@ -355,34 +351,60 @@ fn read_inode_meta(image: &[u8], sb: &SuperblockInfo, nid: u64) -> Result<InodeM
 }
 
 /// Reads symlink target bytes for an inode.
-fn read_symlink_target(image: &[u8], meta: &InodeMeta) -> Result<String, ErofsError> {
-    if meta.layout != LAYOUT_FLAT_INLINE {
+fn read_symlink_target(
+    image: &[u8],
+    sb: &SuperblockInfo,
+    meta: &InodeMeta,
+) -> Result<String, ErofsError> {
+    // Promoted symlinks (Epoch1 fixup, writer.rs:2036-2052) store the
+    // target in a data block; all others inline it.
+    let bytes: &[u8] = if meta.layout == LAYOUT_FLAT_INLINE {
+        let data_off = meta
+            .iloc
+            .checked_add(meta.isize)
+            .and_then(|v| v.checked_add(meta.xattr_isize))
+            .ok_or_else(|| ErofsError::InvalidStructure {
+                detail: "symlink data_off overflow".to_string(),
+            })?;
+        let end = data_off
+            .checked_add(meta.size)
+            .ok_or_else(|| ErofsError::InvalidStructure {
+                detail: "symlink end overflow".to_string(),
+            })?;
+        if end > image.len() as u64 {
+            return Err(ErofsError::Truncated {
+                needed: end,
+                have: image.len() as u64,
+            });
+        }
+        &image[data_off as usize..end as usize]
+    } else if meta.layout == LAYOUT_FLAT_PLAIN {
+        let block_size = 1u64 << sb.blkszbits;
+        let off = (meta.i_u as u64).checked_mul(block_size).ok_or_else(|| {
+            ErofsError::InvalidStructure {
+                detail: "symlink block offset overflow".to_string(),
+            }
+        })?;
+        let end = off
+            .checked_add(meta.size)
+            .ok_or_else(|| ErofsError::InvalidStructure {
+                detail: "symlink block end overflow".to_string(),
+            })?;
+        if end > image.len() as u64 {
+            return Err(ErofsError::Truncated {
+                needed: end,
+                have: image.len() as u64,
+            });
+        }
+        &image[off as usize..end as usize]
+    } else {
         return Err(ErofsError::InvalidStructure {
             detail: format!(
-                "symlink nid {} layout {} want FLAT_INLINE",
+                "symlink nid {} layout {} want FLAT_INLINE or FLAT_PLAIN",
                 meta.i_ino, meta.layout
             ),
         });
-    }
-    let data_off = meta
-        .iloc
-        .checked_add(meta.isize)
-        .and_then(|v| v.checked_add(meta.xattr_isize))
-        .ok_or_else(|| ErofsError::InvalidStructure {
-            detail: "symlink data_off overflow".to_string(),
-        })?;
-    let end = data_off
-        .checked_add(meta.size)
-        .ok_or_else(|| ErofsError::InvalidStructure {
-            detail: "symlink end overflow".to_string(),
-        })?;
-    if end > image.len() as u64 {
-        return Err(ErofsError::Truncated {
-            needed: end,
-            have: image.len() as u64,
-        });
-    }
-    let bytes = &image[data_off as usize..end as usize];
+    };
     if bytes.contains(&0) {
         return Err(ErofsError::InvalidStructure {
             detail: "symlink target contains NUL".to_string(),
@@ -1343,6 +1365,9 @@ fn read_dirents(
 ) -> Result<Vec<(u64, u8, String)>, ErofsError> {
     let block_size = 1u64 << sb.blkszbits;
     if meta.layout == LAYOUT_FLAT_INLINE {
+        // V1 FlatInline directories carry their full blocks at `i_u` and
+        // only the tail inline (composefs reader.rs raw_blocks 280-298
+        // plus inline 824-855).
         let data_off = meta
             .iloc
             .checked_add(meta.isize)
@@ -1350,18 +1375,54 @@ fn read_dirents(
             .ok_or_else(|| ErofsError::InvalidStructure {
                 detail: "flat inline data_off overflow".to_string(),
             })?;
-        let end = data_off.saturating_add(meta.size);
-        if end > image.len() as u64 {
+        let nblocks = meta.size / block_size;
+        let tail_len = meta.size % block_size;
+        let mut collected = Vec::new();
+        let base = meta.i_u as u64;
+        // Even an empty tail must not point past the image.
+        if data_off > image.len() as u64 {
             return Err(ErofsError::Truncated {
-                needed: end,
+                needed: data_off,
                 have: image.len() as u64,
             });
         }
-        if meta.size == 0 {
-            return Ok(Vec::new());
+        for b in 0..nblocks {
+            let off = base
+                .checked_add(b)
+                .and_then(|v| v.checked_mul(block_size))
+                .ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: "flat inline dir block overflow".to_string(),
+                })?;
+            let end = off
+                .checked_add(block_size)
+                .ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: "flat inline dir block end overflow".to_string(),
+                })?;
+            if end > image.len() as u64 {
+                return Err(ErofsError::Truncated {
+                    needed: end,
+                    have: image.len() as u64,
+                });
+            }
+            let block = &image[off as usize..end as usize];
+            let where_ = format!("dir nid {} block {}", meta.i_ino, b);
+            collected.extend(parse_dirent_block(block, &where_)?);
         }
-        let block = &image[data_off as usize..end as usize];
-        return parse_dirent_block(block, &format!("dir nid {}", meta.i_ino));
+        if tail_len > 0 {
+            let end = data_off.saturating_add(tail_len);
+            if end > image.len() as u64 {
+                return Err(ErofsError::Truncated {
+                    needed: end,
+                    have: image.len() as u64,
+                });
+            }
+            let block = &image[data_off as usize..end as usize];
+            collected.extend(parse_dirent_block(
+                block,
+                &format!("dir nid {} inline tail", meta.i_ino),
+            )?);
+        }
+        return Ok(collected);
     }
     let base = meta.i_u as u64;
     let start = base.saturating_mul(block_size);
@@ -1832,7 +1893,7 @@ fn walk_body(
                 }
                 0xa000 => {
                     // Symlink
-                    let target = read_symlink_target(image, &child_meta)?;
+                    let target = read_symlink_target(image, sb, &child_meta)?;
                     let filtered = without_composefs_xattrs(&child_xattrs);
                     if tree.entries.contains_key(&child_abs) {
                         return Err(ErofsError::InvalidStructure {
@@ -3504,21 +3565,21 @@ mod tests {
 
     #[test]
     fn dirent_inline_end_truncated_via_saturating() {
-        // data_off ok, but data_off + size saturates beyond image => Truncated
+        // data_off ok, but data_off + tail saturates beyond image => Truncated
         let image = vec![0u8; 4096];
         let sb = sb_info();
-        // data_off = 1152+32=1184, size = 5000 => end 6184 > 4096
-        let meta = inline_meta(1152, 32, 0, 5000);
+        // data_off = 1152+32=1184, tail = 3000 (size < one block) => end 4184 > 4096
+        let meta = inline_meta(1152, 32, 0, 3000);
         let err = read_dirents(&image, &sb, &meta).expect_err("must be truncated");
         assert!(
             matches!(
                 err,
                 ErofsError::Truncated {
-                    needed: 6184,
+                    needed: 4184,
                     have: 4096
                 }
             ),
-            "want Truncated 6184/4096, got {err:?}"
+            "want Truncated 4184/4096, got {err:?}"
         );
     }
 

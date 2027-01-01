@@ -1500,6 +1500,16 @@ fn emit_native_image_from_flat(flat: &Tree) -> Result<Vec<u8>, PipelineError> {
             "flat deployment root not found".to_string(),
         ));
     }
+    // Hardlink leaf keys: one shared key per group the flatten recorded
+    // (composefs shares one leaf per tar-declared hardlink set,
+    // composefs-oci image.rs:64-70). The canonical path is the key.
+    let mut leaf_keys: BTreeMap<String, String> = BTreeMap::new();
+    for group in flat.hardlink_leaf_groups() {
+        let canonical = group[0].clone();
+        for member in &group {
+            leaf_keys.insert(member.clone(), canonical.clone());
+        }
+    }
     let mut children_map: BTreeMap<String, Vec<(&str, &naedoko_stage::Node)>> = BTreeMap::new();
     for (rel, node) in &rel_map {
         let Some(parent) = naedoko_util::parent_of(rel) else {
@@ -1515,6 +1525,7 @@ fn emit_native_image_from_flat(flat: &Tree) -> Result<Vec<u8>, PipelineError> {
         path: &str,
         rel_map: &BTreeMap<String, &naedoko_stage::Node>,
         children_map: &BTreeMap<String, Vec<(&str, &naedoko_stage::Node)>>,
+        leaf_keys: &BTreeMap<String, String>,
         depth: usize,
     ) -> Result<DirSpec, PipelineError> {
         if depth > MAX_COMPOSEFS_TREE_DEPTH {
@@ -1553,27 +1564,37 @@ fn emit_native_image_from_flat(flat: &Tree) -> Result<Vec<u8>, PipelineError> {
             }
             match child_node.kind {
                 NodeKind::Directory => {
-                    let dir_spec = build_dir_native(rel, rel_map, children_map, depth + 1)?;
+                    let dir_spec =
+                        build_dir_native(rel, rel_map, children_map, leaf_keys, depth + 1)?;
                     children.push(EntrySpec::Dir(dir_spec));
                 }
                 NodeKind::File => {
                     let mode_u16 = (child_node.mode & 0o7777) as u16;
-                    // Native mode: every file is an FsVerityObject (full SHA-512).
-                    let od = ObjectDigest::of_bytes(&child_node.content);
-                    let hex = od.to_hex();
+                    // Inline split at 64 bytes (composefs INLINE_CONTENT_MAX_V0,
+                    // composefs/src/lib.rs:96, fs.rs:655-661): files at or
+                    // below the threshold serialize inline; larger files
+                    // are external FsVerityObjects (full SHA-512).
+                    let content =
+                        if child_node.content.len() <= naedoko_erofs::emit::INLINE_CONTENT_MAX_V0 {
+                            FileContent::Bytes(child_node.content.to_vec())
+                        } else {
+                            let od = ObjectDigest::of_bytes(&child_node.content);
+                            FileContent::FsVerityObject {
+                                hash: od.to_hex(),
+                                size: child_node.content.len() as u64,
+                            }
+                        };
                     let mut f = FileSpec::new(
                         name,
                         mode_u16,
                         child_node.uid,
                         child_node.gid,
                         child_node.xattrs.clone(),
-                        FileContent::FsVerityObject {
-                            hash: hex,
-                            size: child_node.content.len() as u64,
-                        },
+                        content,
                     );
                     f.mtime_sec = child_node.mtime_sec;
                     f.mtime_nsec = child_node.mtime_nsec;
+                    f.hardlink_key = leaf_keys.get(*rel).cloned();
                     children.push(EntrySpec::File(f));
                 }
                 NodeKind::Symlink => {
@@ -1588,6 +1609,7 @@ fn emit_native_image_from_flat(flat: &Tree) -> Result<Vec<u8>, PipelineError> {
                     );
                     s.mtime_sec = child_node.mtime_sec;
                     s.mtime_nsec = child_node.mtime_nsec;
+                    s.hardlink_key = leaf_keys.get(*rel).cloned();
                     children.push(EntrySpec::Symlink(s));
                 }
             }
@@ -1625,7 +1647,7 @@ fn emit_native_image_from_flat(flat: &Tree) -> Result<Vec<u8>, PipelineError> {
         dir_spec.mtime_nsec = node.mtime_nsec;
         Ok(dir_spec)
     }
-    let root_spec = build_dir_native("/", &rel_map, &children_map, 0)?;
+    let root_spec = build_dir_native("/", &rel_map, &children_map, &leaf_keys, 0)?;
     let spec = ImageSpec {
         prefix: "/".to_string(),
         root: root_spec,

@@ -8,12 +8,19 @@ pub mod model;
 pub(crate) mod render;
 #[cfg(test)]
 pub(crate) mod test_helpers;
+pub(crate) mod v1;
 pub(crate) mod xattrs;
 
 pub use model::{DirSpec, EntrySpec, FileContent, FileSpec, ImageSpec, SymlinkSpec};
 
 use crate::ErofsError;
 use crate::emit::collect::{collect, collect_native};
+
+/// Maximum inline file content in bytes: files at or below this size
+/// serialize inline in the inode, larger files become external
+/// fs-verity objects (`composefs/src/lib.rs:96`, `INLINE_CONTENT_MAX_V0`,
+/// applied at `composefs/src/fs.rs:618` and `fs.rs:655-661`).
+pub const INLINE_CONTENT_MAX_V0: usize = 64;
 
 /// Emits the composefs/EROFS image for the spec (OSTree mode, SHA-256 redirects).
 ///
@@ -35,11 +42,11 @@ pub fn emit(spec: &ImageSpec) -> Result<Vec<u8>, ErofsError> {
 ///
 /// Deterministic: the output is a pure function of the spec. Uses
 /// `collect_native` so `FsVerityObject` payloads ride as `OverlayMetacopy`
-/// + redirect, and inline `Bytes` are hashed via fs-verity (not SHA-256).
+/// plus redirect and inline `Bytes` stay inline. Serialization is the
+/// composefs 0.10.0 Epoch1 (V1) writer, ported in `emit::v1`.
 pub fn emit_native(spec: &ImageSpec) -> Result<Vec<u8>, ErofsError> {
     let nodes = collect_native(spec)?;
-    let layout = layout::layout_nodes(&nodes)?;
-    let img = render::render(&layout)?;
+    let img = v1::write_v1(&nodes)?;
     crate::verify::validate(&img).map_err(|e| ErofsError::SelfCheckFailed {
         source: Box::new(e),
     })?;
@@ -94,6 +101,7 @@ mod tests {
         let root_nid = u16le_at(img, sb_off + 14) as u64;
         let inos = u64le_at(img, sb_off + 16);
         let blocks = u32le_at(img, sb_off + 36) as u64;
+        let xattr_blkaddr = u32le_at(img, sb_off + 44);
 
         // Basic sanity: image size matches blocks.
         assert_eq!(
@@ -143,9 +151,14 @@ mod tests {
                 "ibody out of bounds"
             );
 
-            // Decode xattrs from ibody.
+            // Decode xattrs from ibody, resolving shared refs against
+            // the V1 shared table.
             let xattrs = if ibody_len >= 12 {
-                decode_ibody(&img[pos + COMPACT_INODE_SIZE..pos + COMPACT_INODE_SIZE + ibody_len])
+                decode_ibody_shared(
+                    &img[pos + COMPACT_INODE_SIZE..pos + COMPACT_INODE_SIZE + ibody_len],
+                    img,
+                    xattr_blkaddr,
+                )
             } else {
                 BTreeMap::new()
             };
@@ -169,15 +182,23 @@ mod tests {
                         .to_string();
                 link_target = Some(target);
             } else if is_file {
-                if i_size == 0 {
-                    assert_eq!(layout, 2, "zero file layout want 2 got {layout}");
+                // Layout decides: the V1 native writer inlines files at
+                // or below INLINE_CONTENT_MAX_V0 (FlatInline; empty files
+                // are FlatPlain); external files are chunk-based with the
+                // chunk format in `i_u` (the ostree writer writes 0,
+                // which decodes as 4096-byte chunks).
+                if layout == 2 || (layout == 0 && i_size == 0) {
                     chunks = 0;
                 } else {
                     assert_eq!(layout, 4, "file layout want 4 got {layout} for {path}");
                     // chunk array after ibody aligned to 4
                     let base = (pos + COMPACT_INODE_SIZE + ibody_len) as u64;
                     let aligned = (base + 3) & !3;
-                    let nchunks = (i_size as u64).div_ceil(BLOCK_SIZE);
+                    // compute_chunk_bitsize (writer.rs:654-678) as
+                    // encoded in i_u's low five bits.
+                    let chunkbits = (i_u & 0x1f) + 12;
+                    let chunksize = 1u64 << chunkbits;
+                    let nchunks = (i_size as u64).div_ceil(chunksize);
                     chunks = nchunks;
                     // Verify chunks are 0xffffffff
                     for idx in 0..nchunks {
@@ -304,12 +325,20 @@ mod tests {
         nodes
     }
 
-    fn decode_ibody(data: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    /// Decodes the ibody block, resolving V1 shared xattr references
+    /// against the shared table (`xattr_blkaddr * BLOCK_SIZE + id * 4`,
+    /// composefs reader.rs:646-668).
+    fn decode_ibody_shared(
+        data: &[u8],
+        img: &[u8],
+        xattr_blkaddr: u32,
+    ) -> BTreeMap<String, Vec<u8>> {
         let mut out = BTreeMap::new();
         if data.len() < 12 {
             return out;
         }
-        let mut pos = 12usize;
+        let shared_count = data[4] as usize;
+        let mut pos = 12usize + shared_count * 4;
         while pos + 4 <= data.len() {
             let name_len = data[pos] as usize;
             let index = data[pos + 1];
@@ -328,6 +357,26 @@ mod tests {
             }
             let full = xattr_name(index, name);
             out.insert(full, value);
+        }
+        for i in 0..shared_count {
+            let id = u32::from_le_bytes([
+                data[12 + i * 4],
+                data[12 + i * 4 + 1],
+                data[12 + i * 4 + 2],
+                data[12 + i * 4 + 3],
+            ]) as usize;
+            let off = (xattr_blkaddr as usize) * (BLOCK_SIZE as usize) + id * 4;
+            assert!(off + 4 <= img.len(), "shared xattr {id} out of bounds");
+            let name_len = img[off] as usize;
+            let index = img[off + 1];
+            let value_len = u16le_at(img, off + 2) as usize;
+            assert!(
+                off + 4 + name_len + value_len <= img.len(),
+                "shared xattr {id} entry out of bounds"
+            );
+            let name = &img[off + 4..off + 4 + name_len];
+            let value = img[off + 4 + name_len..off + 4 + name_len + value_len].to_vec();
+            out.insert(xattr_name(index, name), value);
         }
         out
     }
@@ -609,6 +658,10 @@ mod tests {
         assert_eq!(bash.size as usize, 200_000);
         assert!(bash.xattrs.contains_key("trusted.overlay.redirect"));
         assert!(bash.xattrs.contains_key("trusted.overlay.metacopy"));
+        // The ostree writer's chunk table: 4096-byte chunks
+        // (ceil(200000/4096) = 49). The native V1 writer encodes the
+        // chunk format in `i_u` instead; both decode through the same
+        // parser formula.
         assert_eq!(bash.chunks, 200_000_u64.div_ceil(4096));
 
         // Symlink
@@ -999,13 +1052,18 @@ mod tests {
         );
         assert_eq!(redir.len(), 130, "native redirect length 1+2+1+126");
         assert_eq!(redir.chars().filter(|&c| c == '/').count(), 2);
-        // Inline Bytes in native mode also carries metacopy (fs-verity hashed)
+        // Inline Bytes (<= 64 bytes) carry NO overlay xattrs: composefs
+        // adds metacopy/redirect only for external files
+        // (writer.rs:1162-1198).
         let host = nodes.get("/etc/hostname").expect("hostname missing");
-        let host_mc = host
-            .xattrs
-            .get("trusted.overlay.metacopy")
-            .expect("hostname metacopy missing");
-        assert_eq!(host_mc.len(), 68, "hostname metacopy 68 bytes");
+        assert!(
+            !host.xattrs.contains_key("trusted.overlay.metacopy"),
+            "inline file must not carry metacopy"
+        );
+        assert!(
+            !host.xattrs.contains_key("trusted.overlay.redirect"),
+            "inline file must not carry redirect"
+        );
     }
 
     #[test]
@@ -1022,10 +1080,15 @@ mod tests {
             format!("{:x}", h.finalize())
         };
         // Pinned on first green run; re-pin only for intentional emitter changes.
-        // Re-pinned for the bare-redirect fix (native writer emits objects/<2>/<126> with no
-        // extension, so redirect is /{2}/{126} not /{2}/{126}.file).
+        // Re-pinned for the composefs 0.10.0 Epoch1 writer port (Task 5):
+        // the native path now serializes exactly like mkfs_erofs_versioned
+        // (V1) — compact inodes with `i_ino` = BFS index, shared xattr
+        // table, superblock build_time = min mtime, dirent blocks with the
+        // 2048-byte tail rule, whiteout stubs inheriting the root's stat.
+        // Byte parity is oracle-verified (pipeline_native
+        // native_composefs_byte_parity_fixture).
         assert_eq!(
-            hasher, "da33bdc3b866f539af24d2cd40374164218f8b5e573bb6e295b9e2ab48e7f4fd",
+            hasher, "43b045428daa85e95913d0ba45183a09b76badb780dc61a3736346a688e7f860",
             "native fixture pin: re-pin only for intentional emitter changes"
         );
     }

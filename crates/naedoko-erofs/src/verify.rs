@@ -160,6 +160,8 @@ fn parse_with_budget(
     // whole array and made the work quadratic in the entry count. The
     // budget still charges per walked entry, not per unique nid.
     let mut chunk_memo: BTreeMap<u64, u32> = BTreeMap::new();
+    // The root is walked first, so its label is known before any stub.
+    let mut root_selinux: Option<Vec<u8>> = None;
     // Iterative DFS to avoid stack overflow on deep nesting (e.g. root-loop).
     struct Task {
         path: String,
@@ -270,61 +272,27 @@ fn parse_with_budget(
                 detail: format!("inode {nid} iboff overflow"),
             })?;
 
-        match layout {
-            2 => {
-                let end = pos
-                    .checked_add(COMPACT_INODE_SIZE as u64)
-                    .and_then(|v| v.checked_add(ibody_len))
-                    .and_then(|v| v.checked_add(size))
-                    .ok_or_else(|| ErofsError::InvalidStructure {
-                        detail: format!("inode {nid} inline end overflow"),
-                    })?;
-                if size > 0 {
-                    let start_block = pos / BLOCK_SIZE;
-                    let end_block = end / BLOCK_SIZE;
-                    let last_byte_block = (end - 1) / BLOCK_SIZE;
-                    if start_block != end_block && last_byte_block != start_block {
-                        return Err(ErofsError::InvalidStructure {
-                            detail: format!(
-                                "inode {nid} (path {path}): inline payload crosses a block boundary"
-                            ),
-                        });
-                    }
-                } else if ibody_len > 0 {
-                    let start_block = pos / BLOCK_SIZE;
-                    let ibody_end = pos + COMPACT_INODE_SIZE as u64 + ibody_len;
-                    let last = (pos + COMPACT_INODE_SIZE as u64 + ibody_len - 1) / BLOCK_SIZE;
-                    let end_block = ibody_end / BLOCK_SIZE;
-                    if start_block != end_block && last != start_block {
-                        return Err(ErofsError::InvalidStructure {
-                            detail: format!(
-                                "inode {nid} (path {path}): inline payload crosses a block boundary"
-                            ),
-                        });
-                    }
+        // V1 FlatInline: the payload is the inline TAIL
+        // (`size % BLOCK_SIZE`); full blocks live at `i_u`
+        // (composefs reader.rs raw_blocks 280-298). The block-boundary
+        // rule is the pre-6.12 kernel constraint for the SYMLINK fast
+        // path; composefs's own fsck pins exactly that condition, per
+        // symlink (reader.rs:918-1010), and the writer's symlink padding
+        // guarantees it. Non-symlink FlatInline inodes may straddle a
+        // block: their data is read by offset, and the tail itself never
+        // crosses after `pad_inline_tail_v1` (writer.rs:931-948).
+        if layout == 2 {
+            let inline_size = size % BLOCK_SIZE;
+            if mode & 0xf000 == 0xa000 && inline_size > 0 {
+                let inode_offset_in_block = pos % BLOCK_SIZE;
+                if inode_offset_in_block + inode_sz + ibody_len + inline_size > BLOCK_SIZE {
+                    return Err(ErofsError::InvalidStructure {
+                        detail: format!(
+                            "inode {nid} (path {path}): symlink inline payload crosses a block boundary"
+                        ),
+                    });
                 }
             }
-            4 if ibody_len > 0 => {
-                let ibody_end =
-                    iboff
-                        .checked_add(ibody_len)
-                        .ok_or_else(|| ErofsError::InvalidStructure {
-                            detail: format!("inode {nid} ibody end overflow"),
-                        })?;
-                if iboff / BLOCK_SIZE != (ibody_end - 1) / BLOCK_SIZE {
-                    let start_block = pos / BLOCK_SIZE;
-                    let ibody_last_block =
-                        (pos + COMPACT_INODE_SIZE as u64 + ibody_len - 1) / BLOCK_SIZE;
-                    if ibody_last_block > start_block {
-                        return Err(ErofsError::InvalidStructure {
-                            detail: format!(
-                                "inode {nid} (path {path}): ibody crosses a block boundary"
-                            ),
-                        });
-                    }
-                }
-            }
-            _ => {}
         }
 
         let xattrs = read_inode_xattrs(image, sb, nid).map_err(|e| match e {
@@ -333,6 +301,9 @@ fn parse_with_budget(
             },
             other => other,
         })?;
+        if path == "/" {
+            root_selinux = xattrs.get("security.selinux").cloned();
+        }
 
         let kind = match mode & 0xf000 {
             0x4000 => NodeKind::Directory,
@@ -384,20 +355,52 @@ fn parse_with_budget(
         match mode & 0xf000 {
             0x4000 => {
                 // directory
+                // V1 FlatInline directories carry their full blocks at
+                // `i_u` and only the tail inline (composefs reader.rs
+                // raw_blocks 280-298 plus inline 824-855); a pure-inline
+                // directory has no blocks and `i_u` 0.
                 let dir_blocks: Vec<Vec<u8>> = match layout {
                     2 => {
-                        let end = data_off.checked_add(size).ok_or_else(|| {
-                            ErofsError::InvalidStructure {
-                                detail: format!("dir {path} (nid {nid}): data end overflow"),
+                        let nblocks = size / BLOCK_SIZE;
+                        let tail_len = size % BLOCK_SIZE;
+                        let mut out = Vec::with_capacity((nblocks + 1) as usize);
+                        for b in 0..nblocks {
+                            let off = i_u
+                                .checked_add(b)
+                                .and_then(|v| v.checked_mul(BLOCK_SIZE))
+                                .ok_or_else(|| ErofsError::InvalidStructure {
+                                    detail: format!(
+                                        "dir {path} (nid {nid}): block {b} offset overflow"
+                                    ),
+                                })?;
+                            let end = off.checked_add(BLOCK_SIZE).ok_or_else(|| {
+                                ErofsError::InvalidStructure {
+                                    detail: format!("dir {path} block end overflow"),
+                                }
+                            })?;
+                            if end > image.len() as u64 {
+                                return Err(ErofsError::Truncated {
+                                    needed: end,
+                                    have: image.len() as u64,
+                                });
                             }
-                        })?;
-                        if end > image.len() as u64 {
-                            return Err(ErofsError::Truncated {
-                                needed: end,
-                                have: image.len() as u64,
-                            });
+                            out.push(image[off as usize..end as usize].to_vec());
                         }
-                        vec![image[data_off_usize..end as usize].to_vec()]
+                        if tail_len > 0 {
+                            let end = data_off.checked_add(tail_len).ok_or_else(|| {
+                                ErofsError::InvalidStructure {
+                                    detail: format!("dir {path} tail end overflow"),
+                                }
+                            })?;
+                            if end > image.len() as u64 {
+                                return Err(ErofsError::Truncated {
+                                    needed: end,
+                                    have: image.len() as u64,
+                                });
+                            }
+                            out.push(image[data_off_usize..end as usize].to_vec());
+                        }
+                        out
                     }
                     0 => {
                         let base = i_u;
@@ -531,26 +534,48 @@ fn parse_with_budget(
                 continue; // directory already inserted, continue to next task
             }
             0xa000 => {
-                if layout != 2 {
+                // Promoted symlinks (Epoch1 fixup, writer.rs:2036-2052)
+                // store the target in a data block with FlatPlain; all
+                // others inline it.
+                let target_bytes: &[u8] = if layout == 2 {
+                    let end =
+                        data_off
+                            .checked_add(size)
+                            .ok_or_else(|| ErofsError::InvalidStructure {
+                                detail: format!("symlink {path} data end overflow"),
+                            })?;
+                    if end > image.len() as u64 {
+                        return Err(ErofsError::Truncated {
+                            needed: end,
+                            have: image.len() as u64,
+                        });
+                    }
+                    &image[data_off_usize..end as usize]
+                } else if layout == 0 {
+                    let off = i_u.checked_mul(BLOCK_SIZE).ok_or_else(|| {
+                        ErofsError::InvalidStructure {
+                            detail: format!("symlink {path} block offset overflow"),
+                        }
+                    })?;
+                    let end =
+                        off.checked_add(size)
+                            .ok_or_else(|| ErofsError::InvalidStructure {
+                                detail: format!("symlink {path} block end overflow"),
+                            })?;
+                    if end > image.len() as u64 {
+                        return Err(ErofsError::Truncated {
+                            needed: end,
+                            have: image.len() as u64,
+                        });
+                    }
+                    &image[off as usize..end as usize]
+                } else {
                     return Err(ErofsError::InvalidStructure {
                         detail: format!(
-                            "symlink {path} (nid {nid}): layout {layout}, want FLAT_INLINE"
+                            "symlink {path} (nid {nid}): layout {layout}, want FLAT_INLINE or FLAT_PLAIN"
                         ),
                     });
-                }
-                let end =
-                    data_off
-                        .checked_add(size)
-                        .ok_or_else(|| ErofsError::InvalidStructure {
-                            detail: format!("symlink {path} data end overflow"),
-                        })?;
-                if end > image.len() as u64 {
-                    return Err(ErofsError::Truncated {
-                        needed: end,
-                        have: image.len() as u64,
-                    });
-                }
-                let target_bytes = &image[data_off_usize..end as usize];
+                };
                 if target_bytes.contains(&0) {
                     return Err(ErofsError::InvalidStructure {
                         detail: format!("symlink {path}: target contains NUL"),
@@ -560,15 +585,52 @@ fn parse_with_budget(
                 node.link_target = Some(target);
             }
             0x8000 => match layout {
+                // FlatPlain regular files: empty inline files (composefs
+                // writer.rs:693-695) and Epoch1-promoted inline files.
+                // Content, when present, lives in whole blocks at `i_u`.
+                0 => {
+                    let nblocks = size.div_ceil(BLOCK_SIZE);
+                    let end = i_u
+                        .checked_add(nblocks)
+                        .and_then(|v| v.checked_mul(BLOCK_SIZE))
+                        .ok_or_else(|| ErofsError::InvalidStructure {
+                            detail: format!("file {path} flat plain end overflow"),
+                        })?;
+                    if end > image.len() as u64 {
+                        return Err(ErofsError::Truncated {
+                            needed: end,
+                            have: image.len() as u64,
+                        });
+                    }
+                }
                 4 => {
+                    // V1 chunk format (writer.rs:644-688): the low five
+                    // bits of `i_u` hold chunkbits - 12; the chunk count
+                    // follows from the size. Promoted tables (a block
+                    // address in the high bits, writer.rs:718-723) exceed
+                    // the native writer's reachable space and are
+                    // rejected here.
+                    if i_u > 0x1f {
+                        return Err(ErofsError::InvalidStructure {
+                            detail: format!(
+                                "file {path} (nid {nid}): promoted chunk table (i_u {i_u:#010x}) not supported"
+                            ),
+                        });
+                    }
+                    // The low five bits are masked, so the conversion is
+                    // total; u32::try_from cannot fail here.
+                    let chunkbits = u32::try_from(i_u & 0x1f).unwrap_or(0)
+                        + u32::from(crate::format::BLOCK_SIZE_BITS);
+                    let chunksize = 1u64.checked_shl(chunkbits).ok_or_else(|| {
+                        ErofsError::InvalidStructure {
+                            detail: format!("file {path}: chunkbits {chunkbits} overflow"),
+                        }
+                    })?;
+                    let chunks = size.div_ceil(chunksize);
                     let mut start = data_off;
                     if start % 4 != 0 {
                         start += 4 - (start % 4);
                     }
-                    let chunks = size
-                        .checked_add(BLOCK_SIZE - 1)
-                        .map(|v| v / BLOCK_SIZE)
-                        .unwrap_or(0);
                     let end = start
                         .checked_add(chunks.checked_mul(4).ok_or_else(|| {
                             ErofsError::InvalidStructure {
@@ -612,11 +674,18 @@ fn parse_with_budget(
                     }
                 }
                 2 => {
-                    if size != 0 {
-                        return Err(ErofsError::InvalidStructure {
-                            detail: format!(
-                                "file {path} (nid {nid}): FLAT_INLINE with size {size}"
-                            ),
+                    // Inline content (composefs INLINE_CONTENT_MAX_V0):
+                    // `size` bytes directly after the ibody.
+                    let end =
+                        data_off
+                            .checked_add(size)
+                            .ok_or_else(|| ErofsError::InvalidStructure {
+                                detail: format!("file {path} inline end overflow"),
+                            })?;
+                    if end > image.len() as u64 {
+                        return Err(ErofsError::Truncated {
+                            needed: end,
+                            have: image.len() as u64,
                         });
                     }
                 }
@@ -630,14 +699,18 @@ fn parse_with_budget(
             _ => {}
         }
 
-        check_whiteout_node(&node, &path)?;
+        check_whiteout_node(&node, &path, root_selinux.as_deref())?;
         nodes.insert(path.clone(), node);
     }
 
-    if nodes.len() as u64 != sb.inos {
+    // `inos` counts ALLOCATED inodes (composefs writer.rs:1809): a
+    // hardlinked leaf serves several dirents, so the walked path count
+    // may exceed it. An inode the walk never reaches is the corruption
+    // signal; extra paths are legitimate sharing.
+    if (nodes.len() as u64) < sb.inos {
         return Err(ErofsError::InvalidStructure {
             detail: format!(
-                "superblock inos {} does not match walked inode count {}",
+                "superblock inos {} exceeds walked inode count {}; inodes unreachable from the root",
                 sb.inos,
                 nodes.len()
             ),
@@ -697,7 +770,7 @@ pub(crate) struct SuperblockInfo {
     pub(crate) blocks_lo: u32,
     pub(crate) meta_blkaddr: u32,
     pub(crate) xattr_blkaddr: u32,
-    pub(crate) build_time: u32,
+    pub(crate) build_time: u64,
     pub(crate) build_time_nsec: u32,
 }
 
@@ -804,8 +877,11 @@ pub(crate) fn parse_superblock(image: &[u8]) -> Result<SuperblockInfo, ErofsErro
         });
     }
     let xattr_blkaddr = read_u32_le(sb, 0x2c).unwrap_or(0);
+    // build_time is the standard EROFS superblock field at 0x18 (u64):
+    // composefs writes the minimum mtime there (writer.rs:1804-1815) and
+    // compact inodes read their mtime back from it.
     let build_time_nsec = read_u32_le(sb, 0x20).unwrap_or(0);
-    let build_time = read_u32_le(sb, 0x6c).unwrap_or(0);
+    let build_time = read_u64_le(sb, 0x18).unwrap_or(0);
 
     Ok(SuperblockInfo {
         blkszbits,
@@ -1032,7 +1108,11 @@ pub(crate) fn read_inode_xattrs(
     Ok(out)
 }
 
-pub(crate) fn check_whiteout_node(node: &NodeInfo, path: &str) -> Result<(), ErofsError> {
+pub(crate) fn check_whiteout_node(
+    node: &NodeInfo,
+    path: &str,
+    root_selinux: Option<&[u8]>,
+) -> Result<(), ErofsError> {
     if !node.is_whiteout {
         return Ok(());
     }
@@ -1053,12 +1133,21 @@ pub(crate) fn check_whiteout_node(node: &NodeInfo, path: &str) -> Result<(), Ero
             detail: format!("whiteout {path}: mode {:#06o}, want 020644", node.mode),
         });
     }
+    // The V1 stubs inherit ONLY the root's security.selinux
+    // (add_overlay_whiteouts, generic_tree.rs:775-812), so the label must
+    // equal the root node's, raw bytes with no trailing NUL. The ostree
+    // emitter pins the older stub form, a hardcoded root_t label with a
+    // trailing NUL, on trees whose root carries no label at all; both
+    // writer generations validate here.
     let selinux = node.xattrs.get("security.selinux").map(|v| v.as_slice());
-    if selinux != Some(b"system_u:object_r:root_t:s0\x00".as_slice()) {
+    let legacy_ok =
+        root_selinux.is_none() && selinux == Some(b"system_u:object_r:root_t:s0\x00".as_slice());
+    if selinux != root_selinux && !legacy_ok {
         return Err(ErofsError::InvalidStructure {
             detail: format!(
-                "whiteout {path}: selinux {:?}, want root_t",
-                selinux.map(|v| String::from_utf8_lossy(v).to_string())
+                "whiteout {path}: selinux {:?} does not match the root node's label {:?}",
+                selinux.map(|v| String::from_utf8_lossy(v).to_string()),
+                root_selinux.map(|v| String::from_utf8_lossy(v).to_string())
             ),
         });
     }

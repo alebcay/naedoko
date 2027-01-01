@@ -76,6 +76,12 @@ pub struct FileSpec {
     pub mtime_nsec: u32,
     /// File content (chunked redirect or inline bytes).
     pub content: FileContent,
+    /// Hardlink leaf key shared with the group's other members
+    /// (`None` for single-link files). Paths sharing a key serialize as
+    /// one composefs leaf: one inode, one nid, the real link count
+    /// (composefs `writer.rs:1470-1504`). Used by the composefs-native
+    /// writer only; the ostree emitter ignores it.
+    pub hardlink_key: Option<String>,
 }
 
 /// File content: chunked redirect vs inline data.
@@ -134,6 +140,9 @@ pub struct SymlinkSpec {
     pub mtime_nsec: u32,
     /// Link target (raw bytes, may be relative).
     pub target: String,
+    /// Hardlink leaf key shared with the group's other members
+    /// (`None` for single-link symlinks).
+    pub hardlink_key: Option<String>,
 }
 
 /// An overlayfs whiteout (char device `rdev 0/0`, mode `020644`).
@@ -203,6 +212,7 @@ impl FileSpec {
             mtime_sec: 0,
             mtime_nsec: 0,
             content,
+            hardlink_key: None,
         }
     }
 }
@@ -227,6 +237,7 @@ impl SymlinkSpec {
             mtime_sec: 0,
             mtime_nsec: 0,
             target: target.into(),
+            hardlink_key: None,
         }
     }
 }

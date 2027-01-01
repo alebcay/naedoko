@@ -387,7 +387,15 @@ The pipeline branches at three sites after detection
   the OSTree repository from the commit closure; native flattens layers
   directly with OCI semantics (the repoless flatten path), labels with
   the image's own SELinux policy, and emits the composefs image via
-  the first-party EROFS writer into the repository.
+  the first-party EROFS writer into the repository. The native emitter
+  ports composefs 0.10.0's Epoch1 (V1) serialization byte for byte
+  (`crates/naedoko-erofs/src/emit/v1.rs`; the contract is
+  `docs/composefs-parity.md`), so a digest sealed by
+  `bootc container ukify` at image build passes the conversion gate:
+  hardlinked leaves share one nid with the real link count, files at or
+  below 64 bytes serialize inline, xattrs used by more than one inode
+  move to the shared table, and the whiteout stubs inherit the root's
+  stat and SELinux label.
 - Repo staging: classic modes write `ostree/repo` and hardlink the
   deployment into it; native writes `composefs` (meta.json,
   objects, image symlink) and `state/deploy/<id>/` at the disk root plus the

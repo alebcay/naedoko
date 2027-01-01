@@ -13,6 +13,7 @@ pub mod metacopy;
 pub mod reader;
 pub mod repo;
 pub mod verify;
+mod xxh32;
 
 pub use format::Nid;
 #[allow(unused_imports)]

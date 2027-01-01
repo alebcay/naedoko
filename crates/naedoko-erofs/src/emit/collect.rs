@@ -54,6 +54,11 @@ pub struct CollectedNode {
     pub symlink_target: Option<String>,
     /// For files: content (hash or bytes).
     pub file_content: Option<FileContent>,
+    /// Hardlink leaf key shared by the group's members (`None` for
+    /// single-link leaves). The V1 writer allocates one inode per key
+    /// and reuses its nid for later occurrences
+    /// (composefs `writer.rs:1470-1504`).
+    pub hardlink_key: Option<String>,
     /// Synthesized xattrs (overlay redirect/metacopy/opaque plus validated originals).
     pub(crate) synthesized_xattrs: Vec<SynthesizedXattr>,
 }
@@ -276,10 +281,10 @@ pub fn synthesize_xattrs(node: &CollectedNode) -> Result<Vec<SynthesizedXattr>, 
 /// Like `synthesize_xattrs`, but for `FsVerityObject` the metacopy carries
 /// the `OverlayMetacopy` payload (68 bytes: version/len/flags/digest_algo +
 /// 64-byte digest) per `cfsrs-src/crates/composefs/src/erofs/composefs.rs:15-34`
-/// and `erofs/writer.rs:1168`. `Bytes` content is hashed via fs-verity
-/// (not SHA-256) and emitted with the same metacopy/redirect structure.
-/// Plain `Object` (64-hex SHA-256) is rejected: use `synthesize_xattrs` for
-/// ostree mode.
+/// and `erofs/writer.rs:1168`. `Bytes` content is inline file data and
+/// carries no overlay xattrs (composefs `writer.rs:1162-1198` adds
+/// metacopy/redirect only for external files). Plain `Object`
+/// (64-hex SHA-256) is rejected: use `synthesize_xattrs` for ostree mode.
 ///
 /// The ostree-mode path stays byte-identical; this function is the parallel
 /// composefs-native path required by the brief.
@@ -303,11 +308,9 @@ pub fn synthesize_xattrs_native(node: &CollectedNode) -> Result<Vec<SynthesizedX
                     let mc = crate::metacopy::OverlayMetacopy::new(&od);
                     (mc.as_bytes().to_vec(), od.redirect_value())
                 }
-                Some(FileContent::Bytes(b)) => {
-                    let od = crate::digest::ObjectDigest::of_bytes(b);
-                    let mc = crate::metacopy::OverlayMetacopy::new(&od);
-                    (mc.as_bytes().to_vec(), od.redirect_value())
-                }
+                // Inline content carries no overlay xattrs (composefs
+                // `writer.rs:1162-1198`).
+                Some(FileContent::Bytes(_)) => (Vec::new(), Vec::new()),
                 Some(FileContent::Object { hash, .. }) => {
                     return Err(ErofsError::BadObjectHash {
                         hash: format!(
@@ -322,16 +325,18 @@ pub fn synthesize_xattrs_native(node: &CollectedNode) -> Result<Vec<SynthesizedX
                     });
                 }
             };
-            entries.push(SynthesizedXattr {
-                index: 4,
-                name: "overlay.metacopy".to_string(),
-                value: metacopy_value,
-            });
-            entries.push(SynthesizedXattr {
-                index: 4,
-                name: "overlay.redirect".to_string(),
-                value: redirect,
-            });
+            if !metacopy_value.is_empty() {
+                entries.push(SynthesizedXattr {
+                    index: 4,
+                    name: "overlay.metacopy".to_string(),
+                    value: metacopy_value,
+                });
+                entries.push(SynthesizedXattr {
+                    index: 4,
+                    name: "overlay.redirect".to_string(),
+                    value: redirect,
+                });
+            }
         }
         CollectedKind::Dir if node.path == "/" => {
             entries.push(SynthesizedXattr {
@@ -396,6 +401,7 @@ pub fn collect(spec: &ImageSpec) -> Result<Vec<CollectedNode>, ErofsError> {
         symlink_target: None,
         file_content: None,
         synthesized_xattrs: Vec::new(),
+        hardlink_key: None,
     };
     nodes.insert("/".to_string(), root_node);
 
@@ -428,6 +434,7 @@ pub fn collect(spec: &ImageSpec) -> Result<Vec<CollectedNode>, ErofsError> {
             symlink_target: None,
             file_content: None,
             synthesized_xattrs: Vec::new(),
+            hardlink_key: None,
         };
         nodes.insert(p, wn);
     }
@@ -482,33 +489,37 @@ pub fn collect_native(spec: &ImageSpec) -> Result<Vec<CollectedNode>, ErofsError
         xattrs: spec.root.xattrs.clone(),
         symlink_target: None,
         file_content: None,
+        hardlink_key: None,
         synthesized_xattrs: Vec::new(),
     };
     nodes.insert("/".to_string(), root_node);
     collect_entries(&spec.root.children, "/", &mut nodes)?;
-    for i in 0..256 {
+    // Overlay whiteout stubs (composefs `generic_tree.rs:775-812`,
+    // `add_overlay_whiteouts`, called by `mkfs_erofs_inner` for Epoch1,\n    // `writer.rs:2176-2185`): 256 root-level character devices named\
+    // `00`..`ff` with rdev 0. Each stub inherits uid, gid and mtime from
+    // the root and carries ONLY the root's `security.selinux` xattr; an
+    // existing root-level entry keeps its place (no stub is added).
+    for i in 0..=255u8 {
         let p = format!("/{i:02x}");
         if nodes.contains_key(&p) {
-            return Err(ErofsError::BadName {
-                name: format!("whiteout collision at {p}"),
-            });
+            continue;
         }
         let mut xa = BTreeMap::new();
-        xa.insert(
-            "security.selinux".to_string(),
-            b"system_u:object_r:root_t:s0\x00".to_vec(),
-        );
+        if let Some(selinux) = spec.root.xattrs.get("security.selinux") {
+            xa.insert("security.selinux".to_string(), selinux.clone());
+        }
         let wn = CollectedNode {
             path: p.clone(),
             kind: CollectedKind::Whiteout,
             mode: 0o644,
-            uid: 0,
-            gid: 0,
-            mtime_sec: 0,
-            mtime_nsec: 0,
+            uid: spec.root.uid,
+            gid: spec.root.gid,
+            mtime_sec: spec.root.mtime_sec,
+            mtime_nsec: spec.root.mtime_nsec,
             xattrs: xa,
             symlink_target: None,
             file_content: None,
+            hardlink_key: None,
             synthesized_xattrs: Vec::new(),
         };
         nodes.insert(p, wn);
@@ -611,6 +622,7 @@ fn collect_entries(
                         xattrs: f.xattrs.clone(),
                         symlink_target: None,
                         file_content: Some(f.content.clone()),
+                        hardlink_key: f.hardlink_key.clone(),
                         synthesized_xattrs: Vec::new(),
                     };
                     nodes.insert(path, node);
@@ -633,6 +645,7 @@ fn collect_entries(
                         xattrs: d.xattrs.clone(),
                         symlink_target: None,
                         file_content: None,
+                        hardlink_key: None,
                         synthesized_xattrs: Vec::new(),
                     };
                     nodes.insert(path.clone(), node);
@@ -661,6 +674,7 @@ fn collect_entries(
                         xattrs: s.xattrs.clone(),
                         symlink_target: Some(s.target.clone()),
                         file_content: None,
+                        hardlink_key: s.hardlink_key.clone(),
                         synthesized_xattrs: Vec::new(),
                     };
                     nodes.insert(path, node);
@@ -686,6 +700,7 @@ fn collect_entries(
                         symlink_target: None,
                         file_content: None,
                         synthesized_xattrs: Vec::new(),
+                        hardlink_key: None,
                     };
                     nodes.insert(path, node);
                     None
@@ -987,6 +1002,7 @@ mod tests {
                 size: 0,
             }),
             synthesized_xattrs: Vec::new(),
+            hardlink_key: None,
         };
         let syn = synthesize_xattrs(&node).expect("synthesize should succeed");
         assert!(
@@ -1013,6 +1029,7 @@ mod tests {
             symlink_target: None,
             file_content: None,
             synthesized_xattrs: Vec::new(),
+            hardlink_key: None,
         };
         let syn = synthesize_xattrs(&node).expect("synthesize root dir");
         assert!(
@@ -1318,6 +1335,7 @@ mod tests {
                     size: 0,
                 }),
                 synthesized_xattrs: Vec::new(),
+                hardlink_key: None,
             };
             assert!(
                 synthesize_xattrs(&node).is_err(),
@@ -1341,6 +1359,7 @@ mod tests {
                 size: 0,
             }),
             synthesized_xattrs: Vec::new(),
+            hardlink_key: None,
         };
         assert!(synthesize_xattrs(&node).is_ok());
     }

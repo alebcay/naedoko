@@ -343,17 +343,23 @@ deterministic for a given tree and format version.
 The oracle run of 2026-12-31 against the local ucore image
 (`localhost/ucore-hci-k3s-uki:stable`) compares naedoko's staged tree
 dump with the bootc dumpfile: 68328 rows on both sides, zero path-set
-differences. The full enumeration lives in the SDD ledger
-(`.superpowers/sdd/2026-12-31-uki-digest-parity/progress.md`,
-"Task 1 divergence list"); the categories the oracle pins are:
+differences. The categories the oracle pins were:
 
-- mtime: 49178 rows (item 1).
-- nlink: 5624 rows (item 4).
-- xattr_selinux_nul: 68328 rows (item 5).
+- mtime: 49178 rows (item 1), closed by Task 2.
+- xattr_selinux_nul: 68328 rows (item 5), closed by Task 4.
+- nlink: 5624 rows (item 4), closed by Task 5 (the flatten records tar
+  hardlink identity as a shared leaf key; the dumpfile emitter prints
+  the real nlink and `@120000` rows).
 
-The remaining known divergences (transform shape, symlink label lookup,
-policy type discovery) do not show on the ucore image and are covered
-by the fixture test and the ledger items instead.
+Since Task 5 the pinned signature is the empty list: the two dumps are
+row-identical. The serialization rules above are implemented by the
+native emitter (`crates/naedoko-erofs/src/emit/v1.rs`), which the
+byte-parity oracle in `crates/naedoko/tests/pipeline_native.rs`
+(`native_composefs_byte_parity_fixture`) proves byte-identical to
+composefs 0.10.0's `mkfs_erofs_versioned(V1)` through the
+`cfs-dumpfile-oracle` helper (composefs 0.10.0 in a container;
+`mkcomposefs --from-file` with SHA-512 object ids, which the CLI
+hardcodes to SHA-256).
 
 ## The dumpfile oracle
 
