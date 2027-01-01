@@ -351,15 +351,47 @@ differences. The categories the oracle pins were:
   hardlink identity as a shared leaf key; the dumpfile emitter prints
   the real nlink and `@120000` rows).
 
-Since Task 5 the pinned signature is the empty list: the two dumps are
-row-identical. The serialization rules above are implemented by the
-native emitter (`crates/naedoko-erofs/src/emit/v1.rs`), which the
-byte-parity oracle in `crates/naedoko/tests/pipeline_native.rs`
+Since Task 5 the pinned signature is the empty list on the ucore image:
+its 68328-row dumps are row-identical. The serialization rules above
+are implemented by the native emitter
+(`crates/naedoko-erofs/src/emit/v1.rs`), which the byte-parity oracle
+in `crates/naedoko/tests/pipeline_native.rs`
 (`native_composefs_byte_parity_fixture`) proves byte-identical to
 composefs 0.10.0's `mkfs_erofs_versioned(V1)` through the
 `cfs-dumpfile-oracle` helper (composefs 0.10.0 in a container;
 `mkcomposefs --from-file` with SHA-512 object ids, which the CLI
 hardcodes to SHA-256).
+
+### Remaining known divergences
+
+Two collector-side validations diverge from composefs. Both surface as
+a named hard error before any bytes are emitted; neither produces
+wrong bytes.
+
+1. uid/gid above 65535. naedoko rejects the node at collection with
+   `BadOwner` (`crates/naedoko-erofs/src/emit/collect.rs:162-169`,
+   `check_uid_gid`). composefs accepts the tree and emits an
+   extended inode for that node
+   (`composefs-0.10.0/src/erofs/writer.rs:842-874`, `fits_in_compact`
+   checks `st_uid`/`st_gid > u16::MAX` and falls through to the
+   64-byte extended form at `writer.rs:1096-1125` with full u32
+   uid/gid). Unreachable on the ucore image: the highest uid/gid in
+   its tree is 993.
+
+2. `lustre.*` xattrs. naedoko rejects the node at collection with
+   `UnknownXattrScheme` (`crates/naedoko-erofs/src/emit/collect.rs:197-205`,
+   `check_xattr_schemes` via `xattr_index_for` in
+   `crates/naedoko-erofs/src/emit/xattrs.rs:42-64`, which has no
+   `lustre.` arm). composefs encodes `lustre.*` through the raw
+   index-0 fallback for V1 images
+   (`composefs-0.10.0/src/erofs/writer.rs:468-487`,
+   `InodeXAttrs::add` skips `XATTR_PREFIXES[5]` (`lustre.`) when
+   `epoch == Epoch1` so the name falls through to `XATTR_PREFIXES[0]`
+   `b""`; `composefs-0.10.0/src/erofs/format.rs:677-696` defines the table
+   and documents the V1 exclusion). The writer itself handles the raw
+   fallback correctly; only the collector validation diverges.
+   Unreachable on the ucore image: no `lustre.*` xattr appears in
+   bootc images.
 
 ## The dumpfile oracle
 

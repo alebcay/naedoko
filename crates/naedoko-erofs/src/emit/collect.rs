@@ -160,6 +160,10 @@ fn validate_prefix(prefix: &str) -> Result<String, ErofsError> {
 }
 
 fn check_uid_gid(uid: u32, gid: u32, path: &str) -> Result<(), ErofsError> {
+    // Divergence from composefs: composefs emits an extended inode when
+    // uid/gid exceeds u16 (writer.rs:842-874, 1096-1125); naedoko rejects
+    // as BadOwner instead. See docs/composefs-parity.md "Remaining known
+    // divergences" item 1.
     if uid > 0xffff || gid > 0xffff {
         return Err(ErofsError::BadOwner {
             path: path.to_string(),
@@ -195,6 +199,10 @@ fn check_no_overlay_xattrs(
 }
 
 fn check_xattr_schemes(xattrs: &BTreeMap<String, Vec<u8>>, path: &str) -> Result<(), ErofsError> {
+    // Divergence from composefs: composefs encodes lustre.* through the
+    // raw index-0 fallback for V1 (writer.rs:468-487, format.rs:677-696);
+    // naedoko rejects as UnknownXattrScheme. See docs/composefs-parity.md
+    // "Remaining known divergences" item 2.
     for name in xattrs.keys() {
         if xattr_index_for(name).is_err() {
             return Err(ErofsError::UnknownXattrScheme {
