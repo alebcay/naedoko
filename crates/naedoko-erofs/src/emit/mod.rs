@@ -1142,6 +1142,64 @@ mod tests {
     }
 
     #[test]
+    fn frozen_path_fails_on_oversized_file() {
+        // The frozen (ostree-mode) emitter is compact-inode only: a file
+        // larger than u32::MAX fails closed with FileTooLarge rather than
+        // emitting an extended inode in a V0-header image.
+        let big = u32::MAX as u64 + 1;
+        let mut root = empty_root();
+        root.children.push(EntrySpec::File(FileSpec::new(
+            "big",
+            0o644,
+            0,
+            0,
+            selinux_root(),
+            FileContent::Object {
+                hash: "a".repeat(64),
+                size: big,
+            },
+        )));
+        let spec = ImageSpec {
+            prefix: "/".to_string(),
+            root,
+        };
+        let err = emit(&spec).unwrap_err();
+        assert!(
+            matches!(err, crate::ErofsError::FileTooLarge { size, .. } if size == big),
+            "frozen path must fail with FileTooLarge for size {big}, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn native_path_emits_extended_inode_for_oversized_file() {
+        // The native (V1) emitter supports extended inodes: a file larger
+        // than u32::MAX serializes as a 64-byte extended inode and
+        // round-trips through the reader.
+        let big = u32::MAX as u64 + 1;
+        let mut root = empty_root();
+        root.children.push(EntrySpec::File(FileSpec::new(
+            "big",
+            0o644,
+            0,
+            0,
+            selinux_root(),
+            FileContent::FsVerityObject {
+                hash: "a".repeat(128),
+                size: big,
+            },
+        )));
+        let spec = ImageSpec {
+            prefix: "/".to_string(),
+            root,
+        };
+        let img = emit_native(&spec).expect("native must emit extended inode for >4GiB file");
+        let mut resolve = |_: &str| -> Result<Vec<u8>, std::io::Error> { Ok(Vec::new()) };
+        let tree = crate::reader::walk(&img, "/", &mut resolve).expect("walk native oversized");
+        let entry = tree.entries.get("/big").expect("missing /big");
+        assert_eq!(entry.size, big);
+    }
+
+    #[test]
     fn mtime_nanos_round_trip_via_reader() {
         // TDD: mtime 1798243200.123456789 survives emit -> reader with no truncation.
         // Spec: EROFS timestamp encoding u64 sec + u32 nsec per format.rs:600-611, compact rule writer.rs:842-874.
