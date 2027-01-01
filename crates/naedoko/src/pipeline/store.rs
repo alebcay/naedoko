@@ -853,17 +853,11 @@ fn commit_tree_with(
             );
         }
     }
-    // copy_root_metadata_from_usr: root inherits /usr's mode/uid/gid/mtime/xattrs (generic_tree.rs:851-871)
+    // copy_root_metadata_from_usr: root inherits /usr's mtime (generic_tree.rs:851-871).
+    // Labels come from the policy pass alone; only mtime is normalized to /usr's.
     if !remap_etc {
         if let Some(usr) = tree.node("/usr").cloned() {
-            if let Some(root) = tree.node("/").cloned() {
-                let _ = tree.set_mtime("/", usr.mtime_sec, usr.mtime_nsec);
-                // mode/uid/gid/xattrs copy via set_root_attributes (xattrs already handled elsewhere for labeling)
-                tree.set_root_attributes(usr.mode, usr.uid, usr.gid, usr.xattrs.clone());
-                // Ensure mtime already set after set_root_attributes (which does not touch mtime)
-                let _ = tree.set_mtime("/", usr.mtime_sec, usr.mtime_nsec);
-                let _ = root; // suppress unused
-            }
+            let _ = tree.set_mtime("/", usr.mtime_sec, usr.mtime_nsec);
         }
     }
     Ok(())

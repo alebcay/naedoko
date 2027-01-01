@@ -1,4 +1,4 @@
-/ 0 40755 12 0 0 0 1798243200.0 - - - security.selinux=system_u:object_r:usr_t:s0\x00
+/ 0 40755 12 0 0 0 1798243200.0 - - - security.selinux=system_u:object_r:root_t:s0\x00
 /boot 0 40755 2 0 0 0 1798243200.0 - - - security.selinux=system_u:object_r:boot_t:s0\x00
 /dev 0 40755 2 0 0 0 1790000310.0 - - - security.selinux=system_u:object_r:device_t:s0\x00
 /etc 0 40755 3 0 0 0 1790000100.0 - - - security.selinux=system_u:object_r:etc_t:s0\x00
