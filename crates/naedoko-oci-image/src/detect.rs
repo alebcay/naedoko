@@ -338,8 +338,13 @@ fn is_composefs_artifact_dir(dir: &str) -> bool {
         || dir.starts_with("sysroot/")
 }
 
+// Marker paths are matched exactly: the fold already strips the "./"
+// prefix docker-save layers carry, so suffix matching buys nothing — and
+// bootc's documentation tree ships a sample baseimage whose copy of
+// usr/lib/ostree/prepare-root.conf under usr/share/doc/bootc/baseimage/
+// would otherwise flip a converted image to the repoless backend.
 fn is_repo_config(name: &str) -> bool {
-    name == "sysroot/ostree/repo/config" || name.ends_with("/sysroot/ostree/repo/config")
+    name == "sysroot/ostree/repo/config"
 }
 
 fn is_bootc_marker(name: &str) -> bool {
@@ -350,14 +355,10 @@ fn is_bootc_marker(name: &str) -> bool {
 
 fn is_composefs_native_marker(name: &str) -> bool {
     name == "usr/lib/composefs/setup-root-conf.toml"
-        || name.ends_with("/usr/lib/composefs/setup-root-conf.toml")
 }
 
 fn is_prepare_root_conf(name: &str) -> bool {
-    name == "usr/lib/ostree/prepare-root.conf"
-        || name.ends_with("/usr/lib/ostree/prepare-root.conf")
-        || name == "etc/ostree/prepare-root.conf"
-        || name.ends_with("/etc/ostree/prepare-root.conf")
+    name == "usr/lib/ostree/prepare-root.conf" || name == "etc/ostree/prepare-root.conf"
 }
 
 /// A UKI candidate: a non-addon `.efi` directly under `boot/EFI/Linux`,
@@ -842,6 +843,44 @@ mod tests {
             false,
         );
         let got = detect(&[layer_a, layer_b, layer_c]).unwrap();
+        assert_eq!(got.backend, Backend::ComposefsNative);
+    }
+
+    #[test]
+    fn detect_doc_tree_copy_is_not_prepare_root_conf() {
+        // bootc's documentation ships a sample baseimage containing
+        // usr/lib/ostree/prepare-root.conf under usr/share/doc/bootc/.
+        // The real marker predicates must not match the doc copy, or a
+        // converted image whose conversion layer whiteouted only the
+        // real file falls back to the repoless backend.
+        let dir = tempfile::tempdir().unwrap();
+        let layer_a = write_layer_tar(
+            dir.path(),
+            "layer-a.tar",
+            &entries(&[
+                ("usr/bin/bootc", b"ELF"),
+                ("usr/lib/ostree/prepare-root.conf", b"[composefs]\n"),
+                (
+                    "usr/share/doc/bootc/baseimage/base/usr/lib/ostree/prepare-root.conf",
+                    b"[composefs]\nenabled=false\n",
+                ),
+                (
+                    "usr/share/doc/bootc/baseimage/base/sysroot/ostree/repo/config",
+                    b"[core]\nrepo_version=1\n",
+                ),
+            ]),
+            false,
+        );
+        let layer_b = write_layer_tar(
+            dir.path(),
+            "layer-b.tar",
+            &entries(&[
+                ("usr/lib/ostree/.wh.prepare-root.conf", b""),
+                ("usr/lib/composefs/setup-root-conf.toml", b"[composefs]\n"),
+            ]),
+            false,
+        );
+        let got = detect(&[layer_a, layer_b]).unwrap();
         assert_eq!(got.backend, Backend::ComposefsNative);
     }
 
