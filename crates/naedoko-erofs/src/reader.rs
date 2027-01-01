@@ -65,6 +65,10 @@ pub struct ReadEntry {
     pub gid: u32,
     /// Extended attributes (filtered, without composefs overlay keys).
     pub xattrs: BTreeMap<String, Vec<u8>>,
+    /// Modification time seconds.
+    pub mtime_sec: u64,
+    /// Modification time nanoseconds.
+    pub mtime_nsec: u32,
     /// File content for regular files (resolved via backing store or decoded).
     /// Aliased dirents share one buffer via `Arc` so M entries pointing
     /// at one compressed nid retain one decoded copy.
@@ -213,6 +217,8 @@ struct InodeMeta {
     i_ino: u32,
     uid: u32,
     gid: u32,
+    mtime_sec: u64,
+    mtime_nsec: u32,
     isize: u64,       // 32 or 64
     xattr_isize: u64, // 0 or 12+4*(icount-1)
     iloc: u64,        // byte offset of inode in image
@@ -314,6 +320,21 @@ fn read_inode_meta(image: &[u8], sb: &SuperblockInfo, nid: u64) -> Result<InodeM
     } else {
         nlink_raw
     };
+    let (mtime_sec, mtime_nsec) = if version == 1 {
+        let sec = read_u64_le(image, off + 32).unwrap_or(0);
+        let nsec = read_u32_le(image, off + 40).unwrap_or(0);
+        (sec, nsec)
+    } else {
+        let sec = read_u32_le(image, off + 12).unwrap_or(0) as u64;
+        // For compact, nsec is implicit via superblock build_time_nsec when sec == build_time
+        // Our emitter stores nsec only in superblock; if sec matches build_time, use its nsec, else 0.
+        let nsec = if sec == sb.build_time as u64 {
+            sb.build_time_nsec
+        } else {
+            0
+        };
+        (sec, nsec)
+    };
     Ok(InodeMeta {
         i_format,
         version,
@@ -325,6 +346,8 @@ fn read_inode_meta(image: &[u8], sb: &SuperblockInfo, nid: u64) -> Result<InodeM
         i_ino,
         uid,
         gid,
+        mtime_sec,
+        mtime_nsec,
         isize,
         xattr_isize,
         iloc,
@@ -1531,6 +1554,8 @@ fn walk_body(
                     uid: 0,
                     gid: 0,
                     xattrs: BTreeMap::new(),
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
                     content: Arc::from(Vec::<u8>::new()),
                     target: None,
                     object_hash: None,
@@ -1641,6 +1666,8 @@ fn walk_body(
                     uid: meta.uid,
                     gid: meta.gid,
                     xattrs: filtered,
+                    mtime_sec: meta.mtime_sec,
+                    mtime_nsec: meta.mtime_nsec,
                     content: Arc::from(Vec::<u8>::new()),
                     target: None,
                     object_hash: None,
@@ -1656,6 +1683,8 @@ fn walk_body(
                 entry.uid = meta.uid;
                 entry.gid = meta.gid;
                 entry.xattrs = filtered;
+                entry.mtime_sec = meta.mtime_sec;
+                entry.mtime_nsec = meta.mtime_nsec;
             }
         }
 
@@ -1783,6 +1812,8 @@ fn walk_body(
                             uid: child_meta.uid,
                             gid: child_meta.gid,
                             xattrs: filtered,
+                            mtime_sec: child_meta.mtime_sec,
+                            mtime_nsec: child_meta.mtime_nsec,
                             content: Arc::from(Vec::<u8>::new()),
                             target: None,
                             object_hash: None,
@@ -1816,6 +1847,8 @@ fn walk_body(
                             uid: child_meta.uid,
                             gid: child_meta.gid,
                             xattrs: filtered,
+                            mtime_sec: child_meta.mtime_sec,
+                            mtime_nsec: child_meta.mtime_nsec,
                             content: Arc::from(Vec::<u8>::new()),
                             target: Some(target),
                             object_hash: None,
@@ -1855,6 +1888,8 @@ fn walk_body(
                             uid: child_meta.uid,
                             gid: child_meta.gid,
                             xattrs: filtered,
+                            mtime_sec: child_meta.mtime_sec,
+                            mtime_nsec: child_meta.mtime_nsec,
                             content,
                             target: None,
                             object_hash: obj_hash,
@@ -3391,6 +3426,8 @@ mod tests {
             blocks_lo: 2,
             meta_blkaddr: 0,
             xattr_blkaddr: 0,
+            build_time: 0,
+            build_time_nsec: 0,
         }
     }
 
@@ -3406,6 +3443,8 @@ mod tests {
             i_ino: 36,
             uid: 0,
             gid: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
             isize,
             xattr_isize,
             iloc,
@@ -3424,6 +3463,8 @@ mod tests {
             i_ino: 36,
             uid: 0,
             gid: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
             isize: 32,
             xattr_isize: 0,
             iloc: 36 * 32,

@@ -7,7 +7,8 @@ use crate::ErofsError;
 use crate::emit::collect::CollectedKind;
 use crate::emit::layout::{LAYOUT_FLAT_PLAIN, Layout};
 use crate::format::{
-    BLOCK_SIZE, COMPACT_INODE_SIZE, COMPOSEFS_MAGIC, EROFS_SUPER_MAGIC, SUPERBLOCK_OFFSET,
+    BLOCK_SIZE, COMPACT_INODE_SIZE, COMPOSEFS_MAGIC, EROFS_SUPER_MAGIC, EXTENDED_INODE_SIZE,
+    SUPERBLOCK_OFFSET,
 };
 
 /// Renders the image for the given layout.
@@ -72,7 +73,8 @@ pub(crate) fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
         let inos = layout.order.len() as u64;
         sb[16..24].copy_from_slice(&inos.to_le_bytes());
         sb[24..32].copy_from_slice(&0u64.to_le_bytes()); // epoch
-        sb[32..36].copy_from_slice(&0u32.to_le_bytes()); // fixed_nsec
+        // fixed_nsec stores build_time_nsec for Epoch1
+        sb[32..36].copy_from_slice(&layout.min_mtime.1.to_le_bytes()); // build_time_nsec
         if layout.total_blocks > u32::MAX as u64 {
             return Err(ErofsError::InvalidStructure {
                 detail: format!("total blocks {} exceeds u32", layout.total_blocks),
@@ -81,6 +83,8 @@ pub(crate) fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
         sb[36..40].copy_from_slice(&(layout.total_blocks as u32).to_le_bytes());
         sb[40..44].copy_from_slice(&0u32.to_le_bytes()); // meta_blkaddr
         sb[44..48].copy_from_slice(&0u32.to_le_bytes()); // xattr_blkaddr
+        // build_time at 108 per format.rs:305-325 (composefs V1)
+        sb[108..112].copy_from_slice(&(layout.min_mtime.0 as u32).to_le_bytes());
         // uuid, volume_name already zero
         // feature_incompat at 80 already zero
         // rest zero
@@ -89,58 +93,95 @@ pub(crate) fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
     // Inodes
     for node in &layout.order {
         let pos = node.pos;
-        if pos + COMPACT_INODE_SIZE as u64 > total_bytes {
+        let inode_sz = if node.is_extended {
+            EXTENDED_INODE_SIZE as u64
+        } else {
+            COMPACT_INODE_SIZE as u64
+        };
+        if pos + inode_sz > total_bytes {
             return Err(ErofsError::InvalidStructure {
                 detail: format!("inode {} pos {pos} out of bounds", node.path),
             });
         }
         let pos_usize = pos as usize;
 
-        let format = u16::from(node.layout) << 1; // version 0
-        img[pos_usize..pos_usize + 2].copy_from_slice(&format.to_le_bytes());
-        img[pos_usize + 2..pos_usize + 4].copy_from_slice(&node.icount.to_le_bytes());
-
-        let ftyp = file_type_bits(&node.kind);
-        let mode_val = ftyp | node.mode;
-        img[pos_usize + 4..pos_usize + 6].copy_from_slice(&mode_val.to_le_bytes());
-        img[pos_usize + 6..pos_usize + 8].copy_from_slice(&node.nlink.to_le_bytes());
-        if node.size > u32::MAX as u64 {
-            return Err(ErofsError::FileTooLarge {
-                path: node.path.clone(),
-                size: node.size,
-            });
-        }
-        img[pos_usize + 8..pos_usize + 12].copy_from_slice(&(node.size as u32).to_le_bytes());
-        img[pos_usize + 12..pos_usize + 16].copy_from_slice(&0u32.to_le_bytes()); // mtime
-
-        // i_u: for dir plain, dirBase block number
-        if node.kind == CollectedKind::Dir && node.layout == LAYOUT_FLAT_PLAIN {
-            let dir_base = node.dir_base.ok_or_else(|| ErofsError::InvalidStructure {
-                detail: format!("dir {} missing dir_base", node.path),
-            })?;
-            img[pos_usize + 16..pos_usize + 20].copy_from_slice(&(dir_base.get()).to_le_bytes());
-        } else if node.kind == CollectedKind::Whiteout {
-            // rdev 0, already zero
+        if node.is_extended {
+            let format = (u16::from(node.layout) << 1) | 1; // version 1
+            img[pos_usize..pos_usize + 2].copy_from_slice(&format.to_le_bytes());
+            img[pos_usize + 2..pos_usize + 4].copy_from_slice(&node.icount.to_le_bytes());
+            let ftyp = file_type_bits(&node.kind);
+            let mode_val = ftyp | node.mode;
+            img[pos_usize + 4..pos_usize + 6].copy_from_slice(&mode_val.to_le_bytes());
+            img[pos_usize + 6..pos_usize + 8].copy_from_slice(&0u16.to_le_bytes()); // reserved
+            img[pos_usize + 8..pos_usize + 16].copy_from_slice(&node.size.to_le_bytes());
+            // i_u
+            if node.kind == CollectedKind::Dir && node.layout == LAYOUT_FLAT_PLAIN {
+                let dir_base = node.dir_base.ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: format!("dir {} missing dir_base", node.path),
+                })?;
+                img[pos_usize + 16..pos_usize + 20]
+                    .copy_from_slice(&(dir_base.get()).to_le_bytes());
+            } else if node.kind == CollectedKind::Whiteout {
+                // rdev 0
+            }
+            img[pos_usize + 20..pos_usize + 24].copy_from_slice(&node.nid.get().to_le_bytes());
+            img[pos_usize + 24..pos_usize + 28].copy_from_slice(&node.uid.to_le_bytes());
+            img[pos_usize + 28..pos_usize + 32].copy_from_slice(&node.gid.to_le_bytes());
+            img[pos_usize + 32..pos_usize + 40].copy_from_slice(&node.mtime_sec.to_le_bytes());
+            img[pos_usize + 40..pos_usize + 44].copy_from_slice(&node.mtime_nsec.to_le_bytes());
+            img[pos_usize + 44..pos_usize + 48].copy_from_slice(&(node.nlink as u32).to_le_bytes());
+            // reserved2 48..64 already zero
         } else {
-            // file chunk-based: i_u stays 0
+            let format = u16::from(node.layout) << 1; // version 0
+            img[pos_usize..pos_usize + 2].copy_from_slice(&format.to_le_bytes());
+            img[pos_usize + 2..pos_usize + 4].copy_from_slice(&node.icount.to_le_bytes());
+            let ftyp = file_type_bits(&node.kind);
+            let mode_val = ftyp | node.mode;
+            img[pos_usize + 4..pos_usize + 6].copy_from_slice(&mode_val.to_le_bytes());
+            img[pos_usize + 6..pos_usize + 8].copy_from_slice(&node.nlink.to_le_bytes());
+            if node.size > u32::MAX as u64 {
+                return Err(ErofsError::FileTooLarge {
+                    path: node.path.clone(),
+                    size: node.size,
+                });
+            }
+            img[pos_usize + 8..pos_usize + 12].copy_from_slice(&(node.size as u32).to_le_bytes());
+            // For compact, store mtime sec truncated as u32 at 12; nsec is implicit via build_time
+            let mtime_trunc = if node.mtime_sec <= u32::MAX as u64 {
+                node.mtime_sec as u32
+            } else {
+                u32::MAX
+            };
+            img[pos_usize + 12..pos_usize + 16].copy_from_slice(&mtime_trunc.to_le_bytes());
+            // i_u
+            if node.kind == CollectedKind::Dir && node.layout == LAYOUT_FLAT_PLAIN {
+                let dir_base = node.dir_base.ok_or_else(|| ErofsError::InvalidStructure {
+                    detail: format!("dir {} missing dir_base", node.path),
+                })?;
+                img[pos_usize + 16..pos_usize + 20]
+                    .copy_from_slice(&(dir_base.get()).to_le_bytes());
+            } else if node.kind == CollectedKind::Whiteout {
+                // rdev 0
+            }
+            img[pos_usize + 20..pos_usize + 24].copy_from_slice(&node.nid.get().to_le_bytes());
+            if node.uid > u16::MAX as u32 || node.gid > u16::MAX as u32 {
+                return Err(ErofsError::BadOwner {
+                    path: node.path.clone(),
+                    uid: node.uid,
+                    gid: node.gid,
+                });
+            }
+            img[pos_usize + 24..pos_usize + 26].copy_from_slice(&(node.uid as u16).to_le_bytes());
+            img[pos_usize + 26..pos_usize + 28].copy_from_slice(&(node.gid as u16).to_le_bytes());
+            // reserved 4 bytes at 28..32 already zero
         }
-
-        // i_ino
-        img[pos_usize + 20..pos_usize + 24].copy_from_slice(&node.nid.get().to_le_bytes());
-        // uid/gid
-        if node.uid > u16::MAX as u32 || node.gid > u16::MAX as u32 {
-            return Err(ErofsError::BadOwner {
-                path: node.path.clone(),
-                uid: node.uid,
-                gid: node.gid,
-            });
-        }
-        img[pos_usize + 24..pos_usize + 26].copy_from_slice(&(node.uid as u16).to_le_bytes());
-        img[pos_usize + 26..pos_usize + 28].copy_from_slice(&(node.gid as u16).to_le_bytes());
-        // reserved 4 bytes at 28..32 already zero
-
         // ibody
-        let ibody_off = pos_usize + COMPACT_INODE_SIZE;
+        let inode_sz_val = if node.is_extended {
+            EXTENDED_INODE_SIZE
+        } else {
+            COMPACT_INODE_SIZE
+        };
+        let ibody_off = pos_usize + inode_sz_val;
         if ibody_off + node.ibody.len() > img.len() {
             return Err(ErofsError::InvalidStructure {
                 detail: format!("ibody overflow for {}", node.path),
@@ -161,7 +202,12 @@ pub(crate) fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
 
         // chunk array
         if node.ichunks > 0 {
-            let base = pos + COMPACT_INODE_SIZE as u64 + node.ibody.len() as u64;
+            let inode_sz_val = if node.is_extended {
+                EXTENDED_INODE_SIZE as u64
+            } else {
+                COMPACT_INODE_SIZE as u64
+            };
+            let base = pos + inode_sz_val + node.ibody.len() as u64;
             let aligned = if base.is_multiple_of(4) {
                 base
             } else {

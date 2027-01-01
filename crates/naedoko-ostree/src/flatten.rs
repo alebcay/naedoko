@@ -223,7 +223,49 @@ fn apply_whiteout(
 }
 
 // Alias to keep the header-metadata return type below the complexity threshold.
-pub(crate) type EntryMeta = (u32, u32, u32, BTreeMap<String, Vec<u8>>);
+pub(crate) type EntryMeta = (u32, u32, u32, BTreeMap<String, Vec<u8>>, u64, u32);
+
+fn extract_mtime<R: Read>(
+    header: &tar::Header,
+    entry: &mut tar::Entry<'_, R>,
+) -> Result<(u64, u32), OstreeError> {
+    let mut sec = header.mtime().map_err(OstreeError::Io)?;
+    let mut nsec: u32 = 0;
+    if let Some(exts) = entry.pax_extensions().map_err(OstreeError::Io)? {
+        for ext_res in exts {
+            let ext = ext_res.map_err(OstreeError::Io)?;
+            if ext.key_bytes() == b"mtime" {
+                let val_str = match ext.value() {
+                    Ok(s) => s.to_string(),
+                    Err(_) => continue,
+                };
+                if let Some(dot) = val_str.find('.') {
+                    let sec_str = &val_str[..dot];
+                    let frac_str = &val_str[dot + 1..];
+                    if let Ok(psec) = sec_str.parse::<u64>() {
+                        sec = psec;
+                    }
+                    if frac_str.is_empty() {
+                        nsec = 0;
+                    } else if frac_str.len() >= 9 {
+                        nsec = frac_str[..9].parse::<u32>().unwrap_or(0);
+                    } else {
+                        let parsed = frac_str.parse::<u32>().unwrap_or(0);
+                        nsec = parsed * 10u32.pow(9 - frac_str.len() as u32);
+                    }
+                } else if let Ok(psec) = val_str.parse::<u64>() {
+                    sec = psec;
+                    nsec = 0;
+                }
+                break;
+            }
+        }
+    }
+    if nsec >= 1_000_000_000 {
+        nsec = 999_999_999;
+    }
+    Ok((sec, nsec))
+}
 
 fn header_meta<R: Read>(
     header: &tar::Header,
@@ -235,7 +277,8 @@ fn header_meta<R: Read>(
     let uid = u32::try_from(uid_raw).map_err(|_| OstreeError::UidOverflow { value: uid_raw })?;
     let gid = u32::try_from(gid_raw).map_err(|_| OstreeError::GidOverflow { value: gid_raw })?;
     let xattrs = pax_xattrs(entry)?;
-    Ok((mode, uid, gid, xattrs))
+    let (mtime_sec, mtime_nsec) = extract_mtime(header, entry)?;
+    Ok((mode, uid, gid, xattrs, mtime_sec, mtime_nsec))
 }
 
 fn populate_stats(tree: &naedoko_stage::Tree, stats: &mut FlattenStats) {
@@ -294,12 +337,14 @@ fn apply_entry<R: Read>(
                 });
             }
         };
-        let (mode, uid, gid, xattrs) = header_meta(header, entry)?;
+        let (mode, uid, gid, xattrs, _mtime_sec, _mtime_nsec) = header_meta(header, entry)?;
         let abs = format!("/{name}");
         match target_node.kind {
             naedoko_stage::NodeKind::File => {
                 replace_if_type_differs(tree, &abs, naedoko_stage::NodeKind::File);
-                tree.upsert_file(
+                // Hardlink determinism: the target's mtime wins (first regular file's mtime),
+                // matching composefs-oci leaf reuse (process_entry reuses LeafId without updating leaf stat).
+                tree.upsert_file_with_mtime(
                     &abs,
                     target_node.content.clone(),
                     mode,
@@ -307,6 +352,8 @@ fn apply_entry<R: Read>(
                     gid,
                     xattrs,
                     None,
+                    target_node.mtime_sec,
+                    target_node.mtime_nsec,
                 )
                 .map_err(|e| OstreeError::InvalidTree {
                     reason: e.to_string(),
@@ -314,10 +361,19 @@ fn apply_entry<R: Read>(
             }
             naedoko_stage::NodeKind::Symlink => {
                 replace_if_type_differs(tree, &abs, naedoko_stage::NodeKind::Symlink);
-                tree.upsert_symlink(&abs, &target_node.target, uid, gid, xattrs, None)
-                    .map_err(|e| OstreeError::InvalidTree {
-                        reason: e.to_string(),
-                    })?;
+                tree.upsert_symlink_with_mtime(
+                    &abs,
+                    &target_node.target,
+                    uid,
+                    gid,
+                    xattrs,
+                    None,
+                    target_node.mtime_sec,
+                    target_node.mtime_nsec,
+                )
+                .map_err(|e| OstreeError::InvalidTree {
+                    reason: e.to_string(),
+                })?;
             }
             _ => {
                 return Err(OstreeError::InvalidTree {
@@ -332,14 +388,14 @@ fn apply_entry<R: Read>(
         return Ok(());
     }
 
-    let (mode, uid, gid, xattrs) = header_meta(header, entry)?;
+    let (mode, uid, gid, xattrs, mtime_sec, mtime_nsec) = header_meta(header, entry)?;
 
     let abs = format!("/{name}");
 
     match entry_type {
         tar::EntryType::Directory => {
             replace_if_type_differs(tree, &abs, naedoko_stage::NodeKind::Directory);
-            tree.upsert_directory(&abs, mode, uid, gid, xattrs)
+            tree.upsert_directory_with_mtime(&abs, mode, uid, gid, xattrs, mtime_sec, mtime_nsec)
                 .map_err(|e| OstreeError::InvalidTree {
                     reason: e.to_string(),
                 })?;
@@ -349,7 +405,7 @@ fn apply_entry<R: Read>(
             let mut content = Vec::new();
             io::copy(entry, &mut content).map_err(OstreeError::Io)?;
             replace_if_type_differs(tree, &abs, naedoko_stage::NodeKind::File);
-            tree.upsert_file(
+            tree.upsert_file_with_mtime(
                 &abs,
                 Arc::from(content.into_boxed_slice()),
                 mode,
@@ -357,6 +413,8 @@ fn apply_entry<R: Read>(
                 gid,
                 xattrs,
                 None,
+                mtime_sec,
+                mtime_nsec,
             )
             .map_err(|e| OstreeError::InvalidTree {
                 reason: e.to_string(),
@@ -370,10 +428,12 @@ fn apply_entry<R: Read>(
                 Err(e) => return Err(OstreeError::Io(e)),
             };
             replace_if_type_differs(tree, &abs, naedoko_stage::NodeKind::Symlink);
-            tree.upsert_symlink(&abs, &target, uid, gid, xattrs, None)
-                .map_err(|e| OstreeError::InvalidTree {
-                    reason: e.to_string(),
-                })?;
+            tree.upsert_symlink_with_mtime(
+                &abs, &target, uid, gid, xattrs, None, mtime_sec, mtime_nsec,
+            )
+            .map_err(|e| OstreeError::InvalidTree {
+                reason: e.to_string(),
+            })?;
             Ok(())
         }
         tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo => {
@@ -766,5 +826,122 @@ mod tests {
             msg2.contains("mid.tar"),
             "flatten_paths error should name failing layer, got: {msg2}"
         );
+    }
+
+    #[test]
+    fn flatten_mtime_nanos_round_trip() {
+        // TDD: tar mtime 1798243200.123456789 survives flatten -> stage
+        // The pax mtime value is "1798243200.123456789" per spec (u64 sec + u32 nsec).
+        fn build_tar_with_pax_mtime(name: &str, data: &[u8], mtime_str: &str) -> Vec<u8> {
+            let mut builder = tar::Builder::new(Vec::new());
+            // PAX header for mtime
+            let pax_line = {
+                let kv = format!("mtime={mtime_str}");
+                // PAX line is "<len> <kv>\n" where len includes the whole line
+                let mut len = kv.len() + 3; // rough
+                // Iterate to find correct len (pax spec: len is decimal chars + space + kv + newline)
+                loop {
+                    let candidate = format!("{len} {kv}\n");
+                    if candidate.len() == len {
+                        break candidate;
+                    }
+                    len = candidate.len();
+                }
+            };
+            let mut pax_header = tar::Header::new_gnu();
+            pax_header.set_entry_type(tar::EntryType::XHeader);
+            pax_header.set_size(pax_line.len() as u64);
+            pax_header.set_mode(0o644);
+            pax_header.set_mtime(0);
+            // Use a pax header path that tar crate will associate with next entry
+            // The path for pax header is traditionally the next entry's path with PaxHeader prefix
+            // We'll set path to empty; builder will handle
+            pax_header.set_path("pax_header").unwrap();
+            pax_header.set_cksum();
+            builder.append(&pax_header, pax_line.as_bytes()).unwrap();
+            // Now file entry with basic mtime (will be overridden by pax)
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_mtime(1798243200);
+            header.set_path(name).unwrap();
+            header.set_cksum();
+            builder.append(&header, data).unwrap();
+            builder.into_inner().unwrap()
+        }
+        let tar_bytes = build_tar_with_pax_mtime("usr/bin/test", b"hello", "1798243200.123456789");
+        let (tree, _) = flatten(vec![layer_source("l.tar", tar_bytes)]).unwrap();
+        let node = tree.node("/usr/bin/test").expect("missing");
+        assert_eq!(node.mtime_sec, 1798243200, "sec mismatch");
+        assert_eq!(node.mtime_nsec, 123456789, "nsec truncation");
+        // Also check directory mtime defaults to 0 if not created via pax? Our fixture creates dir via ensure_parents with 0.
+        // For this file, its parent /usr/bin was auto-created with 0, which is expected.
+    }
+
+    #[test]
+    fn flatten_hardlink_mtime_winner_is_target() {
+        // Hardlink determinism: which member's mtime wins. Spec: composefs-oci reuses LeafId without updating leaf stat,
+        // so the first regular file's mtime wins (target). Documented in flatten.rs: target's mtime wins.
+        fn build_tar_with_two_entries() -> Vec<u8> {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_entry_type(tar::EntryType::Regular);
+            h1.set_size(7);
+            h1.set_mode(0o644);
+            h1.set_uid(0);
+            h1.set_gid(0);
+            h1.set_mtime(100);
+            h1.set_path("orig.txt").unwrap();
+            h1.set_cksum();
+            builder.append(&h1, b"shared\n".as_slice()).unwrap();
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_entry_type(tar::EntryType::Link);
+            h2.set_mode(0o644);
+            h2.set_uid(0);
+            h2.set_gid(0);
+            h2.set_size(0);
+            h2.set_mtime(200);
+            h2.set_path("hard.txt").unwrap();
+            // link_name for hardlink
+            h2.set_link_name("orig.txt").unwrap();
+            h2.set_cksum();
+            builder.append(&h2, &[] as &[u8]).unwrap();
+            builder.into_inner().unwrap()
+        }
+        let tar_bytes = build_tar_with_two_entries();
+        let (tree, _) = flatten(vec![layer_source("l.tar", tar_bytes)]).unwrap();
+        let orig = tree.node("/orig.txt").unwrap();
+        let hard = tree.node("/hard.txt").unwrap();
+        assert_eq!(orig.mtime_sec, 100);
+        assert_eq!(
+            hard.mtime_sec, 100,
+            "hardlink mtime should be target's 100, not header's 200"
+        );
+        assert_eq!(hard.mtime_nsec, 0);
+        // Modes from hardlink header are preserved (per existing test), but mtime is target's.
+        assert_eq!(hard.mode, 0o644);
+    }
+
+    #[test]
+    fn flatten_directory_mtime_is_preserved() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_size(0);
+        header.set_mode(0o755);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(1790000100);
+        header.set_path("etc").unwrap();
+        header.set_cksum();
+        builder.append(&header, &[] as &[u8]).unwrap();
+        let tar_bytes = builder.into_inner().unwrap();
+        let (tree, _) = flatten(vec![layer_source("l.tar", tar_bytes)]).unwrap();
+        let node = tree.node("/etc").unwrap();
+        assert_eq!(node.mtime_sec, 1790000100);
+        assert_eq!(node.mtime_nsec, 0);
     }
 }

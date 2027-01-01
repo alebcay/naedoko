@@ -203,6 +203,8 @@ fn write_dir_row(
         node.uid,
         node.gid,
         0,
+        node.mtime_sec,
+        node.mtime_nsec,
         b"",
         &[],
         None,
@@ -236,6 +238,8 @@ fn write_file_row(out: &mut String, path: &str, node: &naedoko_stage::Node) {
             node.uid,
             node.gid,
             0,
+            node.mtime_sec,
+            node.mtime_nsec,
             b"",
             &node.content,
             None,
@@ -253,6 +257,8 @@ fn write_file_row(out: &mut String, path: &str, node: &naedoko_stage::Node) {
             node.uid,
             node.gid,
             0,
+            node.mtime_sec,
+            node.mtime_nsec,
             digest.object_pathname().as_bytes(),
             &[],
             Some(digest.to_hex()),
@@ -272,6 +278,8 @@ fn write_symlink_row(out: &mut String, path: &str, node: &naedoko_stage::Node) {
         node.uid,
         node.gid,
         0,
+        node.mtime_sec,
+        node.mtime_nsec,
         node.target.as_bytes(),
         &[],
         None,
@@ -282,8 +290,7 @@ fn write_symlink_row(out: &mut String, path: &str, node: &naedoko_stage::Node) {
 /// One dumpfile row: `path size mode nlink uid gid rdev mtime payload
 /// content digest` plus ` key=value` per xattr. `mode` is the permission
 /// bits OR the type bits, printed octal (composefs `src/dumpfile.rs:113`,
-/// `write_entry`). mtime is `secs.nanos`; the stage tree has no mtime yet,
-/// so it prints `0.0` (Task 2's seam).
+/// `write_entry`). mtime is `secs.nanos` (spec docs/composefs-parity.md, EROFS timestamp encoding u64 sec + u32 nsec).
 #[allow(clippy::too_many_arguments)]
 fn write_row(
     out: &mut String,
@@ -295,6 +302,8 @@ fn write_row(
     uid: u32,
     gid: u32,
     rdev: u64,
+    mtime_sec: u64,
+    mtime_nsec: u32,
     payload: &[u8],
     content: &[u8],
     digest: Option<String>,
@@ -303,7 +312,7 @@ fn write_row(
     escape_field(out, path.as_bytes());
     let full_mode = type_bits | (mode & 0o7777);
     out.push_str(&format!(
-        " {size} {full_mode:o} {nlink} {uid} {gid} {rdev} 0.0 "
+        " {size} {full_mode:o} {nlink} {uid} {gid} {rdev} {mtime_sec}.{mtime_nsec} "
     ));
     escape_field(out, payload);
     out.push(' ');
@@ -887,13 +896,11 @@ fn dumpfile_oracle_ucore() {
     assert_eq!(
         present,
         vec![
-            // item 1: naedoko writes mtime 0 everywhere.
-            "mtime",
-            // item 4: hardlink identity is lost, so nlink is 1 everywhere.
+            // item 4: hardlink identity is lost, so nlink is 1 everywhere (Task 5).
             "nlink",
-            // item 5: security.selinux values carry a trailing NUL.
+            // item 5: security.selinux values carry a trailing NUL (Task 4).
             "xattr_selinux_nul",
         ],
-        "divergence categories changed; re-pin deliberately and record why"
+        "divergence categories changed; re-pin deliberately and record why — Task 2 removed mtime (plumbed real mtimes via native path, spec writer.rs:842-874, format.rs:600-611) so mtime now matches bootc (49178 rows fixed)"
     );
 }

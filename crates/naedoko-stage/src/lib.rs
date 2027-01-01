@@ -66,6 +66,10 @@ pub struct Node {
     pub target: String,
     /// Backing `.file` object hash, or `None` for synthesized content.
     pub object_hash: Option<String>,
+    /// Modification time seconds since epoch (default 0 for ostree/repoless paths).
+    pub mtime_sec: u64,
+    /// Modification time nanoseconds (0..1_000_000_000, default 0).
+    pub mtime_nsec: u32,
 }
 
 /// Errors from stage operations.
@@ -225,6 +229,8 @@ impl Tree {
                 content: Arc::from(Vec::new()),
                 target: String::new(),
                 object_hash: None,
+                mtime_sec: 0,
+                mtime_nsec: 0,
             },
         );
         Self { nodes }
@@ -276,6 +282,8 @@ impl Tree {
                     content: Arc::from(Vec::new()),
                     target: String::new(),
                     object_hash: None,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
                 },
             );
         }
@@ -342,6 +350,8 @@ impl Tree {
                 content: Arc::from(Vec::new()),
                 target: String::new(),
                 object_hash: None,
+                mtime_sec: 0,
+                mtime_nsec: 0,
             },
         );
         Ok(())
@@ -384,6 +394,8 @@ impl Tree {
                 content,
                 target: String::new(),
                 object_hash,
+                mtime_sec: 0,
+                mtime_nsec: 0,
             },
         );
         Ok(())
@@ -422,6 +434,8 @@ impl Tree {
                 content: Arc::from(Vec::new()),
                 target: target.to_string(),
                 object_hash,
+                mtime_sec: 0,
+                mtime_nsec: 0,
             },
         );
         Ok(())
@@ -470,6 +484,8 @@ impl Tree {
                 content: Arc::from(Vec::new()),
                 target: String::new(),
                 object_hash: None,
+                mtime_sec: 0,
+                mtime_nsec: 0,
             },
         );
         Ok(())
@@ -521,6 +537,8 @@ impl Tree {
                 content,
                 target: String::new(),
                 object_hash,
+                mtime_sec: 0,
+                mtime_nsec: 0,
             },
         );
         Ok(())
@@ -570,6 +588,8 @@ impl Tree {
                 content: Arc::from(Vec::new()),
                 target: target.to_string(),
                 object_hash,
+                mtime_sec: 0,
+                mtime_nsec: 0,
             },
         );
         Ok(())
@@ -718,6 +738,300 @@ impl Tree {
             root.gid = gid;
             root.xattrs = xattrs;
         }
+    }
+
+    /// Sets the modification time for the node at `path`.
+    pub fn set_mtime(&mut self, path: &str, sec: u64, nsec: u32) -> Result<(), StageError> {
+        let p = normalize(path)?;
+        let node = self
+            .nodes
+            .get_mut(&p)
+            .ok_or_else(|| StageError::NotFound { path: p.clone() })?;
+        node.mtime_sec = sec;
+        node.mtime_nsec = nsec;
+        Ok(())
+    }
+
+    /// Creates a directory at `path` with an explicit mtime.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_directory_with_mtime(
+        &mut self,
+        path: &str,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        xattrs: BTreeMap<String, Vec<u8>>,
+        mtime_sec: u64,
+        mtime_nsec: u32,
+    ) -> Result<(), StageError> {
+        let p = normalize(path)?;
+        if p == "/" {
+            return Err(StageError::PathExists { path: p });
+        }
+        if self.nodes.contains_key(&p) {
+            return Err(StageError::PathExists { path: p });
+        }
+        self.ensure_parent_is_directory(&p)?;
+        self.nodes.insert(
+            p,
+            Node {
+                kind: NodeKind::Directory,
+                mode: mode & 0o7777,
+                uid,
+                gid,
+                xattrs,
+                content: Arc::from(Vec::new()),
+                target: String::new(),
+                object_hash: None,
+                mtime_sec,
+                mtime_nsec,
+            },
+        );
+        Ok(())
+    }
+
+    /// Creates a regular file at `path` with an explicit mtime.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_file_with_mtime(
+        &mut self,
+        path: &str,
+        content: Arc<[u8]>,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        xattrs: BTreeMap<String, Vec<u8>>,
+        object_hash: Option<String>,
+        mtime_sec: u64,
+        mtime_nsec: u32,
+    ) -> Result<(), StageError> {
+        let p = normalize(path)?;
+        if p == "/" {
+            return Err(StageError::BadPath {
+                path: p.clone(),
+                reason: "cannot create a file at the root".to_string(),
+            });
+        }
+        if self.nodes.contains_key(&p) {
+            return Err(StageError::PathExists { path: p });
+        }
+        self.ensure_parent_is_directory(&p)?;
+        self.nodes.insert(
+            p,
+            Node {
+                kind: NodeKind::File,
+                mode: mode & 0o7777,
+                uid,
+                gid,
+                xattrs,
+                content,
+                target: String::new(),
+                object_hash,
+                mtime_sec,
+                mtime_nsec,
+            },
+        );
+        Ok(())
+    }
+
+    /// Creates a symlink at `path` with an explicit mtime.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_symlink_with_mtime(
+        &mut self,
+        path: &str,
+        target: &str,
+        uid: u32,
+        gid: u32,
+        xattrs: BTreeMap<String, Vec<u8>>,
+        object_hash: Option<String>,
+        mtime_sec: u64,
+        mtime_nsec: u32,
+    ) -> Result<(), StageError> {
+        let p = normalize(path)?;
+        if p == "/" {
+            return Err(StageError::BadPath {
+                path: p.clone(),
+                reason: "cannot create a symlink at the root".to_string(),
+            });
+        }
+        if self.nodes.contains_key(&p) {
+            return Err(StageError::PathExists { path: p });
+        }
+        self.ensure_parent_is_directory(&p)?;
+        self.nodes.insert(
+            p,
+            Node {
+                kind: NodeKind::Symlink,
+                mode: 0o777,
+                uid,
+                gid,
+                xattrs,
+                content: Arc::from(Vec::new()),
+                target: target.to_string(),
+                object_hash,
+                mtime_sec,
+                mtime_nsec,
+            },
+        );
+        Ok(())
+    }
+
+    /// Upserts a directory with explicit mtime.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_directory_with_mtime(
+        &mut self,
+        path: &str,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        xattrs: BTreeMap<String, Vec<u8>>,
+        mtime_sec: u64,
+        mtime_nsec: u32,
+    ) -> Result<(), StageError> {
+        let p = normalize(path)?;
+        if p == "/" {
+            return Err(StageError::PathExists { path: p });
+        }
+        if let Some(existing) = self.nodes.get_mut(&p) {
+            if existing.kind != NodeKind::Directory {
+                return Err(StageError::TypeMismatch {
+                    path: p,
+                    expected: NodeKind::Directory,
+                    found: existing.kind,
+                });
+            }
+            existing.mode = mode & 0o7777;
+            existing.uid = uid;
+            existing.gid = gid;
+            existing.xattrs = xattrs;
+            existing.mtime_sec = mtime_sec;
+            existing.mtime_nsec = mtime_nsec;
+            return Ok(());
+        }
+        self.ensure_parent_is_directory(&p)?;
+        self.nodes.insert(
+            p,
+            Node {
+                kind: NodeKind::Directory,
+                mode: mode & 0o7777,
+                uid,
+                gid,
+                xattrs,
+                content: Arc::from(Vec::new()),
+                target: String::new(),
+                object_hash: None,
+                mtime_sec,
+                mtime_nsec,
+            },
+        );
+        Ok(())
+    }
+
+    /// Upserts a file with explicit mtime.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_file_with_mtime(
+        &mut self,
+        path: &str,
+        content: Arc<[u8]>,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        xattrs: BTreeMap<String, Vec<u8>>,
+        object_hash: Option<String>,
+        mtime_sec: u64,
+        mtime_nsec: u32,
+    ) -> Result<(), StageError> {
+        let p = normalize(path)?;
+        if p == "/" {
+            return Err(StageError::PathExists { path: p });
+        }
+        if let Some(existing) = self.nodes.get_mut(&p) {
+            if existing.kind != NodeKind::File {
+                return Err(StageError::TypeMismatch {
+                    path: p,
+                    expected: NodeKind::File,
+                    found: existing.kind,
+                });
+            }
+            existing.content = content;
+            existing.mode = mode & 0o7777;
+            existing.uid = uid;
+            existing.gid = gid;
+            existing.xattrs = xattrs;
+            existing.object_hash = object_hash;
+            existing.mtime_sec = mtime_sec;
+            existing.mtime_nsec = mtime_nsec;
+            return Ok(());
+        }
+        self.ensure_parent_is_directory(&p)?;
+        self.nodes.insert(
+            p,
+            Node {
+                kind: NodeKind::File,
+                mode: mode & 0o7777,
+                uid,
+                gid,
+                xattrs,
+                content,
+                target: String::new(),
+                object_hash,
+                mtime_sec,
+                mtime_nsec,
+            },
+        );
+        Ok(())
+    }
+
+    /// Upserts a symlink with explicit mtime.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_symlink_with_mtime(
+        &mut self,
+        path: &str,
+        target: &str,
+        uid: u32,
+        gid: u32,
+        xattrs: BTreeMap<String, Vec<u8>>,
+        object_hash: Option<String>,
+        mtime_sec: u64,
+        mtime_nsec: u32,
+    ) -> Result<(), StageError> {
+        let p = normalize(path)?;
+        if p == "/" {
+            return Err(StageError::PathExists { path: p });
+        }
+        if let Some(existing) = self.nodes.get_mut(&p) {
+            if existing.kind != NodeKind::Symlink {
+                return Err(StageError::TypeMismatch {
+                    path: p,
+                    expected: NodeKind::Symlink,
+                    found: existing.kind,
+                });
+            }
+            existing.target = target.to_string();
+            existing.uid = uid;
+            existing.gid = gid;
+            existing.xattrs = xattrs;
+            existing.object_hash = object_hash;
+            existing.mtime_sec = mtime_sec;
+            existing.mtime_nsec = mtime_nsec;
+            return Ok(());
+        }
+        self.ensure_parent_is_directory(&p)?;
+        self.nodes.insert(
+            p,
+            Node {
+                kind: NodeKind::Symlink,
+                mode: 0o777,
+                uid,
+                gid,
+                xattrs,
+                content: Arc::from(Vec::new()),
+                target: target.to_string(),
+                object_hash,
+                mtime_sec,
+                mtime_nsec,
+            },
+        );
+        Ok(())
     }
 
     /// Returns groups of file paths that reference the same backing object and
@@ -912,6 +1226,8 @@ impl Tree {
                 content: Arc::from(Vec::new()),
                 target: String::new(),
                 object_hash: None,
+                mtime_sec: 0,
+                mtime_nsec: 0,
             };
             self.nodes.insert(dst_prefix.clone(), new_node);
         }
@@ -1013,6 +1329,8 @@ impl Tree {
                 content: Arc::from(Vec::new()),
                 target: String::new(),
                 object_hash: None,
+                mtime_sec: 0,
+                mtime_nsec: 0,
             },
         );
         for k in keys {
@@ -2490,6 +2808,8 @@ mod tests {
                 content: Arc::from(b"x".as_slice()),
                 target: String::new(),
                 object_hash: None,
+                mtime_sec: 0,
+                mtime_nsec: 0,
             },
         );
         let err = tree.validate().unwrap_err();
@@ -2520,6 +2840,8 @@ mod tests {
                 content: Arc::from(b"y".as_slice()),
                 target: String::new(),
                 object_hash: None,
+                mtime_sec: 0,
+                mtime_nsec: 0,
             },
         );
         let err = tree.validate().unwrap_err();
@@ -2541,6 +2863,8 @@ mod tests {
                 content: Arc::from(b"x".as_slice()),
                 target: String::new(),
                 object_hash: None,
+                mtime_sec: 0,
+                mtime_nsec: 0,
             },
         );
         let err = tree.validate().unwrap_err();
@@ -3235,5 +3559,55 @@ mod tests {
             tree.split_off("/"),
             Err(StageError::BadPath { .. })
         ));
+    }
+
+    #[test]
+    fn default_mtime_is_zero_for_existing_constructors() {
+        // Task 2: Node gains mtime with DEFAULT ZERO so ostree/repoless paths are unchanged.
+        let mut tree = Tree::new();
+        assert_eq!(tree.node("/").unwrap().mtime_sec, 0);
+        assert_eq!(tree.node("/").unwrap().mtime_nsec, 0);
+        tree.add_directory("/a", 0o755, 0, 0, BTreeMap::new())
+            .unwrap();
+        assert_eq!(tree.node("/a").unwrap().mtime_sec, 0);
+        tree.add_file(
+            "/a/f",
+            Arc::from(b"x".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(tree.node("/a/f").unwrap().mtime_sec, 0);
+        tree.add_symlink("/a/link", "f", 0, 0, BTreeMap::new(), None)
+            .unwrap();
+        assert_eq!(tree.node("/a/link").unwrap().mtime_sec, 0);
+    }
+
+    #[test]
+    fn mtime_with_nanos_is_preserved_via_with_mtime_constructors() {
+        let mut tree = Tree::new();
+        tree.add_file_with_mtime(
+            "/a",
+            Arc::from(b"hello".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+            1798243200,
+            123456789,
+        )
+        .unwrap();
+        let n = tree.node("/a").unwrap();
+        assert_eq!(n.mtime_sec, 1798243200);
+        assert_eq!(n.mtime_nsec, 123456789);
+        tree.add_directory_with_mtime("/b", 0o755, 0, 0, BTreeMap::new(), 1790000100, 500)
+            .unwrap();
+        let d = tree.node("/b").unwrap();
+        assert_eq!(d.mtime_sec, 1790000100);
+        assert_eq!(d.mtime_nsec, 500);
     }
 }

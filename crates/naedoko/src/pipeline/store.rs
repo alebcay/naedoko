@@ -770,6 +770,7 @@ pub fn native_commit_tree(
     commit_tree_with(tree, verbose, w, false)
 }
 
+#[allow(clippy::collapsible_if)]
 fn commit_tree_with(
     tree: &mut Tree,
     verbose: bool,
@@ -822,6 +823,8 @@ fn commit_tree_with(
         ));
     }
 
+    // Capture /usr mtime for normalization (composefs-boot integration.rs:29-45 and generic_tree.rs:936-959)
+    let usr_mtime = tree.node("/usr").map(|n| (n.mtime_sec, n.mtime_nsec));
     for name in EXCLUDED_TOPLEVELS {
         let p = format!("/{name}");
         if !tree.has(&p) {
@@ -834,22 +837,33 @@ fn commit_tree_with(
             return Err(PipelineError::Other(format!("/{name} is not a directory")));
         }
         let dropped = tree.remove_children(&p);
-        // Upstream parity: composefs-boot's `empty_toplevel_dirs`
-        // (0.10.0 `src/integration.rs:13-45`; composefs-oci `design.rs`,
-        // "Emptied directories for boot") sets the emptied `/boot` and
-        // `/sysroot` mtimes to `/usr`'s, so a container build's `/boot`
-        // timestamps cannot leak into the sealed digest. naedoko's stage
-        // model carries no mtime at all (naedoko-stage `Node` has none;
-        // the EROFS emitter serializes every inode with mtime 0,
-        // `emit/render.rs`), so `/usr` has no mtime to copy and the
-        // fallback applies permanently: the emptied dirs keep their
-        // mtime untouched, which is already the uniform-zero form the
-        // emitter writes.
+        // For native path, empty_toplevel_dirs semantics: /boot, /sysroot, /run get /usr's mtime.
+        // Ostree/repoless keeps uniform-zero (no copy). Only native (remap_etc=false) copies.
+        if !remap_etc {
+            if matches!(name, &"boot" | &"sysroot" | &"run") {
+                if let Some((sec, nsec)) = usr_mtime {
+                    let _ = tree.set_mtime(&p, sec, nsec);
+                }
+            }
+        }
         if dropped > 0 && verbose {
             let _ = writeln!(
                 w,
                 "commit tree: dropped {dropped} children of /{name} (emptied toplevel)"
             );
+        }
+    }
+    // copy_root_metadata_from_usr: root inherits /usr's mode/uid/gid/mtime/xattrs (generic_tree.rs:851-871)
+    if !remap_etc {
+        if let Some(usr) = tree.node("/usr").cloned() {
+            if let Some(root) = tree.node("/").cloned() {
+                let _ = tree.set_mtime("/", usr.mtime_sec, usr.mtime_nsec);
+                // mode/uid/gid/xattrs copy via set_root_attributes (xattrs already handled elsewhere for labeling)
+                tree.set_root_attributes(usr.mode, usr.uid, usr.gid, usr.xattrs.clone());
+                // Ensure mtime already set after set_root_attributes (which does not touch mtime)
+                let _ = tree.set_mtime("/", usr.mtime_sec, usr.mtime_nsec);
+                let _ = root; // suppress unused
+            }
         }
     }
     Ok(())

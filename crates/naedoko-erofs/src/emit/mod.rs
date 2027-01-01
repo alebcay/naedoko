@@ -1077,4 +1077,25 @@ mod tests {
             "ostree emit must reject FsVerityObject"
         );
     }
+
+    #[test]
+    fn mtime_nanos_round_trip_via_reader() {
+        // TDD: mtime 1798243200.123456789 survives emit -> reader with no truncation.
+        // Spec: EROFS timestamp encoding u64 sec + u32 nsec per format.rs:600-611, compact rule writer.rs:842-874.
+        let mut root = empty_root();
+        let mut s = SymlinkSpec::new("a", 0o777, 0, 0, selinux_root(), "target");
+        s.mtime_sec = 1798243200;
+        s.mtime_nsec = 123456789;
+        root.children.push(EntrySpec::Symlink(s));
+        let spec = ImageSpec {
+            prefix: "/".to_string(),
+            root,
+        };
+        let img = emit_native(&spec).expect("emit_native");
+        let mut resolve = |_: &str| -> Result<Vec<u8>, std::io::Error> { Ok(Vec::new()) };
+        let tree = crate::reader::walk(&img, "/", &mut resolve).expect("walk");
+        let entry = tree.entries.get("/a").expect("missing /a");
+        assert_eq!(entry.mtime_sec, 1798243200);
+        assert_eq!(entry.mtime_nsec, 123456789);
+    }
 }

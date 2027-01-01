@@ -216,19 +216,39 @@ fn parse_with_budget(
                 ),
             });
         }
-        if format & 1 != 0 {
-            return Err(ErofsError::InvalidStructure {
-                detail: format!("inode {nid} (path {path}): extended inode emitted"),
-            });
-        }
+        let is_extended = (format & 1) != 0;
         let layout = ((format >> 1) & 0x7) as u8;
         let icount = read_u16_le(image, pos_usize + 2).unwrap_or(0);
         let mode = read_u16_le(image, pos_usize + 4).unwrap_or(0);
-        let nlink = read_u16_le(image, pos_usize + 6).unwrap_or(0);
-        let size = read_u32_le(image, pos_usize + 8).unwrap_or(0) as u64;
-        let i_u = read_u32_le(image, pos_usize + 0x10).unwrap_or(0) as u64;
-        let uid = read_u16_le(image, pos_usize + 0x18).unwrap_or(0) as u32;
-        let gid = read_u16_le(image, pos_usize + 0x1a).unwrap_or(0) as u32;
+        let (nlink, size, i_u, uid, gid, inode_sz) = if is_extended {
+            let size = read_u64_le(image, pos_usize + 8).unwrap_or(0);
+            let i_u = read_u32_le(image, pos_usize + 16).unwrap_or(0) as u64;
+            let uid = read_u32_le(image, pos_usize + 24).unwrap_or(0);
+            let gid = read_u32_le(image, pos_usize + 28).unwrap_or(0);
+            let nlink = read_u32_le(image, pos_usize + 44).unwrap_or(0) as u16;
+            (
+                nlink,
+                size,
+                i_u,
+                uid,
+                gid,
+                crate::format::EXTENDED_INODE_SIZE as u64,
+            )
+        } else {
+            let nlink = read_u16_le(image, pos_usize + 6).unwrap_or(0);
+            let size = read_u32_le(image, pos_usize + 8).unwrap_or(0) as u64;
+            let i_u = read_u32_le(image, pos_usize + 0x10).unwrap_or(0) as u64;
+            let uid = read_u16_le(image, pos_usize + 0x18).unwrap_or(0) as u32;
+            let gid = read_u16_le(image, pos_usize + 0x1a).unwrap_or(0) as u32;
+            (
+                nlink,
+                size,
+                i_u,
+                uid,
+                gid,
+                crate::format::COMPACT_INODE_SIZE as u64,
+            )
+        };
 
         let ibody_len: u64 = if icount == 0 {
             0
@@ -244,11 +264,11 @@ fn parse_with_budget(
                     detail: format!("inode {nid} ibody overflow"),
                 })?
         };
-        let iboff = pos.checked_add(COMPACT_INODE_SIZE as u64).ok_or_else(|| {
-            ErofsError::InvalidStructure {
+        let iboff = pos
+            .checked_add(inode_sz)
+            .ok_or_else(|| ErofsError::InvalidStructure {
                 detail: format!("inode {nid} iboff overflow"),
-            }
-        })?;
+            })?;
 
         match layout {
             2 => {
@@ -677,6 +697,8 @@ pub(crate) struct SuperblockInfo {
     pub(crate) blocks_lo: u32,
     pub(crate) meta_blkaddr: u32,
     pub(crate) xattr_blkaddr: u32,
+    pub(crate) build_time: u32,
+    pub(crate) build_time_nsec: u32,
 }
 
 pub(crate) struct WalkBudget {
@@ -782,6 +804,8 @@ pub(crate) fn parse_superblock(image: &[u8]) -> Result<SuperblockInfo, ErofsErro
         });
     }
     let xattr_blkaddr = read_u32_le(sb, 0x2c).unwrap_or(0);
+    let build_time_nsec = read_u32_le(sb, 0x20).unwrap_or(0);
+    let build_time = read_u32_le(sb, 0x6c).unwrap_or(0);
 
     Ok(SuperblockInfo {
         blkszbits,
@@ -790,6 +814,8 @@ pub(crate) fn parse_superblock(image: &[u8]) -> Result<SuperblockInfo, ErofsErro
         blocks_lo,
         meta_blkaddr,
         xattr_blkaddr,
+        build_time,
+        build_time_nsec,
     })
 }
 

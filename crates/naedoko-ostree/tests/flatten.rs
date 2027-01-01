@@ -922,3 +922,88 @@ fn flatten_symlink_long_target_pax() {
     assert_eq!(n.kind, naedoko_stage::NodeKind::Symlink);
     assert_eq!(n.target, long, "pax symlink target truncated");
 }
+
+#[test]
+fn flatten_mtime_nanos_round_trip() {
+    // TDD: tar mtime 1798243200.123456789 survives flatten
+    // PAX mtime is "1798243200.123456789" — sec 1798243200, nsec 123456789
+    let mut out = Vec::new();
+    let mut builder = tar::Builder::new(&mut out);
+    builder
+        .append_pax_extensions([("mtime", "1798243200.123456789".as_bytes())])
+        .unwrap();
+    let mut hdr = tar::Header::new_gnu();
+    hdr.set_entry_type(tar::EntryType::Regular);
+    hdr.set_size(5);
+    hdr.set_mode(0o644);
+    hdr.set_uid(0);
+    hdr.set_gid(0);
+    hdr.set_mtime(1798243200);
+    hdr.set_path("a").unwrap();
+    hdr.set_cksum();
+    builder.append(&hdr, b"hello".as_slice()).unwrap();
+    builder.finish().unwrap();
+    drop(builder);
+    let (tree, _) = flatten(vec![layer_source("l.tar", out)]).unwrap();
+    let node = tree.node("/a").expect("missing");
+    assert_eq!(node.mtime_sec, 1798243200);
+    assert_eq!(node.mtime_nsec, 123456789);
+}
+
+#[test]
+fn flatten_hardlink_mtime_winner_is_target() {
+    // Documented winner: target's mtime wins (first regular file), matching composefs-oci leaf reuse.
+    // Hardlink header mtime 200 is ignored; file at hard.txt gets orig's 100.
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut h1 = tar::Header::new_gnu();
+    h1.set_entry_type(tar::EntryType::Regular);
+    h1.set_size(7);
+    h1.set_mode(0o644);
+    h1.set_uid(0);
+    h1.set_gid(0);
+    h1.set_mtime(100);
+    h1.set_path("orig.txt").unwrap();
+    h1.set_cksum();
+    builder.append(&h1, b"shared\n".as_slice()).unwrap();
+    let mut h2 = tar::Header::new_gnu();
+    h2.set_entry_type(tar::EntryType::Link);
+    h2.set_mode(0o644);
+    h2.set_uid(0);
+    h2.set_gid(0);
+    h2.set_size(0);
+    h2.set_mtime(200);
+    h2.set_path("hard.txt").unwrap();
+    h2.set_link_name("orig.txt").unwrap();
+    h2.set_cksum();
+    builder.append(&h2, &[] as &[u8]).unwrap();
+    let tar_bytes = builder.into_inner().unwrap();
+    let (tree, _) = flatten(vec![layer_source("l.tar", tar_bytes)]).unwrap();
+    let orig = tree.node("/orig.txt").unwrap();
+    let hard = tree.node("/hard.txt").unwrap();
+    assert_eq!(orig.mtime_sec, 100);
+    assert_eq!(
+        hard.mtime_sec, 100,
+        "hardlink should inherit target's 100, not header's 200"
+    );
+    assert_eq!(hard.mtime_nsec, 0);
+}
+
+#[test]
+fn flatten_directory_mtime_preserved() {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut hdr = tar::Header::new_gnu();
+    hdr.set_entry_type(tar::EntryType::Directory);
+    hdr.set_size(0);
+    hdr.set_mode(0o755);
+    hdr.set_uid(0);
+    hdr.set_gid(0);
+    hdr.set_mtime(1790000100);
+    hdr.set_path("etc").unwrap();
+    hdr.set_cksum();
+    builder.append(&hdr, &[] as &[u8]).unwrap();
+    let tar_bytes = builder.into_inner().unwrap();
+    let (tree, _) = flatten(vec![layer_source("l.tar", tar_bytes)]).unwrap();
+    let node = tree.node("/etc").unwrap();
+    assert_eq!(node.mtime_sec, 1790000100);
+    assert_eq!(node.mtime_nsec, 0);
+}

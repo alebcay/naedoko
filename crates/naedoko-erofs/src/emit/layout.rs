@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::ErofsError;
 use crate::emit::collect::{CollectedKind, CollectedNode};
 use crate::emit::xattrs::encode_ibody;
-use crate::format::{BLOCK_SIZE, BlockNo, COMPACT_INODE_SIZE, DIRENT_SIZE, Nid};
+use crate::format::{
+    BLOCK_SIZE, BlockNo, COMPACT_INODE_SIZE, DIRENT_SIZE, EXTENDED_INODE_SIZE, Nid,
+};
 
 /// On-disk layout type.
 pub(crate) const LAYOUT_FLAT_PLAIN: u8 = 0;
@@ -53,6 +55,12 @@ pub(crate) struct LayoutNode {
     pub uid: u32,
     /// GID.
     pub gid: u32,
+    /// Modification time seconds.
+    pub mtime_sec: u64,
+    /// Modification time nanoseconds.
+    pub mtime_nsec: u32,
+    /// Whether this inode uses extended format (64 bytes).
+    pub is_extended: bool,
     /// NID assigned.
     pub nid: Nid,
     /// Byte offset in image.
@@ -86,6 +94,8 @@ pub(crate) struct Layout {
     pub order: Vec<LayoutNode>,
     /// Total blocks in image (inodes + dir blocks).
     pub total_blocks: u64,
+    /// Minimum mtime across all inodes (sec, nsec) for superblock build_time.
+    pub min_mtime: (u64, u32),
 }
 
 /// Returns the file type for a collected kind.
@@ -105,6 +115,32 @@ pub(crate) fn ftype_of_kind(kind: &CollectedKind) -> u8 {
 #[must_use]
 pub(crate) fn align32(n: u64) -> Option<u64> {
     n.checked_add(31).map(|v| v & !31)
+}
+/// Returns whether an inode can use the compact 32-byte format per composefs-oci 0.10.0 writer.rs:842-874.
+/// Compact when mtime equals the tree minimum (sec and nsec), nlink fits u16, uid/gid fits u16, size fits u32.
+#[allow(clippy::too_many_arguments)]
+fn fits_in_compact(
+    mtime_sec: u64,
+    mtime_nsec: u32,
+    min_sec: u64,
+    min_nsec: u32,
+    nlink: u16,
+    uid: u32,
+    gid: u32,
+    size: u64,
+) -> bool {
+    if mtime_sec != min_sec || mtime_nsec != min_nsec {
+        return false;
+    }
+    if uid > u16::MAX as u32 || gid > u16::MAX as u32 {
+        return false;
+    }
+    if size > u32::MAX as u64 {
+        return false;
+    }
+    // nlink already u16, so fits
+    let _ = nlink;
+    true
 }
 
 /// Builds a sorted dirent list for a directory.
@@ -288,6 +324,9 @@ pub(crate) fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError
             mode: n.mode,
             uid: n.uid,
             gid: n.gid,
+            mtime_sec: n.mtime_sec,
+            mtime_nsec: n.mtime_nsec,
+            is_extended: false,
             nid: Nid::new(0),
             pos: 0,
             layout: 0,
@@ -302,6 +341,19 @@ pub(crate) fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError
             has_acl: false,
         })
         .collect();
+    // Compute minimum mtime for build_time and compact decision.
+    let mut min_sec = u64::MAX;
+    let mut min_nsec = u32::MAX;
+    for n in nodes {
+        if n.mtime_sec < min_sec || (n.mtime_sec == min_sec && n.mtime_nsec < min_nsec) {
+            min_sec = n.mtime_sec;
+            min_nsec = n.mtime_nsec;
+        }
+    }
+    if min_sec == u64::MAX {
+        min_sec = 0;
+        min_nsec = 0;
+    }
 
     // Build children relationships.
     let mut children_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -449,6 +501,25 @@ pub(crate) fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError
             }
         }
 
+        // Determine compact vs extended for this inode before directory block sizing.
+        // For directories, size for fits check is total dirent bytes (or 0 before we compute blocks) - use 0 for decision,
+        // but spec says size must fit u32; directory size will be total dirent bytes which fits.
+        // To avoid circular dependency, use provisional size 0 for dirs, and later re-evaluate after total is known.
+        // For files/symlinks etc we already have size. For dirs we postpone decision until after total is known.
+        // Here we defer: for Dir, assume compact initially, then re-check after total.
+        if collected.kind != CollectedKind::Dir {
+            let is_ext = !fits_in_compact(
+                collected.mtime_sec,
+                collected.mtime_nsec,
+                min_sec,
+                min_nsec,
+                lnodes[idx].nlink,
+                collected.uid,
+                collected.gid,
+                lnodes[idx].size,
+            );
+            lnodes[idx].is_extended = is_ext;
+        }
         // Handle directory layout based on dirent sizing.
         if collected.kind == CollectedKind::Dir {
             // Build sizing entries with zero NIDs.
@@ -464,6 +535,9 @@ pub(crate) fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError
                     mode: nodes[kid].mode,
                     uid: nodes[kid].uid,
                     gid: nodes[kid].gid,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                    is_extended: false,
                     nid: Nid::new(0),
                     pos: 0,
                     layout: 0,
@@ -487,7 +561,24 @@ pub(crate) fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError
                 .ok_or_else(|| ErofsError::InvalidStructure {
                     detail: format!("dir total overflow for {}", collected.path),
                 })?;
-            let core_plus_dir = (COMPACT_INODE_SIZE as u64)
+            // Now decide compact vs extended with actual dir size
+            let is_ext = !fits_in_compact(
+                collected.mtime_sec,
+                collected.mtime_nsec,
+                min_sec,
+                min_nsec,
+                lnodes[idx].nlink,
+                collected.uid,
+                collected.gid,
+                total,
+            );
+            lnodes[idx].is_extended = is_ext;
+            let inode_sz = if is_ext {
+                EXTENDED_INODE_SIZE as u64
+            } else {
+                COMPACT_INODE_SIZE as u64
+            };
+            let core_plus_dir = inode_sz
                 .checked_add(ibody_len)
                 .and_then(|v| v.checked_add(total))
                 .ok_or_else(|| ErofsError::InvalidStructure {
@@ -521,7 +612,12 @@ pub(crate) fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError
                 .ok_or_else(|| ErofsError::InvalidStructure {
                     detail: format!("chunk len overflow for {}", lnodes[idx].path),
                 })?;
-        let core = (COMPACT_INODE_SIZE as u64)
+        let inode_sz = if lnodes[idx].is_extended {
+            EXTENDED_INODE_SIZE as u64
+        } else {
+            COMPACT_INODE_SIZE as u64
+        };
+        let core = inode_sz
             .checked_add(ibody_len)
             .and_then(|v| v.checked_add(inline_payload))
             .ok_or_else(|| ErofsError::InvalidStructure {
@@ -561,7 +657,7 @@ pub(crate) fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError
         }
         lnodes[idx].nid = Nid::new(nid_val as u32);
         lnodes[idx].pos = pos;
-        let total_slot = (COMPACT_INODE_SIZE as u64)
+        let total_slot = inode_sz
             .checked_add(ibody_len)
             .and_then(|v| v.checked_add(inline_payload))
             .and_then(|v| v.checked_add(chunk_len))
@@ -674,6 +770,7 @@ pub(crate) fn layout_nodes(nodes: &[CollectedNode]) -> Result<Layout, ErofsError
     Ok(Layout {
         order: ordered_nodes,
         total_blocks,
+        min_mtime: (min_sec, min_nsec),
     })
 }
 

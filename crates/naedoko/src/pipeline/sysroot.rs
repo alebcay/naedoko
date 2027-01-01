@@ -1561,7 +1561,7 @@ fn emit_native_image_from_flat(flat: &Tree) -> Result<Vec<u8>, PipelineError> {
                     // Native mode: every file is an FsVerityObject (full SHA-512).
                     let od = ObjectDigest::of_bytes(&child_node.content);
                     let hex = od.to_hex();
-                    children.push(EntrySpec::File(FileSpec::new(
+                    let mut f = FileSpec::new(
                         name,
                         mode_u16,
                         child_node.uid,
@@ -1571,18 +1571,24 @@ fn emit_native_image_from_flat(flat: &Tree) -> Result<Vec<u8>, PipelineError> {
                             hash: hex,
                             size: child_node.content.len() as u64,
                         },
-                    )));
+                    );
+                    f.mtime_sec = child_node.mtime_sec;
+                    f.mtime_nsec = child_node.mtime_nsec;
+                    children.push(EntrySpec::File(f));
                 }
                 NodeKind::Symlink => {
                     let mode_u16 = (child_node.mode & 0o7777) as u16;
-                    children.push(EntrySpec::Symlink(SymlinkSpec::new(
+                    let mut s = SymlinkSpec::new(
                         name,
                         mode_u16,
                         child_node.uid,
                         child_node.gid,
                         child_node.xattrs.clone(),
                         child_node.target.clone(),
-                    )));
+                    );
+                    s.mtime_sec = child_node.mtime_sec;
+                    s.mtime_nsec = child_node.mtime_nsec;
+                    children.push(EntrySpec::Symlink(s));
                 }
             }
         }
@@ -1607,14 +1613,17 @@ fn emit_native_image_from_flat(flat: &Tree) -> Result<Vec<u8>, PipelineError> {
         } else {
             naedoko_util::basename(path).to_string()
         };
-        Ok(DirSpec::new(
+        let mut dir_spec = DirSpec::new(
             dir_name,
             mode_u16,
             node.uid,
             node.gid,
             node.xattrs.clone(),
             children,
-        ))
+        );
+        dir_spec.mtime_sec = node.mtime_sec;
+        dir_spec.mtime_nsec = node.mtime_nsec;
+        Ok(dir_spec)
     }
     let root_spec = build_dir_native("/", &rel_map, &children_map, 0)?;
     let spec = ImageSpec {

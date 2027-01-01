@@ -49,6 +49,10 @@ pub struct DirSpec {
     pub gid: u32,
     /// Extended attributes (`BTreeMap` for deterministic order).
     pub xattrs: BTreeMap<String, Vec<u8>>,
+    /// Modification time seconds.
+    pub mtime_sec: u64,
+    /// Modification time nanoseconds.
+    pub mtime_nsec: u32,
     /// Direct children of this directory.
     pub children: Vec<EntrySpec>,
 }
@@ -66,6 +70,10 @@ pub struct FileSpec {
     pub gid: u32,
     /// Extended attributes.
     pub xattrs: BTreeMap<String, Vec<u8>>,
+    /// Modification time seconds.
+    pub mtime_sec: u64,
+    /// Modification time nanoseconds.
+    pub mtime_nsec: u32,
     /// File content (chunked redirect or inline bytes).
     pub content: FileContent,
 }
@@ -120,6 +128,10 @@ pub struct SymlinkSpec {
     pub gid: u32,
     /// Extended attributes.
     pub xattrs: BTreeMap<String, Vec<u8>>,
+    /// Modification time seconds.
+    pub mtime_sec: u64,
+    /// Modification time nanoseconds.
+    pub mtime_nsec: u32,
     /// Link target (raw bytes, may be relative).
     pub target: String,
 }
@@ -164,6 +176,8 @@ impl DirSpec {
             uid,
             gid,
             xattrs,
+            mtime_sec: 0,
+            mtime_nsec: 0,
             children,
         }
     }
@@ -186,6 +200,8 @@ impl FileSpec {
             uid,
             gid,
             xattrs,
+            mtime_sec: 0,
+            mtime_nsec: 0,
             content,
         }
     }
@@ -208,6 +224,8 @@ impl SymlinkSpec {
             uid,
             gid,
             xattrs,
+            mtime_sec: 0,
+            mtime_nsec: 0,
             target: target.into(),
         }
     }
