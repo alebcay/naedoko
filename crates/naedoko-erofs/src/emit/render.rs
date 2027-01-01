@@ -83,8 +83,10 @@ pub(crate) fn render(layout: &Layout) -> Result<Vec<u8>, ErofsError> {
         sb[36..40].copy_from_slice(&(layout.total_blocks as u32).to_le_bytes());
         sb[40..44].copy_from_slice(&0u32.to_le_bytes()); // meta_blkaddr
         sb[44..48].copy_from_slice(&0u32.to_le_bytes()); // xattr_blkaddr
-        // build_time at 108 per format.rs:305-325 (composefs V1)
-        sb[108..112].copy_from_slice(&(layout.min_mtime.0 as u32).to_le_bytes());
+        // build_time stays zero on the frozen path: ostree-mode mtimes are
+        // always zero (composefs format defines build_time at superblock
+        // offset 0x18; the native V1 writer in emit/v1.rs writes it there
+        // correctly via format::Superblock)
         // uuid, volume_name already zero
         // feature_incompat at 80 already zero
         // rest zero
