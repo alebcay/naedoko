@@ -41,13 +41,17 @@ const INITRAMFS_OBJECT_DIGEST: &str = "bc31ee2b939d13666022d603eae6197183d65f9fd
 // Re-pinned for the composefs 0.10.0 Epoch1 writer port (Task 5): the
 // V1 serialization (compact inodes with `i_ino` = BFS index, shared
 // xattr table, build_time = min mtime, whiteout stubs inheriting the
-// root's stat). Verified byte-identical against composefs 0.10.0's
-// mkfs_erofs_versioned(V1) through the cfs-dumpfile-oracle container:
-// the same fixture's dumpfile produces this digest from the oracle.
+// root's stat). The parity for this serialization is proven by the
+// byte-parity oracle in crates/naedoko/tests/pipeline_native.rs
+// (native_composefs_byte_parity_fixture), which runs the same V1 writer
+// through the cfs-dumpfile-oracle container (hack/cfs-dumpfile-oracle.Containerfile).
+// These specific fixture digests are pinned determinism gates, not
+// oracle outputs — the oracle verifies the parity fixture's image and
+// the ucore image.
 const SIMPLE_HELLO_IMAGE_DIGEST: &str = "7bdb50244915b6bfec8cc16cb3cba8d70f17b09cd2c0151d336ceaefe3c8dbd40ecb9c909424190681bdcca1d97a6e44104eb85050fbaaf096da505156da7d75";
-// Re-pinned for the Epoch1 writer port (Task 5); oracle-verified
-// (cfs-dumpfile-oracle reproduces this digest from the empty-root
-// dumpfile).
+// Re-pinned for the Epoch1 writer port (Task 5). A pinned determinism
+// gate, not an oracle output — see the comment on
+// SIMPLE_HELLO_IMAGE_DIGEST for the oracle coverage.
 const EMPTY_ROOT_IMAGE_DIGEST: &str = "cfc0d7784a818401e7dd4f6ecded38bf4f58da37d2d918680de98d0d7a2ecc1fa33da1546a57651365105ffeab84cd8900813d6bd0023e151ff308f170adf9d0";
 
 fn object_digest_golden(name: &str, data: &[u8], expected: &str) {

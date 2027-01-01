@@ -29,8 +29,8 @@ The contract sources, all verified byte-identical to what bootc pins:
   (from crates.io `composefs-boot/0.10.0/download`). Cited as
   `composefs-boot/src/...`.
 - bootc source, `github.com/bootc-dev/bootc`, the clone at
-  `/tmp/bootc-src` from the 2026-12-31 diagnosis. Cited as
-  `bootc-src/crates/lib/src/...`.
+  `/tmp/bootc-src` (commit `37cc156681ec149e8183ad95918d6151c25c6546`)
+  from the 2026-12-31 diagnosis. Cited as `bootc-src/crates/lib/src/...`.
 
 Fetch a crate source with
 `curl -sL https://crates.io/api/v1/crates/<name>/0.10.0/download | tar xz`.
@@ -360,7 +360,8 @@ in `crates/naedoko/tests/pipeline_native.rs`
 composefs 0.10.0's `mkfs_erofs_versioned(V1)` through the
 `cfs-dumpfile-oracle` helper (composefs 0.10.0 in a container;
 `mkcomposefs --from-file` with SHA-512 object ids, which the CLI
-hardcodes to SHA-256).
+hardcodes to SHA-256). The oracle image is reproducible from
+`hack/cfs-dumpfile-oracle.Containerfile`.
 
 ### Remaining known divergences
 
@@ -413,7 +414,7 @@ podman rm "$(cat "$CIDFILE")"
 ```
 
 The digest on stdout must equal the sealed value
-`5d31c18b...` (full value pinned in the test); the dumpfile must be
-byte-identical to the ground truth `/tmp/bootc-dump.txt` from the
-diagnosis. On the arm64 development machine the emulated pass takes
-minutes. The test skips when podman or the image is absent.
+`5d31c18b...` (full value pinned in the test); the test pins the
+digest, the path sets, and the category signature (empty since Task 5).
+On the arm64 development machine the emulated pass takes minutes. The
+test skips when podman or the image is absent.
