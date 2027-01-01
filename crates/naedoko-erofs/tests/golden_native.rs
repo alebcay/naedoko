@@ -38,8 +38,17 @@ const INITRAMFS_OBJECT_DIGEST: &str = "bc31ee2b939d13666022d603eae6197183d65f9fd
 
 // Image digests for EROFS fixtures via `emit_native` (V1, FsVerityObject).
 // The emitter is deterministic; these pin its bytes for the trivial fixtures.
-const SIMPLE_HELLO_IMAGE_DIGEST: &str = "28fea6462c63e212e08a52958f924021272b9e6917378118f1f74b6610fd99e9cb7425909dd30829bd938271e394e9f175271004fdb6a50557479dd598ec2fb6";
-const EMPTY_ROOT_IMAGE_DIGEST: &str = "38e67443afbb5fd3f0b68b8b9e5945bf1f41716c8d40b3a41fc2862f208a8bae9ea3052caa7110e49038e53753ced74e8f6185bb4abab924c5290249d457410c";
+// Re-pinned for the composefs 0.10.0 Epoch1 writer port (Task 5): the
+// V1 serialization (compact inodes with `i_ino` = BFS index, shared
+// xattr table, build_time = min mtime, whiteout stubs inheriting the
+// root's stat). Verified byte-identical against composefs 0.10.0's
+// mkfs_erofs_versioned(V1) through the cfs-dumpfile-oracle container:
+// the same fixture's dumpfile produces this digest from the oracle.
+const SIMPLE_HELLO_IMAGE_DIGEST: &str = "7bdb50244915b6bfec8cc16cb3cba8d70f17b09cd2c0151d336ceaefe3c8dbd40ecb9c909424190681bdcca1d97a6e44104eb85050fbaaf096da505156da7d75";
+// Re-pinned for the Epoch1 writer port (Task 5); oracle-verified
+// (cfs-dumpfile-oracle reproduces this digest from the empty-root
+// dumpfile).
+const EMPTY_ROOT_IMAGE_DIGEST: &str = "cfc0d7784a818401e7dd4f6ecded38bf4f58da37d2d918680de98d0d7a2ecc1fa33da1546a57651365105ffeab84cd8900813d6bd0023e151ff308f170adf9d0";
 
 fn object_digest_golden(name: &str, data: &[u8], expected: &str) {
     let got = ObjectDigest::of_bytes(data).to_hex();

@@ -285,3 +285,101 @@ fn foreign_geometry_is_rejected() {
     bad_meta[1024 + 0x28..1024 + 0x2c].copy_from_slice(&1u32.to_le_bytes());
     assert_rejected("meta_blkaddr", &bad_meta);
 }
+
+/// Task 2's recorded concern: the verifier accepts extended inodes since
+/// real mtimes landed, and `SelfCheckFailed` must not have become too
+/// permissive. A corrupted extended inode must still fail the walk.
+#[test]
+fn corrupted_extended_inode_still_fails() {
+    // Real mtimes force the non-minimum node onto an extended inode
+    // (composefs writer.rs:842-874: compact requires mtime == min).
+    let mut root = empty_root();
+    root.mtime_sec = 0;
+    root.mtime_nsec = 0;
+    let mut f = naedoko_erofs::emit::FileSpec::new(
+        "f",
+        0o644,
+        0,
+        0,
+        BTreeMap::from([(
+            "security.selinux".to_string(),
+            b"system_u:object_r:usr_t:s0\x00".to_vec(),
+        )]),
+        naedoko_erofs::emit::FileContent::Bytes(b"payload".to_vec()),
+    );
+    f.mtime_sec = 1_700_000_000;
+    f.mtime_nsec = 42;
+    root.children.push(naedoko_erofs::emit::EntrySpec::File(f));
+    let spec = ImageSpec {
+        prefix: "/".to_string(),
+        root,
+    };
+    let img = naedoko_erofs::emit::emit_native(&spec).expect("emit_native");
+
+    // Locate the extended inode by its mtime signature: the fixture's
+    // only non-minimum node is /f, whose extended inode stores
+    // mtime sec (u64) then nsec (u32) at offsets 32 and 40
+    // (format.rs:578-612). Slot arithmetic alone cannot find it: the
+    // inode table is not densely packed and a 64-byte inode's second
+    // slot can parse as garbage.
+    let mut needle = Vec::new();
+    needle.extend_from_slice(&1_700_000_000u64.to_le_bytes());
+    needle.extend_from_slice(&42u32.to_le_bytes());
+    let mut hits = Vec::new();
+    for i in 0..img.len().saturating_sub(44) {
+        if img[i..i + 12] == needle[..] {
+            hits.push(i - 32);
+        }
+    }
+    assert_eq!(
+        hits.len(),
+        1,
+        "the fixture must contain exactly one extended inode"
+    );
+    let pos = hits[0];
+    assert_eq!(
+        u16::from_le_bytes([img[pos], img[pos + 1]]) & 1,
+        1,
+        "the mtime signature must sit in an extended inode"
+    );
+
+    // Corruption 1: the extended size field beyond the image. Any
+    // failure variant proves the walk did not accept the value; the
+    // overflow surfaces as either Truncated or the checked-arithmetic
+    // InvalidStructure, depending on which bound trips first.
+    let mut corrupt = img.clone();
+    corrupt[pos + 8..pos + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+    let err = verify::parse(&corrupt)
+        .err()
+        .unwrap_or_else(|| panic!("a blown extended size must fail the walk"));
+    assert!(
+        matches!(
+            err,
+            naedoko_erofs::ErofsError::Truncated { .. }
+                | naedoko_erofs::ErofsError::InvalidStructure { .. }
+        ),
+        "want a failure for a blown extended size, got {err:?}"
+    );
+
+    // Corruption 2: an xattr icount that reaches past the image.
+    let mut corrupt = img.clone();
+    corrupt[pos + 2..pos + 4].copy_from_slice(&u16::MAX.to_le_bytes());
+    let err = verify::parse(&corrupt)
+        .err()
+        .unwrap_or_else(|| panic!("an out-of-image icount must fail the walk"));
+    assert!(
+        matches!(err, naedoko_erofs::ErofsError::Truncated { .. }),
+        "want Truncated for an out-of-image icount, got {err:?}"
+    );
+
+    // Corruption 3: an unknown file type in the extended mode.
+    let mut corrupt = img.clone();
+    corrupt[pos + 4..pos + 6].copy_from_slice(&0xF000u16.to_le_bytes());
+    let err = verify::parse(&corrupt)
+        .err()
+        .unwrap_or_else(|| panic!("an unknown extended file type must fail the walk"));
+    assert!(
+        matches!(err, naedoko_erofs::ErofsError::InvalidStructure { .. }),
+        "want InvalidStructure for an unknown file type, got {err:?}"
+    );
+}

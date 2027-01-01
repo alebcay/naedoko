@@ -1798,3 +1798,589 @@ fn ukify_oracle_e2e_converts_with_matching_digest() {
         assert!(files.contains_key(&uki_dest));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Byte-parity oracle: naedoko's native emission against composefs 0.10.0
+// ---------------------------------------------------------------------------
+
+/// The oracle container: composefs 0.10.0 plus the dumpfile helper (see
+/// the wave's oracle image, docs/composefs-parity.md Provenance). The
+/// helper replicates `mkcomposefs --from-file` with SHA-512 object ids,
+/// which the CLI hardcodes to SHA-256; the writer entry point is the
+/// same `mkfs_erofs_versioned(V1)` bootc calls through
+/// `compute_image_id`.
+const PARITY_ORACLE_IMAGE: &str = "localhost/composefs-ctl:0.10.0";
+
+fn parity_oracle_available(podman: &std::path::Path) -> Option<()> {
+    let out = std::process::Command::new(podman)
+        .args(["image", "exists", PARITY_ORACLE_IMAGE])
+        .status()
+        .ok()?;
+    if out.success() {
+        Some(())
+    } else {
+        eprintln!("skip: oracle image {PARITY_ORACLE_IMAGE} not in the local podman store");
+        None
+    }
+}
+
+/// Runs the dumpfile helper in the oracle container. Returns the image
+/// bytes and the digest the helper printed.
+fn run_parity_oracle(
+    podman: &std::path::Path,
+    dump_path: &std::path::Path,
+) -> Option<(Vec<u8>, String)> {
+    let parent = dump_path.parent().unwrap();
+    let out = std::process::Command::new(podman)
+        .args(["run", "--rm", "--security-opt", "label=disable", "-v"])
+        .arg(format!("{}:/host:rw,Z", parent.display()))
+        .arg("--entrypoint")
+        .arg("/usr/local/bin/cfs-dumpfile-oracle")
+        .arg(PARITY_ORACLE_IMAGE)
+        .arg("/host/tree.dump")
+        .arg("/host/oracle.erofs")
+        .output()
+        .expect("spawn parity oracle");
+    assert!(
+        out.status.success(),
+        "parity oracle failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let digest = String::from_utf8(out.stdout.trim_ascii().to_vec()).expect("digest is UTF-8");
+    let bytes = std::fs::read(parent.join("oracle.erofs")).expect("read oracle image");
+    Some((bytes, digest))
+}
+
+/// Prints the first divergent regions of two images so a parity failure
+/// is actionable without a hex editor.
+fn report_first_divergence(ours: &[u8], oracle: &[u8]) {
+    let len = ours.len().min(oracle.len());
+    let mut diverged = 0usize;
+    let mut first: Option<usize> = None;
+    for i in 0..len {
+        if ours[i] != oracle[i] {
+            diverged += 1;
+            if first.is_none() {
+                first = Some(i);
+            }
+        }
+    }
+    eprintln!(
+        "parity: ours {} bytes, oracle {} bytes, {} differing bytes in the common range",
+        ours.len(),
+        oracle.len(),
+        diverged
+    );
+    if let Some(off) = first {
+        let start = off.saturating_sub(16);
+        let end = (off + 32).min(len);
+        eprintln!("parity: first divergence at offset {off:#x}");
+        eprintln!(
+            "parity:   ours   {:02x?}",
+            &ours[start..end.min(ours.len())]
+        );
+        eprintln!(
+            "parity:   oracle {:02x?}",
+            &oracle[start..end.min(oracle.len())]
+        );
+        // Also report the last divergence to bracket the region.
+        for i in (0..len).rev() {
+            if ours[i] != oracle[i] {
+                eprintln!("parity: last divergence at offset {i:#x}");
+                break;
+            }
+        }
+    }
+}
+
+/// The boot entry a parity-fixture variant carries.
+enum ParityBoot {
+    /// The byte-parity shape: a raw placeholder under /boot.
+    RawUki,
+    /// A non-`.efi` placeholder that keeps the /boot shape without
+    /// triggering UKI detection (digest-learning phase).
+    Placeholder,
+    /// A sealed UKI at the standard discovery path.
+    SealedUki(Vec<u8>),
+}
+
+/// The sealed parity fixture's composefs digest (fs-verity SHA-512 of
+/// the emitted EROFS image). Pinned when the fixture first passed the
+/// gate; the byte-parity oracle test proves the same bytes against
+/// composefs 0.10.0, so this pin moving means the serialization changed.
+const PINNED_SEALED_FIXTURE_DIGEST: &str = "17a2d980447b235ec1e6055143274622a13fa2e85982d144f67ab6f9a6d0ce099038407ae9d30832dc7ff1802a4e26923441446b0822f9ad707a7707169de3e5";
+
+/// The parity fixture layer: real mtimes, hardlinks, symlinks, an inline
+/// file, an external file, a capability xattr, a mode spread and a
+/// multi-block directory. Everything the V1 serialization branches on.
+fn write_parity_layer_tar(dir: &std::path::Path) -> PathBuf {
+    write_parity_layer_tar_variant(dir, ParityBoot::RawUki)
+}
+
+fn write_parity_layer_tar_variant(dir: &std::path::Path, boot: ParityBoot) -> PathBuf {
+    let path = dir.join("parity.tar");
+    let file = std::fs::File::create(&path).unwrap();
+    let mut builder = tar::Builder::new(file);
+
+    let dir_entry =
+        |builder: &mut tar::Builder<std::fs::File>, path: &str, mode: u32, mtime: u64| {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Directory);
+            hdr.set_size(0);
+            hdr.set_mode(mode);
+            hdr.set_uid(0);
+            hdr.set_gid(0);
+            hdr.set_mtime(mtime);
+            hdr.set_path(path).unwrap();
+            hdr.set_cksum();
+            builder.append(&hdr, std::io::empty()).unwrap();
+        };
+    let file_entry = |builder: &mut tar::Builder<std::fs::File>,
+                      path: &str,
+                      data: &[u8],
+                      mode: u32,
+                      uid: u64,
+                      gid: u64,
+                      mtime: u64| {
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Regular);
+        hdr.set_size(data.len() as u64);
+        hdr.set_mode(mode);
+        hdr.set_uid(uid);
+        hdr.set_gid(gid);
+        hdr.set_mtime(mtime);
+        hdr.set_path(path).unwrap();
+        hdr.set_cksum();
+        builder.append(&hdr, data).unwrap();
+    };
+
+    // The SELinux policy the labeling pass reads.
+    dir_entry(&mut builder, "etc", 0o755, 1_700_000_100);
+    dir_entry(&mut builder, "etc/selinux", 0o755, 1_700_000_101);
+    dir_entry(&mut builder, "etc/selinux/targeted", 0o755, 1_700_000_102);
+    dir_entry(
+        &mut builder,
+        "etc/selinux/targeted/contexts",
+        0o755,
+        1_700_000_103,
+    );
+    dir_entry(
+        &mut builder,
+        "etc/selinux/targeted/contexts/files",
+        0o755,
+        1_700_000_104,
+    );
+    file_entry(
+        &mut builder,
+        "etc/selinux/config",
+        b"SELINUX=enforcing\nSELINUXTYPE=targeted\n",
+        0o644,
+        0,
+        0,
+        1_700_000_105,
+    );
+    file_entry(
+        &mut builder,
+        "etc/selinux/targeted/contexts/files/file_contexts",
+        REPOPLESS_FILE_CONTEXTS.as_bytes(),
+        0o644,
+        0,
+        0,
+        1_700_000_106,
+    );
+
+    dir_entry(&mut builder, "usr", 0o755, 1_700_000_200);
+    dir_entry(&mut builder, "usr/bin", 0o755, 1_700_000_201);
+    // The bootc-native markers build_offline_tree requires.
+    file_entry(
+        &mut builder,
+        "usr/lib/composefs/setup-root-conf.toml",
+        b"",
+        0o644,
+        0,
+        0,
+        1_700_000_107,
+    );
+    file_entry(
+        &mut builder,
+        "usr/lib/os-release",
+        b"PRETTY_NAME=\"Fedora Linux 41\"\nID=fedora\n",
+        0o644,
+        0,
+        0,
+        1_700_000_108,
+    );
+    dir_entry(
+        &mut builder,
+        &format!("usr/lib/modules/{KVER}"),
+        0o755,
+        1_700_000_109,
+    );
+    file_entry(
+        &mut builder,
+        &format!("usr/lib/modules/{KVER}/vmlinuz"),
+        b"kernel-data",
+        0o644,
+        0,
+        0,
+        1_700_000_110,
+    );
+    file_entry(
+        &mut builder,
+        &format!("usr/lib/modules/{KVER}/initramfs.img"),
+        b"initramfs-data",
+        0o644,
+        0,
+        0,
+        1_700_000_111,
+    );
+    // Inline file (<= 64 bytes) at the tree minimum mtime: compact inode.
+    file_entry(
+        &mut builder,
+        "usr/bin/tiny",
+        b"forty bytes of fixture content here!!\n",
+        0o644,
+        0,
+        0,
+        1_700_000_202,
+    );
+    // External file (> 64 bytes): chunk-based with metacopy/redirect.
+    let big: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    file_entry(
+        &mut builder,
+        "usr/bin/big.bin",
+        &big,
+        0o755,
+        0,
+        0,
+        1_700_000_203,
+    );
+    // A file whose mtime differs from the minimum: extended inode.
+    file_entry(
+        &mut builder,
+        "usr/bin/other-mtime",
+        b"extended inode carrier\n",
+        0o644,
+        0,
+        0,
+        1_700_000_299,
+    );
+    // A capability xattr rides through the layer allowlist: a PAX
+    // extended header (`SCHILY.xattr.security.capability`, raw bytes)
+    // precedes the entry.
+    {
+        let value: &[u8] = &[
+            1, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let tail = " SCHILY.xattr.security.capability=".to_string();
+        // PAX record: "<len> <key>=<value>\n" where <len> counts itself.
+        let mut digits = 1;
+        loop {
+            let total = digits + tail.len() + value.len() + 1;
+            if total.to_string().len() == digits {
+                let mut record = format!("{total}").into_bytes();
+                record.extend_from_slice(tail.as_bytes());
+                record.extend_from_slice(value);
+                record.push(b'\n');
+                let mut pax = tar::Header::new_gnu();
+                pax.set_entry_type(tar::EntryType::XHeader);
+                pax.set_size(record.len() as u64);
+                pax.set_mode(0o644);
+                pax.set_uid(0);
+                pax.set_gid(0);
+                pax.set_mtime(0);
+                pax.set_path("PaxHeaders/usr/bin/caps").unwrap();
+                pax.set_cksum();
+                builder.append(&pax, &record[..]).unwrap();
+                break;
+            }
+            digits += 1;
+        }
+
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Regular);
+        hdr.set_size(18);
+        hdr.set_mode(0o755);
+        hdr.set_uid(0);
+        hdr.set_gid(0);
+        hdr.set_mtime(1_700_000_204);
+        hdr.set_path("usr/bin/caps").unwrap();
+        hdr.set_cksum();
+        builder.append(&hdr, &b"#!/bin/sh\necho hi\n"[..]).unwrap();
+    }
+    // A hardlink pair: one data entry and one Link entry.
+    file_entry(
+        &mut builder,
+        "usr/bin/orig",
+        b"shared\n",
+        0o644,
+        0,
+        0,
+        1_700_000_205,
+    );
+    {
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Link);
+        hdr.set_size(0);
+        hdr.set_mode(0o644);
+        hdr.set_uid(0);
+        hdr.set_gid(0);
+        hdr.set_mtime(1_700_000_205);
+        hdr.set_path("usr/bin/hard").unwrap();
+        hdr.set_link_name("usr/bin/orig").unwrap();
+        hdr.set_cksum();
+        builder.append(&hdr, std::io::empty()).unwrap();
+    }
+    // A symlink.
+    {
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Symlink);
+        hdr.set_size(0);
+        hdr.set_mode(0o777);
+        hdr.set_uid(0);
+        hdr.set_gid(0);
+        hdr.set_mtime(1_700_000_206);
+        hdr.set_path("usr/bin/link").unwrap();
+        hdr.set_link_name("tiny").unwrap();
+        hdr.set_cksum();
+        builder.append(&hdr, std::io::empty()).unwrap();
+    }
+    // A multi-block directory: enough entries to cross the 4096-byte
+    // block and the 2048-byte tail rules.
+    dir_entry(&mut builder, "usr/share", 0o755, 1_700_000_210);
+    dir_entry(&mut builder, "usr/share/big", 0o755, 1_700_000_211);
+    for i in 0..400 {
+        let name = format!("usr/share/big/file-{i:04}-with-a-somewhat-long-name.bin");
+        file_entry(&mut builder, &name, b"x", 0o644, 0, 0, 1_700_000_212);
+    }
+    // The emptied toplevels and their normalization targets.
+    dir_entry(&mut builder, "boot", 0o755, 1_700_000_300);
+    match &boot {
+        ParityBoot::RawUki => {
+            file_entry(
+                &mut builder,
+                "boot/uki.efi",
+                b"uki",
+                0o644,
+                0,
+                0,
+                1_700_000_301,
+            );
+        }
+        ParityBoot::Placeholder => {
+            dir_entry(&mut builder, "boot/EFI", 0o755, 1_700_000_306);
+            dir_entry(&mut builder, "boot/EFI/Linux", 0o755, 1_700_000_307);
+            file_entry(
+                &mut builder,
+                "boot/EFI/Linux/placeholder",
+                b"x",
+                0o644,
+                0,
+                0,
+                1_700_000_308,
+            );
+        }
+        ParityBoot::SealedUki(pe) => {
+            dir_entry(&mut builder, "boot/EFI", 0o755, 1_700_000_306);
+            dir_entry(&mut builder, "boot/EFI/Linux", 0o755, 1_700_000_307);
+            file_entry(&mut builder, UKI_PATH, pe, 0o644, 0, 0, 1_700_000_308);
+        }
+    }
+    dir_entry(&mut builder, "sysroot", 0o755, 1_700_000_302);
+    file_entry(
+        &mut builder,
+        "sysroot/leftover",
+        b"s\n",
+        0o644,
+        0,
+        0,
+        1_700_000_303,
+    );
+    dir_entry(&mut builder, "run", 0o755, 1_700_000_304);
+    file_entry(&mut builder, "run/stub", b"r\n", 0o644, 0, 0, 1_700_000_305);
+
+    builder.into_inner().unwrap();
+    path
+}
+
+/// The shared parity body: build the tree, emit naedoko's image, build
+/// the oracle's image from the same tree's dumpfile, compare bytes.
+fn run_byte_parity(layers: Vec<PathBuf>, dir: &std::path::Path) {
+    let Some(podman) = podman_bin() else {
+        eprintln!("skip: podman not found");
+        return;
+    };
+    if parity_oracle_available(&podman).is_none() {
+        return;
+    }
+    let mut log = Vec::new();
+    // The flat commit tree: the same tree the emitter and the dumpfile
+    // describe.
+    let (mut flat, _) =
+        naedoko::pipeline::store::flatten_layers(&layers).expect("flatten parity layer");
+    naedoko::pipeline::store::label_repoless_tree(&mut flat, false, &mut log)
+        .expect("label parity tree");
+    naedoko::pipeline::store::native_commit_tree(&mut flat, false, &mut log)
+        .expect("commit parity tree");
+    let dump = naedoko::pipeline::dumpfile::emit_dumpfile(&flat);
+    std::fs::write(dir.join("tree.dump"), &dump).expect("write dumpfile");
+
+    // The full native assembly: the image bytes through the production
+    // emit path (the same emit_native_image_from_flat the gated
+    // conversion uses).
+    let extraction = extraction_for_native(dir, config_with_digest(None), layers.clone());
+    let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs(),
+        false,
+        &mut log,
+    )
+    .expect("build native tree");
+    let object_path = format!(
+        "/composefs/objects/{}/{}",
+        &meta.composefs_digest[..2],
+        &meta.composefs_digest[2..]
+    );
+    let image_node = tree
+        .node(&object_path)
+        .unwrap_or_else(|| panic!("composefs object missing at {object_path}"));
+    assert_eq!(image_node.kind, NodeKind::File);
+    let ours = image_node.content.to_vec();
+
+    let Some((oracle, oracle_digest)) = run_parity_oracle(&podman, &dir.join("tree.dump")) else {
+        return;
+    };
+    println!(
+        "oracle: composefs-ctl digest {oracle_digest}, naedoko digest {}",
+        meta.composefs_digest
+    );
+    if ours != oracle {
+        report_first_divergence(&ours, &oracle);
+        std::fs::write(dir.join("ours.erofs"), &ours).ok();
+        std::fs::copy(
+            dir.join("tree.dump"),
+            std::env::temp_dir().join("parity-tree.dump"),
+        )
+        .ok();
+        std::fs::copy(
+            dir.join("ours.erofs"),
+            std::env::temp_dir().join("parity-ours.erofs"),
+        )
+        .ok();
+        std::fs::copy(
+            dir.join("oracle.erofs"),
+            std::env::temp_dir().join("parity-oracle.erofs"),
+        )
+        .ok();
+        panic!(
+            "byte parity with composefs-ctl failed; images kept in {}",
+            dir.display()
+        );
+    }
+    assert_eq!(
+        meta.composefs_digest, oracle_digest,
+        "digests must agree when the bytes do"
+    );
+}
+
+#[test]
+fn native_composefs_byte_parity_fixture() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = write_parity_layer_tar(dir.path());
+    run_byte_parity(vec![layer], dir.path());
+}
+
+/// The real-image convergence loop: the local ucore UKI image through
+/// the same byte comparison. Skip-if-absent (image or oracle missing).
+#[test]
+fn native_composefs_byte_parity_ucore() {
+    let image = std::env::var("NAEDOKO_PARITY_IMAGE")
+        .unwrap_or_else(|_| "localhost/ucore-hci-k3s-uki:stable".to_string());
+    let Some(podman) = podman_bin() else {
+        eprintln!("skip: podman not found");
+        return;
+    };
+    let exists = std::process::Command::new(&podman)
+        .args(["image", "exists", &image])
+        .status()
+        .expect("spawn podman image exists");
+    if !exists.success() {
+        eprintln!("skip: image {image} not in the local podman store");
+        return;
+    }
+    if parity_oracle_available(&podman).is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // The production resolution path (podman save).
+    let extraction =
+        naedoko_oci_image::resolve_image(&format!("docker://{image}")).expect("resolve image");
+    run_byte_parity(extraction.layer_paths, dir.path());
+}
+
+/// The second sealed fixture (Review Focus item 5): the parity fixture's
+/// tree — real mtimes, hardlinks, capability and SELinux xattrs, inline
+/// and external files — sealed as a UKI and run through the FULL digest
+/// gate. The sealed digest is pinned, so a serialization change breaks
+/// this test and must be re-pinned deliberately.
+#[test]
+fn native_sealed_fixture_passes_full_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta_inputs = meta_inputs();
+    // Phase 1: learn the digest with a non-.efi placeholder that keeps
+    // the emptied-/boot shape.
+    let placeholder_layer = write_parity_layer_tar_variant(dir.path(), ParityBoot::Placeholder);
+    let extraction = extraction_for_native(
+        dir.path(),
+        config_with_digest(None),
+        vec![placeholder_layer],
+    );
+    let (_tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        false,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let hex = meta.composefs_digest.clone();
+    assert_eq!(
+        hex, PINNED_SEALED_FIXTURE_DIGEST,
+        "sealed fixture digest moved; re-pin deliberately and record why"
+    );
+
+    // Phase 2: seal a UKI with the digest (v1 form plus the legacy
+    // composefs= form bootc also embeds) and run the full gated build.
+    let cmdline = format!("quiet composefs.digest=v1-sha512-12:{hex} composefs={hex}");
+    let pe = build_uki_pe(Some(cmdline.as_bytes()), UKI_OSREL);
+    let layer = write_parity_layer_tar_variant(dir.path(), ParityBoot::SealedUki(pe));
+    let extraction = extraction_for_native(dir.path(), config_with_digest(None), vec![layer]);
+    let mut log = Vec::new();
+    let (tree, meta) = naedoko::pipeline::store::build_offline_tree_from_layers(
+        &extraction,
+        &meta_inputs,
+        true,
+        &mut log,
+    )
+    .unwrap();
+    assert_eq!(meta.boot_flavor(), naedoko::pipeline::BootFlavor::Uki);
+    let uki = meta.uki.as_ref().expect("uki info missing");
+    assert_eq!(uki.composefs_digest, hex);
+    assert_eq!(meta.composefs_digest, hex);
+    let log_str = String::from_utf8_lossy(&log);
+    assert!(
+        log_str.contains(&format!(
+            "verified composefs digest {hex} against the UKI at /{UKI_PATH}"
+        )),
+        "missing UKI verify line: {log_str}"
+    );
+    // The composefs blob is staged in the repository layout.
+    assert!(
+        tree.has(&format!("/composefs/objects/{}/{}", &hex[..2], &hex[2..])),
+        "the gated build must stage the composefs blob"
+    );
+    // The UKI itself never entered the composefs image; /boot is emptied.
+    assert!(
+        !tree.has(&format!("/{UKI_PATH}")),
+        "the UKI must not survive in the sysroot tree"
+    );
+}
