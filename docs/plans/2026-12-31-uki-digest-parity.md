@@ -29,25 +29,29 @@ conversation), the bootc sealed-images doc
 ground-truth dumpfile /tmp/bootc-dump.txt (regenerable, recipe in
 Task 1).
 
-## Measured ground truth (ucore UKI image, 2026-12-31)
+## Measured ground truth (ucore UKI image, 2026-12-31; corrected per the
+## task 1 review — see docs/composefs-parity.md)
 
 - Sealed digest (bootc): `5d31c18b` full hex
   `5d31c18bc0f8c3ace22c5ddfb4ac5cd1a875e91afbef71ae740eba09db3ba012d0d78999a96f7cd8851595406c951d1a3cdea4df5bb48f19e4e287d843cad112`
 - naedoko computed: `cff30d65` full hex
   `cff30d650221280948cc2cff4d7496dc9a8a85f2e712adb058ffd7888bbfa12e3ced24bc2c95758ac55a7bb08c0effd1c20fd81e8286e2194039751d1e9044b4`
-- bootc's dumpfile: 68328 lines. Columns: `path size mode nlink uid
-  gid rdev mtime content-digest fsverity-digest xattrs`; symlink mode
-  prints as `@120000` with the target in the content-digest column.
-- Real mtimes: tens of thousands of distinct values; symlinks and
-  some files sit at `0.0`.
+- bootc's dumpfile: 68328 lines. Columns: `path size mode nlink uid gid
+  rdev mtime content fsverity-digest xattrs`; hardlink rows print mode
+  `@120000` with the target in the content column; symlink rows print mode
+  `120777` with the target in the content column.
+- Real mtimes: tens of thousands of distinct values; hardlink rows sit at
+  `0.0` (their targets carry the real mtime).
 - Emptied dirs `/boot` `/sysroot` `/run` all carry `/usr`'s mtime
   (`1798243200.0` in this image).
 - `/tmp` `/proc` `/sys` `/dev` keep their own mtimes
   (`1798772181.0`, `1797391597.0`) and are NOT emptied.
-- xattrs: 64813 nodes carry `security.selinux`; the 3515 without are
-  all symlinks (3509 under /usr, 6 under /etc).
-- naedoko's current run: labels 68334 nodes from the image policy
-  (0 unmatched), writes mtime 0 everywhere, empties
+- xattrs: 64813 rows carry `security.selinux`; the 3515 rows without are
+  exactly the hardlink rows (3509 under /usr, 6 under /etc). Every real
+  node, including all 10098 symlinks, is labeled.
+- naedoko's run labels 68334 nodes pre-commit-tree (6 more than the
+  post-emptying 68328-row view — a measurement-stage artifact, not a
+  shape divergence) and writes mtime 0 everywhere while emptying
   run,tmp,proc,sys,dev,boot,sysroot.
 
 ## Global Constraints
@@ -73,9 +77,10 @@ Task 1).
 
 ## Review Focus
 
-1. An image whose layers carry no xattrs at all: naedoko's digest
-   view must stay unlabeled to match bootc's (no policy gap-fill
-   unless Task 1 proves bootc's deploy does it). Test: Task 4.
+1. An image whose layers carry no xattrs at all: the digest view still
+   carries policy-generated `security.selinux` on every node (only
+   `security.capability` flows from layers; the selabel pass labels
+   symlinks too). Test: Task 4.
 2. Nanosecond mtimes: tar carries seconds+nanos; EROFS stores
    granularity per composefs-oci's encoding. No silent truncation.
    Test: Task 2.
@@ -186,15 +191,20 @@ Task 1).
   tree), per Task 1's ruling
 
 **Steps:**
-- [ ] Implement Task 1's labeling ruling: the composefs image
-  carries layer xattrs as-is (symlinks included; no policy labeling
-  of symlinks; gap-fill only if the ruling says bootc's deploy does
-  it, and then exactly where).
-- [ ] TDD: layers with labels flow through untouched; layers
-  without labels stay unlabeled; symlinks stay bare.
-- [ ] The policy-labeling code stays for whatever the ruling leaves
-  it (BLS runtime needs on-disk labels — the layers carry them in
-  practice; cite the ruling in a decision comment).
+- [ ] Implement Task 1's labeling ruling (docs/composefs-parity.md):
+  the layer-xattr allowlist keeps only `security.capability`;
+  `security.selinux` is regenerated for every node from the image's
+  policy (symlinks via the `l` file-type code, raw context bytes with
+  no trailing NUL, label removed on a policy miss, all labels stripped
+  when the image carries no policy); hardlink members whose labels
+  disagree are split.
+- [ ] TDD: `security.capability` passes through from layers;
+  `security.selinux` is policy-generated on every node including
+  symlinks; a policy miss removes the label; a no-policy image strips
+  labels entirely; hardlink members with differing labels split.
+- [ ] The BLS on-disk labels now come from the same ruling (the policy
+  pass labels everything in practice; cite the ruling in a decision
+  comment where the old layer-label passthrough is removed).
 - [ ] Commit: `fix(native): carry layer xattrs into the composefs image`
 
 ### Task 5: EROFS serialization parity and digest convergence
