@@ -276,9 +276,28 @@ fn header_meta<R: Read>(
     let gid_raw = header.gid().map_err(OstreeError::Io)?;
     let uid = u32::try_from(uid_raw).map_err(|_| OstreeError::UidOverflow { value: uid_raw })?;
     let gid = u32::try_from(gid_raw).map_err(|_| OstreeError::GidOverflow { value: gid_raw })?;
-    let xattrs = pax_xattrs(entry)?;
+    let xattrs = filter_layer_xattrs(pax_xattrs(entry)?);
     let (mtime_sec, mtime_nsec) = extract_mtime(header, entry)?;
     Ok((mode, uid, gid, xattrs, mtime_sec, mtime_nsec))
+}
+
+/// Keeps only `security.capability` from the layer tar's PAX xattrs.
+///
+/// Per `docs/composefs-parity.md` SELinux labeling ruling
+/// (`composefs/src/generic_tree.rs:13-32`, `CONTAINER_XATTR_ALLOWLIST`):
+/// the layer-xattr allowlist keeps only `security.capability`; everything
+/// else from layers is dropped at read, including any `security.selinux` that
+/// leaked from the build host. `security.selinux` is regenerated for every
+/// node from the image's own policy, and the BLS on-disk labels now come
+/// from the same policy pass alone (the policy labels everything in practice;
+/// bootc parity is the authority — host-storage labeling via
+/// `CStorage::ensure_labeled` is not part of the image tree).
+fn filter_layer_xattrs(xattrs: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    if let Some(v) = xattrs.get("security.capability") {
+        out.insert("security.capability".to_string(), v.clone());
+    }
+    out
 }
 
 fn populate_stats(tree: &naedoko_stage::Tree, stats: &mut FlattenStats) {

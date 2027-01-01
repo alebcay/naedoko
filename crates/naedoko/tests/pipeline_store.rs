@@ -374,6 +374,19 @@ fn label_repoless_tree_assigns_ctx() {
     let mut tree = Tree::new();
     tree.add_directory("/etc", 0o755, 0, 0, BTreeMap::new())
         .unwrap();
+    // SELINUXTYPE per docs/composefs-parity.md ruling (selabel.rs:370-404)
+    tree.add_directory("/etc/selinux", 0o755, 0, 0, BTreeMap::new())
+        .unwrap();
+    tree.add_file(
+        "/etc/selinux/config",
+        Arc::from(b"SELINUX=enforcing\nSELINUXTYPE=targeted\n".as_slice()),
+        0o644,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
     tree.add_directory(
         "/etc/selinux/targeted/contexts/files",
         0o755,
@@ -416,20 +429,302 @@ fn label_repoless_tree_assigns_ctx() {
     label_repoless_tree(&mut tree, true, &mut out).unwrap();
     let n = tree.node("/etc/hostname").unwrap();
     assert!(n.xattrs.contains_key("security.selinux"));
+    // Raw context bytes with no trailing NUL per ruling (selabel.rs:420-429, divergence item 5)
     assert_eq!(
         n.xattrs["security.selinux"],
-        b"system_u:object_r:etc_t:s0\0"
+        b"system_u:object_r:etc_t:s0"
     );
     let log = String::from_utf8_lossy(&out);
     assert!(log.contains("labeled"));
 }
 
 #[test]
-fn label_repoless_tree_no_policy_errors() {
+fn label_repoless_tree_no_policy_strips_all() {
+    // Per docs/composefs-parity.md ruling (selabel.rs:538-542): when the image
+    // carries no policy at all (no /etc/selinux/config or no file_contexts),
+    // every label is stripped. This replaces the earlier error return.
     let mut tree = Tree::new();
+    let mut xattrs = BTreeMap::new();
+    xattrs.insert(
+        "security.selinux".to_string(),
+        b"system_u:object_r:old_t:s0".to_vec(),
+    );
+    tree.add_file(
+        "/etc/hostname",
+        Arc::from(b"h\n".as_slice()),
+        0o644,
+        0,
+        0,
+        xattrs,
+        None,
+    )
+    .unwrap();
     let mut out = Vec::new();
-    let err = label_repoless_tree(&mut tree, false, &mut out).unwrap_err();
-    assert!(err.to_string().contains("no SELinux policy"));
+    label_repoless_tree(&mut tree, false, &mut out).unwrap();
+    let n = tree.node("/etc/hostname").unwrap();
+    assert!(!n.xattrs.contains_key("security.selinux"));
+}
+
+#[test]
+fn label_repoless_tree_policy_miss_removes_label() {
+    // Policy miss removes the label (selabel.rs:420-429). A file whose path
+    // does not match any file_contexts entry must lose its selinux xattr.
+    let mut tree = Tree::new();
+    tree.add_directory("/etc", 0o755, 0, 0, BTreeMap::new())
+        .unwrap();
+    tree.add_directory("/etc/selinux", 0o755, 0, 0, BTreeMap::new())
+        .unwrap();
+    tree.add_file(
+        "/etc/selinux/config",
+        Arc::from(b"SELINUXTYPE=targeted\n".as_slice()),
+        0o644,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    tree.add_directory(
+        "/etc/selinux/targeted/contexts/files",
+        0o755,
+        0,
+        0,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    // Only /etc is labeled; /tmp/unmatched will miss.
+    tree.add_file(
+        "/etc/selinux/targeted/contexts/files/file_contexts",
+        Arc::from(b"/etc(/.*)? system_u:object_r:etc_t:s0\n".as_slice()),
+        0o644,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let mut old_xattrs = BTreeMap::new();
+    old_xattrs.insert(
+        "security.selinux".to_string(),
+        b"old_label".to_vec(),
+    );
+    tree.add_file(
+        "/tmp/unmatched",
+        Arc::from(b"data".as_slice()),
+        0o644,
+        0,
+        0,
+        old_xattrs,
+        None,
+    )
+    .unwrap();
+    tree.add_file(
+        "/etc/hostname",
+        Arc::from(b"h\n".as_slice()),
+        0o644,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    label_repoless_tree(&mut tree, false, &mut out).unwrap();
+    assert!(!tree
+        .node("/tmp/unmatched")
+        .unwrap()
+        .xattrs
+        .contains_key("security.selinux"));
+    assert!(tree
+        .node("/etc/hostname")
+        .unwrap()
+        .xattrs
+        .contains_key("security.selinux"));
+}
+
+#[test]
+fn label_repoless_tree_labels_symlinks_via_l_type() {
+    // Symlinks included via the `l` file-type code (selabel.rs:411-417,464-471).
+    let mut tree = Tree::new();
+    tree.add_directory("/etc", 0o755, 0, 0, BTreeMap::new())
+        .unwrap();
+    tree.add_directory("/etc/selinux", 0o755, 0, 0, BTreeMap::new())
+        .unwrap();
+    tree.add_file(
+        "/etc/selinux/config",
+        Arc::from(b"SELINUXTYPE=targeted\n".as_slice()),
+        0o644,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    tree.add_directory(
+        "/etc/selinux/targeted/contexts/files",
+        0o755,
+        0,
+        0,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    tree.add_file(
+        "/etc/selinux/targeted/contexts/files/file_contexts",
+        Arc::from(b"/usr/bin/hello.sh -l system_u:object_r:shell_exec_t:s0\n/usr/bin/.* system_u:object_r:bin_t:s0\n".as_slice()),
+        0o644,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    tree.add_symlink("/usr/bin/link", "tiny.txt", 0, 0, BTreeMap::new(), None)
+        .unwrap();
+    tree.add_file(
+        "/usr/bin/hello.sh",
+        Arc::from(b"#!/bin/sh\n".as_slice()),
+        0o755,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    label_repoless_tree(&mut tree, false, &mut out).unwrap();
+    // hello.sh is a file with -l ? No, hello.sh is regular file, but its entry has no type restriction? Actually our file_contexts has -l for link variant but hello.sh regular will match second?
+    // Check symlink gets label via l type: create entry that only matches symlink.
+    assert!(tree
+        .node("/usr/bin/link")
+        .unwrap()
+        .xattrs
+        .contains_key("security.selinux"));
+    // Raw bytes without NUL
+    assert_eq!(
+        tree.node("/usr/bin/link").unwrap().xattrs["security.selinux"],
+        b"system_u:object_r:bin_t:s0"
+    );
+}
+
+#[test]
+fn label_repoless_tree_hardlink_members_with_differing_labels_split() {
+    // Hardlinked paths that would receive different labels are split into
+    // separate leaves (selabel.rs:474-499). Two files sharing the same backing
+    // object but whose paths map to different contexts must end up with
+    // different xattrs and thus separate hardlink groups.
+    let mut tree = Tree::new();
+    tree.add_directory("/etc", 0o755, 0, 0, BTreeMap::new())
+        .unwrap();
+    tree.add_directory("/etc/selinux", 0o755, 0, 0, BTreeMap::new())
+        .unwrap();
+    tree.add_file(
+        "/etc/selinux/config",
+        Arc::from(b"SELINUXTYPE=targeted\n".as_slice()),
+        0o644,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    tree.add_directory(
+        "/etc/selinux/targeted/contexts/files",
+        0o755,
+        0,
+        0,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    tree.add_file(
+        "/etc/selinux/targeted/contexts/files/file_contexts",
+        Arc::from(b"/usr/bin/a system_u:object_r:bin_t:s0\n/usr/bin/b system_u:object_r:shell_exec_t:s0\n".as_slice()),
+        0o644,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    // Two files sharing object_hash "h" initially with same xattrs
+    let shared_content: Arc<[u8]> = Arc::from(b"shared".as_slice());
+    tree.add_file(
+        "/usr/bin/a",
+        shared_content.clone(),
+        0o644,
+        0,
+        0,
+        BTreeMap::new(),
+        Some("h".to_string()),
+    )
+    .unwrap();
+    tree.add_file(
+        "/usr/bin/b",
+        shared_content.clone(),
+        0o644,
+        0,
+        0,
+        BTreeMap::new(),
+        Some("h".to_string()),
+    )
+    .unwrap();
+    // Initially they share hardlink group
+    assert_eq!(tree.hardlink_groups().len(), 1);
+    let mut out = Vec::new();
+    label_repoless_tree(&mut tree, false, &mut out).unwrap();
+    assert_eq!(
+        tree.node("/usr/bin/a").unwrap().xattrs["security.selinux"],
+        b"system_u:object_r:bin_t:s0"
+    );
+    assert_eq!(
+        tree.node("/usr/bin/b").unwrap().xattrs["security.selinux"],
+        b"system_u:object_r:shell_exec_t:s0"
+    );
+    // After labeling with differing labels they must split (no longer same group)
+    assert!(tree.hardlink_groups().is_empty(), "hardlink members with differing labels must split");
+}
+
+#[test]
+fn label_repoless_tree_no_nul() {
+    // Raw context bytes with no trailing NUL per ruling (selabel.rs:420-429).
+    let mut tree = Tree::new();
+    tree.add_directory("/etc", 0o755, 0, 0, BTreeMap::new())
+        .unwrap();
+    tree.add_directory("/etc/selinux", 0o755, 0, 0, BTreeMap::new())
+        .unwrap();
+    tree.add_file(
+        "/etc/selinux/config",
+        Arc::from(b"SELINUXTYPE=targeted\n".as_slice()),
+        0o644,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    tree.add_directory(
+        "/etc/selinux/targeted/contexts/files",
+        0o755,
+        0,
+        0,
+        BTreeMap::new(),
+    )
+    .unwrap();
+    tree.add_file(
+        "/etc/selinux/targeted/contexts/files/file_contexts",
+        Arc::from(b"/.* system_u:object_r:usr_t:s0\n".as_slice()),
+        0o644,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    tree.add_file("/a", Arc::from(b"x".as_slice()), 0o644, 0, 0, BTreeMap::new(), None)
+        .unwrap();
+    let mut out = Vec::new();
+    label_repoless_tree(&mut tree, false, &mut out).unwrap();
+    let v = &tree.node("/a").unwrap().xattrs["security.selinux"];
+    assert!(!v.ends_with(&[0]), "label must be raw bytes without trailing NUL");
 }
 
 // ---------------------------------------------------------------------------

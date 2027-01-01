@@ -898,9 +898,7 @@ fn dumpfile_oracle_ucore() {
         vec![
             // item 4: hardlink identity is lost, so nlink is 1 everywhere (Task 5).
             "nlink",
-            // item 5: security.selinux values carry a trailing NUL (Task 4).
-            "xattr_selinux_nul",
         ],
-        "divergence categories changed; re-pin deliberately and record why — Task 2 removed mtime (plumbed real mtimes via native path, spec writer.rs:842-874, format.rs:600-611) so mtime now matches bootc (49178 rows fixed)"
+        "divergence categories changed; re-pin deliberately and record why — Task 4 removed xattr_selinux_nul (implemented ruling: allowlist keeps only security.capability, security.selinux regenerated from image policy with raw context bytes no trailing NUL, per docs/composefs-parity.md selabel.rs:370-429,598-620; previously 68328 rows had trailing NUL)"
     );
 }

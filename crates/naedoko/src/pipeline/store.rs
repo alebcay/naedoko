@@ -637,15 +637,57 @@ pub fn inject_repoless_fstab(
     Ok(())
 }
 
+fn parse_selinux_type(config_bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(config_bytes);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("SELINUXTYPE") {
+            let eq = rest.find('=')?;
+            let value = rest[eq + 1..].trim().trim_matches(|c| c == '"' || c == '\'').trim();
+            if !value.is_empty() {
+                // Reject path traversal in policy type.
+                if value.contains('/') || value.contains('\0') || value.contains("..") {
+                    return None;
+                }
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Labels the flattened tree with the image's own SELinux policy.
+///
+/// Per `docs/composefs-parity.md` SELinux labeling ruling
+/// (`composefs-boot/src/selabel.rs:370-404`, `selabel.rs:598-620`):
+/// the policy type is read from `/etc/selinux/config`'s `SELINUXTYPE`
+/// (not hard-coded `targeted`); every node is relabeled from that policy,
+/// symlinks included via the `l` file-type code, with raw context bytes and
+/// no trailing NUL, a miss removes the label, and no policy strips all labels.
+/// The old layer-label passthrough is removed — the policy pass labels
+/// everything in practice (bootc parity is the authority; host-storage
+/// labeling via `podstorage.rs:259` is not part of the image tree).
 pub fn label_repoless_tree(
     tree: &mut Tree,
     verbose: bool,
     w: &mut dyn Write,
 ) -> Result<(), PipelineError> {
-    // Helper to read policy file content.
+    // Read SELINUXTYPE from /etc/selinux/config per the ruling
+    // (composefs-boot selabel.rs:370-404, docs/composefs-parity.md).
+    let selinux_type = tree
+        .node("/etc/selinux/config")
+        .filter(|n| n.kind == NodeKind::File)
+        .and_then(|n| parse_selinux_type(&n.content));
+
+    // Helper to read policy file content under the discovered type.
     let policy = |name: &str| -> Vec<u8> {
-        let path = format!("/etc/selinux/targeted/contexts/files/{name}");
+        let Some(ref t) = selinux_type else {
+            return Vec::new();
+        };
+        let path = format!("/etc/selinux/{t}/contexts/files/{name}");
         if let Some(node) = tree.node(&path)
             && node.kind == NodeKind::File
         {
@@ -655,10 +697,67 @@ pub fn label_repoless_tree(
     };
 
     let fcontexts = policy("file_contexts");
-    if fcontexts.is_empty() {
-        return Err(PipelineError::Other(
-            "repo-less bootc image carries no SELinux policy (etc/selinux/targeted/contexts/files/file_contexts not found); the deployment cannot be labeled for an enforcing system".to_string(),
-        ));
+    // No policy at all: strip every label (selabel.rs:538-542, ruling).
+    if selinux_type.is_none() || fcontexts.is_empty() {
+        let paths = tree.paths();
+        let mut stripped: usize = 0;
+        let mut pending: Vec<(String, BTreeMap<String, Vec<u8>>)> = Vec::new();
+        for p in &paths {
+            let Some(node) = tree.node(p) else {
+                continue;
+            };
+            if node.xattrs.contains_key("security.selinux") {
+                let mut new_xattrs = node.xattrs.clone();
+                new_xattrs.remove("security.selinux");
+                pending.push((p.clone(), new_xattrs));
+                stripped += 1;
+            }
+        }
+        for (path, xattrs) in pending {
+            let Some(node) = tree.node(&path).cloned() else {
+                continue;
+            };
+            if path == "/" {
+                tree.set_root_attributes(node.mode, node.uid, node.gid, xattrs);
+                continue;
+            }
+            match node.kind {
+                NodeKind::Directory => {
+                    tree.upsert_directory(&path, node.mode, node.uid, node.gid, xattrs)
+                        .map_err(PipelineError::Stage)?;
+                }
+                NodeKind::File => {
+                    tree.upsert_file(
+                        &path,
+                        Arc::clone(&node.content),
+                        node.mode,
+                        node.uid,
+                        node.gid,
+                        xattrs,
+                        node.object_hash.clone(),
+                    )
+                    .map_err(PipelineError::Stage)?;
+                }
+                NodeKind::Symlink => {
+                    tree.upsert_symlink(
+                        &path,
+                        &node.target,
+                        node.uid,
+                        node.gid,
+                        xattrs,
+                        node.object_hash.clone(),
+                    )
+                    .map_err(PipelineError::Stage)?;
+                }
+            }
+        }
+        if verbose {
+            let _ = writeln!(
+                w,
+                "no SELinux policy found; stripped {stripped} labels (all labels removed per ruling)"
+            );
+        }
+        return Ok(());
     }
     let homedirs = policy("file_contexts.homedirs");
     let local = policy("file_contexts.local");
@@ -685,15 +784,28 @@ pub fn label_repoless_tree(
             NodeKind::Symlink => naedoko_selinux::Kind::Lnk,
         };
         let ctx = labeler.lookup(p, kind).map_err(PipelineError::Selinux)?;
-        if let Some(c) = ctx {
-            let mut new_xattrs = node.xattrs.clone();
-            let mut val = c.into_bytes();
-            val.push(0);
-            new_xattrs.insert("security.selinux".to_string(), val);
-            pending.push((p.clone(), new_xattrs));
-            labeled += 1;
-        } else {
-            unlabeled += 1;
+        match ctx {
+            Some(c) => {
+                // Raw context bytes with no trailing NUL per ruling
+                // (selabel.rs:420-429; divergence item 5).
+                let mut new_xattrs = node.xattrs.clone();
+                let val = c.into_bytes();
+                let needs_insert = new_xattrs.get("security.selinux") != Some(&val);
+                if needs_insert {
+                    new_xattrs.insert("security.selinux".to_string(), val);
+                    pending.push((p.clone(), new_xattrs));
+                }
+                labeled += 1;
+            }
+            None => {
+                // Policy miss removes the label (selabel.rs:420-429).
+                if node.xattrs.contains_key("security.selinux") {
+                    let mut new_xattrs = node.xattrs.clone();
+                    new_xattrs.remove("security.selinux");
+                    pending.push((p.clone(), new_xattrs));
+                }
+                unlabeled += 1;
+            }
         }
     }
 

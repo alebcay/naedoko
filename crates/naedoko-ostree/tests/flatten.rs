@@ -156,6 +156,9 @@ fn flatten_pax_xattrs() {
 
 #[test]
 fn flatten_pax_xattrs_on_dir_and_symlink() {
+    // Per docs/composefs-parity.md ruling (CONTAINER_XATTR_ALLOWLIST):
+    // only security.capability survives the layer allowlist; user.marker and
+    // other xattrs are dropped at read.
     let entries = vec![
         TestEntry {
             name: "srv/".to_string(),
@@ -185,9 +188,9 @@ fn flatten_pax_xattrs_on_dir_and_symlink() {
     let tar_bytes = build_tar(&entries);
     let (tree, _) = flatten(vec![layer_source("l.tar", tar_bytes)]).unwrap();
     let d = tree.node("/srv").unwrap();
-    assert_eq!(d.xattrs.get("user.marker").unwrap(), b"dir");
+    assert!(!d.xattrs.contains_key("user.marker"));
     let s = tree.node("/srv/link").unwrap();
-    assert_eq!(s.xattrs.get("user.marker").unwrap(), b"sym");
+    assert!(!s.xattrs.contains_key("user.marker"));
 }
 
 #[test]
@@ -342,18 +345,11 @@ fn flatten_libarchive_xattrs() {
     let tar_bytes = build_tar(&entries);
     let (tree, _) = flatten(vec![layer_source("l.tar", tar_bytes)]).unwrap();
     let n = tree.node("/a").unwrap();
-    assert_eq!(n.xattrs.get("user.valid").unwrap(), b"hello");
-    assert_eq!(n.xattrs.get("user.prefixed").unwrap(), b"hello");
-    assert_eq!(
-        n.xattrs.get("user.invalid").unwrap(),
-        invalid_b64.as_bytes()
-    );
-    // Go's StdEncoding rejects whitespace: a padded value falls back
-    // to the raw record bytes instead of decoding.
-    assert_eq!(
-        n.xattrs.get("user.spaced").unwrap(),
-        format!(" {valid_b64} ").as_bytes()
-    );
+    // Per ruling only security.capability is kept; user.* are dropped.
+    assert!(!n.xattrs.contains_key("user.valid"));
+    assert!(!n.xattrs.contains_key("user.prefixed"));
+    assert!(!n.xattrs.contains_key("user.invalid"));
+    assert!(!n.xattrs.contains_key("user.spaced"));
     assert!(!n.xattrs.contains_key(""), "empty name should be skipped");
 }
 
@@ -668,7 +664,7 @@ fn flatten_hardlink_ownership_and_xattrs() {
     assert_eq!(b.uid, 1000);
     assert_eq!(b.gid, 1001);
     assert_eq!(b.xattrs.get("security.capability").unwrap(), cap);
-    // Symlink variant
+    // Symlink variant: only capability survives allowlist
     let layer2 = build_tar(&[sym("orig", "target1"), {
         let mut e = hard("alias", "orig");
         e.uid = 7;
@@ -682,7 +678,7 @@ fn flatten_hardlink_ownership_and_xattrs() {
     assert_eq!(alias.target, "target1");
     assert_eq!(alias.uid, 7);
     assert_eq!(alias.gid, 8);
-    assert_eq!(alias.xattrs.get("user.marker").unwrap(), b"sym");
+    assert!(!alias.xattrs.contains_key("user.marker"));
 }
 
 #[test]
@@ -1006,4 +1002,87 @@ fn flatten_directory_mtime_preserved() {
     let node = tree.node("/etc").unwrap();
     assert_eq!(node.mtime_sec, 1790000100);
     assert_eq!(node.mtime_nsec, 0);
+}
+
+#[test]
+fn flatten_allowlist_keeps_only_capability() {
+    // Per docs/composefs-parity.md ruling: layer-xattr allowlist keeps ONLY
+    // security.capability; everything else from layers is dropped at read.
+    let cap = b"\x01\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    let entries = vec![TestEntry {
+        name: "usr/bin/tool".to_string(),
+        data: b"x".to_vec(),
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        entry_type: tar::EntryType::Regular,
+        link_name: None,
+        dev_major: None,
+        dev_minor: None,
+        pax: vec![
+            ("SCHILY.xattr.security.capability".to_string(), cap.to_vec()),
+            ("SCHILY.xattr.security.selinux".to_string(), b"system_u:object_r:bin_t:s0".to_vec()),
+            ("SCHILY.xattr.user.foo".to_string(), b"bar".to_vec()),
+            ("SCHILY.xattr.trusted.overlay.opaque".to_string(), b"y".to_vec()),
+        ],
+    }];
+    let tar_bytes = build_tar(&entries);
+    let (tree, _) = flatten(vec![layer_source("l.tar", tar_bytes)]).unwrap();
+    let n = tree.node("/usr/bin/tool").unwrap();
+    assert_eq!(n.xattrs.get("security.capability").unwrap(), cap);
+    assert!(!n.xattrs.contains_key("security.selinux"));
+    assert!(!n.xattrs.contains_key("user.foo"));
+    assert!(!n.xattrs.contains_key("trusted.overlay.opaque"));
+}
+
+#[test]
+fn flatten_libarchive_capability_base64_kept() {
+    // LIBARCHIVE encoding for capability with optional b64: prefix must also
+    // pass through the allowlist (standard alphabet, fallback to raw).
+    let cap = b"\x01\x00\x00\x02\x00\x00\x00\x00";
+    let b64 = base64::engine::general_purpose::STANDARD.encode(cap);
+    let entries = vec![TestEntry {
+        name: "usr/bin/cap".to_string(),
+        data: b"x".to_vec(),
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        entry_type: tar::EntryType::Regular,
+        link_name: None,
+        dev_major: None,
+        dev_minor: None,
+        pax: vec![(
+            "LIBARCHIVE.xattr.security.capability".to_string(),
+            b64.as_bytes().to_vec(),
+        )],
+    }];
+    let tar_bytes = build_tar(&entries);
+    let (tree, _) = flatten(vec![layer_source("l.tar", tar_bytes)]).unwrap();
+    let n = tree.node("/usr/bin/cap").unwrap();
+    assert_eq!(n.xattrs.get("security.capability").unwrap(), cap);
+}
+
+#[test]
+fn flatten_selinux_from_layers_is_dropped() {
+    // Even if the layer carries security.selinux via PAX, it must be dropped
+    // before labeling (no path where layer SELinux labels survive).
+    let entries = vec![TestEntry {
+        name: "etc/hosts".to_string(),
+        data: b"127.0.0.1\\n".to_vec(),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        entry_type: tar::EntryType::Regular,
+        link_name: None,
+        dev_major: None,
+        dev_minor: None,
+        pax: vec![(
+            "SCHILY.xattr.security.selinux".to_string(),
+            b"system_u:object_r:etc_t:s0".to_vec(),
+        )],
+    }];
+    let tar_bytes = build_tar(&entries);
+    let (tree, _) = flatten(vec![layer_source("l.tar", tar_bytes)]).unwrap();
+    let n = tree.node("/etc/hosts").unwrap();
+    assert!(!n.xattrs.contains_key("security.selinux"));
 }
