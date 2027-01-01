@@ -32,6 +32,10 @@
 # crates/naedoko/tests/cleanup.rs: mock save child via self-exec (current_exe + NAEDOKO_CLEANUP_CHILD), the D1 seam test; gated, no new production subprocess.
 # crates/naedoko/tests/e2e.rs: env-gated (UCORE_IMAGE/UCORE_IMAGE_REF) Phase 8c gate; streams the synthesized bare-split-xattrs repo tar into podman and runs the image's own ostree fsck/log/ls checks (five in-image validations), podman_available-guarded, skipped without podman.
 # crates/naedoko/tests/pipeline_native.rs: fsck.erofs oracle for the native blob and ukify e2e oracle, skip-if-absent with NAEDOKO_EROFS_UTILS/PATH/podman discovery; the crate itself stays pure.
+# crates/naedoko/tests/dumpfile.rs: bootc dumpfile oracle (podman image
+# exists/run/cp/rm), skip-if-absent with PATH discovery; the crate itself
+# stays pure (the podman save for image resolution runs through the
+# sanctioned resolve.rs site).
 # crates/naedoko-uki/tests/oracle.rs: ukify oracle, skip-if-absent podman fedora:41 build; the crate itself stays pure.
 #
 # Exits non-zero and prints every offending call site.
@@ -49,6 +53,7 @@ rust_bad=$(grep -rnE 'std::process::Command|process::Command' --include='*.rs' c
 	          -e '^crates/naedoko/tests/cleanup\.rs:' \
 	          -e '^crates/naedoko/tests/e2e\.rs:' \
 	          -e '^crates/naedoko/tests/pipeline_native\.rs:' \
+	          -e '^crates/naedoko/tests/dumpfile\.rs:' \
 	          -e '^crates/naedoko-uki/tests/oracle\.rs:' \
 || true)
 
