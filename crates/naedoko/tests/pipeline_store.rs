@@ -430,10 +430,7 @@ fn label_repoless_tree_assigns_ctx() {
     let n = tree.node("/etc/hostname").unwrap();
     assert!(n.xattrs.contains_key("security.selinux"));
     // Raw context bytes with no trailing NUL per ruling (selabel.rs:420-429, divergence item 5)
-    assert_eq!(
-        n.xattrs["security.selinux"],
-        b"system_u:object_r:etc_t:s0"
-    );
+    assert_eq!(n.xattrs["security.selinux"], b"system_u:object_r:etc_t:s0");
     let log = String::from_utf8_lossy(&out);
     assert!(log.contains("labeled"));
 }
@@ -504,10 +501,7 @@ fn label_repoless_tree_policy_miss_removes_label() {
     )
     .unwrap();
     let mut old_xattrs = BTreeMap::new();
-    old_xattrs.insert(
-        "security.selinux".to_string(),
-        b"old_label".to_vec(),
-    );
+    old_xattrs.insert("security.selinux".to_string(), b"old_label".to_vec());
     tree.add_file(
         "/tmp/unmatched",
         Arc::from(b"data".as_slice()),
@@ -530,21 +524,31 @@ fn label_repoless_tree_policy_miss_removes_label() {
     .unwrap();
     let mut out = Vec::new();
     label_repoless_tree(&mut tree, false, &mut out).unwrap();
-    assert!(!tree
-        .node("/tmp/unmatched")
-        .unwrap()
-        .xattrs
-        .contains_key("security.selinux"));
-    assert!(tree
-        .node("/etc/hostname")
-        .unwrap()
-        .xattrs
-        .contains_key("security.selinux"));
+    assert!(
+        !tree
+            .node("/tmp/unmatched")
+            .unwrap()
+            .xattrs
+            .contains_key("security.selinux")
+    );
+    assert!(
+        tree.node("/etc/hostname")
+            .unwrap()
+            .xattrs
+            .contains_key("security.selinux")
+    );
 }
 
 #[test]
 fn label_repoless_tree_labels_symlinks_via_l_type() {
-    // Symlinks included via the `l` file-type code (selabel.rs:411-417,464-471).
+    // Proves store.rs:784 Symlink=>Kind::Lnk wiring honors the `l` file-type
+    // code. file_contexts has a kind-specific pair for the same literal
+    // pattern: -l must match only symlinks and -- must match only regular
+    // files. If the kind wiring regresses the assertions fail.
+    let file_contexts =
+        b"/usr/bin/link -l system_u:object_r:symlink_t:s0\n/usr/bin/link -- system_u:object_r:file_t:s0\n";
+
+    // Symlink at /usr/bin/link must receive the -l entry.
     let mut tree = Tree::new();
     tree.add_directory("/etc", 0o755, 0, 0, BTreeMap::new())
         .unwrap();
@@ -570,7 +574,7 @@ fn label_repoless_tree_labels_symlinks_via_l_type() {
     .unwrap();
     tree.add_file(
         "/etc/selinux/targeted/contexts/files/file_contexts",
-        Arc::from(b"/usr/bin/hello.sh -l system_u:object_r:shell_exec_t:s0\n/usr/bin/.* system_u:object_r:bin_t:s0\n".as_slice()),
+        Arc::from(file_contexts.as_slice()),
         0o644,
         0,
         0,
@@ -580,29 +584,68 @@ fn label_repoless_tree_labels_symlinks_via_l_type() {
     .unwrap();
     tree.add_symlink("/usr/bin/link", "tiny.txt", 0, 0, BTreeMap::new(), None)
         .unwrap();
-    tree.add_file(
-        "/usr/bin/hello.sh",
-        Arc::from(b"#!/bin/sh\n".as_slice()),
-        0o755,
-        0,
-        0,
-        BTreeMap::new(),
-        None,
-    )
-    .unwrap();
     let mut out = Vec::new();
     label_repoless_tree(&mut tree, false, &mut out).unwrap();
-    // hello.sh is a file with -l ? No, hello.sh is regular file, but its entry has no type restriction? Actually our file_contexts has -l for link variant but hello.sh regular will match second?
-    // Check symlink gets label via l type: create entry that only matches symlink.
-    assert!(tree
-        .node("/usr/bin/link")
-        .unwrap()
-        .xattrs
-        .contains_key("security.selinux"));
-    // Raw bytes without NUL
     assert_eq!(
         tree.node("/usr/bin/link").unwrap().xattrs["security.selinux"],
-        b"system_u:object_r:bin_t:s0"
+        b"system_u:object_r:symlink_t:s0"
+    );
+
+    // Regular file at the same pattern must receive the -- entry.
+    let mut tree2 = Tree::new();
+    tree2
+        .add_directory("/etc", 0o755, 0, 0, BTreeMap::new())
+        .unwrap();
+    tree2
+        .add_directory("/etc/selinux", 0o755, 0, 0, BTreeMap::new())
+        .unwrap();
+    tree2
+        .add_file(
+            "/etc/selinux/config",
+            Arc::from(b"SELINUXTYPE=targeted\n".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    tree2
+        .add_directory(
+            "/etc/selinux/targeted/contexts/files",
+            0o755,
+            0,
+            0,
+            BTreeMap::new(),
+        )
+        .unwrap();
+    tree2
+        .add_file(
+            "/etc/selinux/targeted/contexts/files/file_contexts",
+            Arc::from(file_contexts.as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    tree2
+        .add_file(
+            "/usr/bin/link",
+            Arc::from(b"#!/bin/sh\n".as_slice()),
+            0o755,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    let mut out2 = Vec::new();
+    label_repoless_tree(&mut tree2, false, &mut out2).unwrap();
+    assert_eq!(
+        tree2.node("/usr/bin/link").unwrap().xattrs["security.selinux"],
+        b"system_u:object_r:file_t:s0"
     );
 }
 
@@ -680,7 +723,10 @@ fn label_repoless_tree_hardlink_members_with_differing_labels_split() {
         b"system_u:object_r:shell_exec_t:s0"
     );
     // After labeling with differing labels they must split (no longer same group)
-    assert!(tree.hardlink_groups().is_empty(), "hardlink members with differing labels must split");
+    assert!(
+        tree.hardlink_groups().is_empty(),
+        "hardlink members with differing labels must split"
+    );
 }
 
 #[test]
@@ -719,12 +765,23 @@ fn label_repoless_tree_no_nul() {
         None,
     )
     .unwrap();
-    tree.add_file("/a", Arc::from(b"x".as_slice()), 0o644, 0, 0, BTreeMap::new(), None)
-        .unwrap();
+    tree.add_file(
+        "/a",
+        Arc::from(b"x".as_slice()),
+        0o644,
+        0,
+        0,
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
     let mut out = Vec::new();
     label_repoless_tree(&mut tree, false, &mut out).unwrap();
     let v = &tree.node("/a").unwrap().xattrs["security.selinux"];
-    assert!(!v.ends_with(&[0]), "label must be raw bytes without trailing NUL");
+    assert!(
+        !v.ends_with(&[0]),
+        "label must be raw bytes without trailing NUL"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -646,7 +646,10 @@ fn parse_selinux_type(config_bytes: &[u8]) -> Option<String> {
         }
         if let Some(rest) = trimmed.strip_prefix("SELINUXTYPE") {
             let eq = rest.find('=')?;
-            let value = rest[eq + 1..].trim().trim_matches(|c| c == '"' || c == '\'').trim();
+            let value = rest[eq + 1..]
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim();
             if !value.is_empty() {
                 // Reject path traversal in policy type.
                 if value.contains('/') || value.contains('\0') || value.contains("..") {

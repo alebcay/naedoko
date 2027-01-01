@@ -1021,9 +1021,15 @@ fn flatten_allowlist_keeps_only_capability() {
         dev_minor: None,
         pax: vec![
             ("SCHILY.xattr.security.capability".to_string(), cap.to_vec()),
-            ("SCHILY.xattr.security.selinux".to_string(), b"system_u:object_r:bin_t:s0".to_vec()),
+            (
+                "SCHILY.xattr.security.selinux".to_string(),
+                b"system_u:object_r:bin_t:s0".to_vec(),
+            ),
             ("SCHILY.xattr.user.foo".to_string(), b"bar".to_vec()),
-            ("SCHILY.xattr.trusted.overlay.opaque".to_string(), b"y".to_vec()),
+            (
+                "SCHILY.xattr.trusted.overlay.opaque".to_string(),
+                b"y".to_vec(),
+            ),
         ],
     }];
     let tar_bytes = build_tar(&entries);
