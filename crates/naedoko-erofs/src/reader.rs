@@ -174,8 +174,8 @@ fn object_hash_from_redirect(redirect: &str) -> String {
     let rest = &p[slash + 1..];
     // Ostree (V0) redirect is "/<shard>/<hash>.file" with a 64-hex
     // digest; composefs-native (V1) is "/<shard>/<hash>" with a 128-hex
-    // SHA-512 digest and no suffix (writer.rs:1174). Both are accepted
-    // so the reader round-trips either vintage.
+    // SHA-512 digest and no suffix (writer.rs:1174). The bare form is
+    // 128-hex only: the golden test pins a bare 64-hex name as invalid.
     if let Some(dot) = rest.rfind('.') {
         let hash = format!("{}{}", shard, &rest[..dot]);
         if hash.len() == 64 {
@@ -184,7 +184,7 @@ fn object_hash_from_redirect(redirect: &str) -> String {
         return String::new();
     }
     let hash = format!("{}{}", shard, rest);
-    if hash.len() == 128 || hash.len() == 64 {
+    if hash.len() == 128 {
         return hash;
     }
     String::new()
