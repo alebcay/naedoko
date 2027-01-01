@@ -351,23 +351,33 @@ fn dumpfile_native_structure_matches_expected() {
     // hash_algo 2, log_blocksize 12, salt_size 0, data_size, root_hash, salt, reserved).
     let img_digest = ImageDigest::of_image(&img);
     assert_eq!(img_digest.to_hex().len(), 128);
-    // The current reader only handles classic SHA-256/.file redirects (64-hex),
-    // so walking a native image fails with a malformed-redirect error that
-    // proves the redirect is bare (130 chars, no .file). This is the
-    // documented-structure alternative to a live `mkcomposefs --dumpfile`
-    // binary, disallowed by the pure-Rust gate.
+    // The reader round-trips native images: the bare 128-hex redirect
+    // (no .file suffix) resolves, so the walk succeeds and the tree
+    // matches the spec. This is the documented-structure alternative
+    // to a live `mkcomposefs --dumpfile` binary, disallowed by the
+    // pure-Rust gate. Redirected files carry the object hash with the
+    // content left to the backing-store resolver.
     let mut resolver =
         |_p: &str| -> Result<Vec<u8>, std::io::Error> { Ok(b"hello world".to_vec()) };
-    let err = naedoko_erofs::reader::walk(&img, "/", &mut resolver).unwrap_err();
-    let msg = err.to_string();
-    assert!(
-        msg.contains("malformed redirect") && msg.contains("want /<shard>/<hash>.file"),
-        "native walk must fail with classic-redirect error, proving bare shape: {msg}"
+    let tree = naedoko_erofs::reader::walk(&img, "/", &mut resolver).unwrap();
+    assert_eq!(tree.entries.len(), 5, "root, etc, hostname, hello.txt, var");
+    let hello = tree.entries.get("/hello.txt").expect("hello entry");
+    assert!(matches!(
+        hello.kind,
+        naedoko_erofs::reader::EntryKind::RegularFile
+    ));
+    assert_eq!(
+        hello.object_hash.as_deref(),
+        Some(od_hello.to_hex().as_str())
     );
-    assert!(
-        msg.contains(&expected_redirect) || msg.contains(&expected_pathname2),
-        "error should mention the bare pathname (128-hex, no .file): {msg}"
-    );
+    let var = tree.entries.get("/var").expect("var entry");
+    assert!(matches!(
+        var.kind,
+        naedoko_erofs::reader::EntryKind::Symlink
+    ));
+    assert_eq!(var.target.as_deref(), Some("usr/var"));
+    let hostname = tree.entries.get("/etc/hostname").expect("hostname entry");
+    assert_eq!(hostname.content.as_ref(), b"test-host\n");
     // The bare redirect is literally present in the EROFS xattr bytes.
     assert!(
         img.windows(expected_redirect.len())
