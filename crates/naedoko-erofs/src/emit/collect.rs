@@ -301,13 +301,7 @@ pub fn synthesize_xattrs_native(node: &CollectedNode) -> Result<Vec<SynthesizedX
     match node.kind {
         CollectedKind::File => {
             let (metacopy_value, redirect) = match &node.file_content {
-                Some(FileContent::FsVerityObject { hash, size }) => {
-                    if *size > u32::MAX as u64 {
-                        return Err(ErofsError::FileTooLarge {
-                            path: node.path.clone(),
-                            size: *size,
-                        });
-                    }
+                Some(FileContent::FsVerityObject { hash, size: _ }) => {
                     if !is_hex_n(hash, 128) {
                         return Err(ErofsError::BadObjectHash { hash: hash.clone() });
                     }

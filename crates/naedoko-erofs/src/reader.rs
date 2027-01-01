@@ -172,15 +172,22 @@ fn object_hash_from_redirect(redirect: &str) -> String {
     }
     let shard = &p[..slash];
     let rest = &p[slash + 1..];
-    let dot = match rest.rfind('.') {
-        Some(v) => v,
-        None => return String::new(),
-    };
-    let hash = format!("{}{}", shard, &rest[..dot]);
-    if hash.len() != 64 {
+    // Ostree (V0) redirect is "/<shard>/<hash>.file" with a 64-hex
+    // digest; composefs-native (V1) is "/<shard>/<hash>" with a 128-hex
+    // SHA-512 digest and no suffix (writer.rs:1174). Both are accepted
+    // so the reader round-trips either vintage.
+    if let Some(dot) = rest.rfind('.') {
+        let hash = format!("{}{}", shard, &rest[..dot]);
+        if hash.len() == 64 {
+            return hash;
+        }
         return String::new();
     }
-    hash
+    let hash = format!("{}{}", shard, rest);
+    if hash.len() == 128 || hash.len() == 64 {
+        return hash;
+    }
+    String::new()
 }
 
 fn without_composefs_xattrs(xa: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
@@ -1255,16 +1262,17 @@ fn read_file_content(
             String::from_utf8_lossy(&s).to_string()
         };
         let hash = object_hash_from_redirect(&redir_str);
-        // The redirect must yield a 64-hex-char object name before the
-        // host resolver runs: a malformed redirect fails with BadName
-        // here instead of invoking resolve with attacker-controlled
-        // bytes. The Go anchor resolves first, so this is a recorded
-        // hardening divergence (docs/erofs.md).
-        if !is_hex_n(&hash, 64) {
+        // The redirect must yield a 64-hex (ostree, ".file") or 128-hex
+        // (native, bare) object name before the host resolver runs:
+        // a malformed redirect fails with BadName here instead of
+        // invoking resolve with attacker-controlled bytes. The Go anchor
+        // resolves first, so this is a recorded hardening divergence
+        // (docs/erofs.md).
+        if !is_hex_n(&hash, 64) && !is_hex_n(&hash, 128) {
             return Err(ErofsError::BadName {
                 name: format!(
                     "malformed redirect {redir_str:?}: want /<shard>/<hash>.file \
-                     with a 64-hex-char object name"
+                     with a 64-hex-char object name, or /<shard>/<hash> with 128-hex"
                 ),
             });
         }

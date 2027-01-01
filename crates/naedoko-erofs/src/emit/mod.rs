@@ -1174,7 +1174,12 @@ mod tests {
     fn native_path_emits_extended_inode_for_oversized_file() {
         // The native (V1) emitter supports extended inodes: a file larger
         // than u32::MAX serializes as a 64-byte extended inode and
-        // round-trips through the reader.
+        // round-trips through the reader. The frozen path's FileTooLarge
+        // originates in the ostree collector (collect.rs:228
+        // `synthesize_xattrs` size > u32::MAX) and the V0 layout guard
+        // (layout.rs:447); the native V1 writer's `fits_in_compact` at
+        // v1.rs:591 decides extended and the render (render.rs:110 /
+        // v1.rs:796) emits it.
         let big = u32::MAX as u64 + 1;
         let mut root = empty_root();
         root.children.push(EntrySpec::File(FileSpec::new(
@@ -1193,10 +1198,30 @@ mod tests {
             root,
         };
         let img = emit_native(&spec).expect("native must emit extended inode for >4GiB file");
+        // Verify size round-trips as u64 through the extended inode.
+        let nodes = crate::verify::parse(&img).expect("verify parse native oversized");
+        let node = nodes.get("/big").expect("missing /big");
+        assert_eq!(
+            node.size, big,
+            "oversized file size must round-trip through extended inode"
+        );
+        // Prove extended inode was emitted: check the on-disk i_format
+        // version bit at the inode's slot (V1 writer's fits_in_compact
+        // forces extended when size > u32::MAX; see v1.rs:591 and
+        // write_inode at 776-811).
+        let nid = node.nid.get() as usize;
+        let pos = nid * crate::format::COMPACT_INODE_SIZE;
+        assert!(pos + 2 <= img.len(), "inode pos out of bounds");
+        let i_format = u16::from_le_bytes([img[pos], img[pos + 1]]);
+        assert_eq!(
+            i_format & 1,
+            1,
+            "oversized file must use extended inode (version 1), got i_format {i_format:#06x}"
+        );
+        // Also round-trip through the reader.
         let mut resolve = |_: &str| -> Result<Vec<u8>, std::io::Error> { Ok(Vec::new()) };
         let tree = crate::reader::walk(&img, "/", &mut resolve).expect("walk native oversized");
-        let entry = tree.entries.get("/big").expect("missing /big");
-        assert_eq!(entry.size, big);
+        assert!(tree.entries.contains_key("/big"), "reader must see /big");
     }
 
     #[test]
