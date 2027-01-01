@@ -588,16 +588,15 @@ fn dumpfile_oracle_ucore() {
         String::from_utf8_lossy(&out.stderr)
     );
     let digest = String::from_utf8(out.stdout.trim_ascii().to_vec()).expect("digest is UTF-8");
-    assert_eq!(
-        digest, SEALED_UCORE_DIGEST,
-        "the local {image} no longer seals the pinned digest; re-pin deliberately"
-    );
-
     let cid = std::fs::read_to_string(&cidfile).expect("cidfile");
     let _guard = ContainerGuard {
         podman: podman.clone(),
         id: cid.trim().to_string(),
     };
+    assert_eq!(
+        digest, SEALED_UCORE_DIGEST,
+        "the local {image} no longer seals the pinned digest; re-pin deliberately"
+    );
     let bootc_dump_path = dir.path().join("bootc.dump");
     let cp = std::process::Command::new(&podman)
         .args(["cp", &format!("{}:tmp/bootc.dump", cid.trim())])

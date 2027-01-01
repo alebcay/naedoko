@@ -502,11 +502,12 @@ pub fn collect_native(spec: &ImageSpec) -> Result<Vec<CollectedNode>, ErofsError
     };
     nodes.insert("/".to_string(), root_node);
     collect_entries(&spec.root.children, "/", &mut nodes)?;
-    // Overlay whiteout stubs (composefs `generic_tree.rs:775-812`,
-    // `add_overlay_whiteouts`, called by `mkfs_erofs_inner` for Epoch1,\n    // `writer.rs:2176-2185`): 256 root-level character devices named\
-    // `00`..`ff` with rdev 0. Each stub inherits uid, gid and mtime from
-    // the root and carries ONLY the root's `security.selinux` xattr; an
-    // existing root-level entry keeps its place (no stub is added).
+    // Overlay whiteout stubs (composefs generic_tree.rs:775-812
+    // add_overlay_whiteouts, called by mkfs_erofs_inner for Epoch1 at
+    // writer.rs:2176-2185): 256 root-level character devices named
+    // 00..ff with rdev 0. Each stub inherits uid, gid and mtime from
+    // the root and carries only the root's security.selinux xattr; an
+    // existing root-level entry keeps its place and no stub is added.
     for i in 0..=255u8 {
         let p = format!("/{i:02x}");
         if nodes.contains_key(&p) {
