@@ -6,6 +6,7 @@
 pub mod boot;
 /// Disk assembly.
 pub mod disk;
+pub mod dumpfile;
 /// Stage-to-format adaptation and composed disk.
 pub mod emit;
 /// Sysroot SELinux labeling.

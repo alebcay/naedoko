@@ -20,19 +20,16 @@
 //!
 //! The dumpfile oracle (real ucore image) is skip-if-absent: podman or the
 //! image missing skips the test; a real conversion failure fails it.
+//!
+//! The emitter lives in `naedoko::pipeline::dumpfile`; this file keeps the
+//! parser, the comparator and the oracles.
 
 use std::collections::BTreeMap;
 
 use std::path::{Path, PathBuf};
 
-use naedoko_stage::{NodeKind, Tree};
-
-/// Files at or below this size serialize their content inline in the
-/// dumpfile; larger files print the object-store pathname and the
-/// fs-verity digest. From composefs 0.10.0 `src/lib.rs:96`
-/// (`INLINE_CONTENT_MAX_V0 = 64`); `src/fs.rs:618` applies it when reading
-/// a mounted root.
-const INLINE_CONTENT_MAX_V0: usize = 64;
+use naedoko::pipeline::dumpfile::{escape_field, escape_raw};
+use naedoko_stage::Tree;
 
 /// The composefs dumpfile oracle image. Override with
 /// `NAEDOKO_DUMPFILE_IMAGE` when the sealed fixture differs.
@@ -43,46 +40,6 @@ const DEFAULT_ORACLE_IMAGE: &str = "localhost/ucore-hci-k3s-uki:stable";
 /// a different value means the local image moved and the pins need a
 /// deliberate re-pin.
 const SEALED_UCORE_DIGEST: &str = "5d31c18bc0f8c3ace22c5ddfb4ac5cd1a875e91afbef71ae740eba09db3ba012d0d78999a96f7cd8851595406c951d1a3cdea4df5bb48f19e4e287d843cad112";
-
-// ---------------------------------------------------------------------------
-// Escaping (composefs 0.10.0 src/dumpfile.rs:29-98)
-// ---------------------------------------------------------------------------
-
-/// Escapes a dumpfile field that uses `-` as its empty sentinel
-/// (`write_escaped`): empty maps to `-`, a bare `-` maps to `\x2d`.
-fn escape_field(out: &mut String, bytes: &[u8]) {
-    if bytes.is_empty() {
-        out.push('-');
-        return;
-    }
-    if bytes == b"-" {
-        out.push_str("\\x2d");
-        return;
-    }
-    escape_raw(out, bytes, false);
-}
-
-/// Escapes bytes without the `-` sentinel (`write_escaped_raw`): named
-/// escapes for `\\`, `\n`, `\r`, `\t`; `\xHH` for bytes outside
-/// `!`..=`~`; `=` is escaped only inside xattr key/value fields where it
-/// separates key from value.
-fn escape_raw(out: &mut String, bytes: &[u8], escape_equals: bool) {
-    for &c in bytes {
-        match c {
-            b'\\' => out.push_str("\\\\"),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            b'=' if escape_equals => {
-                out.push_str(&format!("\\x{c:02x}"));
-            }
-            c if !(b'!'..=b'~').contains(&c) => {
-                out.push_str(&format!("\\x{c:02x}"));
-            }
-            c => out.push(c as char),
-        }
-    }
-}
 
 /// Reverses [`escape_raw`]. Malformed escapes pass through unchanged; the
 /// comparator only needs to agree with the writer, not validate input.
@@ -138,197 +95,6 @@ fn hex_val(c: u8) -> Option<u8> {
         b'A'..=b'F' => Some(c - b'A' + 10),
         _ => None,
     }
-}
-
-// ---------------------------------------------------------------------------
-// Emitter: walk the staged tree and print the dumpfile columns
-// ---------------------------------------------------------------------------
-
-/// Prints the dumpfile for naedoko's staged commit tree.
-///
-/// The walk is depth-first pre-order with children in name byte order,
-/// matching composefs's `Directory::sorted_entries` (BTreeMap over `OsStr`)
-/// driven from `DumpfileWriter::write_dir` (composefs 0.10.0
-/// `src/dumpfile.rs:323-354`).
-///
-/// naedoko's stage tree models three node kinds only (directories, regular
-/// files, symlinks); device, FIFO and socket rows cannot arise. The stage
-/// tree carries no mtime yet and keeps no hardlink identity (the flatten
-/// replay copies the content), so every leaf prints `nlink 1` and mtime
-/// `0.0`; those two columns are the recorded divergences this wave's
-/// Tasks 2 and 5 close.
-pub fn emit_dumpfile(tree: &Tree) -> String {
-    // Children of each directory in name byte order. `Tree` iterates its
-    // full paths in byte order; within one parent that order equals the
-    // name byte order because sibling names can only differ inside the
-    // name (a name that is a byte prefix of another sorts first either
-    // way).
-    let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for path in tree.paths() {
-        if path == "/" {
-            continue;
-        }
-        if let Some(parent) = naedoko_util::parent_of(&path) {
-            children.entry(parent).or_default().push(path);
-        }
-    }
-    let mut out = String::new();
-    write_dir_row(tree, &mut out, "/", &children);
-    out
-}
-
-fn write_dir_row(
-    tree: &Tree,
-    out: &mut String,
-    path: &str,
-    children: &BTreeMap<String, Vec<String>>,
-) {
-    let node = tree
-        .node(path)
-        .unwrap_or_else(|| panic!("dumpfile emitter: missing directory {path}"));
-    let kids = children.get(path).map(Vec::as_slice).unwrap_or_default();
-    // nlink is 2 + the number of subdirectories ('.' and '..' plus each
-    // child dir); composefs `src/dumpfile.rs:324-333`.
-    let subdirs = kids
-        .iter()
-        .filter(|p| tree.node(p).is_some_and(|n| n.kind == NodeKind::Directory))
-        .count();
-    write_row(
-        out,
-        path,
-        0o040000,
-        node.mode,
-        0,
-        2 + subdirs,
-        node.uid,
-        node.gid,
-        0,
-        node.mtime_sec,
-        node.mtime_nsec,
-        b"",
-        &[],
-        None,
-        &node.xattrs,
-    );
-    for kid in kids {
-        match &tree.node(kid).expect("child disappeared").kind {
-            NodeKind::Directory => write_dir_row(tree, out, kid, children),
-            NodeKind::File => {
-                let node = tree.node(kid).expect("child disappeared");
-                write_file_row(out, kid, node);
-            }
-            NodeKind::Symlink => {
-                let node = tree.node(kid).expect("child disappeared");
-                write_symlink_row(out, kid, node);
-            }
-        }
-    }
-}
-
-fn write_file_row(out: &mut String, path: &str, node: &naedoko_stage::Node) {
-    let size = node.content.len();
-    if size <= INLINE_CONTENT_MAX_V0 {
-        write_row(
-            out,
-            path,
-            0o100000,
-            node.mode,
-            size,
-            1,
-            node.uid,
-            node.gid,
-            0,
-            node.mtime_sec,
-            node.mtime_nsec,
-            b"",
-            &node.content,
-            None,
-            &node.xattrs,
-        );
-    } else {
-        let digest = naedoko_erofs::digest::ObjectDigest::of_bytes(&node.content);
-        write_row(
-            out,
-            path,
-            0o100000,
-            node.mode,
-            size,
-            1,
-            node.uid,
-            node.gid,
-            0,
-            node.mtime_sec,
-            node.mtime_nsec,
-            digest.object_pathname().as_bytes(),
-            &[],
-            Some(digest.to_hex()),
-            &node.xattrs,
-        );
-    }
-}
-
-fn write_symlink_row(out: &mut String, path: &str, node: &naedoko_stage::Node) {
-    write_row(
-        out,
-        path,
-        0o120000,
-        node.mode,
-        node.target.len(),
-        1,
-        node.uid,
-        node.gid,
-        0,
-        node.mtime_sec,
-        node.mtime_nsec,
-        node.target.as_bytes(),
-        &[],
-        None,
-        &node.xattrs,
-    );
-}
-
-/// One dumpfile row: `path size mode nlink uid gid rdev mtime payload
-/// content digest` plus ` key=value` per xattr. `mode` is the permission
-/// bits OR the type bits, printed octal (composefs `src/dumpfile.rs:113`,
-/// `write_entry`). mtime is `secs.nanos` (spec docs/composefs-parity.md, EROFS timestamp encoding u64 sec + u32 nsec).
-#[allow(clippy::too_many_arguments)]
-fn write_row(
-    out: &mut String,
-    path: &str,
-    type_bits: u32,
-    mode: u32,
-    size: usize,
-    nlink: usize,
-    uid: u32,
-    gid: u32,
-    rdev: u64,
-    mtime_sec: u64,
-    mtime_nsec: u32,
-    payload: &[u8],
-    content: &[u8],
-    digest: Option<String>,
-    xattrs: &BTreeMap<String, Vec<u8>>,
-) {
-    escape_field(out, path.as_bytes());
-    let full_mode = type_bits | (mode & 0o7777);
-    out.push_str(&format!(
-        " {size} {full_mode:o} {nlink} {uid} {gid} {rdev} {mtime_sec}.{mtime_nsec} "
-    ));
-    escape_field(out, payload);
-    out.push(' ');
-    escape_field(out, content);
-    out.push(' ');
-    match digest {
-        Some(d) => out.push_str(&d),
-        None => out.push('-'),
-    }
-    for (key, value) in xattrs {
-        out.push(' ');
-        escape_raw(out, key.as_bytes(), true);
-        out.push('=');
-        escape_raw(out, value, true);
-    }
-    out.push('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -453,8 +219,11 @@ impl DiffReport {
 /// `nlink` and `hardlink_rows` categories instead of drowning every other
 /// category in duplicate noise.
 fn compare_dumps(bootc_dump: &str, naedoko_dump: &str) -> DiffReport {
+    // Both sides can carry `@120000` hardlink rows (Task 5 restored the
+    // identity in naedoko's emitter), so both are resolved to their
+    // canonical rows before the path-level comparison.
     let bootc = resolve_hardlinks(parse_dump(bootc_dump));
-    let ours: BTreeMap<String, Entry> = parse_dump(naedoko_dump)
+    let ours: BTreeMap<String, Entry> = resolve_hardlinks(parse_dump(naedoko_dump))
         .into_iter()
         .map(|e| (e.path.clone(), e))
         .collect();
@@ -617,7 +386,7 @@ fn emitter_pins_the_fixture_dump() {
     .find(|p| p.is_file())
     .unwrap_or_else(|| panic!("fixture tar not found"));
     let tree = staged_tree_from_layer(fixture);
-    let dump = emit_dumpfile(&tree);
+    let dump = naedoko::pipeline::dumpfile::emit_dumpfile(&tree);
     // The pin records naedoko's CURRENT view: mtime 0.0 everywhere (Task
     // 2 plumbs real mtimes and updates this pin), the wider emptied
     // toplevel list (Task 3 narrows it), NUL-terminated labels (Task 4
@@ -853,7 +622,7 @@ fn dumpfile_oracle_ucore() {
     naedoko::pipeline::store::label_repoless_tree(&mut tree, false, &mut log)
         .expect("label with the image's own policy");
     naedoko::pipeline::store::native_commit_tree(&mut tree, false, &mut log).expect("commit tree");
-    let ours = emit_dumpfile(&tree);
+    let ours = naedoko::pipeline::dumpfile::emit_dumpfile(&tree);
 
     let report = compare_dumps(&bootc_dump, &ours);
     eprintln!(
@@ -895,10 +664,11 @@ fn dumpfile_oracle_ucore() {
     present.sort_unstable();
     assert_eq!(
         present,
-        vec![
-            // item 4: hardlink identity is lost, so nlink is 1 everywhere (Task 5).
-            "nlink",
-        ],
-        "divergence categories changed; re-pin deliberately and record why — Task 4 removed xattr_selinux_nul (implemented ruling: allowlist keeps only security.capability, security.selinux regenerated from image policy with raw context bytes no trailing NUL, per docs/composefs-parity.md selabel.rs:370-429,598-620; previously 68328 rows had trailing NUL)"
+        Vec::<&str>::new(),
+        "divergence categories changed; re-pin deliberately and record why — Task 5 closed nlink \
+         (the flatten now records tar hardlink identity as a shared leaf key; the dumpfile emitter \
+         prints the real nlink on the canonical occurrence and the @120000 row for later \
+         occurrences, matching composefs dumpfile.rs:283-296,356-374 and writer.rs:1470-1504 per \
+         docs/composefs-parity.md)"
     );
 }

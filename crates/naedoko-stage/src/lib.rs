@@ -214,6 +214,26 @@ fn is_under(path: &str, prefix: &str) -> bool {
             .is_some_and(|r| r.starts_with('/'))
 }
 
+/// Equality of everything one composefs leaf carries: the stat (mode,
+/// ownership, xattrs, mtime) and the content blob (file bytes or symlink
+/// target). The flatten marks paths that a tar `Link` entry declared as
+/// one hardlink with a shared `object_hash`; this check splits members
+/// that later diverged, mirroring the leaf-clone path in
+/// `composefs-boot/src/selabel.rs:474-499` and layer replacement in
+/// `composefs-oci/src/image.rs:73-84`.
+fn leaf_stats_equal(a: &Node, b: &Node) -> bool {
+    a.kind == b.kind
+        && a.mode == b.mode
+        && a.uid == b.uid
+        && a.gid == b.gid
+        && a.xattrs == b.xattrs
+        && a.mtime_sec == b.mtime_sec
+        && a.mtime_nsec == b.mtime_nsec
+        && a.target == b.target
+        && a.content.len() == b.content.len()
+        && a.content == b.content
+}
+
 impl Tree {
     /// Creates a new tree containing only the root directory.
     pub fn new() -> Self {
@@ -752,6 +772,18 @@ impl Tree {
         Ok(())
     }
 
+    /// Sets the hardlink leaf key for the node at `path`.
+    ///
+    /// The flatten replay assigns one key to a hardlink target and every
+    /// link to it ([`Tree::hardlink_leaf_groups`] groups by it).
+    pub fn set_object_hash(&mut self, path: &str, key: String) {
+        if let Some(node) = self.nodes.get_mut(path)
+            && node.kind != NodeKind::Directory
+        {
+            node.object_hash = Some(key);
+        }
+    }
+
     /// Creates a directory at `path` with an explicit mtime.
     #[allow(clippy::too_many_arguments)]
     pub fn add_directory_with_mtime(
@@ -1061,6 +1093,129 @@ impl Tree {
             groups.push(paths);
         }
         groups.sort_by(|a, b| a[0].cmp(&b[0]));
+        groups
+    }
+
+    /// Returns the tree's paths in depth-first pre-order with children
+    /// sorted by name bytes.
+    ///
+    /// This is composefs's dumpfile and canonical-hardlink walk order
+    /// (`composefs 0.10.0 src/dumpfile.rs:323-354` over
+    /// `Directory::sorted_entries`); it differs from bytewise path sort
+    /// whenever a directory name is a proper prefix of a sibling name.
+    pub fn dfs_paths(&self) -> Vec<String> {
+        fn walk(children: &BTreeMap<String, Vec<String>>, path: &str, out: &mut Vec<String>) {
+            out.push(path.to_string());
+            if let Some(kids) = children.get(path) {
+                for kid in kids {
+                    walk(children, kid, out);
+                }
+            }
+        }
+        // Children of each directory in name byte order: `Tree` iterates
+        // full paths in byte order; within one parent the full-path order
+        // equals the name byte order because sibling names cannot contain
+        // a separator (a name that is a byte prefix of another sorts first
+        // either way).
+        let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for path in self.nodes.keys() {
+            if path == "/" {
+                continue;
+            }
+            if let Some(parent) = parent_of(path) {
+                children.entry(parent).or_default().push(path.clone());
+            }
+        }
+        let mut out = Vec::with_capacity(self.nodes.len());
+        if self.nodes.contains_key("/") {
+            walk(&children, "/", &mut out);
+        }
+        out
+    }
+
+    /// Returns the hardlink groups the composefs image must serialize as
+    /// one shared leaf: paths whose `object_hash` was set to one key by
+    /// the flatten replay (a tar `Link` entry and its target) and whose
+    /// kind, mode, ownership, xattrs, mtime and content all match.
+    ///
+    /// Mirrors the composefs leaf model (`generic_tree::LeafId` sharing,
+    /// `composefs-oci/src/image.rs:64-70`): a hardlink entry reuses the
+    /// target's leaf, so both paths share one stat and one content blob.
+    /// The full-equality requirement reproduces the SELinux relabel split
+    /// (`composefs-boot/src/selabel.rs:474-499`): paths of one hardlink
+    /// set that end up with different labels (or any divergent stat) stay
+    /// separate leaves, each with its own link count. Unlike
+    /// [`Tree::hardlink_groups`] this covers symlinks too, and it never
+    /// groups two paths that merely have equal content: only the
+    /// declared tar-link identity counts.
+    ///
+    /// Groups are sorted by their first path in depth-first walk order;
+    /// paths inside a group are sorted bytewise. Single-member groups are
+    /// excluded.
+    pub fn hardlink_leaf_groups(&self) -> Vec<Vec<String>> {
+        #[derive(Eq, Ord, PartialEq, PartialOrd)]
+        struct LeafKey {
+            hash: String,
+        }
+        let mut by_key: BTreeMap<LeafKey, Vec<String>> = BTreeMap::new();
+        for (path, node) in &self.nodes {
+            if node.kind == NodeKind::Directory {
+                continue;
+            }
+            let hash = match &node.object_hash {
+                Some(h) if !h.is_empty() => h.clone(),
+                _ => continue,
+            };
+            by_key
+                .entry(LeafKey { hash })
+                .or_default()
+                .push(path.clone());
+        }
+        let mut groups: Vec<Vec<String>> = Vec::new();
+        for (_, mut paths) in by_key {
+            if paths.len() < 2 {
+                continue;
+            }
+            paths.sort();
+            // Split the identity group on any stat or content divergence;
+            // every surviving subgroup is one composefs leaf.
+            let mut subgroups: Vec<Vec<String>> = Vec::new();
+            let mut representatives: Vec<&Node> = Vec::new();
+            for p in &paths {
+                let Some(node) = self.node(p) else {
+                    continue;
+                };
+                match representatives
+                    .iter()
+                    .position(|rep| leaf_stats_equal(node, rep))
+                {
+                    Some(i) => subgroups[i].push(p.clone()),
+                    None => {
+                        representatives.push(node);
+                        subgroups.push(vec![p.clone()]);
+                    }
+                }
+            }
+            groups.extend(subgroups.into_iter().filter(|g| g.len() > 1));
+        }
+        // Order by first member in DFS walk order: the first path in that
+        // order is the canonical occurrence the writer and the dumpfile
+        // emitter print the full row for (composefs `writer.rs:1391-1411`,
+        // `dumpfile.rs:356-374`).
+        let order: BTreeMap<String, usize> = self
+            .dfs_paths()
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| (p, i))
+            .collect();
+        // Each group is ordered by the DFS walk; the first member is the
+        // canonical occurrence the writer and the dumpfile emitter print
+        // the full row for (composefs `writer.rs:1391-1411`,
+        // `dumpfile.rs:356-374`).
+        for g in &mut groups {
+            g.sort_by_key(|p| order.get(p).copied().unwrap_or(usize::MAX));
+        }
+        groups.sort_by_key(|g| order.get(&g[0]).copied().unwrap_or(usize::MAX));
         groups
     }
 

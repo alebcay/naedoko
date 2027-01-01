@@ -23,10 +23,10 @@
 /usr/bin/big.bin 5000 100644 1 0 0 0 1790000205.0 89/066e36ab63df1c9059e3e66b4838aa427fbdfb662116cfe6557197b0488b831680bf95038063f209718ad9e47a10aa4c0cd8eae4a830a9db153181c467571e - 89066e36ab63df1c9059e3e66b4838aa427fbdfb662116cfe6557197b0488b831680bf95038063f209718ad9e47a10aa4c0cd8eae4a830a9db153181c467571e security.selinux=system_u:object_r:bin_t:s0
 /usr/bin/empty 0 100644 1 0 0 0 1790000206.0 - - - security.selinux=system_u:object_r:bin_t:s0
 /usr/bin/exact64.bin 64 100644 1 0 0 0 1790000203.0 - AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA - security.selinux=system_u:object_r:bin_t:s0
-/usr/bin/hard.txt 7 100644 1 0 0 0 1790000207.0 - shared\n - security.selinux=system_u:object_r:bin_t:s0
+/usr/bin/hard.txt 7 100644 2 0 0 0 1790000207.0 - shared\n - security.selinux=system_u:object_r:bin_t:s0
 /usr/bin/hello.sh 18 100755 1 0 0 0 1790000201.0 - #!/bin/sh\necho\x20hi\n - security.capability=\x01\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00 security.selinux=system_u:object_r:shell_exec_t:s0
 /usr/bin/link 8 120777 1 0 0 0 1790000209.0 tiny.txt - - security.selinux=system_u:object_r:bin_t:s0
-/usr/bin/orig.txt 7 100644 1 0 0 0 1790000207.0 - shared\n - security.selinux=system_u:object_r:bin_t:s0
+/usr/bin/orig.txt 0 @120000 - - - - 0.0 /usr/bin/hard.txt - -
 /usr/bin/over64.bin 65 100644 1 0 0 0 1790000204.0 64/916832bf6770230744aeeb71efa17c3218f1c186a00948cab2288b1b8e8474b2292caadd7974e606dc910f796cfda432a0769ee0461d3f56a210ebe8daee11 - 64916832bf6770230744aeeb71efa17c3218f1c186a00948cab2288b1b8e8474b2292caadd7974e606dc910f796cfda432a0769ee0461d3f56a210ebe8daee11 security.selinux=system_u:object_r:bin_t:s0
 /usr/bin/tiny.txt 38 100644 1 0 0 0 1790000202.0 - forty\x20bytes\x20of\x20fixture\x20content\x20here!!\n - security.selinux=system_u:object_r:bin_t:s0
 /var 0 40755 4 0 0 0 1790000400.0 - - - security.selinux=system_u:object_r:var_t:s0

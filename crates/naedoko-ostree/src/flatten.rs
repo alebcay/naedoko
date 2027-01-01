@@ -358,6 +358,17 @@ fn apply_entry<R: Read>(
         };
         let (mode, uid, gid, xattrs, _mtime_sec, _mtime_nsec) = header_meta(header, entry)?;
         let abs = format!("/{name}");
+        // Hardlink identity: record one leaf key for the target and every
+        // link to it (composefs-oci `process_entry` resolves the target's
+        // LeafId, image.rs:64-70). The stage tree keeps per-path nodes, so
+        // the shared leaf is expressed as an equal `object_hash`; the
+        // grouping consumer (`Tree::hardlink_leaf_groups`) additionally
+        // requires identical stat and content, which keeps the identity
+        // correct when a later layer replaces the target with new bytes.
+        let leaf_key = target_node
+            .object_hash
+            .clone()
+            .unwrap_or_else(|| format!("link:{target_abs}"));
         match target_node.kind {
             naedoko_stage::NodeKind::File => {
                 replace_if_type_differs(tree, &abs, naedoko_stage::NodeKind::File);
@@ -370,13 +381,14 @@ fn apply_entry<R: Read>(
                     uid,
                     gid,
                     xattrs,
-                    None,
+                    Some(leaf_key.clone()),
                     target_node.mtime_sec,
                     target_node.mtime_nsec,
                 )
                 .map_err(|e| OstreeError::InvalidTree {
                     reason: e.to_string(),
                 })?;
+                tree.set_object_hash(&target_abs, leaf_key);
             }
             naedoko_stage::NodeKind::Symlink => {
                 replace_if_type_differs(tree, &abs, naedoko_stage::NodeKind::Symlink);
@@ -386,13 +398,14 @@ fn apply_entry<R: Read>(
                     uid,
                     gid,
                     xattrs,
-                    None,
+                    Some(leaf_key.clone()),
                     target_node.mtime_sec,
                     target_node.mtime_nsec,
                 )
                 .map_err(|e| OstreeError::InvalidTree {
                     reason: e.to_string(),
                 })?;
+                tree.set_object_hash(&target_abs, leaf_key);
             }
             _ => {
                 return Err(OstreeError::InvalidTree {
