@@ -2931,6 +2931,98 @@ mod tests {
     }
 
     #[test]
+    fn hardlink_leaf_groups_xattr_divergence_splits_to_singletons() {
+        let mut tree = Tree::new();
+        let lk = "leaf-selabel-split";
+        let mut xa1 = BTreeMap::new();
+        xa1.insert(
+            "security.selinux".to_string(),
+            b"system_u:object_r:bin_t:s0".to_vec(),
+        );
+        let mut xa2 = BTreeMap::new();
+        xa2.insert(
+            "security.selinux".to_string(),
+            b"system_u:object_r:etc_t:s0".to_vec(),
+        );
+        tree.add_file("/a", Arc::from(b"same".as_slice()), 0o644, 0, 0, xa1, None)
+            .unwrap();
+        tree.add_file("/b", Arc::from(b"same".as_slice()), 0o644, 0, 0, xa2, None)
+            .unwrap();
+        tree.set_object_hash("/a", lk.to_string());
+        tree.set_object_hash("/b", lk.to_string());
+        let groups = tree.hardlink_leaf_groups();
+        assert!(
+            groups.is_empty(),
+            "differing xattrs must split to singletons and drop from group list: {groups:?}"
+        );
+    }
+
+    #[test]
+    fn hardlink_leaf_groups_target_replacement_breaks_group() {
+        let mut tree = Tree::new();
+        let lk = "leaf-target-replace";
+        tree.add_file(
+            "/a",
+            Arc::from(b"payload".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        tree.add_file(
+            "/b",
+            Arc::from(b"payload".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        tree.set_object_hash("/a", lk.to_string());
+        tree.set_object_hash("/b", lk.to_string());
+        assert_eq!(
+            tree.hardlink_leaf_groups().len(),
+            1,
+            "identical members must group before replacement"
+        );
+        // Later layer replaces /a with a regular file (no hardlink identity).
+        tree.upsert_file(
+            "/a",
+            Arc::from(b"replaced".as_slice()),
+            0o644,
+            0,
+            0,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let groups = tree.hardlink_leaf_groups();
+        assert!(
+            groups.is_empty(),
+            "replacing the target must break the group: {groups:?}"
+        );
+    }
+
+    #[test]
+    fn hardlink_leaf_groups_identical_members_share() {
+        let mut tree = Tree::new();
+        let lk = "leaf-identical-share";
+        let content: Arc<[u8]> = Arc::from(b"payload".as_slice());
+        tree.add_file("/a", content.clone(), 0o644, 0, 0, BTreeMap::new(), None)
+            .unwrap();
+        tree.add_file("/b", content.clone(), 0o644, 0, 0, BTreeMap::new(), None)
+            .unwrap();
+        tree.set_object_hash("/a", lk.to_string());
+        tree.set_object_hash("/b", lk.to_string());
+        let groups = tree.hardlink_leaf_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0], vec!["/a", "/b"]);
+    }
+
+    #[test]
     fn validate_ok() {
         let mut tree = Tree::new();
         tree.add_directory("/usr", 0o755, 0, 0, BTreeMap::new())
