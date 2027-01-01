@@ -210,11 +210,16 @@ The dedicated boot partition exists because FCOS-family images include `coreos-b
 
 The ext4 image is written by `crates/naedoko-ext4`. All files are
 created with SELinux contexts at file-creation time (ibody xattrs; no
-post-pass), mtime/atime/ctime/btime are the Unix epoch (ostree's
-reproducible-build convention), directories are 0755 unless the commit
-says otherwise, and the deployment is hardlinked into the repository
-(shared inodes equal the BIB-reachable count). `lost+found` exists at
-inode 11.
+post-pass). For ostree and repoless images every inode carries mtime
+zero (ostree's reproducible-build convention). For composefs-native
+images the stage tree's `Node` carries the tar mtime (seconds and
+nanoseconds) and the native transforms normalize emptied toplevels to
+`/usr`'s mtime; the EROFS writer then emits compact or extended inodes
+accordingly. See `crates/naedoko-stage/src/lib.rs` `Node` and
+`crates/naedoko/src/pipeline/store.rs` `native_commit_tree`. Directories
+are 0755 unless the commit says otherwise, and the deployment is
+hardlinked into the repository (shared inodes equal the BIB-reachable
+count). `lost+found` exists at inode 11.
 
 The XFS image is written by `crates/naedoko-xfs` with a single
 allocation group, 4 KiB blocks, and CRC32C on every metadata block.

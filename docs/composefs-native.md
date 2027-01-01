@@ -330,6 +330,17 @@ golden-vector pins (empty, `hello world`, `kernel-data`,
 digests). The oracle follows in
 `crates/naedoko-erofs/src/fsverity.rs` and `crates/naedoko/tests`.
 
+## Digest parity with composefs-oci
+
+Naedoko's composefs image is byte-identical to `composefs-oci` 0.10.0's
+`mkfs_erofs_versioned(V1)`. The wave that closed this gap is documented in
+`docs/composefs-parity.md`, which records the dumpfile comparison plane,
+the transform and labeling rules, and the EROFS serialization contract. The
+parity fixture in `crates/naedoko/tests/pipeline_native.rs` builds a
+synthetic tree with real mtimes, hardlinks, symlinks, inline and external
+files, capability xattrs, and a multi-block directory, then asserts byte
+equality against the `composefs-ctl` 0.10.0 container oracle.
+
 ## What is still `docs/erofs.md`
 
 The on-disk EROFS format (superblock, inode layouts, dirents, xattr
